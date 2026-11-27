@@ -1,0 +1,35 @@
+//! 手动 smoke：真实调用网易云 API，验证搜索与播放地址。
+//!
+//! 运行：`cargo run --example smoke`
+//! 不启动 GPUI 窗口；接口失败时打印可读错误，不 panic。
+
+use reyalpcisum::service::music::MusicService;
+
+#[tokio::main]
+async fn main() {
+    let service = MusicService::new(None);
+
+    let songs = match service.search("晴天").await {
+        Ok(songs) => songs,
+        Err(error) => {
+            eprintln!("搜索失败：{error}");
+            return;
+        }
+    };
+
+    if songs.is_empty() {
+        println!("搜索成功，但没有匹配歌曲");
+        return;
+    }
+
+    println!("搜索到 {} 首歌，前 3 首：", songs.len());
+    for song in songs.iter().take(3) {
+        println!("  {} - {} [id={}]", song.title(), song.artist(), song.id());
+    }
+
+    let song = &songs[0];
+    match service.song_url(song.id()).await {
+        Ok(url) => println!("《{}》播放地址：{url}", song.title()),
+        Err(error) => eprintln!("获取播放地址失败：{error}"),
+    }
+}

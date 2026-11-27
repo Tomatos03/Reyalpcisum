@@ -3,16 +3,6 @@
 version = 4
 
 [[package]]
-name = "Reyalpcisum"
-version = "0.1.0"
-dependencies = [
- "gpui-kit",
- "ncm-api-rs",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "accesskit"
 version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5414,6 +5404,16 @@ dependencies = [
  "tiny-skia",
  "usvg 0.46.0",
  "zune-jpeg 0.5.15",
+]
+
+[[package]]
+name = "reyalpcisum"
+version = "0.1.0"
+dependencies = [
+ "gpui-kit",
+ "ncm-api-rs",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

@@ -1,5 +1,5 @@
 [package]
-name = "Reyalpcisum"
+name = "reyalpcisum"
 version = "0.1.0"
 edition = "2021"
 description = "基于GPUI实现的网易云音乐第三方客户端"

@@ -1,4 +1,4 @@
-//! reyalpcisum 入口：Linux 桌面、GPUI 自绘、无 WebView。
+//! Reyalpcisum 入口：Linux 桌面、GPUI 自绘、无 WebView。
 //!
 //! ```sh
 //! cargo run            # 开发构建
