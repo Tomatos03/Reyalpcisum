@@ -6,7 +6,8 @@
 use std::time::Duration;
 
 use reyalpcisum::service::dto::{
-    LyricRequest, PlaylistDetailRequest, SearchRequest, SongUrlRequest,
+    LyricRequest, PlaylistDetailRequest, QrCheckRequest, QrCreateRequest, QrKeyRequest,
+    SearchRequest, SongUrlRequest,
 };
 use reyalpcisum::service::music::MusicService;
 
@@ -57,5 +58,20 @@ async fn main() {
             playlist.song_ids().len()
         ),
         Err(error) => eprintln!("获取歌单失败：{error}"),
+    }
+
+    match service.qr_key(&QrKeyRequest).await {
+        Ok(key) => {
+            println!("二维码 key：{key}");
+            match service.qr_create(&QrCreateRequest::new(&key)).await {
+                Ok(qr) => println!("二维码链接：{}", qr.qrurl),
+                Err(error) => eprintln!("生成二维码失败：{error}"),
+            }
+            match service.qr_check(&QrCheckRequest::new(&key)).await {
+                Ok(status) => println!("扫码状态：{status:?}"),
+                Err(error) => eprintln!("查询扫码状态失败：{error}"),
+            }
+        }
+        Err(error) => eprintln!("获取二维码 key 失败：{error}"),
     }
 }

@@ -12,8 +12,9 @@ use serde_json::Value;
 
 use crate::library::model::{Lyric, LyricLine, Playlist, Song};
 use crate::service::dto::{
-    LyricRequest, LyricResponse, PlaylistDetailRequest, PlaylistDetailResponse, SearchRequest,
-    SearchResponse, SongUrlRequest, SongUrlResponse,
+    LyricRequest, LyricResponse, PlaylistDetailRequest, PlaylistDetailResponse, QrCheckRequest,
+    QrCheckResponse, QrCreateData, QrCreateRequest, QrCreateResponse, QrKeyRequest, QrKeyResponse,
+    QrLoginStatus, SearchRequest, SearchResponse, SongUrlRequest, SongUrlResponse,
 };
 
 /// UI 可直接显示的服务错误；不 panic，也不泄漏 SDK 内部类型。
@@ -123,6 +124,53 @@ impl MusicService {
             playlist.push_song(track.id);
         }
         Ok(playlist)
+    }
+
+    /// 生成二维码登录用的 key。
+    pub async fn qr_key(&self, request: &QrKeyRequest) -> Result<String, ServiceError> {
+        let response = self.client.login_qr_key(&query_from(request)).await?;
+        check_response(&response.status, &response.body)?;
+        let payload: QrKeyResponse = decode(response.body)?;
+        Ok(payload.unikey)
+    }
+
+    /// 按 key 生成二维码内容。SDK 不生成图片，`qrimg` 可能为空，由 UI 渲染 `qrurl`。
+    pub async fn qr_create(&self, request: &QrCreateRequest) -> Result<QrCreateData, ServiceError> {
+        let response = self.client.login_qr_create(&query_from(request)).await?;
+        check_response(&response.status, &response.body)?;
+        let payload: QrCreateResponse = decode(response.body)?;
+        Ok(payload.data)
+    }
+
+    /// 轮询扫码状态；800-803 是流程状态，不按接口错误处理。
+    pub async fn qr_check(&self, request: &QrCheckRequest) -> Result<QrLoginStatus, ServiceError> {
+        let response = self.client.login_qr_check(&query_from(request)).await?;
+        if response.status != 200 {
+            return Err(ServiceError::Request(format!(
+                "HTTP 状态 {}",
+                response.status
+            )));
+        }
+        let header_cookies = response.cookie.clone();
+        let payload: QrCheckResponse = decode(response.body)?;
+        let cookie = payload.cookie.or_else(|| {
+            if header_cookies.is_empty() {
+                None
+            } else {
+                Some(header_cookies.join("; "))
+            }
+        });
+
+        Ok(match payload.code {
+            800 => QrLoginStatus::Expired,
+            801 => QrLoginStatus::WaitingScan,
+            802 => QrLoginStatus::WaitingConfirm,
+            803 => QrLoginStatus::Success { cookie },
+            code => QrLoginStatus::Unexpected {
+                code,
+                message: payload.message,
+            },
+        })
     }
 }
 

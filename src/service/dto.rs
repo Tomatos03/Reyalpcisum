@@ -232,3 +232,91 @@ pub struct PlaylistDetail {
 pub struct PlaylistDetailResponse {
     pub playlist: PlaylistDetail,
 }
+
+/// `login_qr_key` 请求（无参数）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QrKeyRequest;
+
+impl From<&QrKeyRequest> for Query {
+    fn from(_: &QrKeyRequest) -> Self {
+        Query::new()
+    }
+}
+
+/// `login_qr_create` 请求。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QrCreateRequest {
+    key: String,
+}
+
+impl QrCreateRequest {
+    pub fn new(key: impl Into<String>) -> Self {
+        Self { key: key.into() }
+    }
+}
+
+impl From<&QrCreateRequest> for Query {
+    fn from(request: &QrCreateRequest) -> Self {
+        Query::new().param("key", &request.key)
+    }
+}
+
+/// `login_qr_check` 请求。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QrCheckRequest {
+    key: String,
+}
+
+impl QrCheckRequest {
+    pub fn new(key: impl Into<String>) -> Self {
+        Self { key: key.into() }
+    }
+}
+
+impl From<&QrCheckRequest> for Query {
+    fn from(request: &QrCheckRequest) -> Self {
+        Query::new().param("key", &request.key)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[non_exhaustive]
+pub struct QrKeyResponse {
+    pub code: i64,
+    pub unikey: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[non_exhaustive]
+pub struct QrCreateData {
+    pub qrurl: String,
+    #[serde(default)]
+    pub qrimg: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[non_exhaustive]
+pub struct QrCreateResponse {
+    pub code: i64,
+    pub data: QrCreateData,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[non_exhaustive]
+pub struct QrCheckResponse {
+    pub code: i64,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub cookie: Option<String>,
+}
+
+/// 二维码扫码状态；800/801/802/803 是登录流程中的正常状态。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QrLoginStatus {
+    Expired,
+    WaitingScan,
+    WaitingConfirm,
+    Success { cookie: Option<String> },
+    Unexpected { code: i64, message: String },
+}
