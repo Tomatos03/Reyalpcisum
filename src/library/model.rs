@@ -79,6 +79,51 @@ impl Playlist {
     }
 }
 
+/// 一行歌词：时间点 + 文本。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LyricLine {
+    time: Duration,
+    text: String,
+}
+
+impl LyricLine {
+    pub fn new(time: Duration, text: impl Into<String>) -> Self {
+        Self {
+            time,
+            text: text.into(),
+        }
+    }
+
+    pub fn time(&self) -> Duration {
+        self.time
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+}
+
+/// 歌词按时间排序；`line_at` 取不晚于给定时刻的最后一行。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Lyric {
+    lines: Vec<LyricLine>,
+}
+
+impl Lyric {
+    pub fn new(mut lines: Vec<LyricLine>) -> Self {
+        lines.sort_by_key(|line| line.time);
+        Self { lines }
+    }
+
+    pub fn lines(&self) -> &[LyricLine] {
+        &self.lines
+    }
+
+    pub fn line_at(&self, elapsed: Duration) -> Option<&LyricLine> {
+        self.lines.iter().rev().find(|line| line.time <= elapsed)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,5 +148,32 @@ mod tests {
         assert_eq!(playlist.id(), 42);
         assert_eq!(playlist.name(), "我喜欢的音乐");
         assert_eq!(playlist.song_ids(), &[1u64, 2, 3]);
+    }
+
+    #[test]
+    fn lyric_returns_line_active_at_time() {
+        let lyric = Lyric::new(vec![
+            LyricLine::new(Duration::from_secs(2), "故事的小黄花"),
+            LyricLine::new(Duration::from_secs(0), "窗外的麻雀"),
+            LyricLine::new(Duration::from_secs(4), "在电线杆上多嘴"),
+        ]);
+
+        assert_eq!(lyric.lines()[0].text(), "窗外的麻雀");
+        assert_eq!(
+            lyric.line_at(Duration::from_secs(1)).map(LyricLine::text),
+            Some("窗外的麻雀")
+        );
+        assert_eq!(
+            lyric.line_at(Duration::from_secs(2)).map(LyricLine::text),
+            Some("故事的小黄花")
+        );
+        assert_eq!(
+            lyric.line_at(Duration::from_secs(3)).map(LyricLine::text),
+            Some("故事的小黄花")
+        );
+        assert_eq!(
+            lyric.line_at(Duration::from_secs(5)).map(LyricLine::text),
+            Some("在电线杆上多嘴")
+        );
     }
 }
