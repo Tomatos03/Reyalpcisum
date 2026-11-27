@@ -3,6 +3,8 @@
 //! 运行：`cargo run --example smoke`
 //! 不启动 GPUI 窗口；接口失败时打印可读错误，不 panic。
 
+use std::time::Duration;
+
 use reyalpcisum::service::music::MusicService;
 
 #[tokio::main]
@@ -31,5 +33,15 @@ async fn main() {
     match service.song_url(song.id()).await {
         Ok(url) => println!("《{}》播放地址：{url}", song.title()),
         Err(error) => eprintln!("获取播放地址失败：{error}"),
+    }
+
+    match service.lyric(song.id()).await {
+        Ok(lyric) => {
+            println!("歌词共 {} 行", lyric.lines().len());
+            if let Some(first) = lyric.line_at(Duration::ZERO) {
+                println!("首行：{}", first.text());
+            }
+        }
+        Err(error) => eprintln!("获取歌词失败：{error}"),
     }
 }

@@ -9,7 +9,7 @@ use ncm_api_rs::error::NcmError;
 use ncm_api_rs::{create_client, Query};
 use serde_json::Value;
 
-use crate::library::model::Song;
+use crate::library::model::{Lyric, LyricLine, Song};
 
 /// UI 可直接显示的服务错误；不 panic，也不泄漏 SDK 内部类型。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,6 +105,30 @@ impl MusicService {
                 message: "该歌曲暂无可用播放地址".into(),
             })
     }
+
+    /// 获取歌词并解析为领域 `Lyric`。没有歌词行时返回空的 `Lyric`。
+    pub async fn lyric(&self, song_id: u64) -> Result<Lyric, ServiceError> {
+        let id = song_id.to_string();
+        let query = Query::new().param("id", &id);
+        let response = self.client.lyric(&query).await?;
+
+        if response.status != 200 {
+            return Err(ServiceError::Request(format!(
+                "HTTP 状态 {}",
+                response.status
+            )));
+        }
+        check_api_code(&response.body)?;
+
+        let source = response
+            .body
+            .get("lrc")
+            .and_then(|lrc| lrc.get("lyric"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| ServiceError::MalformedResponse("缺少 lrc.lyric".into()))?;
+
+        Ok(Lyric::new(parse_lrc(source)))
+    }
 }
 
 fn check_api_code(body: &Value) -> Result<(), ServiceError> {
@@ -146,4 +170,63 @@ fn song_from_value(value: &Value) -> Result<Song, ServiceError> {
         artist,
         Duration::from_millis(duration_ms),
     ))
+}
+
+/// 把 LRC 文本解析为歌词行。`[ar:...]` 等元数据没有有效时间戳，会被忽略；
+/// 一行带多个时间戳时，会为每个时间戳生成一行歌词。
+fn parse_lrc(source: &str) -> Vec<LyricLine> {
+    let mut lines = Vec::new();
+
+    for raw in source.lines() {
+        let mut rest = raw.trim();
+        let mut stamps = Vec::new();
+
+        while let Some(stripped) = rest.strip_prefix('[') {
+            let Some((tag, remainder)) = stripped.split_once(']') else {
+                break;
+            };
+            if let Some(stamp) = parse_stamp(tag) {
+                stamps.push(stamp);
+            }
+            rest = remainder;
+        }
+
+        let text = rest.trim();
+        if stamps.is_empty() || text.is_empty() {
+            continue;
+        }
+        for stamp in stamps {
+            lines.push(LyricLine::new(stamp, text));
+        }
+    }
+
+    lines
+}
+
+/// 解析 `[mm:ss.xx]` 形式的时间戳，返回从歌曲开头算起的时长。
+fn parse_stamp(tag: &str) -> Option<Duration> {
+    let (minutes_text, seconds_text) = tag.split_once(':')?;
+    let minutes: u64 = minutes_text.parse().ok()?;
+
+    let (seconds_text, fraction) = match seconds_text.split_once('.') {
+        Some((seconds, fraction)) => (seconds, Some(fraction)),
+        None => (seconds_text, None),
+    };
+    let seconds: u64 = seconds_text.parse().ok()?;
+
+    let millis = match fraction {
+        Some(fraction) => {
+            let digits: String = fraction.chars().take(3).collect();
+            let mut value: u64 = digits.parse().ok()?;
+            match digits.len() {
+                1 => value *= 100,
+                2 => value *= 10,
+                _ => {}
+            }
+            value
+        }
+        None => 0,
+    };
+
+    Some(Duration::from_secs(minutes * 60 + seconds) + Duration::from_millis(millis))
 }
