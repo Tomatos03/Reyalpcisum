@@ -8,6 +8,7 @@
 //! 当前为第 1 步：只有一个带主题色的窗口。
 
 mod app;
+mod library;
 
 use app::AppView;
 use gpui::{px, size, AppContext as _, Bounds, WindowBounds, WindowOptions};
