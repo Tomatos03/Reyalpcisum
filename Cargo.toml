@@ -8,6 +8,9 @@ description = "基于GPUI实现的网易云音乐第三方客户端"
 # 只依赖 gpui-kit；它重导出 GPUI、component、base、assets。
 # 与本机 mditor 保持同一条已验证的版本线（gpui-pre 0.3.10 快照）。
 gpui = { package = "gpui-kit", version = "0.8" }
+ncm-api-rs = "0.1.0"
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
 
 [profile.release]
 opt-level = 3

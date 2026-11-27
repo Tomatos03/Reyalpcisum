@@ -9,6 +9,7 @@
 
 mod app;
 mod library;
+mod service;
 
 use app::AppView;
 use gpui::{px, size, AppContext as _, Bounds, WindowBounds, WindowOptions};
