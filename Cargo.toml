@@ -1,0 +1,17 @@
+[package]
+name = "Reyalpcisum"
+version = "0.1.0"
+edition = "2021"
+description = "基于GPUI实现的网易云音乐第三方客户端"
+
+[dependencies]
+# 只依赖 gpui-kit；它重导出 GPUI、component、base、assets。
+# 与本机 mditor 保持同一条已验证的版本线（gpui-pre 0.3.10 快照）。
+gpui = { package = "gpui-kit", version = "0.8" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
