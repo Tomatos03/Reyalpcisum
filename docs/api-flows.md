@@ -2,6 +2,7 @@
 
 - [二维码登录](#二维码登录)
 - [Cookie 的恢复、保存与清除](#cookie-的恢复保存与清除)
+- [GStreamer 播放流程](#gstreamer-播放流程)
 
 ## 二维码登录
 
@@ -134,3 +135,106 @@ sequenceDiagram
 - 如果 `XDG_CONFIG_HOME` 与 `HOME` 都不存在，`CookieStore::new` 返回 `io::Error`。
 - `MusicService::new(cookie)` 不绑定存储，只作用于当前会话；需要持久化时使用 `from_cookie_store`。
 - 803 成功但未拿到 cookie 时，`accept_qr_login` 不写入文件。
+
+## GStreamer 播放流程
+
+`GstreamerPlayer` 将 `PlayerCommand` 映射到 GStreamer `playbin`，并通过独立线程轮询 bus，把消息转换成 `PlayerEvent`。播放地址仍由 `MusicService::song_url` 提供。
+
+### 播放内部结构与消息回传
+
+实线是音频数据路径，虚线是消息与事件路径；音频数据不经过 `PlayerEvent` 通道。
+
+```mermaid
+flowchart LR
+    App[应用或 UI] --> Player[GstreamerPlayer]
+    Player --> Pipeline[playbin 管线]
+
+    subgraph GS[GStreamer 内部流水线]
+        Source[网络音频源] --> TypeFind[格式识别]
+        TypeFind --> Decode[解封装 解码]
+        Decode --> Convert[格式转换 重采样 音量]
+        Convert --> Sink[音频输出元素]
+    end
+
+    Pipeline --> Source
+    Sink --> SoundServer[PulseAudio 或 PipeWire]
+    SoundServer --> ALSA[ALSA 内核层]
+    ALSA --> Device[声卡或蓝牙设备]
+
+    Pipeline -. GstBus 消息 .-> Bus[GstBus]
+    Bus -. 100ms 轮询 .-> Worker[bus 轮询线程]
+    Worker -. PlayerEvent .-> App
+```
+
+### 播放时序
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UI as UI / 调用方
+    participant SVC as MusicService
+    participant P as GstreamerPlayer
+    participant W as Bus 轮询线程
+    participant G as GStreamer playbin
+
+    UI->>SVC: song_url(SongUrlRequest::new(id))
+    SVC-->>UI: String url
+
+    UI->>P: GstreamerPlayer::new()
+    P->>G: gst::init() + ElementFactory::make("playbin").build()
+    P->>W: spawn: timed_pop_filtered(EOS / Error / StateChanged)
+    P-->>UI: (player, Receiver<PlayerEvent>)
+
+    UI->>P: handle(Load { url })
+    P->>G: set_state(Null) → set_property("uri", url) → set_state(Playing)
+
+    loop 每 100ms
+        W->>G: 轮询 bus 消息
+        G-->>W: StateChanged(current)
+        W-->>UI: PlayerEvent::StateChanged
+    end
+
+    UI->>P: handle(Pause)
+    P->>G: set_state(Paused)
+    G-->>W: StateChanged(Paused)
+    W-->>UI: StateChanged(Paused)
+
+    UI->>P: handle(Play)
+    P->>G: set_state(Playing)
+    G-->>W: StateChanged(Playing)
+    W-->>UI: StateChanged(Playing)
+
+    UI->>P: handle(Stop)
+    P->>P: suppress_state_events = true
+    P->>G: set_state(Null)
+    P-->>UI: StateChanged(Idle)
+
+    Note over W,G: Stop 后的中间状态被抑制，避免 Paused / Loading 覆盖 Idle
+    Note over UI,G: Drop 时停止轮询线程，并将 playbin 设回 Null
+```
+
+### 命令与事件映射
+
+| `PlayerCommand` | GStreamer 行为 |
+|---|---|
+| `Load { url }` | `set_state(Null)` → 设置 `uri` → `set_state(Playing)` |
+| `Play` | `set_state(Playing)` |
+| `Pause` | `set_state(Paused)` |
+| `Stop` | `set_state(Null)`，并直接发送 `Idle`，抑制中间状态事件 |
+| `Seek { position }` | `seek_simple(FLUSH \| KEY_UNIT, ClockTime)` |
+| `SetVolume { volume }` | 设置 `volume` 属性，百分比如 `50` 转为 `0.5` |
+
+| `PlayerEvent` | 触发来源 |
+|---|---|
+| `StateChanged` | 过滤后的 pipeline 状态变化，或 `Stop` 命令的显式 `Idle` |
+| `PositionChanged` / `DurationChanged` | 预留给上层周期查询 `position()` / `duration()` |
+| `EndOfStream` | bus 的 `EOS` 消息，同时发送 `Ended` 状态 |
+| `Failed` | bus 的 `Error` 消息，同时发送 `Failed` 状态 |
+
+### 实现要点
+
+- 使用 `ElementFactory::make("playbin").build()` 创建播放管线。
+- 不使用 `bus.add_watch`，因为它依赖 GLib 主循环；本项目改为独立线程轮询 `timed_pop_filtered`。
+- 只处理来自 pipeline 自身的 `StateChanged`，并做相邻状态去重，忽略子进程的内部状态噪声。
+- `position()` 与 `duration()` 用 GStreamer query 返回 `std::time::Duration`，已用真实歌曲 URL 验证。
+- 真实验证路径见 `examples/playback_probe.rs`：搜索 → 播放 URL → 播放 → 暂停 → 恢复 → 停止，事件顺序为 `Loading → Paused → Playing → Paused → Playing → Idle`。
