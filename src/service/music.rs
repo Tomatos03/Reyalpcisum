@@ -3,6 +3,7 @@
 //! 网络错误与 API 业务错误都转成 `ServiceError`，由 UI 决定如何显示。
 
 use std::fmt;
+use std::io;
 use std::time::Duration;
 
 use ncm_api_rs::create_client;
@@ -11,6 +12,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::library::model::{Lyric, LyricLine, Playlist, Song};
+use crate::service::cookie::CookieStore;
 use crate::service::dto::{
     LyricRequest, LyricResponse, PlaylistDetailRequest, PlaylistDetailResponse, QrCheckRequest,
     QrCheckResponse, QrCreateData, QrCreateRequest, QrCreateResponse, QrKeyRequest, QrKeyResponse,
@@ -47,16 +49,56 @@ impl From<NcmError> for ServiceError {
     }
 }
 
-/// 网易云服务层。只持有客户端；cookie 持久化由应用外壳负责。
+/// 网易云服务层。持有 API 客户端，并可选地绑定 cookie 持久化存储。
 pub struct MusicService {
     client: ncm_api_rs::request::ApiClient,
+    cookie_store: Option<CookieStore>,
 }
 
 impl MusicService {
     pub fn new(cookie: Option<String>) -> Self {
         Self {
             client: create_client(cookie),
+            cookie_store: None,
         }
+    }
+
+    /// 从持久化存储恢复 cookie 并构造服务。
+    pub fn from_cookie_store(store: CookieStore) -> io::Result<Self> {
+        let cookie = store.load()?;
+        Ok(Self {
+            client: create_client(cookie),
+            cookie_store: Some(store),
+        })
+    }
+
+    /// 应用新 cookie 并持久化；未绑定存储时只更新当前会话。
+    pub fn apply_cookie(&mut self, cookie: String) -> io::Result<()> {
+        self.client.set_cookie(cookie.clone());
+        if let Some(store) = &self.cookie_store {
+            store.save(&cookie)?;
+        }
+        Ok(())
+    }
+
+    /// 退出登录：丢弃会话 cookie 并清除持久化内容。
+    pub fn clear_cookie(&mut self) -> io::Result<()> {
+        self.client = create_client(None);
+        if let Some(store) = &self.cookie_store {
+            store.clear()?;
+        }
+        Ok(())
+    }
+
+    /// 把二维码登录成功返回的 cookie 接到当前服务。
+    pub fn accept_qr_login(&mut self, status: &QrLoginStatus) -> io::Result<()> {
+        if let QrLoginStatus::Success {
+            cookie: Some(cookie),
+        } = status
+        {
+            self.apply_cookie(cookie.clone())?;
+        }
+        Ok(())
     }
 
     /// 按请求搜索歌曲，把强类型响应映射为领域 `Song`。
@@ -261,4 +303,35 @@ fn parse_stamp(tag: &str) -> Option<Duration> {
     };
 
     Some(Duration::from_secs(minutes * 60 + seconds) + Duration::from_millis(millis))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::cookie::CookieStore;
+
+    #[test]
+    fn restores_applies_and_clears_cookie() {
+        let dir = std::env::temp_dir().join(format!(
+            "reyalpcisum-service-cookie-test-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let store = CookieStore::from_config_dir(&dir, "reyalpcisum");
+        store.save("MUSIC_U=restored").unwrap();
+
+        let mut service = MusicService::from_cookie_store(store.clone()).unwrap();
+        assert_eq!(store.load().unwrap().as_deref(), Some("MUSIC_U=restored"));
+
+        service
+            .accept_qr_login(&QrLoginStatus::Success {
+                cookie: Some("MUSIC_U=logged-in".to_string()),
+            })
+            .unwrap();
+        assert_eq!(store.load().unwrap().as_deref(), Some("MUSIC_U=logged-in"));
+
+        service.clear_cookie().unwrap();
+        assert_eq!(store.load().unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

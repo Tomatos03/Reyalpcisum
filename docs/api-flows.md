@@ -1,6 +1,7 @@
 # API 流程说明
 
 - [二维码登录](#二维码登录)
+- [Cookie 的恢复、保存与清除](#cookie-的恢复保存与清除)
 
 ## 二维码登录
 
@@ -72,3 +73,64 @@ sequenceDiagram
 - 800-803 是**登录流程状态**，不是接口错误；`qr_check` 不调用 `check_api_code`，而是映射为 `QrLoginStatus`。
 - 803 的 cookie 优先取响应体的 `cookie`；若响应体没有，则合并 `ApiResponse.cookie` 响应头。
 - SDK 的 `login_qr_create` 不生成二维码图片，`qrimg` 为空字符串；本项目使用 `qrurl` 自行渲染二维码。
+
+## Cookie 的恢复、保存与清除
+
+`CookieStore` 在 Linux 下按 XDG 约定保存登录凭据：优先 `XDG_CONFIG_HOME`（必须是绝对路径），否则回退到 `$HOME/.config`。文件路径为：
+
+```text
+<config_home>/reyalpcisum/cookie.txt
+```
+
+cookie 是登录凭据，文件权限固定为 `0600`（仅当前用户可读写）。
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant App as 应用启动 / UI
+    participant Store as CookieStore
+    participant SVC as MusicService
+    participant API as ApiClient
+
+    rect rgb(240, 248, 255)
+    Note over App,API: 启动时恢复
+    App->>Store: CookieStore::new("reyalpcisum").load()
+    Store-->>App: Option<String> cookie
+    App->>SVC: MusicService::from_cookie_store(store)
+    SVC->>Store: load()
+    SVC->>API: create_client(cookie)
+    end
+
+    rect rgb(245, 255, 245)
+    Note over App,API: 登录成功后保存
+    App->>SVC: accept_qr_login(QrLoginStatus::Success { cookie })
+    SVC->>API: set_cookie(cookie)
+    SVC->>Store: save(cookie) → 0600
+    end
+
+    rect rgb(255, 245, 245)
+    Note over App,API: 退出登录时清除
+    App->>SVC: clear_cookie()
+    SVC->>API: create_client(None)
+    SVC->>Store: clear()
+    end
+```
+
+### 接口行为
+
+| 方法 | 行为 |
+|---|---|
+| `CookieStore::load()` | 读文件并 `trim`；文件不存在或内容为空返回 `None` |
+| `CookieStore::save(cookie)` | 建目录后覆盖写入，强制权限 `0600` |
+| `CookieStore::clear()` | 删除文件；文件不存在视为成功 |
+| `MusicService::from_cookie_store(store)` | 启动时用已保存 cookie 构造服务 |
+| `MusicService::apply_cookie(cookie)` | 更新当前会话的 cookie，并写入存储（若绑定） |
+| `MusicService::accept_qr_login(status)` | 仅处理 `Success`，自动应用并持久化 cookie |
+| `MusicService::clear_cookie()` | 重建无 cookie 客户端，并删除持久化文件 |
+
+### 错误与边界
+
+- `XDG_CONFIG_HOME` 必须是绝对路径；否则忽略并使用 `$HOME/.config`。
+- 如果 `XDG_CONFIG_HOME` 与 `HOME` 都不存在，`CookieStore::new` 返回 `io::Error`。
+- `MusicService::new(cookie)` 不绑定存储，只作用于当前会话；需要持久化时使用 `from_cookie_store`。
+- 803 成功但未拿到 cookie 时，`accept_qr_login` 不写入文件。
