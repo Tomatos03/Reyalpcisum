@@ -5,13 +5,15 @@
 
 use std::time::Duration;
 
+use reyalpcisum::service::dto::{LyricRequest, SearchRequest, SongUrlRequest};
 use reyalpcisum::service::music::MusicService;
 
 #[tokio::main]
 async fn main() {
     let service = MusicService::new(None);
 
-    let songs = match service.search("晴天").await {
+    let request = SearchRequest::new("晴天");
+    let songs = match service.search(&request).await {
         Ok(songs) => songs,
         Err(error) => {
             eprintln!("搜索失败：{error}");
@@ -30,12 +32,12 @@ async fn main() {
     }
 
     let song = &songs[0];
-    match service.song_url(song.id()).await {
+    match service.song_url(&SongUrlRequest::new(song.id())).await {
         Ok(url) => println!("《{}》播放地址：{url}", song.title()),
         Err(error) => eprintln!("获取播放地址失败：{error}"),
     }
 
-    match service.lyric(song.id()).await {
+    match service.lyric(&LyricRequest::new(song.id())).await {
         Ok(lyric) => {
             println!("歌词共 {} 行", lyric.lines().len());
             if let Some(first) = lyric.line_at(Duration::ZERO) {

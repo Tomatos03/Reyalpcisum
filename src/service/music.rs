@@ -5,11 +5,15 @@
 use std::fmt;
 use std::time::Duration;
 
+use ncm_api_rs::create_client;
 use ncm_api_rs::error::NcmError;
-use ncm_api_rs::{create_client, Query};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::library::model::{Lyric, LyricLine, Song};
+use crate::service::dto::{
+    LyricRequest, LyricResponse, SearchRequest, SearchResponse, SongUrlRequest, SongUrlResponse,
+};
 
 /// UI 可直接显示的服务错误；不 panic，也不泄漏 SDK 内部类型。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,53 +57,42 @@ impl MusicService {
         }
     }
 
-    /// 按关键词搜索歌曲，把 API 的 JSON 结果映射为领域 `Song`。
-    pub async fn search(&self, keywords: &str) -> Result<Vec<Song>, ServiceError> {
-        let query = Query::new()
-            .param("keywords", keywords)
-            .param("limit", "30");
-        let response = self.client.search(&query).await?;
+    /// 按请求搜索歌曲，把强类型响应映射为领域 `Song`。
+    pub async fn search(&self, request: &SearchRequest) -> Result<Vec<Song>, ServiceError> {
+        let response = self.client.search(&query_from(request)).await?;
+        check_response(&response.status, &response.body)?;
 
-        if response.status != 200 {
-            return Err(ServiceError::Request(format!(
-                "HTTP 状态 {}",
-                response.status
-            )));
-        }
-        check_api_code(&response.body)?;
-
-        let songs = response
-            .body
-            .get("result")
-            .and_then(|result| result.get("songs"))
-            .and_then(Value::as_array)
-            .ok_or_else(|| ServiceError::MalformedResponse("缺少 result.songs".into()))?;
-
-        songs.iter().map(song_from_value).collect()
+        let payload: SearchResponse = decode(response.body)?;
+        Ok(payload
+            .result
+            .songs
+            .into_iter()
+            .map(|song| {
+                let artist = song
+                    .artists
+                    .first()
+                    .map(|artist| artist.name.as_str())
+                    .unwrap_or("未知歌手");
+                Song::new(
+                    song.id,
+                    song.name,
+                    artist,
+                    Duration::from_millis(song.duration),
+                )
+            })
+            .collect())
     }
 
-    /// 获取歌曲播放地址。接口可能返回空 URL（版权/会员限制），转成可显示错误。
-    pub async fn song_url(&self, song_id: u64) -> Result<String, ServiceError> {
-        let id = song_id.to_string();
-        let query = Query::new().param("id", &id).param("br", "999000");
-        let response = self.client.song_url(&query).await?;
+    /// 获取歌曲播放地址。空 URL（版权/会员限制）转成可显示错误。
+    pub async fn song_url(&self, request: &SongUrlRequest) -> Result<String, ServiceError> {
+        let response = self.client.song_url(&query_from(request)).await?;
+        check_response(&response.status, &response.body)?;
 
-        if response.status != 200 {
-            return Err(ServiceError::Request(format!(
-                "HTTP 状态 {}",
-                response.status
-            )));
-        }
-        check_api_code(&response.body)?;
-
-        response
-            .body
-            .get("data")
-            .and_then(Value::as_array)
-            .and_then(|data| data.first())
-            .and_then(|song| song.get("url"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
+        let payload: SongUrlResponse = decode(response.body)?;
+        payload
+            .data
+            .first()
+            .and_then(|song| song.url.clone())
             .ok_or(ServiceError::Api {
                 code: 404,
                 message: "该歌曲暂无可用播放地址".into(),
@@ -107,28 +100,24 @@ impl MusicService {
     }
 
     /// 获取歌词并解析为领域 `Lyric`。没有歌词行时返回空的 `Lyric`。
-    pub async fn lyric(&self, song_id: u64) -> Result<Lyric, ServiceError> {
-        let id = song_id.to_string();
-        let query = Query::new().param("id", &id);
-        let response = self.client.lyric(&query).await?;
+    pub async fn lyric(&self, request: &LyricRequest) -> Result<Lyric, ServiceError> {
+        let response = self.client.lyric(&query_from(request)).await?;
+        check_response(&response.status, &response.body)?;
 
-        if response.status != 200 {
-            return Err(ServiceError::Request(format!(
-                "HTTP 状态 {}",
-                response.status
-            )));
-        }
-        check_api_code(&response.body)?;
-
-        let source = response
-            .body
-            .get("lrc")
-            .and_then(|lrc| lrc.get("lyric"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| ServiceError::MalformedResponse("缺少 lrc.lyric".into()))?;
-
-        Ok(Lyric::new(parse_lrc(source)))
+        let payload: LyricResponse = decode(response.body)?;
+        Ok(Lyric::new(parse_lrc(&payload.lrc.lyric)))
     }
+}
+
+fn query_from(request: impl Into<ncm_api_rs::Query>) -> ncm_api_rs::Query {
+    request.into()
+}
+
+fn check_response(status: &i64, body: &Value) -> Result<(), ServiceError> {
+    if *status != 200 {
+        return Err(ServiceError::Request(format!("HTTP 状态 {status}")));
+    }
+    check_api_code(body)
 }
 
 fn check_api_code(body: &Value) -> Result<(), ServiceError> {
@@ -146,30 +135,8 @@ fn check_api_code(body: &Value) -> Result<(), ServiceError> {
     })
 }
 
-fn song_from_value(value: &Value) -> Result<Song, ServiceError> {
-    let id = value
-        .get("id")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| ServiceError::MalformedResponse("歌曲缺少 id".into()))?;
-    let title = value
-        .get("name")
-        .and_then(Value::as_str)
-        .ok_or_else(|| ServiceError::MalformedResponse("歌曲缺少 name".into()))?;
-    let artist = value
-        .get("artists")
-        .and_then(Value::as_array)
-        .and_then(|artists| artists.first())
-        .and_then(|artist| artist.get("name"))
-        .and_then(Value::as_str)
-        .unwrap_or("未知歌手");
-    let duration_ms = value.get("duration").and_then(Value::as_u64).unwrap_or(0);
-
-    Ok(Song::new(
-        id,
-        title,
-        artist,
-        Duration::from_millis(duration_ms),
-    ))
+fn decode<T: DeserializeOwned>(body: Value) -> Result<T, ServiceError> {
+    serde_json::from_value(body).map_err(|error| ServiceError::MalformedResponse(error.to_string()))
 }
 
 /// 把 LRC 文本解析为歌词行。`[ar:...]` 等元数据没有有效时间戳，会被忽略；
