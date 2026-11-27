@@ -10,9 +10,10 @@ use ncm_api_rs::error::NcmError;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::library::model::{Lyric, LyricLine, Song};
+use crate::library::model::{Lyric, LyricLine, Playlist, Song};
 use crate::service::dto::{
-    LyricRequest, LyricResponse, SearchRequest, SearchResponse, SongUrlRequest, SongUrlResponse,
+    LyricRequest, LyricResponse, PlaylistDetailRequest, PlaylistDetailResponse, SearchRequest,
+    SearchResponse, SongUrlRequest, SongUrlResponse,
 };
 
 /// UI 可直接显示的服务错误；不 panic，也不泄漏 SDK 内部类型。
@@ -106,6 +107,22 @@ impl MusicService {
 
         let payload: LyricResponse = decode(response.body)?;
         Ok(Lyric::new(parse_lrc(&payload.lrc.lyric)))
+    }
+
+    /// 获取歌单详情，按 `trackIds` 映射为领域 `Playlist`。
+    pub async fn playlist_detail(
+        &self,
+        request: &PlaylistDetailRequest,
+    ) -> Result<Playlist, ServiceError> {
+        let response = self.client.playlist_detail(&query_from(request)).await?;
+        check_response(&response.status, &response.body)?;
+
+        let payload: PlaylistDetailResponse = decode(response.body)?;
+        let mut playlist = Playlist::new(payload.playlist.id, payload.playlist.name);
+        for track in payload.playlist.track_ids {
+            playlist.push_song(track.id);
+        }
+        Ok(playlist)
     }
 }
 

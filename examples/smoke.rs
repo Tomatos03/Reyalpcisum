@@ -5,7 +5,9 @@
 
 use std::time::Duration;
 
-use reyalpcisum::service::dto::{LyricRequest, SearchRequest, SongUrlRequest};
+use reyalpcisum::service::dto::{
+    LyricRequest, PlaylistDetailRequest, SearchRequest, SongUrlRequest,
+};
 use reyalpcisum::service::music::MusicService;
 
 #[tokio::main]
@@ -45,5 +47,15 @@ async fn main() {
             }
         }
         Err(error) => eprintln!("获取歌词失败：{error}"),
+    }
+
+    let request = PlaylistDetailRequest::new(24381616);
+    match service.playlist_detail(&request).await {
+        Ok(playlist) => println!(
+            "歌单《{}》共 {} 首歌",
+            playlist.name(),
+            playlist.song_ids().len()
+        ),
+        Err(error) => eprintln!("获取歌单失败：{error}"),
     }
 }

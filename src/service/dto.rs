@@ -185,3 +185,50 @@ pub struct Lrc {
 pub struct LyricResponse {
     pub lrc: Lrc,
 }
+
+/// `playlist_detail` 请求。`s` 是最近收藏者数量，SDK 默认 8。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaylistDetailRequest {
+    id: u64,
+    s: u32,
+}
+
+impl PlaylistDetailRequest {
+    pub fn new(id: u64) -> Self {
+        Self { id, s: 8 }
+    }
+
+    pub fn with_recent_subscribers(mut self, s: u32) -> Self {
+        self.s = s;
+        self
+    }
+}
+
+impl From<&PlaylistDetailRequest> for Query {
+    fn from(request: &PlaylistDetailRequest) -> Self {
+        Query::new()
+            .param("id", &request.id.to_string())
+            .param("s", &request.s.to_string())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[non_exhaustive]
+pub struct TrackId {
+    pub id: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[non_exhaustive]
+pub struct PlaylistDetail {
+    pub id: u64,
+    pub name: String,
+    #[serde(default, rename = "trackIds")]
+    pub track_ids: Vec<TrackId>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[non_exhaustive]
+pub struct PlaylistDetailResponse {
+    pub playlist: PlaylistDetail,
+}
