@@ -1,4 +1,4 @@
-//! 播放队列：保存歌曲 ID、当前游标与循环模式。
+//! 播放队列：保存歌曲 ID、当前播放歌曲与循环模式。
 //!
 //! 这里只处理“队列的顺序与下一曲”，不碰播放器和网络。
 
@@ -17,25 +17,54 @@ pub enum RepeatMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlaybackQueue {
     song_ids: Vec<u64>,
-    cursor: Option<usize>,
+    play_order: Vec<u64>,
+    current_song: Option<u64>,
     repeat: RepeatMode,
+    shuffle: bool,
 }
 
 impl PlaybackQueue {
     pub fn new(song_ids: Vec<u64>) -> Self {
         Self {
+            play_order: song_ids.clone(),
             song_ids,
-            cursor: None,
+            current_song: None,
             repeat: RepeatMode::All,
+            shuffle: false,
         }
     }
 
+    /// 原始歌单顺序；随机模式不会改写它。
     pub fn song_ids(&self) -> &[u64] {
         &self.song_ids
     }
 
+    /// 实际播放顺序；随机模式下是注入的洗牌结果。
+    pub fn play_order(&self) -> &[u64] {
+        &self.play_order
+    }
+
+    pub fn is_shuffled(&self) -> bool {
+        self.shuffle
+    }
+
+    /// 启用随机播放。`order` 必须是 `song_ids` 的一个排列，由服务层生成。
+    /// 切换时按歌曲 ID 保持当前歌曲；若它不在新顺序里，`next` 会从第一首开始。
+    pub fn enable_shuffle(&mut self, order: Vec<u64>) {
+        self.play_order = order;
+        self.shuffle = true;
+    }
+
+    /// 关闭随机播放，恢复原始顺序并保持当前歌曲。
+    pub fn disable_shuffle(&mut self) {
+        self.play_order = self.song_ids.clone();
+        self.shuffle = false;
+    }
+
+    /// 当前歌曲在播放顺序中的位置；当前歌曲不在队列里时返回 `None`。
     pub fn cursor(&self) -> Option<usize> {
-        self.cursor
+        self.current_song
+            .and_then(|id| self.play_order.iter().position(|&x| x == id))
     }
 
     pub fn repeat(&self) -> RepeatMode {
@@ -48,32 +77,29 @@ impl PlaybackQueue {
 
     /// 当前正在播放的歌曲 ID；队列未开始或为空时返回 `None`。
     pub fn current(&self) -> Option<u64> {
-        self.cursor.and_then(|ix| self.song_ids.get(ix).copied())
+        self.current_song
     }
 
     /// 从第一首开始播放。
     pub fn start(&mut self) -> Option<u64> {
-        if self.song_ids.is_empty() {
-            self.cursor = None;
-        } else {
-            self.cursor = Some(0);
-        }
-        self.current()
+        self.current_song = self.play_order.first().copied();
+        self.current_song
     }
 
-    /// 前进到下一曲。空队列或不可继续时返回 `None`，游标保持不变。
+    /// 前进到下一曲。空队列或不可继续时返回 `None`，当前歌曲保持不变。
     pub fn next(&mut self) -> Option<u64> {
-        if self.song_ids.is_empty() {
+        if self.play_order.is_empty() {
             return None;
         }
 
-        let ix = match self.cursor {
+        let len = self.play_order.len();
+        let ix = match self.cursor() {
             None => 0,
             Some(ix) => match self.repeat {
                 RepeatMode::One => ix,
-                RepeatMode::All => (ix + 1) % self.song_ids.len(),
+                RepeatMode::All => (ix + 1) % len,
                 RepeatMode::None => {
-                    if ix + 1 < self.song_ids.len() {
+                    if ix + 1 < len {
                         ix + 1
                     } else {
                         return None;
@@ -82,8 +108,18 @@ impl PlaybackQueue {
             },
         };
 
-        self.cursor = Some(ix);
-        self.current()
+        self.current_song = self.play_order.get(ix).copied();
+        self.current_song
+    }
+
+    /// 切换歌单：只替换队列内容，保留当前正在播放的歌。
+    ///
+    /// 即使新歌单不含当前歌曲，也继续播放它；`next` 会从新歌单第一首开始。
+    /// 切换后随机模式关闭，需要时用 `enable_shuffle` 注入新顺序。
+    pub fn replace_songs(&mut self, song_ids: Vec<u64>) {
+        self.song_ids = song_ids;
+        self.play_order = self.song_ids.clone();
+        self.shuffle = false;
     }
 }
 
@@ -123,5 +159,62 @@ mod tests {
         assert_eq!(queue.start(), Some(1));
         assert_eq!(queue.next(), Some(1));
         assert_eq!(queue.cursor(), Some(0));
+    }
+
+    #[test]
+    fn shuffle_order_visits_each_song_once_before_repeating() {
+        let mut queue = PlaybackQueue::new(vec![1, 2, 3]);
+        queue.enable_shuffle(vec![3, 1, 2]);
+
+        assert!(queue.is_shuffled());
+        assert_eq!(queue.play_order(), &[3u64, 1, 2]);
+        assert_eq!(queue.song_ids(), &[1u64, 2, 3]);
+
+        let first_round: Vec<u64> = (0..3).map(|_| queue.next().unwrap()).collect();
+        assert_eq!(first_round, vec![3, 1, 2]);
+        assert_eq!(queue.next(), Some(3));
+    }
+
+    #[test]
+    fn changing_shuffle_keeps_current_song() {
+        let mut queue = PlaybackQueue::new(vec![1, 2, 3]);
+        assert_eq!(queue.start(), Some(1));
+        assert_eq!(queue.next(), Some(2));
+
+        queue.enable_shuffle(vec![3, 1, 2]);
+        assert_eq!(queue.current(), Some(2));
+        assert_eq!(queue.next(), Some(3));
+
+        queue.disable_shuffle();
+        assert!(!queue.is_shuffled());
+        assert_eq!(queue.current(), Some(3));
+        assert_eq!(queue.play_order(), &[1u64, 2, 3]);
+    }
+
+    #[test]
+    fn switching_playlist_keeps_present_current_song() {
+        let mut queue = PlaybackQueue::new(vec![1, 2, 3]);
+        assert_eq!(queue.start(), Some(1));
+        assert_eq!(queue.next(), Some(2));
+
+        queue.replace_songs(vec![9, 2, 8]);
+
+        assert_eq!(queue.current(), Some(2));
+        assert_eq!(queue.cursor(), Some(1));
+        assert_eq!(queue.song_ids(), &[9u64, 2, 8]);
+        assert_eq!(queue.next(), Some(8));
+    }
+
+    #[test]
+    fn switching_playlist_keeps_detached_current_song() {
+        let mut queue = PlaybackQueue::new(vec![1, 2]);
+        assert_eq!(queue.start(), Some(1));
+        assert_eq!(queue.next(), Some(2));
+
+        queue.replace_songs(vec![7, 8]);
+
+        assert_eq!(queue.current(), Some(2));
+        assert_eq!(queue.cursor(), None);
+        assert_eq!(queue.next(), Some(7));
     }
 }
