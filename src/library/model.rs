@@ -44,6 +44,41 @@ impl Song {
     }
 }
 
+/// 歌单用歌曲 ID 保存曲目引用，避免复制完整的 `Song` 数据。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Playlist {
+    id: u64,
+    name: String,
+    song_ids: Vec<u64>,
+}
+
+impl Playlist {
+    pub fn new(id: u64, name: impl Into<String>) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            song_ids: Vec::new(),
+        }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn song_ids(&self) -> &[u64] {
+        &self.song_ids
+    }
+
+    /// 按添加顺序记录一首歌。
+    pub fn push_song(&mut self, song_id: u64) {
+        self.song_ids.push(song_id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -56,5 +91,17 @@ mod tests {
         assert_eq!(song.title(), "晴天");
         assert_eq!(song.artist(), "周杰伦");
         assert_eq!(song.duration(), Duration::from_secs(269));
+    }
+
+    #[test]
+    fn playlist_keeps_song_order() {
+        let mut playlist = Playlist::new(42, "我喜欢的音乐");
+        playlist.push_song(1);
+        playlist.push_song(2);
+        playlist.push_song(3);
+
+        assert_eq!(playlist.id(), 42);
+        assert_eq!(playlist.name(), "我喜欢的音乐");
+        assert_eq!(playlist.song_ids(), &[1u64, 2, 3]);
     }
 }
