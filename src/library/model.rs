@@ -120,13 +120,31 @@ impl Lyric {
     }
 
     pub fn line_at(&self, elapsed: Duration) -> Option<&LyricLine> {
-        self.lines.iter().rev().find(|line| line.time <= elapsed)
+        self.lines.get(self.line_index_at(elapsed)?)
+    }
+
+    /// 返回不晚于给定时刻的最后一行下标，便于 UI 计算当前行与下一行。
+    pub fn line_index_at(&self, elapsed: Duration) -> Option<usize> {
+        self.lines.iter().rposition(|line| line.time <= elapsed)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lyric_returns_active_line_index() {
+        let lyric = Lyric::new(vec![
+            LyricLine::new(Duration::from_secs(2), "second"),
+            LyricLine::new(Duration::from_secs(0), "first"),
+            LyricLine::new(Duration::from_secs(4), "third"),
+        ]);
+
+        assert_eq!(lyric.line_index_at(Duration::ZERO), Some(0));
+        assert_eq!(lyric.line_index_at(Duration::from_secs(3)), Some(1));
+        assert_eq!(lyric.line_index_at(Duration::from_secs(5)), Some(2));
+    }
 
     #[test]
     fn song_keeps_its_identity_and_text() {

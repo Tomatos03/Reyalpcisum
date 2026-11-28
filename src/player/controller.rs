@@ -6,10 +6,11 @@ use std::fmt;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::library::model::Lyric;
 use crate::library::queue::{PlaybackQueue, RepeatMode};
 use crate::player::engine::GstreamerPlayer;
 use crate::player::model::{PlaybackState, PlayerCommand, PlayerError, PlayerEvent, TrackInfo};
-use crate::service::dto::{SongDetailRequest, SongUrlRequest};
+use crate::service::dto::{LyricRequest, SongDetailRequest, SongUrlRequest};
 use crate::service::music::{MusicService, ServiceError};
 
 /// UI 或服务层向播放控制器提出的意图。
@@ -67,6 +68,8 @@ pub enum PlayerControllerEvent {
     DurationChanged { duration: Duration },
     /// 当前歌曲展示信息。
     TrackInfoChanged { track: Option<TrackInfo> },
+    /// 当前歌曲歌词；切歌或没有歌词时为空。
+    LyricChanged { lyric: Lyric },
     /// 音量百分比变化。
     VolumeChanged { volume: u32 },
     /// 循环模式变化。
@@ -336,6 +339,9 @@ impl PlayerController {
         self.last_duration = None;
         let Some(song_id) = self.queue.current() else {
             self.emit(PlayerControllerEvent::CurrentSongChanged { song_id: None })?;
+            self.emit(PlayerControllerEvent::LyricChanged {
+                lyric: Lyric::default(),
+            })?;
             return Ok(());
         };
         self.load_song(song_id).await
@@ -347,6 +353,11 @@ impl PlayerController {
             .service
             .song_detail(&SongDetailRequest::new(song_id))
             .await?;
+        let lyric = self
+            .service
+            .lyric(&LyricRequest::new(song_id))
+            .await
+            .unwrap_or_default();
         self.player.handle(&PlayerCommand::Load { url })?;
         self.emit_state(PlaybackState::Loading)?;
         self.current_track = detail.map(|song| {
@@ -366,6 +377,7 @@ impl PlayerController {
         self.emit(PlayerControllerEvent::TrackInfoChanged {
             track: self.current_track.clone(),
         })?;
+        self.emit(PlayerControllerEvent::LyricChanged { lyric })?;
         self.emit(PlayerControllerEvent::CurrentSongChanged {
             song_id: Some(song_id),
         })
