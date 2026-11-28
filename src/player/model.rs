@@ -28,6 +28,55 @@ impl std::fmt::Display for PlayerError {
 
 impl std::error::Error for PlayerError {}
 
+/// 当前歌曲的展示信息，供 UI 与 MPRIS Metadata 使用。
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TrackInfo {
+    id: u64,
+    title: String,
+    artist: String,
+    duration: Duration,
+    art_url: Option<String>,
+}
+
+impl TrackInfo {
+    pub fn new(
+        id: u64,
+        title: impl Into<String>,
+        artist: impl Into<String>,
+        duration: Duration,
+        art_url: Option<String>,
+    ) -> Self {
+        Self {
+            id,
+            title: title.into(),
+            artist: artist.into(),
+            duration,
+            art_url,
+        }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn artist(&self) -> &str {
+        &self.artist
+    }
+
+    pub fn duration(&self) -> Duration {
+        self.duration
+    }
+
+    pub fn art_url(&self) -> Option<&str> {
+        self.art_url.as_deref()
+    }
+}
+
 /// 播放器对外暴露的状态。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlaybackState {

@@ -4,12 +4,12 @@
 
 use std::fmt;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::library::queue::{PlaybackQueue, RepeatMode};
 use crate::player::engine::GstreamerPlayer;
-use crate::player::model::{PlaybackState, PlayerCommand, PlayerError, PlayerEvent};
-use crate::service::dto::SongUrlRequest;
+use crate::player::model::{PlaybackState, PlayerCommand, PlayerError, PlayerEvent, TrackInfo};
+use crate::service::dto::{SongDetailRequest, SongUrlRequest};
 use crate::service::music::{MusicService, ServiceError};
 
 /// UI 或服务层向播放控制器提出的意图。
@@ -27,6 +27,8 @@ pub enum PlayerControllerCommand {
     Previous,
     Pause,
     Resume,
+    /// 媒体键常用：根据当前状态在播放与暂停之间切换。
+    TogglePlayPause,
     Stop,
     Seek {
         position: Duration,
@@ -41,6 +43,10 @@ pub enum PlayerControllerCommand {
     Shuffle {
         order: Vec<u64>,
     },
+    /// 开关随机播放，由控制器生成顺序；MPRIS 的 Shuffle 属性使用此命令。
+    SetShuffle {
+        enabled: bool,
+    },
 }
 
 /// 播放控制器向 UI 报告的变化。
@@ -54,6 +60,14 @@ pub enum PlayerControllerEvent {
     PositionChanged { position: Duration },
     /// 当前歌曲总时长。
     DurationChanged { duration: Duration },
+    /// 当前歌曲展示信息。
+    TrackInfoChanged { track: Option<TrackInfo> },
+    /// 音量百分比变化。
+    VolumeChanged { volume: u32 },
+    /// 循环模式变化。
+    RepeatModeChanged { mode: RepeatMode },
+    /// 随机模式变化。
+    ShuffleChanged { enabled: bool },
     /// 队列已播放到末尾；是否继续由 `RepeatMode` 决定。
     EndOfQueue,
     /// 可显示的错误。
@@ -99,6 +113,9 @@ pub struct PlayerController {
     player: GstreamerPlayer,
     player_events: Receiver<PlayerEvent>,
     events: Sender<PlayerControllerEvent>,
+    state: PlaybackState,
+    current_track: Option<TrackInfo>,
+    volume: u32,
     last_position: Option<Duration>,
     last_duration: Option<Duration>,
 }
@@ -118,6 +135,9 @@ impl PlayerController {
                 player,
                 player_events,
                 events,
+                state: PlaybackState::Idle,
+                current_track: None,
+                volume: 100,
                 last_position: None,
                 last_duration: None,
             },
@@ -131,6 +151,22 @@ impl PlayerController {
 
     pub fn current_song(&self) -> Option<u64> {
         self.queue.current()
+    }
+
+    pub fn state(&self) -> &PlaybackState {
+        &self.state
+    }
+
+    pub fn current_track(&self) -> Option<&TrackInfo> {
+        self.current_track.as_ref()
+    }
+
+    pub fn volume(&self) -> u32 {
+        self.volume
+    }
+
+    pub fn is_shuffled(&self) -> bool {
+        self.queue.is_shuffled()
     }
 
     /// 处理一个控制器命令。涉及播放地址解析时会异步等待网络结果。
@@ -178,6 +214,13 @@ impl PlayerController {
             PlayerControllerCommand::Resume => {
                 self.player.handle(&PlayerCommand::Play)?;
             }
+            PlayerControllerCommand::TogglePlayPause => {
+                if self.state.is_playing() {
+                    self.player.handle(&PlayerCommand::Pause)?;
+                } else {
+                    self.player.handle(&PlayerCommand::Play)?;
+                }
+            }
             PlayerControllerCommand::Stop => {
                 self.player.handle(&PlayerCommand::Stop)?;
                 self.last_position = None;
@@ -188,12 +231,27 @@ impl PlayerController {
             }
             PlayerControllerCommand::SetVolume { volume } => {
                 self.player.handle(&PlayerCommand::SetVolume { volume })?;
+                self.volume = volume.clamp(0, 100);
+                self.emit(PlayerControllerEvent::VolumeChanged {
+                    volume: self.volume,
+                })?;
             }
             PlayerControllerCommand::SetRepeat { mode } => {
                 self.queue.set_repeat(mode);
+                self.emit(PlayerControllerEvent::RepeatModeChanged { mode })?;
             }
             PlayerControllerCommand::Shuffle { order } => {
                 self.queue.enable_shuffle(order);
+                self.emit(PlayerControllerEvent::ShuffleChanged { enabled: true })?;
+            }
+            PlayerControllerCommand::SetShuffle { enabled } => {
+                if enabled {
+                    let order = shuffled_order(self.queue.song_ids(), current_seed());
+                    self.queue.enable_shuffle(order);
+                } else {
+                    self.queue.disable_shuffle();
+                }
+                self.emit(PlayerControllerEvent::ShuffleChanged { enabled })?;
             }
         }
         Ok(())
@@ -205,20 +263,16 @@ impl PlayerController {
         for event in events {
             match event {
                 PlayerEvent::StateChanged { state } => {
-                    self.emit(PlayerControllerEvent::StateChanged { state })?;
+                    self.emit_state(state)?;
                 }
                 PlayerEvent::Failed { message } => {
                     self.emit(PlayerControllerEvent::Failed {
                         message: message.clone(),
                     })?;
-                    self.emit(PlayerControllerEvent::StateChanged {
-                        state: PlaybackState::Failed(message),
-                    })?;
+                    self.emit_state(PlaybackState::Failed(message))?;
                 }
                 PlayerEvent::EndOfStream => {
-                    self.emit(PlayerControllerEvent::StateChanged {
-                        state: PlaybackState::Ended,
-                    })?;
+                    self.emit_state(PlaybackState::Ended)?;
                     if self.queue.next().is_some() {
                         self.load_current().await?;
                     } else {
@@ -276,9 +330,28 @@ impl PlayerController {
 
     async fn load_song(&mut self, song_id: u64) -> Result<(), ControllerError> {
         let url = self.service.song_url(&SongUrlRequest::new(song_id)).await?;
+        let detail = self
+            .service
+            .song_detail(&SongDetailRequest::new(song_id))
+            .await?;
         self.player.handle(&PlayerCommand::Load { url })?;
-        self.emit(PlayerControllerEvent::StateChanged {
-            state: PlaybackState::Loading,
+        self.emit_state(PlaybackState::Loading)?;
+        self.current_track = detail.map(|song| {
+            let artist = song
+                .artists
+                .first()
+                .map(|a| a.name.clone())
+                .unwrap_or_default();
+            TrackInfo::new(
+                song.id,
+                song.name,
+                artist,
+                Duration::from_millis(song.duration),
+                song.album.and_then(|album| album.pic_url),
+            )
+        });
+        self.emit(PlayerControllerEvent::TrackInfoChanged {
+            track: self.current_track.clone(),
         })?;
         self.emit(PlayerControllerEvent::CurrentSongChanged {
             song_id: Some(song_id),
@@ -290,6 +363,33 @@ impl PlayerController {
             .send(event)
             .map_err(|error| ControllerError::Event(error.to_string()))
     }
+
+    fn emit_state(&mut self, state: PlaybackState) -> Result<(), ControllerError> {
+        self.state = state.clone();
+        self.emit(PlayerControllerEvent::StateChanged { state })
+    }
+}
+
+fn current_seed() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(1)
+        | 1
+}
+
+/// 用 xorshift 生成本地伪随机顺序；只用于播放顺序，不用于安全用途。
+fn shuffled_order(ids: &[u64], seed: u64) -> Vec<u64> {
+    let mut order = ids.to_vec();
+    let mut state = seed | 1;
+    for index in (1..order.len()).rev() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let swap = (state as usize) % (index + 1);
+        order.swap(index, swap);
+    }
+    order
 }
 
 #[cfg(test)]

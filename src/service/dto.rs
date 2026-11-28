@@ -130,16 +130,26 @@ impl From<&LyricRequest> for Query {
     }
 }
 
+/// 歌曲响应中用到的专辑信息。
+#[derive(Clone, Debug, Deserialize)]
+#[non_exhaustive]
+pub struct Album {
+    #[serde(default, rename = "picUrl")]
+    pub pic_url: Option<String>,
+}
+
 /// 搜索响应中用到的一首歌。
 #[derive(Clone, Debug, Deserialize)]
 #[non_exhaustive]
 pub struct SearchSong {
     pub id: u64,
     pub name: String,
-    #[serde(default)]
+    #[serde(default, alias = "ar")]
     pub artists: Vec<Artist>,
-    #[serde(default)]
+    #[serde(default, alias = "dt")]
     pub duration: u64,
+    #[serde(default, alias = "al")]
+    pub album: Option<Album>,
 }
 
 /// 歌曲的作者信息，只取名字。
@@ -159,6 +169,31 @@ pub struct SearchResult {
 #[non_exhaustive]
 pub struct SearchResponse {
     pub result: SearchResult,
+}
+
+/// `song_detail` 请求，传单个歌曲 ID。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SongDetailRequest {
+    id: u64,
+}
+
+impl SongDetailRequest {
+    pub fn new(id: u64) -> Self {
+        Self { id }
+    }
+}
+
+impl From<&SongDetailRequest> for Query {
+    fn from(request: &SongDetailRequest) -> Self {
+        Query::new().param("ids", &request.id.to_string())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[non_exhaustive]
+pub struct SongDetailResponse {
+    #[serde(default)]
+    pub songs: Vec<SearchSong>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

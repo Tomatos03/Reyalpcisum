@@ -16,7 +16,8 @@ use crate::service::cookie::CookieStore;
 use crate::service::dto::{
     LyricRequest, LyricResponse, PlaylistDetailRequest, PlaylistDetailResponse, QrCheckRequest,
     QrCheckResponse, QrCreateData, QrCreateRequest, QrCreateResponse, QrKeyRequest, QrKeyResponse,
-    QrLoginStatus, SearchRequest, SearchResponse, SongUrlRequest, SongUrlResponse,
+    QrLoginStatus, SearchRequest, SearchResponse, SongDetailRequest, SongDetailResponse,
+    SongUrlRequest, SongUrlResponse,
 };
 
 /// UI 可直接显示的服务错误；不 panic，也不泄漏 SDK 内部类型。
@@ -141,6 +142,17 @@ impl MusicService {
                 code: 404,
                 message: "该歌曲暂无可用播放地址".into(),
             })
+    }
+
+    /// 获取单首歌曲详情，供播放器展示元数据。
+    pub async fn song_detail(
+        &self,
+        request: &SongDetailRequest,
+    ) -> Result<Option<crate::service::dto::SearchSong>, ServiceError> {
+        let response = self.client.song_detail(&query_from(request)).await?;
+        check_response(&response.status, &response.body)?;
+        let payload: SongDetailResponse = decode(response.body)?;
+        Ok(payload.songs.into_iter().next())
     }
 
     /// 获取歌词并解析为领域 `Lyric`。没有歌词行时返回空的 `Lyric`。
