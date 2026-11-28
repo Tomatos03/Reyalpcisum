@@ -51,6 +51,7 @@ impl From<NcmError> for ServiceError {
 }
 
 /// 网易云服务层。持有 API 客户端，并可选地绑定 cookie 持久化存储。
+#[derive(Clone)]
 pub struct MusicService {
     client: ncm_api_rs::request::ApiClient,
     cookie_store: Option<CookieStore>,

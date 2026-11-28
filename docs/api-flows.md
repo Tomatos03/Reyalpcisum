@@ -325,6 +325,7 @@ sequenceDiagram
 | `PlayerControllerCommand` | 结果 |
 |---|---|
 | `PlayQueue` / `PlaySong` | 设置队列，解析 URL 与详情，开始播放 |
+| `PlayQueueAt` | 设置队列并从指定歌曲开始播放，供搜索结果中点选使用 |
 | `Next` / `Previous` | 改队列游标，重新解析并播放 |
 | `Pause` / `Resume` / `TogglePlayPause` | 控制播放状态 |
 | `Stop` | 停止并回到 `Idle` |

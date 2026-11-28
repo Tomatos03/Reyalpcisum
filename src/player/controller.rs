@@ -19,6 +19,11 @@ pub enum PlayerControllerCommand {
     PlayQueue {
         song_ids: Vec<u64>,
     },
+    /// 替换队列并从指定歌曲开始播放，便于 UI 从搜索结果中部启动。
+    PlayQueueAt {
+        song_ids: Vec<u64>,
+        start_song_id: u64,
+    },
     /// 播放指定歌曲 ID。
     PlaySong {
         song_id: u64,
@@ -178,6 +183,14 @@ impl PlayerController {
             PlayerControllerCommand::PlayQueue { song_ids } => {
                 self.queue.replace_songs(song_ids);
                 self.queue.start();
+                self.load_current().await?;
+            }
+            PlayerControllerCommand::PlayQueueAt {
+                song_ids,
+                start_song_id,
+            } => {
+                self.queue.replace_songs(song_ids);
+                self.queue.start_at(start_song_id);
                 self.load_current().await?;
             }
             PlayerControllerCommand::PlaySong { song_id } => {

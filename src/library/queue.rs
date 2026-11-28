@@ -86,6 +86,17 @@ impl PlaybackQueue {
         self.current_song
     }
 
+    /// 从指定歌曲开始播放；歌曲不在播放顺序中时退回第一首。
+    pub fn start_at(&mut self, song_id: u64) -> Option<u64> {
+        self.current_song = self
+            .play_order
+            .iter()
+            .find(|&&id| id == song_id)
+            .copied()
+            .or_else(|| self.play_order.first().copied());
+        self.current_song
+    }
+
     /// 前进到下一曲。空队列或不可继续时返回 `None`，当前歌曲保持不变。
     pub fn next(&mut self) -> Option<u64> {
         if self.play_order.is_empty() {
@@ -159,6 +170,18 @@ mod tests {
         assert_eq!(queue.next(), Some(2));
         assert_eq!(queue.next(), Some(3));
         assert_eq!(queue.next(), Some(1));
+        assert_eq!(queue.cursor(), Some(0));
+    }
+
+    #[test]
+    fn start_at_selects_song_and_falls_back_to_first() {
+        let mut queue = PlaybackQueue::new(vec![1, 2, 3]);
+        assert_eq!(queue.start_at(2), Some(2));
+        assert_eq!(queue.cursor(), Some(1));
+        assert_eq!(queue.next(), Some(3));
+
+        let mut queue = PlaybackQueue::new(vec![1, 2, 3]);
+        assert_eq!(queue.start_at(9), Some(1));
         assert_eq!(queue.cursor(), Some(0));
     }
 
