@@ -5,11 +5,9 @@
 //! cargo run --release  # 低内存发布构建
 //! ```
 //!
-//! 当前为第 1 步：只有一个带主题色的窗口。
+//! 当前为第 5 步：基础界面把搜索、歌曲列表与播放条接起来。
 
 mod app;
-mod library;
-mod service;
 
 use app::AppView;
 use gpui::{px, size, AppContext as _, Bounds, WindowBounds, WindowOptions};
@@ -18,6 +16,13 @@ use gpui::{px, size, AppContext as _, Bounds, WindowBounds, WindowOptions};
 const APP_ID: &str = "reyalpcisum";
 
 fn main() {
+    // SDK 使用 reqwest/tokio；在网络请求时保持 tokio 运行时上下文。
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("创建 tokio 运行时失败");
+    let _runtime_guard = runtime.enter();
+
     // 注册全部图标资源，避免默认子集缺图标时静默画空白。
     gpui::application()
         .with_assets(gpui::assets::AllAssets)
@@ -35,7 +40,9 @@ fn main() {
             };
 
             // open_window 会挂上 Root：弹窗、通知、tooltip 后续可直接用。
-            gpui::open_window(options, cx, |_window, cx| cx.new(|_| AppView))
-                .expect("打开主窗口失败");
+            gpui::open_window(options, cx, |window, cx| {
+                cx.new(|cx| AppView::new(window, cx))
+            })
+            .expect("打开主窗口失败");
         });
 }
