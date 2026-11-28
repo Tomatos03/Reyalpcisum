@@ -5,11 +5,11 @@ use std::error::Error;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use reyalpcisum::player::controller::{
+use reyalpcisum_core::player::controller::{
     PlayerController, PlayerControllerCommand, PlayerControllerEvent,
 };
-use reyalpcisum::service::dto::SearchRequest;
-use reyalpcisum::service::music::MusicService;
+use reyalpcisum_core::service::dto::SearchRequest;
+use reyalpcisum_core::service::music::MusicService;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {

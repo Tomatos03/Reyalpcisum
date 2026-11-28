@@ -4,10 +4,10 @@
 use std::error::Error;
 use std::time::Duration;
 
-use reyalpcisum::player::controller::{PlayerController, PlayerControllerCommand};
-use reyalpcisum::player::mpris::MprisBridge;
-use reyalpcisum::service::dto::SearchRequest;
-use reyalpcisum::service::music::MusicService;
+use reyalpcisum_core::player::controller::{PlayerController, PlayerControllerCommand};
+use reyalpcisum_core::player::mpris::MprisBridge;
+use reyalpcisum_core::service::dto::SearchRequest;
+use reyalpcisum_core::service::music::MusicService;
 
 #[tokio::main(flavor = "local")]
 async fn main() -> Result<(), Box<dyn Error>> {

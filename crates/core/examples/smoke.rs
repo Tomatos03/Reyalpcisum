@@ -1,15 +1,15 @@
 //! 手动 smoke：真实调用网易云 API，验证搜索与播放地址。
 //!
-//! 运行：`cargo run --example smoke`
+//! 运行：`cargo run -p reyalpcisum-core --example smoke`
 //! 不启动 GPUI 窗口；接口失败时打印可读错误，不 panic。
 
 use std::time::Duration;
 
-use reyalpcisum::service::dto::{
+use reyalpcisum_core::service::dto::{
     LyricRequest, PlaylistDetailRequest, QrCheckRequest, QrCreateRequest, QrKeyRequest,
     SearchRequest, SongUrlRequest,
 };
-use reyalpcisum::service::music::MusicService;
+use reyalpcisum_core::service::music::MusicService;
 
 #[tokio::main]
 async fn main() {

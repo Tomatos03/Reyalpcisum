@@ -9,12 +9,13 @@ use std::time::Duration;
 use gpui::{AsyncApp, Context, Task, WeakEntity};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use reyalpcisum::player::controller::{
+use reyalpcisum_core::player::controller::{
     PlayerController, PlayerControllerCommand, PlayerControllerEvent,
 };
-use reyalpcisum::player::model::PlaybackState;
-use reyalpcisum::service::music::MusicService;
+use reyalpcisum_core::player::model::PlaybackState;
+use reyalpcisum_core::service::music::MusicService;
 
+use super::runtime as tokio_scope;
 use super::AppView;
 
 struct PlaybackRuntime {
@@ -53,12 +54,12 @@ pub(super) fn start(
 
         loop {
             while let Ok(command) = runtime.commands.try_recv() {
-                if let Err(error) = controller.handle(command).await {
+                if let Err(error) = tokio_scope::scope(controller.handle(command)).await {
                     runtime.report_error(error.to_string(), cx);
                 }
             }
 
-            if let Err(error) = controller.poll_events().await {
+            if let Err(error) = tokio_scope::scope(controller.poll_events()).await {
                 runtime.report_error(error.to_string(), cx);
             }
             runtime.drain_events(cx);

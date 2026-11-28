@@ -10,23 +10,30 @@ Linux 专用、GPUI 自绘、低内存的网易云音乐客户端骨架。目标
 - UI 不直接发网络请求；先经模型/服务层，再经事件回到视图。
 - Release 构建用 `panic = "abort"`、`lto = "thin"`、`strip = "symbols"` 控制体积与内存。
 
+## 包结构
+
+- `crates/core`：package `reyalpcisum-core`，领域模型、网易云服务、GStreamer 播放内核、MPRIS 与验证示例。
+- `crates/app`：package `reyalpcisum-app`，GPUI 视图、主题、快捷键与系统能力接线；二进制名仍为 `reyalpcisum`。
+
+`app` 依赖 `core`，`core` 不依赖 `app`。
+
 ## 构建路线（每步都能独立验证）
 
 ### 1. 最小窗口（已完成）
 
-`src/main.rs` 引导：`application → with_assets(AllAssets) → init → open_window`；`src/app.rs` 用主题 token 画一个居中文本。
+`crates/app/src/main.rs` 引导：`application → with_assets(AllAssets) → init → open_window`；`crates/app/src/app.rs` 承载视图。
 
-验证：`cargo run`，看到 reyalpcisum 窗口；`cargo check` 无错误。
+验证：`cargo run -p reyalpcisum-app`，看到 reyalpcisum 窗口；`cargo check --workspace` 无错误。
 
 ### 2. 领域模型（已完成）
 
 把"歌 / 歌单 / 播放队列 / 播放状态"表达为纯 Rust 类型与状态机，先不带网络与 UI：
 
-- `src/library/model.rs`：`Song`、`Playlist`、`Lyric`。
-- `src/library/queue.rs`：当前队列、游标、循环/随机模式；操作是显式方法而非散落的 `bool`。
+- `crates/core/src/library/model.rs`：`Song`、`Playlist`、`Lyric`。
+- `crates/core/src/library/queue.rs`：当前队列、游标、循环/随机模式；操作是显式方法而非散落的 `bool`。
 - 单元测试：下一曲边界（末尾/循环）、随机不重复、切换歌单不应清空正在播放的歌。
 
-验收：`cargo test` 全绿，且此时可以 `cargo run` 看到窗口没变化。
+验收：`cargo test --workspace` 全绿，且此时可以 `cargo run -p reyalpcisum-app` 看到窗口没变化。
 
 ### 3. 网易云 API（已完成）
 
@@ -46,18 +53,18 @@ Linux 专用、GPUI 自绘、低内存的网易云音乐客户端骨架。目标
 
 验收：搜索 → 双击歌曲 → 播放条显示封面/歌名/进度 → 下一首，全程键盘可达。
 
-### 6. 视觉打磨（下一步）
+### 6. 视觉打磨（已按 Apple Style 调整）
 
-封面按显示尺寸解码 + 有界 LRU 缓存；从封面取主色做渐变背景；逐字歌词；频谱/唱片动画。动画要尊重"减少动态效果"偏好，不能只为好看。
+Apple 灰背景 + 黑/灰文字 + Apple 蓝强调；去掉主色渐变和频谱动画；封面保留 24 条有界 LRU 缓存，逐字歌词按播放进度点亮，减少动态效果时整行显示。配色只在 `crates/app/src/theme.rs` 声明，视图层只读 `cx.theme()`。
 
-### 7. Linux 系统集成
+### 7. Linux 系统集成（下一步）
 
 `xdg-desktop-portal`（`ashpd`）打开文件/目录；`ksni` 托盘；设置页与快捷键；`.desktop` 文件与 `app_id = "reyalpcisum"` 对应。
 
 ### 8. 发布与内存
 
-`cargo run --release`；用 `/usr/bin/time -v` 与 `smaps_rollup` 记录 RSS；压缩图片缓存与列表渲染后复测。
+`cargo run -p reyalpcisum-app --release`；用 `/usr/bin/time -v` 与 `smaps_rollup` 记录 RSS；压缩图片缓存与列表渲染后复测。
 
 ## 下一步从这里开始
 
-从路线图第 6 步开始：给播放条封面加按显示尺寸解码与有界缓存、做主色渐变、逐字歌词与克制的动效；继续用 `cx.theme()` 与 rem helpers。
+剩余：GPUI 按钮组件提供 active 按压状态，但当前框架没有通用的 `active:scale` 样式 API；封面仍按源尺寸解码。下一步进入第 7 步：接入 `xdg-desktop-portal` 与托盘、设置页与快捷键、补 `.desktop` 文件。

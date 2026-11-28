@@ -2,7 +2,7 @@
 
 本文说明 Reyalpcisum 中四类运行时流程：二维码登录、Cookie 生命周期、GStreamer 播放、MPRIS 桌面媒体控制。
 
-本文是流程说明，不是参数字典。具体字段以 `src/service/dto.rs` 和 SDK 响应为准。
+本文是流程说明，不是参数字典。具体字段以 `crates/core/src/service/dto.rs` 和 SDK 响应为准。
 
 ## 目录
 
@@ -338,6 +338,7 @@ sequenceDiagram
 | `StateChanged` | bus 状态事件、加载开始或 `Stop` 的显式 `Idle` |
 | `CurrentSongChanged` | 控制器开始加载一首歌 |
 | `TrackInfoChanged` | `song_detail` 返回后的标题、歌手、时长、封面 |
+| `LyricChanged` | `lyric` 返回后的当前歌曲歌词；切歌时重置 |
 | `PositionChanged` / `DurationChanged` | 控制器轮询 GStreamer query 得到 |
 | `VolumeChanged` | `SetVolume` 命令成功后发出 |
 | `RepeatModeChanged` | `SetRepeat` 命令成功后发出 |
@@ -485,15 +486,22 @@ sequenceDiagram
 - 对象路径为 `/org/mpris/MediaPlayer2`。
 - `MprisBridge::run()` 返回 local runtime 任务，需要由应用事件循环驱动。
 - 当前负责人仍是 `PlayerController`；MPRIS 不直接访问 GstreamerPlayer。
-- 应用主程序尚未启动 MPRIS 服务；目前通过 `examples/mpris_probe.rs` 验证，GUI 生命周期接入属于基础 UI 阶段。
+- 应用主程序尚未启动 MPRIS 服务；目前通过 `crates/core/examples/mpris_probe.rs` 验证，GUI 生命周期接入属于基础 UI 阶段。
+
+## 视觉打磨数据流
+
+- 封面：GPUI 的图片缓存默认无界；本项目用 `RecentImageCache`（容量 24）保留最近绘制的封面，淘汰时释放 GPU 纹理。native 下同时安装 `HttpClient`，否则远程封面一律加载失败。当前仍按源尺寸解码，固定显示框只保证布局不跳动；按显示尺寸解码尚待适配。
+- 主题：遵循 `AGENTS.md` 的 Apple 风格；色值只在 `crates/app/src/theme.rs` 声明，视图层只读 `cx.theme()`：Apple 灰背景、黑/灰文字、Apple 蓝强调。不使用渐变背景或装饰动画。
+- 歌词：控制器加载歌曲时一并取歌词并发出 `LyricChanged`；视图用 `line_index_at` 找当前行，按当前时间在当前行与下一行之间逐字点亮；减少动态效果时整行同时点亮。
+- 按压反馈：按钮使用组件的语义 active 状态与主题 press token，不使用花哨缩放/补间；交互仍可键盘操作。
 
 ## 验证入口
 
 | 文件 | 验证内容 |
 |---|---|
-| `examples/smoke.rs` | 搜索、播放 URL、歌词、歌单详情、二维码 key/create/check |
-| `examples/player_probe.rs` | playbin 创建、本地短 WAV 的 EOS 事件 |
-| `examples/playback_probe.rs` | 真实 URL 播放、暂停、恢复、停止 |
-| `examples/controller_probe.rs` | 控制器播放、Next、Stop、进度事件 |
-| `examples/eos_probe.rs` | Seek 到结尾附近后自动切下一首 |
-| `examples/mpris_probe.rs` | D-Bus 命令与 MPRIS 属性 Metadata 的双向同步 |
+| `crates/core/examples/smoke.rs` | 搜索、播放 URL、歌词、歌单详情、二维码 key/create/check |
+| `crates/core/examples/player_probe.rs` | playbin 创建、本地短 WAV 的 EOS 事件 |
+| `crates/core/examples/playback_probe.rs` | 真实 URL 播放、暂停、恢复、停止 |
+| `crates/core/examples/controller_probe.rs` | 控制器播放、Next、Stop、进度事件 |
+| `crates/core/examples/eos_probe.rs` | Seek 到结尾附近后自动切下一首 |
+| `crates/core/examples/mpris_probe.rs` | D-Bus 命令与 MPRIS 属性 Metadata 的双向同步 |

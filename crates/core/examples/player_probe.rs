@@ -5,8 +5,8 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-use reyalpcisum::player::engine::GstreamerPlayer;
-use reyalpcisum::player::model::PlayerCommand;
+use reyalpcisum_core::player::engine::GstreamerPlayer;
+use reyalpcisum_core::player::model::PlayerCommand;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::temp_dir().join(format!("reyalpcisum-player-probe-{}", std::process::id()));

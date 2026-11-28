@@ -3,10 +3,10 @@
 
 use std::time::Duration;
 
-use reyalpcisum::player::engine::GstreamerPlayer;
-use reyalpcisum::player::model::PlayerCommand;
-use reyalpcisum::service::dto::{SearchRequest, SongUrlRequest};
-use reyalpcisum::service::music::MusicService;
+use reyalpcisum_core::player::engine::GstreamerPlayer;
+use reyalpcisum_core::player::model::PlayerCommand;
+use reyalpcisum_core::service::dto::{SearchRequest, SongUrlRequest};
+use reyalpcisum_core::service::music::MusicService;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -46,7 +46,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn print_events(events: &std::sync::mpsc::Receiver<reyalpcisum::player::model::PlayerEvent>) {
+fn print_events(events: &std::sync::mpsc::Receiver<reyalpcisum_core::player::model::PlayerEvent>) {
     for event in events.try_iter() {
         println!("事件：{event:?}");
     }

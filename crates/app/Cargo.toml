@@ -1,0 +1,17 @@
+[package]
+name = "reyalpcisum-app"
+version.workspace = true
+edition.workspace = true
+description = "Reyalpcisum 的 GPUI 自绘桌面界面"
+
+[[bin]]
+name = "reyalpcisum"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+futures = "0.3"
+gpui = { package = "gpui-kit", version = "0.8" }
+reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+reyalpcisum-core = { path = "../core" }

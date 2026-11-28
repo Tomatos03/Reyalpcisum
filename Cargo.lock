@@ -5510,6 +5510,7 @@ dependencies = [
  "cookie",
  "cookie_store",
  "futures-core",
+ "futures-util",
  "http",
  "http-body",
  "http-body-util",
@@ -5529,12 +5530,14 @@ dependencies = [
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tower",
  "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm-streams",
  "web-sys",
  "webpki-roots",
 ]
@@ -5574,10 +5577,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "reyalpcisum"
+name = "reyalpcisum-app"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "futures",
  "gpui-kit",
+ "reqwest",
+ "reyalpcisum-core",
+ "tokio",
+]
+
+[[package]]
+name = "reyalpcisum-core"
+version = "0.1.0"
+dependencies = [
  "gstreamer",
  "mpris-server",
  "ncm-api-rs",
