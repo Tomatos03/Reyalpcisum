@@ -112,6 +112,28 @@ impl PlaybackQueue {
         self.current_song
     }
 
+    /// 回到上一曲。当前歌曲不在队列中时回到最后一首；
+    /// 在队列开头时按循环模式回绕或保持当前歌曲。
+    pub fn previous(&mut self) -> Option<u64> {
+        if self.play_order.is_empty() {
+            return None;
+        }
+
+        let len = self.play_order.len();
+        let ix = match self.cursor() {
+            None => len - 1,
+            Some(0) => match self.repeat {
+                RepeatMode::One => 0,
+                RepeatMode::All => len - 1,
+                RepeatMode::None => return Some(self.current_song?),
+            },
+            Some(ix) => ix - 1,
+        };
+
+        self.current_song = self.play_order.get(ix).copied();
+        self.current_song
+    }
+
     /// 切换歌单：只替换队列内容，保留当前正在播放的歌。
     ///
     /// 即使新歌单不含当前歌曲，也继续播放它；`next` 会从新歌单第一首开始。
@@ -138,6 +160,19 @@ mod tests {
         assert_eq!(queue.next(), Some(3));
         assert_eq!(queue.next(), Some(1));
         assert_eq!(queue.cursor(), Some(0));
+    }
+
+    #[test]
+    fn previous_wraps_or_stays_at_start() {
+        let mut queue = PlaybackQueue::new(vec![1, 2, 3]);
+        assert_eq!(queue.start(), Some(1));
+        assert_eq!(queue.next(), Some(2));
+        assert_eq!(queue.previous(), Some(1));
+        assert_eq!(queue.previous(), Some(3));
+
+        queue.set_repeat(RepeatMode::None);
+        queue.start();
+        assert_eq!(queue.previous(), Some(1));
     }
 
     #[test]
