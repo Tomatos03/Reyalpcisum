@@ -31,6 +31,44 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        // 标题栏品牌沿用应用名与托盘同款主题波形；直接绘制避免位图/矢量资源的缩放裁切。
+        let brand_bar = cx.theme().foreground;
+        let brand_accent = cx.theme().primary;
+        let brand_icon = div()
+            .relative()
+            .w(px(27.0))
+            .h(px(27.0))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .absolute()
+                    .left(px(4.0))
+                    .top(px(8.0))
+                    .w(px(5.0))
+                    .h(px(12.0))
+                    .rounded_full()
+                    .bg(brand_bar),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(11.0))
+                    .top(px(4.0))
+                    .w(px(5.0))
+                    .h(px(19.0))
+                    .rounded_full()
+                    .bg(brand_accent),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(18.0))
+                    .top(px(8.0))
+                    .w(px(5.0))
+                    .h(px(12.0))
+                    .rounded_full()
+                    .bg(brand_bar),
+            );
         let brand = h_flex()
             .h_full()
             .w(px(layout.sidebar_width))
@@ -43,30 +81,15 @@ impl AppView {
             .when(!layout.fullscreen, |el| {
                 el.rounded_tl(window_rounding::radius())
             })
-            .child(
-                div()
-                    .w(px(27.0))
-                    .h(px(27.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(8.0))
-                    .bg(m::dark_surface())
-                    .child(
-                        Icon::new(IconName::Music2)
-                            .w(px(15.0))
-                            .h(px(15.0))
-                            .text_color(cx.theme().background),
-                    ),
-            )
+            .child(brand_icon)
             .when(layout.sidebar_width > 100.0, |el| {
                 el.child(
                     div()
+                        .truncate()
                         .text_size(m::text_px(14.0))
                         .font_weight(FontWeight(650.0))
                         .text_color(cx.theme().foreground)
-                        .child("Music"),
+                        .child(crate::APP_NAME),
                 )
             })
             .on_mouse_down(MouseButton::Left, |_, window, _| {

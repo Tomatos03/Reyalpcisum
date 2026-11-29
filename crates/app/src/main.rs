@@ -37,7 +37,7 @@ fn main() {
             // 必须先 init，再创建任何 gpui-kit 组件 / 窗口。
             gpui::init(cx);
             app::theme::apply(cx);
-            cx.set_app_identity(APP_ID, "Reyalpcisum");
+            cx.set_app_identity(APP_ID, APP_NAME);
 
             // Root 表面透明：内容层圆角外的四角要透出桌面（参考 mditor）。
             gpui::component::Root::register_plugin::<app::window_rounding::TransparentRootSurface>(
