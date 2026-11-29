@@ -5,6 +5,9 @@
 use std::sync::LazyLock;
 
 use gpui::{rgb, Hsla};
+use reyalpcisum_core::player::model::TrackInfo;
+
+use super::metrics;
 
 pub struct UiTrack {
     pub title: &'static str,
@@ -229,4 +232,19 @@ pub static ALBUMS: LazyLock<Vec<UiAlbum>> = LazyLock::new(|| {
 
 pub fn format_duration(seconds: u64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+/// 当前曲目的专辑/封面色：演示曲目取静态数据，真实曲目用 ID 选一个稳定中性色。
+fn track_color(track: &TrackInfo) -> Hsla {
+    if let Some(ui) = TRACKS.iter().find(|item| item.title == track.title()) {
+        return ui.color;
+    }
+    const COLORS: [u32; 4] = [0x303035, 0x45454B, 0x5A5A61, 0x77777E];
+    Hsla::from(rgb(COLORS[(track.id() % COLORS.len() as u64) as usize]))
+}
+
+/// 沉浸页背景不能是固定值：用当前曲目色给基础暗色轻微染色。
+pub(super) fn immersive_tint(track: Option<&TrackInfo>) -> Hsla {
+    let base = metrics::immersive_background();
+    metrics::mix(base, track.map(track_color).unwrap_or(base), 0.30)
 }

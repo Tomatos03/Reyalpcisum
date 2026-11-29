@@ -967,7 +967,7 @@ impl super::AppView {
             .px(px(
                 (window.viewport_size().width.as_f32() * 0.05).clamp(22.0 * s, 68.0 * s)
             ))
-            .bg(m::immersive_background())
+            .bg(super::data::immersive_tint(player.track()))
             .text_color(m::immersive_text())
             // 遮住标题栏/侧边栏/内容/播放条，避免点击穿透到背后。
             .occlude()
