@@ -14,6 +14,7 @@ Linux 专用、GPUI 自绘、低内存的网易云音乐客户端骨架。目标
 
 - `crates/core`：package `reyalpcisum-core`，领域模型、网易云服务、GStreamer 播放内核、MPRIS 与验证示例。
 - `crates/app`：package `reyalpcisum-app`，GPUI 视图、主题、快捷键与系统能力接线；二进制名仍为 `reyalpcisum`。
+- `vendor/gpui-component`：本地 patch 的 gpui-component 0.8.1，开放窗口外框宽度/圆角 setter（与 mditor 做法一致），用于消除窗口圆角外的方形白边。
 
 `app` 依赖 `core`，`core` 不依赖 `app`。
 
@@ -47,13 +48,15 @@ Linux 专用、GPUI 自绘、低内存的网易云音乐客户端骨架。目标
 
 验收：能播第 3 步拿到的 URL，暂停/恢复/上一首/下一首都更新状态；关窗口能干净停流。
 
-### 5. 基础界面（已完成）
+### 5. 基础界面（已重构）
 
-侧边栏 + 搜索框（`InputState`）+ 歌曲列表（虚拟化，如 `VirtualList`）+ 底部播放条。事件通道把播放状态、进度、队列变化推给视图，视图通过 action 把用户意图发回播放内核。
+布局与配色以根目录 `linux_music_desktop.html` 为 1:1 参考：54px 标题栏（品牌、全局搜索、账户与窗口控件）、224px 侧边栏（Library / Explore / Playlists）、39px/48px 留白的内容页（Home / Songs / Albums / Favorites / Discover / Search / Account / Playlist）、84px 底部播放器，以及 #633f3d 的沉浸式播放页。所有色值集中在 `app/theme.rs` 与 `app/metrics.rs`（Apple 灰阶 + #0071e3），与 HTML 的 CSS 变量一致。
 
 验收：搜索 → 双击歌曲 → 播放条显示封面/歌名/进度 → 下一首，全程键盘可达。
 
 ### 6. 视觉打磨（已按 Apple Style 调整）
+
+歌词展示为主窗口内的沉浸式页面（`app/immersive.rs`），覆盖标题栏、内容区和播放条；结构与参考 HTML 的 `.now-playing-overlay` 一致，包含封面、曲目信息、进度/走带控制和右侧歌词栏。点击播放条最右的展开按钮进入。
 
 Apple 灰背景 + 黑/灰文字 + Apple 蓝强调；去掉主色渐变和频谱动画；封面保留 24 条有界 LRU 缓存，逐字歌词按播放进度点亮，减少动态效果时整行显示。配色只在 `crates/app/src/theme.rs` 声明，视图层只读 `cx.theme()`。
 

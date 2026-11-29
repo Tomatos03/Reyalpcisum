@@ -2,6 +2,12 @@
 members = ["crates/core", "crates/app"]
 resolver = "2"
 
+# gpui-component 0.8.1 upstream hard-codes a square 1px client window border,
+# which shows a white outline around rounded content. Local vendor patch
+# exposes the border size and radius (same patch approach as mditor).
+[patch.crates-io]
+gpui-component = { path = "vendor/gpui-component" }
+
 [workspace.package]
 version = "0.1.0"
 edition = "2021"

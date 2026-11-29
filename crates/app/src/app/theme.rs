@@ -1,29 +1,66 @@
-//! Apple 风格主题 token：色值只在这里出现，视图层只读取 cx.theme()。
+//! 主题 token：色值与参考 HTML 的 CSS 变量一一对应。
+//! 视图层只读取 `cx.theme()`，不直接写色值。
 
 use gpui::component::{Theme, ThemeMode};
-use gpui::{px, rgb, App, Hsla};
+use gpui::{px, App, Hsla};
+
+use super::metrics as m;
 
 pub fn apply(cx: &mut App) {
-    let gray = Hsla::from(rgb(0xF5F5F7));
-    let ink = Hsla::from(rgb(0x1D1D1F));
-    let secondary = Hsla::from(rgb(0x6E6E73));
-    let line = Hsla::from(rgb(0xD2D2D7));
-    let blue = Hsla::from(rgb(0x0071E3));
+    apply_mode(m::is_dark(), cx);
+}
 
-    Theme::change(ThemeMode::Light, None, cx);
+/// 切换明暗模式并把应用的自定义 token 写回组件主题。
+pub fn apply_mode(dark: bool, cx: &mut App) {
+    let background = m::surface();
+    let foreground = m::text();
+    let border: Hsla = m::border_black();
+
+    if dark {
+        Theme::change(ThemeMode::Dark, None, cx);
+    } else {
+        Theme::change(ThemeMode::Light, None, cx);
+    }
     Theme::update(cx, |theme| {
-        theme.colors.background = gray;
-        theme.colors.foreground = ink;
-        theme.colors.muted = line;
-        theme.colors.muted_foreground = secondary;
-        theme.colors.border = line;
-        theme.colors.primary = blue;
-        theme.colors.sidebar = gray;
-        theme.colors.sidebar_foreground = ink;
-        theme.colors.sidebar_border = line;
-        theme.font_family = "Noto Sans CJK SC".into();
-        theme.radius = px(12.0);
-        theme.radius_lg = px(18.0);
+        theme.colors.background = background;
+        theme.colors.foreground = foreground;
+        theme.colors.muted = m::surface_control();
+        theme.colors.muted_foreground = m::muted();
+        theme.colors.border = border;
+        theme.colors.primary = m::blue();
+        theme.colors.primary_foreground = m::primary_foreground();
+        theme.colors.primary_hover = m::blue_hover();
+        theme.colors.primary_active = m::blue_active();
+        theme.colors.accent = m::blue_soft();
+        theme.colors.accent_foreground = m::blue();
+        theme.colors.secondary = m::surface_control();
+        theme.colors.secondary_hover = m::surface_hover();
+        theme.colors.secondary_foreground = m::secondary();
+        theme.colors.danger = m::destructive();
+        theme.colors.danger_foreground = m::destructive_foreground();
+        theme.colors.danger_hover = m::destructive_hover();
+        theme.colors.danger_active = m::destructive_active();
+        theme.colors.button_danger = m::destructive();
+        theme.colors.button_danger_foreground = m::destructive_foreground();
+        theme.colors.button_danger_hover = m::destructive_hover();
+        theme.colors.button_danger_active = m::destructive_active();
+        theme.colors.selection = m::selection();
+        theme.colors.ring = m::focus_ring();
+        theme.colors.scrollbar_thumb = m::scrollbar_thumb();
+        theme.colors.input = m::surface_control();
+        theme.colors.popover = m::surface_raised();
+        theme.colors.tab_bar = background;
+        theme.colors.title_bar = background;
+        theme.colors.switch = m::toggle_off();
+        theme.colors.switch_thumb = m::switch_thumb();
+        theme.colors.window_border = border;
+        theme.colors.sidebar = m::sidebar();
+        theme.colors.sidebar_foreground = m::secondary();
+        theme.colors.sidebar_border = border;
+        theme.font_family = "SF Pro Text".into();
+        theme.font_size = px(15.0);
+        theme.radius = m::radius_sm();
+        theme.radius_lg = m::radius_md();
         theme.shadow = true;
     });
 }

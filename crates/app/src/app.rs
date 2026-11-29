@@ -1,50 +1,121 @@
-//! 基础界面：侧边栏、搜索、歌曲列表和底部播放条。
+//! 主窗口：标题栏、侧边栏、内容页、播放条与沉浸式播放页。
 //!
-//! 视图只保存展示状态；网络与播放命令分别交给服务层和播放控制器。
+//! 布局、尺寸与配色以 `linux_music_desktop.html` 为基准；网络与播放仍由
+//! core 的服务层和播放控制器负责。
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 mod cover;
+mod data;
+mod dialog;
 pub mod http;
+mod immersive;
+mod metrics;
+mod motion;
 mod playback;
+mod player;
 pub mod runtime;
+mod sidebar;
+pub mod state;
 pub mod theme;
+mod titlebar;
+mod views;
+pub(crate) mod window_rounding;
 
-use std::rc::Rc;
-use std::time::Duration;
-
-use gpui::base::{h_flex, Disableable as _, Selectable as _, StyledExt as _};
+use gpui::base::{transition, Easing, Transition};
 use gpui::component::input::{Input, InputEvent, InputState};
-
-use gpui::component::{
-    button::{Button, ButtonVariants as _},
-    progress::Progress,
-    v_virtual_list, ActiveTheme, Icon, IconName, Sizable as _,
-};
+use gpui::component::scroll::{Scrollbar, ScrollbarAxis};
+use gpui::component::select::{SearchableVec, SelectEvent, SelectState};
+use gpui::component::{ActiveTheme, IndexPath};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, img, px, size, AnyElement, AppContext as _, Context, Entity, InteractiveElement as _,
-    IntoElement, ObjectFit, ParentElement as _, Render, Styled as _, StyledImage as _,
-    Subscription, Task, Window,
+    div, ease_out_quint, Animation, AnimationExt as _, AppContext as _, Context, ElementId, Entity,
+    Focusable as _, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Render, ScrollHandle, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, Window, WindowAppearance,
 };
-use reyalpcisum_core::library::model::{Lyric, Song};
-use reyalpcisum_core::library::queue::RepeatMode;
+use reyalpcisum_core::library::model::Song;
 use reyalpcisum_core::player::controller::{PlayerControllerCommand, PlayerControllerEvent};
-use reyalpcisum_core::player::model::{PlaybackState, TrackInfo};
 use reyalpcisum_core::service::cookie::CookieStore;
 use reyalpcisum_core::service::dto::SearchRequest;
 use reyalpcisum_core::service::music::{MusicService, ServiceError};
 use tokio::sync::mpsc::{self, UnboundedSender};
 
+// 所有参考稿像素都经过窗口缩放，窗口全屏/缩小时整体等比变化。
+use self::metrics::sp as px;
+
+use state::{
+    NavPage, SearchFilter, SharedState, ThemeChoice, ViewState, SEARCH_PAGE_ALBUMS,
+    SEARCH_PAGE_SONGS,
+};
+
+/// 活跃歌词换行时的一次平滑重定位；用户的滚动/按下会立即中断它。
+#[derive(Clone, Copy)]
+struct LyricsFollowAnim {
+    from: f32,
+    to: f32,
+    started_at: Instant,
+    duration: Duration,
+}
+
 pub struct AppView {
     query: Entity<InputState>,
+    new_playlist_input: Entity<InputState>,
+    playlists: Vec<String>,
+    create_playlist_open: bool,
+    /// 退出登录的二次确认弹窗。
+    logout_confirm_open: bool,
+    /// 标题栏用户区的下拉菜单。
+    user_menu_open: bool,
+    /// 演示用的登录状态：决定用户菜单显示 Sign in 还是 Sign out。
+    signed_in: bool,
     songs: Vec<Song>,
     search_status: SearchStatus,
+    search_query: String,
+    search_filter: SearchFilter,
+    search_song_cursor: usize,
+    search_album_cursor: usize,
+    last_search_scroll_load: Option<Instant>,
     search_revision: u64,
     selected_song_id: Option<u64>,
-    player: PlayerSnapshot,
+    playing: bool,
+    nav: NavPage,
+    playlist_name: String,
+    view_history: Vec<ViewState>,
+    history_index: usize,
+    settings: HashMap<&'static str, bool>,
+    /// 主题偏好与已应用到组件主题的模式（避免每帧重复切换）。
+    theme_choice: ThemeChoice,
+    applied_dark: Option<bool>,
+    /// 设置页的下拉选择状态（跨帧持有，避免每帧重建菜单）。
+    theme_select: Entity<SelectState<SearchableVec<&'static str>>>,
+    close_action_select: Entity<SelectState<SearchableVec<&'static str>>>,
+    output_device_select: Entity<SelectState<SearchableVec<&'static str>>>,
+    shared: Entity<SharedState>,
     service: MusicService,
+    /// 沉浸页歌词列表的滚动位置（滚动条隐藏，只保留滚动能力）。
+    lyrics_scroll: ScrollHandle,
+    /// 内容区滚动位置：搜索结果接近底部时自动加载下一页。
+    content_scroll: ScrollHandle,
+    /// 已发起自动定位的歌词行；只在活跃行变化时重新发起。
+    centered_lyric: Option<usize>,
+    /// 当前正在播放的歌词行；打断重定位时用来标记"这一行已经处理过"。
+    active_lyric_index: Option<usize>,
+    /// 正在进行的歌词重定位动画；用户滚动会直接清空它。
+    lyrics_follow_anim: Option<LyricsFollowAnim>,
     images: Entity<cover::RecentImageCache>,
     command_tx: UnboundedSender<PlayerControllerCommand>,
     search_task: Task<()>,
+    toast_message: Option<String>,
+    toast_visible: bool,
+    toast_task: Task<()>,
+    /// 侧边栏当前悬停的条目 key（驱动 320ms 背景/文字色过渡）。
+    hovered_nav: Option<String>,
+    /// 标题栏窗口按钮当前悬停的按钮 key（驱动 240ms 背景/图标色过渡）。
+    hovered_control: Option<String>,
+    /// 页面/播放条控件当前悬停的 key（驱动各控件的参考稿过渡）。
+    hovered_page: Option<String>,
     _playback_task: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -56,48 +127,74 @@ enum SearchStatus {
     Failed(String),
 }
 
-#[derive(Clone, Debug)]
-struct PlayerSnapshot {
-    state: PlaybackState,
-    song_id: Option<u64>,
-    track: Option<TrackInfo>,
-    position: Duration,
-    duration: Duration,
-    volume: u32,
-    repeat: RepeatMode,
-    shuffle: bool,
-    lyric: Lyric,
-    error: Option<String>,
-}
-
-impl PlayerSnapshot {
-    fn new() -> Self {
-        Self {
-            state: PlaybackState::Idle,
-            song_id: None,
-            track: None,
-            position: Duration::ZERO,
-            duration: Duration::ZERO,
-            volume: 100,
-            repeat: RepeatMode::All,
-            shuffle: false,
-            lyric: Lyric::default(),
-            error: None,
-        }
-    }
-}
-
 impl AppView {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let query = cx.new(|cx| InputState::new(window, cx).placeholder("搜索歌曲或歌手"));
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, shared: Entity<SharedState>) -> Self {
+        let query = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search songs, albums, artists...")
+                .clean_on_escape()
+        });
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let service = restored_service();
         let images = cover::RecentImageCache::new(24, cx);
 
-        let subscription = cx.subscribe_in(&query, window, |this, state, event, _, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                let text = state.read(cx).value().to_string();
-                this.start_search(text, cx);
+        let subscription =
+            cx.subscribe_in(&query, window, |this, state, event, _, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    let text = state.read(cx).value().to_string();
+                    this.search_query = text.clone();
+                    this.search_filter = SearchFilter::All;
+                    this.go_to_view(NavPage::Search, None, cx);
+                    this.start_search(text, cx);
+                }
+                InputEvent::Change | InputEvent::Focus | InputEvent::Blur => cx.notify(),
+            });
+
+        let new_playlist_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Playlist name")
+                .default_value("New playlist")
+        });
+        // 设置页下拉框的选中项需要跨帧保留，统一在这里创建状态。
+        let mut select = |items: Vec<&'static str>, selected: usize| {
+            cx.new(|cx| {
+                SelectState::new(
+                    SearchableVec::new(items),
+                    Some(IndexPath::new(selected)),
+                    window,
+                    cx,
+                )
+            })
+        };
+        let theme_select = select(vec!["Light", "Dark", "Follow system"], 2);
+        let close_action_select = select(vec!["Quit app", "Minimize to tray"], 0);
+        let output_device_select =
+            select(vec!["System default", "Built-in speakers", "Headphones"], 0);
+        let theme_subscription = cx.subscribe(
+            &theme_select,
+            |this, _, event: &SelectEvent<SearchableVec<&'static str>>, cx| {
+                if let SelectEvent::Confirm(Some(value)) = event {
+                    this.theme_choice = match *value {
+                        "Dark" => ThemeChoice::Dark,
+                        "Follow system" => ThemeChoice::System,
+                        _ => ThemeChoice::Light,
+                    };
+                    cx.notify();
+                }
+            },
+        );
+
+        let create_playlist_subscription =
+            cx.subscribe_in(&new_playlist_input, window, |this, _, event, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_new_playlist(cx);
+                }
+            });
+
+        // 窗口失活（点击应用外部 / Alt-Tab）时关闭标题栏语境菜单。
+        let activation_subscription = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.close_user_menu(cx);
             }
         });
 
@@ -106,44 +203,357 @@ impl AppView {
 
         Self {
             query,
+            new_playlist_input,
+            playlists: vec![
+                "Recently Played".to_string(),
+                "Chill".to_string(),
+                "Focus".to_string(),
+            ],
+            create_playlist_open: false,
+            logout_confirm_open: false,
+            user_menu_open: false,
+            signed_in: true,
             songs: Vec::new(),
             search_status: SearchStatus::Idle,
+            search_query: String::new(),
+            search_filter: SearchFilter::All,
+            search_song_cursor: SEARCH_PAGE_SONGS,
+            search_album_cursor: SEARCH_PAGE_ALBUMS,
+            last_search_scroll_load: None,
             search_revision: 0,
             selected_song_id: None,
-            player: PlayerSnapshot::new(),
+            playing: false,
+            nav: NavPage::Home,
+            playlist_name: "Recently Played".to_string(),
+            view_history: vec![ViewState {
+                nav: NavPage::Home,
+                playlist: None,
+                query: String::new(),
+                filter: SearchFilter::All,
+            }],
+            history_index: 0,
+            settings: HashMap::from([
+                ("settings-autoplay", true),
+                ("settings-normalize", false),
+                ("settings-crossfade", false),
+                ("settings-compact", false),
+                ("settings-history", true),
+                ("settings-clear-history", false),
+            ]),
+            theme_select,
+            close_action_select,
+            output_device_select,
+            theme_choice: ThemeChoice::System,
+            applied_dark: None,
+            shared,
             service,
+            lyrics_scroll: ScrollHandle::new(),
+            content_scroll: ScrollHandle::new(),
+            centered_lyric: None,
+            active_lyric_index: None,
+            lyrics_follow_anim: None,
             images,
             command_tx,
             search_task: Task::ready(()),
+            toast_message: None,
+            toast_visible: false,
+            toast_task: Task::ready(()),
+            hovered_nav: None,
+            hovered_control: None,
+            hovered_page: None,
             _playback_task: playback_task,
-            _subscriptions: vec![subscription],
+            _subscriptions: vec![
+                subscription,
+                create_playlist_subscription,
+                theme_subscription,
+                activation_subscription,
+            ],
         }
     }
 
-    /// 播放控制器的唯一事件入口；事件由后台任务转发到前台视图。
+    pub(super) fn go_to_view(
+        &mut self,
+        nav: NavPage,
+        playlist: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let (query, filter) = if nav == NavPage::Search && !self.search_query.is_empty() {
+            (self.search_query.clone(), self.search_filter)
+        } else {
+            (String::new(), SearchFilter::All)
+        };
+        let next = ViewState {
+            nav,
+            playlist: playlist.map(str::to_string),
+            query,
+            filter,
+        };
+        if next == self.view_history[self.history_index] {
+            return;
+        }
+
+        self.view_history.truncate(self.history_index + 1);
+        self.view_history.push(next);
+        self.history_index = self.view_history.len() - 1;
+        let current = self.view_history[self.history_index].clone();
+        self.apply_view(&current);
+        cx.notify();
+    }
+
+    fn apply_view(&mut self, view: &ViewState) {
+        self.nav = view.nav;
+        self.playlist_name = view
+            .playlist
+            .clone()
+            .unwrap_or_else(|| "Recently Played".to_string());
+        self.search_query = view.query.clone();
+        self.search_filter = view.filter;
+    }
+
+    pub(super) fn step_history(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let target = self.history_index as isize + delta;
+        if target < 0 || target >= self.view_history.len() as isize {
+            return;
+        }
+        self.history_index = target as usize;
+        let view = self.view_history[self.history_index].clone();
+        self.apply_view(&view);
+        cx.notify();
+    }
+
+    pub(super) fn history_back_available(&self) -> bool {
+        self.history_index > 0
+    }
+
+    pub(super) fn history_forward_available(&self) -> bool {
+        self.history_index + 1 < self.view_history.len()
+    }
+
+    pub(super) fn open_create_playlist(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_playlist_input.update(cx, |state, cx| {
+            state.set_value("New playlist", window, cx);
+            state.focus(window, cx);
+        });
+        self.create_playlist_open = true;
+        cx.notify();
+    }
+
+    fn submit_new_playlist(&mut self, cx: &mut Context<Self>) {
+        let name = self.new_playlist_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        if !self.playlists.contains(&name) {
+            self.playlists.push(name.clone());
+        }
+        self.create_playlist_open = false;
+        self.go_to_view(NavPage::Playlist, Some(&name), cx);
+        self.show_preview_toast(format!("Created playlist · {name}"), cx);
+    }
+
+    fn render_create_playlist_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let cancel = dialog::dialog_button(
+            cx,
+            "create-playlist-cancel",
+            "Cancel",
+            dialog::DialogAction::Cancel,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.create_playlist_open = false;
+            cx.notify();
+        }));
+        let confirm = dialog::dialog_button(
+            cx,
+            "create-playlist-confirm",
+            "Create",
+            dialog::DialogAction::Primary,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.submit_new_playlist(cx);
+        }));
+
+        div()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .right(px(0.0))
+            .bottom(px(0.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(metrics::alpha(0x00000033))
+            .occlude()
+            .child(
+                dialog::dialog_surface(1.0)
+                    .child(
+                        div()
+                            .text_size(metrics::text_px(17.0))
+                            .font_weight(FontWeight(650.0))
+                            .text_color(metrics::text())
+                            .child("New playlist"),
+                    )
+                    .child(
+                        Input::new(&self.new_playlist_input)
+                            .w_full()
+                            .text_size(metrics::text_px(13.0)),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(12.0))
+                            .child(cancel)
+                            .child(confirm),
+                    ),
+            )
+    }
+
+    fn render_logout_confirm_dialog(
+        &self,
+        progress: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let cancel =
+            dialog::dialog_button(cx, "logout-cancel", "Cancel", dialog::DialogAction::Cancel)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.logout_confirm_open = false;
+                    cx.notify();
+                }));
+        let confirm = dialog::dialog_button(
+            cx,
+            "logout-confirm",
+            "Sign out",
+            dialog::DialogAction::Destructive,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.confirm_logout(cx);
+        }));
+
+        dialog::confirm_dialog(
+            "Sign out?",
+            "This will sign out of the current account. Preview mode will not disconnect anything.",
+            cancel,
+            confirm,
+            progress,
+        )
+    }
+
+    pub(super) fn open_logout_confirm(&mut self, cx: &mut Context<Self>) {
+        self.user_menu_open = false;
+        self.logout_confirm_open = true;
+        cx.notify();
+    }
+
+    pub(super) fn toggle_user_menu(&mut self, cx: &mut Context<Self>) {
+        self.user_menu_open = !self.user_menu_open;
+        cx.notify();
+    }
+
+    pub(super) fn close_user_menu(&mut self, cx: &mut Context<Self>) {
+        if self.user_menu_open {
+            self.user_menu_open = false;
+            cx.notify();
+        }
+    }
+
+    fn confirm_logout(&mut self, cx: &mut Context<Self>) {
+        self.logout_confirm_open = false;
+        self.signed_in = false;
+        cx.notify();
+        self.show_preview_toast("Signed out in this preview", cx);
+    }
+
+    pub(super) fn toggle_sign_in(&mut self, cx: &mut Context<Self>) {
+        self.signed_in = !self.signed_in;
+        cx.notify();
+        let message = if self.signed_in {
+            "Signed in in this preview"
+        } else {
+            "Signed out in this preview"
+        };
+        self.show_preview_toast(message, cx);
+    }
+
+    pub(super) fn show_preview_toast(
+        &mut self,
+        message: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.toast_message = Some(message.into());
+        self.toast_visible = true;
+        self.toast_task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = this.update(cx, |view, cx| {
+                view.toast_visible = false;
+                cx.notify();
+            });
+            // 等淡出动画结束后再移除文本。
+            cx.background_executor()
+                .timer(Duration::from_millis(220))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.toast_message = None;
+                cx.notify();
+            });
+        });
+        cx.notify();
+    }
+
+    /// 播放事件写入共享状态，主窗口和沉浸式播放页都会收到通知。
     pub(super) fn apply_playback_event(
         &mut self,
         event: PlayerControllerEvent,
         cx: &mut Context<Self>,
     ) {
-        match event {
-            PlayerControllerEvent::StateChanged { state } => self.player.state = state,
-            PlayerControllerEvent::CurrentSongChanged { song_id } => {
-                self.player.song_id = song_id;
-                if song_id.is_some() {
-                    self.selected_song_id = song_id;
-                }
-            }
-            PlayerControllerEvent::TrackInfoChanged { track } => self.player.track = track,
-            PlayerControllerEvent::LyricChanged { lyric } => self.player.lyric = lyric,
-            PlayerControllerEvent::PositionChanged { position } => self.player.position = position,
-            PlayerControllerEvent::DurationChanged { duration } => self.player.duration = duration,
-            PlayerControllerEvent::VolumeChanged { volume } => self.player.volume = volume,
-            PlayerControllerEvent::RepeatModeChanged { mode } => self.player.repeat = mode,
-            PlayerControllerEvent::ShuffleChanged { enabled } => self.player.shuffle = enabled,
-            PlayerControllerEvent::EndOfQueue => {}
-            PlayerControllerEvent::Failed { message } => self.player.error = Some(message),
+        if let PlayerControllerEvent::CurrentSongChanged {
+            song_id: Some(song_id),
+        } = &event
+        {
+            self.selected_song_id = Some(*song_id);
         }
+        // 换曲时旧的进度预览已经无意义。
+        if matches!(event, PlayerControllerEvent::CurrentSongChanged { .. }) {
+            self.shared.update(cx, |shared, cx| {
+                if shared.scrub_preview().is_some() {
+                    shared.set_scrub_preview(None);
+                    shared.set_scrub_dragging(false);
+                    cx.notify();
+                }
+            });
+        }
+        if let PlayerControllerEvent::StateChanged { state } = &event {
+            self.playing = state.is_playing();
+        }
+        // 播放内核回传的音量写回乐观值（拖拽中不回写，否则会把 UI 拉回旧值）。
+        if let PlayerControllerEvent::VolumeChanged { volume } = &event {
+            let volume = *volume;
+            self.shared.update(cx, |shared, cx| {
+                if !shared.volume_dragging() && shared.display_volume() != volume {
+                    shared.set_display_volume(volume);
+                    cx.notify();
+                }
+            });
+        }
+        // 拖动进度条松手后，等播放位置落到目标附近再清掉预览，避免回跳。
+        if let PlayerControllerEvent::PositionChanged { position } = &event {
+            let position = *position;
+            self.shared.update(cx, |shared, cx| {
+                if let Some((_, target)) = shared.scrub_preview() {
+                    if !shared.scrub_dragging()
+                        && position.abs_diff(target) <= Duration::from_millis(2000)
+                    {
+                        shared.set_scrub_preview(None);
+                        cx.notify();
+                    }
+                }
+            });
+        }
+        self.shared.update(cx, |shared, cx| {
+            shared.player_mut().apply(event);
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -153,12 +563,16 @@ impl AppView {
             return;
         }
 
+        self.search_query = keywords.clone();
+        self.search_filter = SearchFilter::All;
+        self.search_song_cursor = SEARCH_PAGE_SONGS;
+        self.search_album_cursor = SEARCH_PAGE_ALBUMS;
         self.search_revision += 1;
         let revision = self.search_revision;
         self.search_status = SearchStatus::Loading;
         cx.notify();
 
-        let service = self.service();
+        let service = self.service.clone();
         let (sender, receiver) = tokio::sync::oneshot::channel();
         runtime::handle().spawn(async move {
             let result = service.search(&SearchRequest::new(keywords)).await;
@@ -168,19 +582,19 @@ impl AppView {
         self.search_task = cx.spawn(async move |this, cx| {
             let result = match receiver.await {
                 Ok(result) => result,
-                Err(_) => Err(ServiceError::Request("搜索任务已取消".into())),
+                Err(_) => Err(ServiceError::Request("Search request was cancelled".into())),
             };
             let _ = this.update(cx, |view, cx| {
                 if view.search_revision != revision {
                     return;
                 }
                 match result {
-                    Ok(songs) => {
-                        view.songs = songs;
+                    Ok(result) => {
+                        view.songs = result.songs;
                         view.search_status = SearchStatus::Idle;
                     }
                     Err(error) => {
-                        eprintln!("搜索失败：{error}");
+                        eprintln!("Search failed: {error}");
                         view.search_status = SearchStatus::Failed(error.to_string());
                     }
                 }
@@ -189,8 +603,114 @@ impl AppView {
         });
     }
 
-    fn service(&self) -> MusicService {
-        self.service.clone()
+    /// 内容区是否已接近底部（对齐参考稿 `maybeLoadMore` 的 160px 预加载距离）。
+    fn search_near_bottom(&self) -> bool {
+        let offset = self.content_scroll.offset().y;
+        let max = self.content_scroll.max_offset().y;
+        // GPUI 的滚动偏移是负值，`max + offset` 即离底部还剩多少。
+        max + offset <= px(160.0)
+    }
+
+    /// 单曲/专辑 tab 的搜索结果是滚动加载的，这里推进一页游标。
+    /// 返回是否真的前进了（到底后返回 false，避免自动填充死循环）。
+    fn advance_search_cursor(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.nav != NavPage::Search {
+            return false;
+        }
+
+        let loaded = match self.search_filter {
+            SearchFilter::Songs => {
+                let total = views::search_song_count();
+                let cursor = (self.search_song_cursor + SEARCH_PAGE_SONGS).min(total);
+                if cursor == self.search_song_cursor {
+                    return false;
+                }
+                self.search_song_cursor = cursor;
+                cursor
+            }
+            SearchFilter::Albums => {
+                let total = views::search_album_count();
+                let cursor = (self.search_album_cursor + SEARCH_PAGE_ALBUMS).min(total);
+                if cursor == self.search_album_cursor {
+                    return false;
+                }
+                self.search_album_cursor = cursor;
+                cursor
+            }
+            SearchFilter::All => return false,
+        };
+        self.last_search_scroll_load = Some(Instant::now());
+        cx.notify();
+        loaded > 0
+    }
+
+    /// 滚动监听：位置到阈值就推进一页（不看滚动方向，向上滚也允许多加载）。
+    fn maybe_load_search_more(&mut self, cx: &mut Context<Self>) {
+        if !self.search_near_bottom() {
+            return;
+        }
+        if self
+            .last_search_scroll_load
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(250))
+        {
+            return;
+        }
+        self.advance_search_cursor(cx);
+    }
+
+    /// 当前 tab 是否还有下一页可加载。
+    fn search_can_advance(&self) -> bool {
+        match self.search_filter {
+            SearchFilter::Songs => self.search_song_cursor < views::search_song_count(),
+            SearchFilter::Albums => self.search_album_cursor < views::search_album_count(),
+            SearchFilter::All => false,
+        }
+    }
+
+    /// 刚切到单曲/专辑 tab 时内容可能还没填满视口，参考稿会继续加载直到
+    /// 哨兵离开可视区。回调在下一帧执行，那时才能拿到新内容的高度，所以先
+    /// 等两帧再检查。
+    fn schedule_search_fill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.on_next_frame(window, |_this, window, cx| {
+            cx.on_next_frame(window, |this, window, cx| {
+                this.fill_search_results(window, cx);
+            });
+        });
+    }
+
+    fn fill_search_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.nav != NavPage::Search || !self.search_can_advance() || !self.search_near_bottom() {
+            return;
+        }
+        if self.advance_search_cursor(cx) {
+            // 继续下一帧填充，直到内容超出一屏或游标到底。
+            cx.on_next_frame(window, |this, window, cx| {
+                this.fill_search_results(window, cx);
+            });
+        }
+    }
+
+    /// 点击搜索框以外的位置时让它失焦（参考稿依赖浏览器原生焦点行为）。
+    fn blur_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = self.query.read(cx).focus_handle(cx).is_focused(window);
+        if !focused {
+            return;
+        }
+        window.blur(cx);
+        cx.notify();
+    }
+
+    /// 用户滚动/按下歌词：立即中断进行中的重定位动画。
+    ///
+    /// 程序化居中走 `ScrollHandle::set_offset`，不产生 `ScrollEvent`，
+    /// 因此这里只响应真实的滚轮/触控滚动与按下。把 `centered_lyric` 标成
+    /// 当前行，避免同一行在下一帧又触发一次居中。
+    pub(super) fn interrupt_lyrics_follow(&mut self) {
+        if self.lyrics_follow_anim.take().is_some()
+            || self.centered_lyric != self.active_lyric_index
+        {
+            self.centered_lyric = self.active_lyric_index;
+        }
     }
 
     fn send_command(&self, command: PlayerControllerCommand) {
@@ -210,7 +730,7 @@ impl AppView {
     }
 
     fn toggle_playback(&self) {
-        let command = if self.player.state.is_playing() {
+        let command = if self.playing {
             PlayerControllerCommand::Pause
         } else {
             PlayerControllerCommand::Resume
@@ -218,357 +738,204 @@ impl AppView {
         self.send_command(command);
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .w_40()
-            .flex_shrink_0()
-            .v_flex()
-            .gap_3()
-            .p_6()
-            .bg(cx.theme().sidebar)
-            .text_color(cx.theme().sidebar_foreground)
-            .border_r_1()
-            .border_color(cx.theme().sidebar_border)
-            .child(div().text_lg().child("Reyalpcisum"))
-            .child(div().text_sm().child("搜索"))
-    }
-
-    fn render_results(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = if self.songs.is_empty() {
-            let message = match &self.search_status {
-                SearchStatus::Idle => "输入关键词后按 Enter 搜索歌曲".into(),
-                SearchStatus::Loading => "正在搜索…".into(),
-                SearchStatus::Failed(message) => format!("搜索失败：{message}"),
-            }
-            .to_string();
-            div()
-                .flex_1()
-                .p_6()
-                .text_sm()
-                .text_color(cx.theme().foreground)
-                .child(message)
-        } else {
-            let row_height = window.rem_size() * 3.8;
-            let view_handle = cx.entity().downgrade();
-            let sizes = Rc::new(
-                (0..self.songs.len())
-                    .map(|_| size(px(1.0), row_height))
-                    .collect(),
-            );
-            div()
-                .flex_1()
-                .h_full()
-                .min_w_0()
-                .min_h_0()
-                .w_full()
-                .p_3()
-                .child(v_virtual_list(
-                    cx.entity(),
-                    "song-results",
-                    sizes,
-                    move |view, visible_range, _, cx| {
-                        visible_range
-                            .map(|ix| {
-                                let song = &view.songs[ix];
-                                let song_id = song.id();
-                                let selected = view.selected_song_id == Some(song_id);
-                                let artist = song.artist().to_string();
-                                let duration = format_duration(song.duration());
-
-                                Button::new(("song", song_id))
-                                    .w_full()
-                                    .py_2()
-                                    .ghost()
-                                    .selected(selected)
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .gap_3()
-                                            .min_w_0()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .child(song.title().to_string()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w_24()
-                                                    .text_sm()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(artist),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(duration),
-                                            ),
-                                    )
-                                    .on_click({
-                                        let view_handle = view_handle.clone();
-                                        move |_, _, cx| {
-                                            let _ = view_handle.update(cx, |view, cx| {
-                                                view.play_song_id(song_id);
-                                                cx.notify();
-                                            });
-                                        }
-                                    })
-                            })
-                            .collect()
-                    },
-                ))
-        };
-
-        h_flex()
-            .items_stretch()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .child(content)
-            .when(!self.player.lyric.lines().is_empty(), |el| {
-                el.child(self.render_lyrics(cx))
-            })
-    }
-
-    /// 当前行按播放进度逐字点亮；减少动态效果时整行同时点亮。
-    fn render_lyrics(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let lines = self.player.lyric.lines();
-        let index = self
-            .player
-            .lyric
-            .line_index_at(self.player.position)
-            .unwrap_or(0);
-        let line = &lines[index];
-        let chars: Vec<char> = line.text().chars().collect();
-        let next_time = lines
-            .get(index + 1)
-            .map(|next| next.time())
-            .unwrap_or_else(|| line.time() + Duration::from_secs(2));
-        let span = next_time.saturating_sub(line.time());
-        let filled = if cx.reduce_motion() || span.is_zero() {
-            chars.len()
-        } else {
-            let elapsed = self.player.position.saturating_sub(line.time());
-            ((elapsed.as_secs_f64() / span.as_secs_f64()) * chars.len() as f64) as usize
-        }
-        .min(chars.len());
-        let active: String = chars[..filled].iter().collect();
-        let pending: String = chars[filled..].iter().collect();
-        let upcoming = lines
-            .get(index + 1)
-            .map(|line| line.text().to_string())
-            .unwrap_or_default();
-
-        div()
-            .w_72()
-            .flex_shrink_0()
-            .v_flex()
-            .gap_3()
-            .p_6()
-            .rounded_lg()
-            .shadow_sm()
-            .border_l_1()
-            .border_color(cx.theme().border)
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("歌词"),
-            )
-            .child(
-                div().text_lg().child(
-                    h_flex()
-                        .child(div().text_color(cx.theme().primary).child(active))
-                        .child(div().text_color(cx.theme().muted_foreground).child(pending)),
-                ),
-            )
-            .when(!upcoming.is_empty(), |el| {
-                el.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(upcoming),
-                )
-            })
-    }
-
-    fn render_player_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let has_song = self.player.song_id.is_some();
-        let title = self
-            .player
-            .track
-            .as_ref()
-            .map(|track| track.title().to_string())
-            .unwrap_or_else(|| "未播放".to_string());
-        let artist = self
-            .player
-            .track
-            .as_ref()
-            .map(|track| track.artist().to_string())
-            .unwrap_or_default();
-        let progress = if self.player.duration.is_zero() {
-            0.0
-        } else {
-            (self.player.position.as_secs_f64() / self.player.duration.as_secs_f64() * 100.0) as f32
-        };
-        let status = format!(
-            "{} / {}",
-            format_duration(self.player.position),
-            format_duration(self.player.duration)
-        );
-        let cover: AnyElement = match self
-            .player
-            .track
-            .as_ref()
-            .and_then(|track| track.art_url().map(|url| (track.id(), url.to_string())))
-        {
-            Some((id, url)) => img(url)
-                .image_cache(&self.images)
-                .id(("cover", id))
-                .w_12()
-                .h_12()
-                .rounded_lg()
-                .object_fit(ObjectFit::Cover)
-                .with_fallback(|| div().child("封面").into_any_element())
-                .into_any_element(),
-            None => div()
-                .w_12()
-                .h_12()
-                .rounded_lg()
-                .bg(cx.theme().muted)
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_xs()
-                .text_color(cx.theme().background)
-                .child("封面")
-                .into_any_element(),
-        };
-
-        div()
-            .v_flex()
-            .gap_3()
-            .p_4()
-            .bg(cx.theme().background)
-            .rounded_lg()
-            .shadow_sm()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .child(cover)
-                    .child(
-                        div()
-                            .v_flex()
-                            .min_w_0()
-                            .child(title)
-                            .when(!artist.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(artist),
-                                )
-                            }),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("previous")
-                            .label("上一首")
-                            .disabled(!has_song)
-                            .on_click(cx.listener(|this, _, _, _| {
-                                this.send_command(PlayerControllerCommand::Previous);
-                            })),
-                    )
-                    .child(
-                        Button::new("toggle-play")
-                            .label(if self.player.state.is_playing() {
-                                "暂停"
-                            } else {
-                                "播放"
-                            })
-                            .disabled(!has_song)
-                            .on_click(cx.listener(|this, _, _, _| this.toggle_playback())),
-                    )
-                    .child(
-                        Button::new("next")
-                            .label("下一首")
-                            .disabled(!has_song)
-                            .on_click(cx.listener(|this, _, _, _| {
-                                this.send_command(PlayerControllerCommand::Next);
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(status),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(Progress::new("playback-progress").value(progress).xsmall())
-                    .when_some(self.player.error.as_ref(), |el, error| {
-                        el.child(
-                            div()
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(error.clone()),
-                        )
-                    }),
-            )
+    fn setting_enabled(&self, key: &'static str) -> bool {
+        self.settings.get(key).copied().unwrap_or(false)
     }
 }
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        // 主题：下拉选择即时生效；"跟随系统" 跟随窗口的明暗外观。
+        let dark = match self.theme_choice {
+            ThemeChoice::Light => false,
+            ThemeChoice::Dark => true,
+            ThemeChoice::System => window.appearance() == WindowAppearance::Dark,
+        };
+        metrics::set_dark(dark);
+        if self.applied_dark != Some(dark) {
+            self.applied_dark = Some(dark);
+            theme::apply_mode(dark, cx);
+        }
+
+        // 本帧整体等比缩放：窗口全屏/变大时字号、间距与控件一起放大。
+        metrics::set_window_scale(metrics::window_scale(window));
+        let layout = metrics::Layout::from_window(window);
+
+        // 窗口变大后单曲/专辑结果可能又装不满视口，继续按游标补充。
+        if self.nav == NavPage::Search && self.search_can_advance() && self.search_near_bottom() {
+            self.schedule_search_fill(window, cx);
+        }
+
+        // 沉浸式播放页：对齐 HTML 的 480ms 上滑/下滑。
+        let lyrics_open = transition(
+            ("immersive-lyrics", "open"),
+            if self.shared.read(cx).show_lyrics() {
+                1.0_f32
+            } else {
+                0.0_f32
+            },
+            Transition::new(Duration::from_millis(480)).easing(Easing::CubicBezier {
+                x1: 0.25,
+                y1: 0.1,
+                x2: 0.25,
+                y2: 1.0,
+            }),
+            window,
+            cx,
+        );
+        // Toast：对齐 HTML 的 220ms 淡入/淡出 + 8px 上浮。
+        let toast_open = transition(
+            ("app-toast", "open"),
+            if self.toast_visible { 1.0_f32 } else { 0.0_f32 },
+            Transition::new(Duration::from_millis(220)).easing(Easing::CubicBezier {
+                x1: 0.25,
+                y1: 0.1,
+                x2: 0.25,
+                y2: 1.0,
+            }),
+            window,
+            cx,
+        );
+        let toast = self.toast_message.as_deref().map(|message| {
+            div()
+                .absolute()
+                .bottom(px(32.0 + (1.0 - toast_open) * 8.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .flex()
+                .justify_center()
+                .opacity(toast_open)
+                .child(
+                    div()
+                        .rounded_full()
+                        .bg(metrics::dark_surface())
+                        .text_color(metrics::cover_white())
+                        .shadow_xs()
+                        .px(px(14.0))
+                        .py(px(8.0))
+                        .text_size(metrics::text_px(11.0))
+                        .child(message.to_string()),
+                )
+        });
+        // 确认对话框：220ms 淡入 + 10px 上浮，统一丝滑减速曲线。
+        let confirm_dialog_open = transition(
+            ("dialog-confirm", "open"),
+            if self.logout_confirm_open {
+                1.0_f32
+            } else {
+                0.0_f32
+            },
+            Transition::new(Duration::from_millis(220)).easing(Easing::CubicBezier {
+                x1: 0.25,
+                y1: 0.1,
+                x2: 0.25,
+                y2: 1.0,
+            }),
+            window,
+            cx,
+        );
+        // 沉浸页完全展开后，把背后的常规界面透明化：覆盖层圆角的抗锯齿
+        // 不再叠在浅色标题栏/播放条上，四角就不会出现白边。
+        let immersive_open = lyrics_open >= 0.999;
+        let root_background = if immersive_open {
+            metrics::immersive_background()
+        } else {
+            metrics::surface()
+        };
+        let root = div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
             .flex()
             .flex_col()
-            .size_full()
-            .bg(cx.theme().background)
+            .bg(root_background)
             .text_color(cx.theme().foreground)
+            // 参考稿的搜索框靠浏览器原生焦点失焦；GPUI 需要手动处理：
+            // 点击任意非搜索框位置时让输入框失焦（搜索框自身会 stop_propagation）。
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.blur_search(window, cx);
+                    this.close_user_menu(cx);
+                }),
+            )
+            .child(self.render_titlebar(&layout, immersive_open, window, cx))
             .child(
-                h_flex()
-                    .items_stretch()
+                div()
                     .flex_1()
                     .min_h_0()
-                    .child(self.render_sidebar(cx))
+                    .min_w_0()
+                    .flex()
+                    .when(immersive_open, |el| el.opacity(0.0))
+                    .child(self.render_sidebar(&layout, window, cx))
                     .child(
                         div()
-                            .v_flex()
+                            .relative()
                             .flex_1()
                             .min_w_0()
+                            .min_h_0()
                             .child(
-                                h_flex()
-                                    .gap_3()
-                                    .p_5()
-                                    .items_center()
-                                    .border_b_1()
-                                    .border_color(cx.theme().border)
+                                div()
+                                    .id("app-content-scroll")
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.content_scroll)
+                                    // 对齐参考稿：结果接近底部时自动加载下一页。
+                                    .on_scroll(cx.listener(|this, _: &gpui::ScrollEvent, _, cx| {
+                                        this.maybe_load_search_more(cx);
+                                    }))
+                                    .when(!layout.fullscreen, |el| {
+                                        el.rounded_br(window_rounding::radius())
+                                    })
+                                    .px(px(layout.content_padding_x))
+                                    .pt(px(layout.content_padding_top))
+                                    .pb(px(layout.content_padding_bottom))
                                     .child(
-                                        Input::new(&self.query)
-                                            .id("search-input")
+                                        div()
                                             .w_full()
-                                            .prefix(Icon::new(IconName::Search).small()),
-                                    )
-                                    .child(Button::new("search").primary().label("搜索").on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            let text = this.query.read(cx).value().to_string();
-                                            this.start_search(text, cx);
-                                        }),
-                                    )),
+                                            .child(self.render_page(window, cx))
+                                            // 对齐 HTML `.page`：320ms 淡入 + 5px 上移。
+                                            .with_animation(
+                                                ElementId::Name(
+                                                    format!(
+                                                        "page-{}-{}",
+                                                        self.nav.label(),
+                                                        self.playlist_name
+                                                    )
+                                                    .into(),
+                                                ),
+                                                Animation::new(Duration::from_millis(320))
+                                                    .with_easing(ease_out_quint()),
+                                                |el, delta| {
+                                                    el.opacity(0.65 + 0.35 * delta)
+                                                        .top(px(5.0 * (1.0 - delta)))
+                                                },
+                                            ),
+                                    ),
                             )
-                            .child(self.render_results(window, cx)),
+                            // 滚动条必须放在滚动容器外面：放到里面会跟着内容一起滚走。
+                            .child(
+                                div().absolute().inset_0().child(
+                                    Scrollbar::new(&self.content_scroll)
+                                        .id("app-content-scrollbar")
+                                        .axis(ScrollbarAxis::Vertical)
+                                        .viewport_from_layout(),
+                                ),
+                            ),
                     ),
             )
-            .child(self.render_player_bar(cx))
+            .child(self.render_player_bar(&layout, immersive_open, window, cx))
+            .when(lyrics_open > 0.0, |el| {
+                el.child(self.render_fullscreen_lyrics(window, cx, lyrics_open))
+            })
+            .when(self.create_playlist_open, |el| {
+                el.child(self.render_create_playlist_dialog(cx))
+            })
+            .when(confirm_dialog_open > 0.0, |el| {
+                el.child(self.render_logout_confirm_dialog(confirm_dialog_open, cx))
+            })
+            .when_some(toast, |el, toast| el.child(toast));
+        window_rounding::round_untiled(root, window)
     }
 }
 
@@ -577,9 +944,4 @@ fn restored_service() -> MusicService {
         return MusicService::new(None);
     };
     MusicService::from_cookie_store(store).unwrap_or_else(|_| MusicService::new(None))
-}
-
-fn format_duration(duration: Duration) -> String {
-    let total = duration.as_secs();
-    format!("{:02}:{:02}", total / 60, total % 60)
 }

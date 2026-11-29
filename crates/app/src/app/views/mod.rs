@@ -1,0 +1,65 @@
+//! 页面渲染：按导航页面拆分，视图共享控件见 `common`。
+
+mod albums;
+mod common;
+mod discover;
+mod favorites;
+mod home;
+mod playlist;
+mod profile;
+mod search;
+mod songs;
+
+pub(super) use search::{search_album_count, search_song_count};
+
+use gpui::base::StyledExt as _;
+
+use gpui::{div, AnyElement, Context, IntoElement, ParentElement as _, Styled as _, Window};
+
+// 参考稿像素在渲染时按窗口大小等比缩放。
+use super::metrics as m;
+use super::metrics::sp as px;
+use super::state::NavPage;
+use super::AppView;
+
+impl AppView {
+    pub(super) fn render_page(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let layout = m::Layout::from_window(window);
+
+        let body: AnyElement = match self.nav {
+            NavPage::Home => self
+                .render_home_page(&layout, window, cx)
+                .into_any_element(),
+            NavPage::Songs => self
+                .render_songs_page(&layout, window, cx)
+                .into_any_element(),
+            NavPage::Albums => self
+                .render_albums_page(&layout, window, cx)
+                .into_any_element(),
+            NavPage::Favorites => self
+                .render_favorites_page(&layout, window, cx)
+                .into_any_element(),
+            NavPage::Discover => self
+                .render_discover_page(&layout, window, cx)
+                .into_any_element(),
+            NavPage::Search => self
+                .render_search_page(&layout, window, cx)
+                .into_any_element(),
+            NavPage::Profile => self
+                .render_profile_page(&layout, window, cx)
+                .into_any_element(),
+            NavPage::Playlist => self
+                .render_playlist_page(&layout, window, cx)
+                .into_any_element(),
+        };
+
+        div()
+            .v_flex()
+            .w_full()
+            .min_w_0()
+            .max_w(px(1200.0))
+            .mx_auto()
+            .child(body)
+            .into_any_element()
+    }
+}
