@@ -4,7 +4,7 @@ use gpui::assets::IconName;
 use gpui::base::{h_flex, StyledExt as _};
 use gpui::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui::component::select::Select;
-use gpui::component::Icon;
+use gpui::component::{ActiveTheme, Icon};
 
 use gpui::{
     div, AnyElement, Context, FontWeight, IntoElement, ParentElement as _, Styled as _, Window,
@@ -71,6 +71,29 @@ impl AppView {
             .hover(logout_bg)
             .active(m::destructive_soft_active())
             .shadow(false);
+        let user_name = if self.signed_in { "Music User" } else { "Not signed in" };
+        let user_detail = if self.signed_in {
+            "Manage your account and playback."
+        } else {
+            "Sign in to see your profile and sync your library."
+        };
+        let user_avatar: AnyElement = if self.signed_in {
+            avatar_square().into_any_element()
+        } else {
+            div()
+                .w(px(46.0))
+                .h(px(46.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(15.0))
+                .bg(m::blue_soft())
+                .text_color(m::blue())
+                .child(Icon::new(IconName::User).w(px(21.0)).h(px(21.0)))
+                .into_any_element()
+        };
+
         let logout = Button::new("profile-logout")
             .custom(logout_variant)
             .min_h(px(32.0))
@@ -147,13 +170,20 @@ impl AppView {
                     .mb(px(28.0))
                     .rounded(px(15.0))
                     .bg(m::surface_group())
-                    .child(avatar_square())
+                    .child(user_avatar)
                     .child(
                         div().min_w_0().child(
                             div()
                                 .text_size(m::text_px(21.0))
                                 .font_weight(FontWeight(680.0))
-                                .child("Music User".to_string()),
+                                .child(user_name),
+                        ).child(
+                            div()
+                                .mt(px(5.0))
+                                .text_size(m::text_px(11.0))
+                                .line_height(m::line_px(16.0))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(user_detail),
                         ),
                     )
                     .child(logout),

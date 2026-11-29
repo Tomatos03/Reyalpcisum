@@ -91,6 +91,7 @@ impl AppView {
         let has_value = !self.query.read(cx).value().is_empty();
         let user_menu_open = self.user_menu_open;
         let signed_in = self.signed_in;
+        let user_name = if signed_in { "Music User" } else { "Not signed in" };
         let auth_label = if signed_in { "Sign out" } else { "Sign in" };
         let auth_icon = if signed_in {
             IconName::LogOut
@@ -201,11 +202,12 @@ impl AppView {
             .when(has_value, |el| el.child(clear_button))
             .into_any_element();
 
+        // 菜单挂在用户容器上，而不是按钮内部：按钮只负责进入账户页。
         let user_menu = div()
             .absolute()
             .top(px(52.0))
             .right(px(0.0))
-            .w(px(176.0))
+            .w(px(196.0))
             .v_flex()
             .p(px(6.0))
             .gap(px(2.0))
@@ -218,9 +220,42 @@ impl AppView {
             ])
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // 未登录时不显示任何账户资料，只给一句可操作的引导。
             .child(
                 div()
-                    .id("user-menu-sign-out")
+                    .px(px(10.0))
+                    .pt(px(6.0))
+                    .pb(px(8.0))
+                    .v_flex()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .text_size(m::text_px(12.0))
+                            .font_weight(FontWeight(650.0))
+                            .child(user_name),
+                    )
+                    .child(
+                        div()
+                            .text_size(m::text_px(10.0))
+                            .line_height(m::line_px(14.0))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(if signed_in {
+                                "Manage your account and playback."
+                            } else {
+                                "Sign in to sync your library."
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .h(px(1.0))
+                    .mx(px(6.0))
+                    .my(px(4.0))
+                    .bg(m::border_black()),
+            )
+            .child(
+                div()
+                    .id("user-menu-auth")
                     .cursor_pointer()
                     .h(px(32.0))
                     .w_full()
@@ -300,7 +335,6 @@ impl AppView {
 
         let user_button = div()
             .id("titlebar-user")
-            .relative()
             .h(px(46.0))
             .flex()
             .items_center()
@@ -330,7 +364,15 @@ impl AppView {
                     .text_size(m::text_px(10.0))
                     .font_weight(FontWeight(700.0))
                     .text_color(m::user_avatar_foreground())
-                    .child("MU"),
+                    .child(if signed_in {
+                        "MU".into_any_element()
+                    } else {
+                        Icon::new(IconName::User)
+                            .w(px(15.0))
+                            .h(px(15.0))
+                            .text_color(m::user_avatar_foreground())
+                            .into_any_element()
+                    }),
             )
             .when(layout.titlebar_height > 50.0, |el| {
                 el.child(
@@ -339,7 +381,7 @@ impl AppView {
                             .text_size(m::text_px(11.0))
                             .line_height(m::line_px(11.0))
                             .font_weight(FontWeight(650.0))
-                            .child("Music User"),
+                            .child(user_name),
                     ),
                 )
             })
@@ -377,10 +419,15 @@ impl AppView {
                         .text_color(m::muted()),
                     ),
             )
-            .when(user_menu_open, |el| el.child(user_menu))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.go_to_view(NavPage::Profile, None, cx);
             }));
+
+        let user_container = div()
+            .relative()
+            .flex_shrink_0()
+            .child(user_button)
+            .when(user_menu_open, |el| el.child(user_menu));
 
         let mut history_button = |id: &'static str,
                                   icon: IconName,
@@ -511,7 +558,7 @@ impl AppView {
                                 window.start_window_move();
                             }),
                     )
-                    .when(layout.titlebar_height > 50.0, |row| row.child(user_button))
+                    .when(layout.titlebar_height > 50.0, |row| row.child(user_container))
                     .child(control_row),
             )
             .child(search)
