@@ -9,6 +9,12 @@ pub struct Song {
     title: String,
     artist: String,
     duration: Duration,
+    album: String,
+    cover_url: Option<String>,
+    /// 搜索时一并取得的播放地址，点击播放时直接复用，避免再次请求。
+    audio_url: Option<String>,
+    /// 上架时间（Unix 毫秒），接口没有返回时为 `None`。
+    publish_time_ms: Option<u64>,
 }
 
 impl Song {
@@ -24,7 +30,24 @@ impl Song {
             title: title.into(),
             artist: artist.into(),
             duration,
+            album: String::new(),
+            cover_url: None,
+            audio_url: None,
+            publish_time_ms: None,
         }
+    }
+
+    /// 补上从搜索/详情接口获得的专辑、封面与上架时间。
+    pub fn with_meta(
+        mut self,
+        album: impl Into<String>,
+        cover_url: Option<String>,
+        publish_time_ms: Option<u64>,
+    ) -> Self {
+        self.album = album.into();
+        self.cover_url = cover_url;
+        self.publish_time_ms = publish_time_ms;
+        self
     }
 
     pub fn id(&self) -> u64 {
@@ -41,6 +64,27 @@ impl Song {
 
     pub fn duration(&self) -> Duration {
         self.duration
+    }
+
+    pub fn album(&self) -> &str {
+        &self.album
+    }
+
+    pub fn cover_url(&self) -> Option<&str> {
+        self.cover_url.as_deref()
+    }
+
+    pub fn with_audio_url(mut self, url: Option<String>) -> Self {
+        self.audio_url = url;
+        self
+    }
+
+    pub fn audio_url(&self) -> Option<&str> {
+        self.audio_url.as_deref()
+    }
+
+    pub fn publish_time_ms(&self) -> Option<u64> {
+        self.publish_time_ms
     }
 }
 

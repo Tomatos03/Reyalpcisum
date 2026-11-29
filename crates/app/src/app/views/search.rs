@@ -4,17 +4,22 @@ use gpui::assets::IconName;
 use gpui::base::{h_flex, StyledExt as _};
 use gpui::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui::component::{ActiveTheme, Icon};
+use gpui::rgb;
 
 use gpui::{
-    div, AnyElement, Context, ElementId, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window,
+    div, img, AnyElement, Context, ElementId, Entity, FontWeight, Hsla, InteractiveElement as _,
+    IntoElement, ObjectFit, ParentElement as _, RetainAllImageCache,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
 };
 
+use reyalpcisum_core::library::model::Song as CoreSong;
+use reyalpcisum_core::service::dto::SearchAlbum as CoreSearchAlbum;
+
 // 参考稿像素在渲染时按窗口大小等比缩放。
-use super::super::data::{format_duration, CoverShape, ALBUMS, TRACKS};
+use super::super::data::CoverShape;
 use super::super::metrics as m;
 use super::super::metrics::sp as px;
-use super::super::state::{NavPage, SearchFilter, SEARCH_PAGE_ALBUMS, SEARCH_PAGE_SONGS};
+use super::super::state::{format_duration, NavPage, SearchFilter};
 use super::super::{AppView, SearchStatus};
 
 use super::common::*;
@@ -27,19 +32,11 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let small = layout.small;
-        let songs = search_song_pool();
-        let albums = search_album_pool();
-        let total = songs.len() + albums.len();
-
-        let summary = match &self.search_status {
-            SearchStatus::Loading => "Searching your library…".to_string(),
-            SearchStatus::Failed(message) => format!("Search failed: {message}"),
-            SearchStatus::Idle if !self.search_query.is_empty() => format!(
-                "Demo results for “{}” · {} sample matches",
-                self.search_query, total
-            ),
-            SearchStatus::Idle => format!("Popular in your library · {total} sample items"),
-        };
+        let images = self.images.clone();
+        let songs: Vec<SearchSong> = self.songs.iter().map(search_song_view).collect();
+        let albums: Vec<SearchAlbum> = self.search_albums.iter().map(search_album_view).collect();
+        let song_total = self.song_count as usize;
+        let album_total = self.album_count as usize;
 
         let tab = |cx: &mut Context<Self>,
                    window: &mut Window,
@@ -69,14 +66,6 @@ impl AppView {
             .gap(px(0.0))
             .child(heading(cx, layout, Some("Search"), "Results", None, None).into_any_element())
             .child(
-                div()
-                    .mt(px(-12.0))
-                    .mb(px(24.0))
-                    .text_size(m::text_px(12.0))
-                    .text_color(cx.theme().muted_foreground)
-                    .child(summary),
-            )
-            .child(
                 h_flex()
                     .w_full()
                     .gap(px(7.0))
@@ -98,6 +87,10 @@ impl AppView {
                     )),
             );
 
+        if matches!(self.search_status, SearchStatus::Loading) {
+            return body.child(search_loading_state(cx, small));
+        }
+
         if songs.is_empty() && albums.is_empty() {
             return body.child(search_empty_state(cx));
         }
@@ -107,33 +100,60 @@ impl AppView {
             let shown: Vec<&SearchSong> = songs.iter().take(self.search_song_cursor).collect();
             let rows: Vec<AnyElement> = shown
                 .iter()
-                .map(|song| search_song_row(cx, window, song, small).into_any_element())
+                .map(|song| search_song_row(cx, window, &images, song, small).into_any_element())
                 .collect();
-            let more = all_tab.then(|| {
-                search_show_more_button(cx, window, "search-more-songs", SearchMoreKind::Songs)
-            });
+            let more = (all_tab
+                && self.song_has_more
+                && (self.search_song_cursor as u64) < self.song_count)
+                .then(|| {
+                    search_show_more_button(cx, window, "search-more-songs", SearchMoreKind::Songs)
+                });
             body = body.child(
                 div()
                     .mb(px(28.0))
                     .v_flex()
-                    .child(search_result_heading(cx, "Songs", songs.len()))
+                    .child(search_result_heading(cx, "Songs", song_total))
                     .child(song_table(rows, small))
-                    .child(search_result_footer(cx, shown.len(), songs.len(), more)),
+                    .child(search_result_footer(
+                        cx,
+                        self.search_song_cursor,
+                        self.song_count,
+                        more,
+                    )),
             );
         }
 
         if matches!(self.search_filter, SearchFilter::All | SearchFilter::Albums) {
             let shown: Vec<&SearchAlbum> = albums.iter().take(self.search_album_cursor).collect();
-            let more = all_tab.then(|| {
-                search_show_more_button(cx, window, "search-more-albums", SearchMoreKind::Albums)
-            });
+            let more = (all_tab
+                && self.album_has_more
+                && (self.search_album_cursor as u64) < self.album_count)
+                .then(|| {
+                    search_show_more_button(
+                        cx,
+                        window,
+                        "search-more-albums",
+                        SearchMoreKind::Albums,
+                    )
+                });
             body = body.child(
                 div()
                     .mb(px(28.0))
                     .v_flex()
-                    .child(search_result_heading(cx, "Albums", albums.len()))
-                    .child(search_album_grid(cx, window, &shown, layout.album_columns))
-                    .child(search_result_footer(cx, shown.len(), albums.len(), more)),
+                    .child(search_result_heading(cx, "Albums", album_total))
+                    .child(search_album_grid(
+                        cx,
+                        window,
+                        &images,
+                        &shown,
+                        layout.album_columns,
+                    ))
+                    .child(search_result_footer(
+                        cx,
+                        self.search_album_cursor,
+                        self.album_count,
+                        more,
+                    )),
             );
         }
 
@@ -142,79 +162,103 @@ impl AppView {
 }
 
 struct SearchSong {
+    id: u64,
     title: String,
-    artist: &'static str,
-    album: &'static str,
-    date: String,
-    duration: u64,
-    mark: &'static str,
+    artist: String,
+    album: String,
+    published: String,
+    cover_url: Option<String>,
+    duration: String,
+    mark: String,
     color: Hsla,
 }
 
 struct SearchAlbum {
+    id: u64,
     title: String,
-    artist: &'static str,
-    year: &'static str,
-    mark: &'static str,
+    artist: String,
+    cover_url: Option<String>,
+    mark: String,
     color: Hsla,
     shape: CoverShape,
 }
 
-fn search_song_pool() -> Vec<SearchSong> {
-    const VERSIONS: [&str; 8] = [
-        "",
-        " (Live)",
-        " (Remastered)",
-        " (Instrumental)",
-        " (Acoustic)",
-        " (Demo)",
-        " (Extended)",
-        " (Radio Edit)",
-    ];
-
-    VERSIONS
-        .iter()
-        .enumerate()
-        .flat_map(|(round, version)| {
-            TRACKS.iter().map(move |track| SearchSong {
-                title: format!("{}{}", track.title, version),
-                artist: track.artist,
-                album: track.album,
-                date: if round == 0 {
-                    track.date.to_string()
-                } else {
-                    "Earlier".to_string()
-                },
-                duration: track.duration,
-                mark: track.mark,
-                color: track.color,
-            })
-        })
-        .collect()
+/// 用 ID 派生一个稳定的单色封面占位，避免为真实结果编造封面色值。
+fn cover_color(id: u64) -> Hsla {
+    const COLORS: [u32; 4] = [0x303035, 0x45454B, 0x5A5A61, 0x77777E];
+    let index = (id % COLORS.len() as u64) as usize;
+    Hsla::from(rgb(COLORS[index]))
 }
 
-fn search_album_pool() -> Vec<SearchAlbum> {
-    const VERSIONS: [&str; 5] = [
-        "",
-        " Deluxe",
-        " (Remastered)",
-        " Anniversary Edition",
-        " (Instrumental)",
-    ];
+fn cover_mark(text: &str, fallback: char, suffix: &str) -> String {
+    let initial = text
+        .chars()
+        .find(|c| !c.is_whitespace())
+        .unwrap_or(fallback)
+        .to_uppercase()
+        .next()
+        .unwrap_or(fallback);
+    format!("{initial}{suffix}")
+}
 
-    VERSIONS
-        .iter()
-        .flat_map(|version| {
-            ALBUMS.iter().map(move |album| SearchAlbum {
-                title: format!("{}{}", album.title, version),
-                artist: album.artist,
-                year: album.year,
-                mark: album.mark,
-                color: album.color,
-                shape: album.shape,
-            })
-        })
-        .collect()
+/// 把接口返回的 Unix 毫秒转为 `YYYY-MM-DD`，不引入额外日期依赖。
+fn format_publish_date(millis: Option<u64>) -> String {
+    let Some(millis) = millis.filter(|value| *value > 0) else {
+        return "—".to_string();
+    };
+    let days = (millis / 86_400_000) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    format!(
+        "{:04}-{:02}-{:02}",
+        year + i64::from(month <= 2),
+        month,
+        day
+    )
+}
+
+fn search_song_view(song: &CoreSong) -> SearchSong {
+    let title = song.title().to_string();
+    SearchSong {
+        id: song.id(),
+        mark: cover_mark(&title, '♪', ""),
+        color: cover_color(song.id()),
+        title,
+        artist: song.artist().to_string(),
+        album: if song.album().is_empty() {
+            "—".to_string()
+        } else {
+            song.album().to_string()
+        },
+        published: format_publish_date(song.publish_time_ms()),
+        cover_url: song.cover_url().map(str::to_string),
+        duration: format_duration(song.duration()),
+    }
+}
+
+fn search_album_view(album: &CoreSearchAlbum) -> SearchAlbum {
+    let shape = match album.id % 3 {
+        0 => CoverShape::Circle,
+        1 => CoverShape::Square,
+        _ => CoverShape::Lines,
+    };
+    let title = album.name.clone();
+    SearchAlbum {
+        id: album.id,
+        mark: cover_mark(&title, '♫', "."),
+        color: cover_color(album.id),
+        shape,
+        title,
+        artist: album.artist.name.clone(),
+        cover_url: album.cover_url.clone(),
+    }
 }
 
 fn search_result_heading(cx: &mut Context<AppView>, title: &str, count: usize) -> impl IntoElement {
@@ -234,10 +278,11 @@ fn search_result_heading(cx: &mut Context<AppView>, title: &str, count: usize) -
 fn search_song_row(
     cx: &mut Context<AppView>,
     window: &mut Window,
+    images: &Entity<RetainAllImageCache>,
     song: &SearchSong,
     small: bool,
 ) -> Button {
-    let key = format!("search-result-song-{}-{}", song.title, song.artist);
+    let key = format!("search-result-song-{}", song.id);
     let t = page_hover_t(&key, window, cx, 260);
     let view = cx.entity();
     let bg = m::mix(cx.theme().transparent, m::hover_black(), t);
@@ -248,6 +293,8 @@ fn search_song_row(
         .active(m::active_black())
         .shadow(false);
     let label = format!("Play {}", song.title);
+    let cover_color = song.color;
+    let cover_mark = song.mark.clone();
 
     let mut row = h_flex().w_full().items_center().gap(px(15.0)).child(
         h_flex()
@@ -255,8 +302,34 @@ fn search_song_row(
             .flex_1()
             .items_center()
             .gap(px(11.0))
-            .child(
-                div()
+            .child(match song.cover_url.as_deref() {
+                Some(url) => img(url.to_string())
+                    .image_cache(images)
+                    .id(("search-song-cover", song.id))
+                    .w(px(39.0))
+                    .h(px(39.0))
+                    .rounded(px(8.0))
+                    .object_fit(ObjectFit::Cover)
+                    .with_fallback({
+                        let mark = cover_mark;
+                        move || {
+                            div()
+                                .w(px(39.0))
+                                .h(px(39.0))
+                                .rounded(px(8.0))
+                                .bg(cover_color)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(m::text_px(11.0))
+                                .font_weight(FontWeight(700.0))
+                                .text_color(m::cover_white())
+                                .child(mark.clone())
+                                .into_any_element()
+                        }
+                    })
+                    .into_any_element(),
+                None => div()
                     .w(px(39.0))
                     .h(px(39.0))
                     .flex_shrink_0()
@@ -268,8 +341,9 @@ fn search_song_row(
                     .text_size(m::text_px(11.0))
                     .font_weight(FontWeight(700.0))
                     .text_color(m::cover_white())
-                    .child(song.mark.to_string()),
-            )
+                    .child(song.mark.to_string())
+                    .into_any_element(),
+            })
             .child(
                 div()
                     .min_w_0()
@@ -311,7 +385,7 @@ fn search_song_row(
                     .truncate()
                     .text_size(m::text_px(10.0))
                     .text_color(m::muted())
-                    .child(song.date.to_string()),
+                    .child(song.published.to_string()),
             );
     }
     row = row.child(
@@ -321,9 +395,10 @@ fn search_song_row(
             .text_right()
             .text_size(m::text_px(10.0))
             .text_color(m::muted())
-            .child(format_duration(song.duration)),
+            .child(song.duration.to_string()),
     );
 
+    let song_id = song.id;
     Button::new(key.clone())
         .custom(variant)
         .accessibility_label(label)
@@ -333,18 +408,27 @@ fn search_song_row(
         .py(px(5.0))
         .rounded(px(11.0))
         .on_hover(page_hover(&view, &key))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if this.songs.iter().any(|song| song.id() == song_id) {
+                this.play_song_id(song_id);
+                cx.notify();
+            }
+        }))
         .child(row)
 }
 fn search_album_card(
     cx: &mut Context<AppView>,
     window: &mut Window,
+    images: &Entity<RetainAllImageCache>,
     album: &SearchAlbum,
     foreground: Hsla,
     muted: Hsla,
 ) -> AnyElement {
-    let id = format!("search-result-album-{}-{}", album.title, album.artist);
+    let id = format!("search-result-album-{}", album.id);
     let t = page_hover_t(&id, window, cx, 450);
     let view = cx.entity();
+    let fallback_mark = album.mark.clone();
+    let fallback_color = album.color;
     div()
         .id(id.clone())
         .mt(px(-2.0 * t))
@@ -360,8 +444,40 @@ fn search_album_card(
             div()
                 .v_flex()
                 .w_full()
-                .child(
-                    div()
+                .child(match album.cover_url.as_deref() {
+                    Some(url) => div()
+                        .relative()
+                        .w_full()
+                        .aspect_ratio(1.0)
+                        .overflow_hidden()
+                        .rounded(px(13.0))
+                        .bg(fallback_color)
+                        .child(
+                            img(url.to_string())
+                                .image_cache(images)
+                                .id(("search-album-cover", album.id))
+                                .absolute()
+                                .inset_0()
+                                .size_full()
+                                .object_fit(ObjectFit::Cover)
+                                .with_fallback({
+                                    let mark = fallback_mark;
+                                    move || {
+                                        div()
+                                            .size_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(m::text_px(32.0))
+                                            .font_weight(FontWeight(750.0))
+                                            .text_color(m::cover_white())
+                                            .child(mark.clone())
+                                            .into_any_element()
+                                    }
+                                }),
+                        )
+                        .into_any_element(),
+                    None => div()
                         .relative()
                         .w_full()
                         .aspect_ratio(1.0)
@@ -383,8 +499,9 @@ fn search_album_card(
                                         .text_color(m::cover_white())
                                         .child(album.mark.to_string()),
                                 ),
-                        ),
-                )
+                        )
+                        .into_any_element(),
+                })
                 .child(
                     div()
                         .mt(px(10.0))
@@ -402,7 +519,7 @@ fn search_album_card(
                         .truncate()
                         .text_size(m::text_px(11.0))
                         .text_color(muted)
-                        .child(format!("{} · {}", album.artist, album.year)),
+                        .child(album.artist.to_string()),
                 ),
         )
         .into_any_element()
@@ -411,6 +528,7 @@ fn search_album_card(
 fn search_album_grid(
     cx: &mut Context<AppView>,
     window: &mut Window,
+    images: &Entity<RetainAllImageCache>,
     albums: &[&SearchAlbum],
     columns: usize,
 ) -> impl IntoElement {
@@ -422,19 +540,11 @@ fn search_album_grid(
             h_flex().w_full().gap(px(19.0)).children(
                 chunk
                     .iter()
-                    .map(|album| search_album_card(cx, window, album, foreground, muted)),
+                    .map(|album| search_album_card(cx, window, images, album, foreground, muted)),
             ),
         );
     }
     root
-}
-
-pub(crate) fn search_song_count() -> usize {
-    search_song_pool().len()
-}
-
-pub(crate) fn search_album_count() -> usize {
-    search_album_pool().len()
 }
 
 #[derive(Clone, Copy)]
@@ -470,64 +580,80 @@ fn search_show_more_button(
         .text_size(m::text_px(11.0))
         .font_weight(FontWeight(600.0))
         .on_hover(page_hover(&view, &key))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            match kind {
-                SearchMoreKind::Songs => {
-                    let total = search_song_pool().len();
-                    this.search_song_cursor =
-                        (this.search_song_cursor + SEARCH_PAGE_SONGS).min(total);
-                }
-                SearchMoreKind::Albums => {
-                    let total = search_album_pool().len();
-                    this.search_album_cursor =
-                        (this.search_album_cursor + SEARCH_PAGE_ALBUMS).min(total);
-                }
-            }
-            cx.notify();
+        .on_click(cx.listener(move |this, _, _window, cx| {
+            let filter = match kind {
+                SearchMoreKind::Songs => SearchFilter::Songs,
+                SearchMoreKind::Albums => SearchFilter::Albums,
+            };
+            let _ = this.advance_search_cursor(Some(filter), cx);
         }))
 }
 
 fn search_result_footer(
-    cx: &mut Context<AppView>,
-    shown: usize,
-    total: usize,
+    _cx: &mut Context<AppView>,
+    _shown: usize,
+    _total: u64,
     more: Option<Button>,
 ) -> AnyElement {
-    let muted = cx.theme().muted_foreground;
-    if shown >= total {
-        return div()
+    match more {
+        Some(more) => div()
             .mt(px(18.0))
             .w_full()
-            .text_center()
-            .text_size(m::text_px(10.0))
-            .text_color(muted)
-            .child(format!("All {total} results shown"))
-            .into_any_element();
+            .v_flex()
+            .items_center()
+            .child(more)
+            .into_any_element(),
+        None => div().into_any_element(),
     }
+}
 
-    let mut footer = div()
-        .mt(px(18.0))
+/// 请求未返回时的过渡占位：用低调的中性色块提示列表即将出现。
+fn search_loading_state(_cx: &mut Context<AppView>, small: bool) -> impl IntoElement {
+    let rows = (0..4)
+        .map(|_| {
+            div()
+                .h(px(58.0))
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .w(px(39.0))
+                        .h(px(39.0))
+                        .flex_shrink_0()
+                        .rounded(px(8.0))
+                        .bg(m::surface_control()),
+                )
+                .child(
+                    div()
+                        .v_flex()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .w(px(if small { 140.0 } else { 190.0 }))
+                                .h(px(9.0))
+                                .rounded_full()
+                                .bg(m::surface_soft()),
+                        )
+                        .child(
+                            div()
+                                .w(px(if small { 90.0 } else { 120.0 }))
+                                .h(px(8.0))
+                                .rounded_full()
+                                .bg(m::soft_black()),
+                        ),
+                )
+        })
+        .collect::<Vec<_>>();
+    div()
+        .mt(px(-8.0))
+        .mb(px(28.0))
         .w_full()
         .v_flex()
-        .items_center()
-        .gap(px(9.0))
-        .child(
-            div()
-                .text_size(m::text_px(10.0))
-                .text_color(muted)
-                .child(format!("Showing {shown} of {total}")),
-        );
-    footer = if let Some(more) = more {
-        footer.child(more)
-    } else {
-        footer.child(
-            div()
-                .text_size(m::text_px(10.0))
-                .text_color(muted)
-                .child("Scroll for more".to_string()),
-        )
-    };
-    footer.into_any_element()
+        .gap(px(6.0))
+        .opacity(0.72)
+        .children(rows)
 }
 
 fn search_empty_state(cx: &mut Context<AppView>) -> impl IntoElement {

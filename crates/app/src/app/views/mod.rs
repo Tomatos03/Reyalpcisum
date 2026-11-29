@@ -5,12 +5,11 @@ mod common;
 mod discover;
 mod favorites;
 mod home;
+mod login;
 mod playlist;
 mod profile;
 mod search;
 mod songs;
-
-pub(super) use search::{search_album_count, search_song_count};
 
 use gpui::base::StyledExt as _;
 
@@ -50,6 +49,9 @@ impl AppView {
                 .into_any_element(),
             NavPage::Playlist => self
                 .render_playlist_page(&layout, window, cx)
+                .into_any_element(),
+            NavPage::Login => self
+                .render_login_page(&layout, window, cx)
                 .into_any_element(),
         };
 

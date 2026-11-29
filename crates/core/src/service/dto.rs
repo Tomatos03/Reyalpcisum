@@ -6,6 +6,8 @@
 use ncm_api_rs::Query;
 use serde::Deserialize;
 
+use crate::library::model::Song;
+
 /// 搜索类型，对应接口的 `type` 参数。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SearchType {
@@ -86,6 +88,30 @@ impl From<&SearchRequest> for Query {
     }
 }
 
+/// 批量歌曲详情请求，接口支持逗号分隔的多个 ID。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SongDetailsRequest {
+    ids: Vec<u64>,
+}
+
+impl SongDetailsRequest {
+    pub fn new(ids: Vec<u64>) -> Self {
+        Self { ids }
+    }
+}
+
+impl From<&SongDetailsRequest> for Query {
+    fn from(request: &SongDetailsRequest) -> Self {
+        let ids = request
+            .ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        Query::new().param("ids", &ids)
+    }
+}
+
 /// `song_url` 请求。默认使用最高码率。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SongUrlRequest {
@@ -108,6 +134,33 @@ impl From<&SongUrlRequest> for Query {
     fn from(request: &SongUrlRequest) -> Self {
         Query::new()
             .param("id", &request.id.to_string())
+            .param("br", &request.br.to_string())
+    }
+}
+
+/// 批量播放地址请求，接口支持 `id=1,2,3`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SongUrlsRequest {
+    ids: Vec<u64>,
+    br: u32,
+}
+
+impl SongUrlsRequest {
+    pub fn new(ids: Vec<u64>) -> Self {
+        Self { ids, br: 999_000 }
+    }
+}
+
+impl From<&SongUrlsRequest> for Query {
+    fn from(request: &SongUrlsRequest) -> Self {
+        let ids = request
+            .ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        Query::new()
+            .param("id", &ids)
             .param("br", &request.br.to_string())
     }
 }
@@ -157,11 +210,17 @@ impl From<&LyricRequest> for Query {
 }
 
 /// 歌曲响应中用到的专辑信息。
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[non_exhaustive]
 pub struct Album {
     #[serde(default, rename = "picUrl")]
     pub pic_url: Option<String>,
+    #[serde(default, rename = "picId")]
+    pub pic_id: Option<u64>,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, rename = "publishTime")]
+    pub publish_time: Option<u64>,
 }
 
 /// 搜索响应中用到的一首歌。
@@ -169,6 +228,7 @@ pub struct Album {
 #[non_exhaustive]
 pub struct SearchSong {
     pub id: u64,
+    #[serde(default, alias = "name")]
     pub name: String,
     #[serde(default, alias = "ar")]
     pub artists: Vec<Artist>,
@@ -176,25 +236,166 @@ pub struct SearchSong {
     pub duration: u64,
     #[serde(default, alias = "al")]
     pub album: Option<Album>,
+    #[serde(default, alias = "publishTime")]
+    pub publish_time: Option<u64>,
+    /// 批量补充的播放地址，不从 JSON 响应解析。
+    #[serde(skip)]
+    pub audio_url: Option<String>,
 }
 
 /// 歌曲的作者信息，只取名字。
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[non_exhaustive]
 pub struct Artist {
+    #[serde(default)]
+    pub id: u64,
+    #[serde(default)]
     pub name: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+/// 搜索结果中的专辑摘要。
+#[derive(Clone, Debug, Default, Deserialize)]
+#[non_exhaustive]
+pub struct SearchAlbum {
+    #[serde(default)]
+    pub id: u64,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub artist: Artist,
+    #[serde(default, rename = "picUrl")]
+    pub cover_url: Option<String>,
+}
+
+/// 搜索结果中的歌单摘要。
+#[derive(Clone, Debug, Default, Deserialize)]
+#[non_exhaustive]
+pub struct SearchPlaylist {
+    #[serde(default)]
+    pub id: u64,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, rename = "coverImgUrl")]
+    pub cover_url: Option<String>,
+    #[serde(default, rename = "trackCount")]
+    pub track_count: u64,
+}
+
+/// 搜索结果中的用户摘要。
+#[derive(Clone, Debug, Default, Deserialize)]
+#[non_exhaustive]
+pub struct SearchUser {
+    #[serde(default, alias = "userId")]
+    pub uid: u64,
+    #[serde(default)]
+    pub nickname: String,
+    #[serde(default, rename = "avatarUrl")]
+    pub avatar_url: Option<String>,
+}
+
+/// 服务内部解析用的原始搜索结果；UI 只接触 `SearchResult`。
+#[derive(Clone, Debug, Default, Deserialize)]
+#[non_exhaustive]
+pub struct RawSearchResult {
+    #[serde(default)]
+    pub songs: Vec<SearchSong>,
+    #[serde(default)]
+    pub albums: Vec<SearchAlbum>,
+    #[serde(default)]
+    pub artists: Vec<Artist>,
+    #[serde(default)]
+    pub playlists: Vec<SearchPlaylist>,
+    #[serde(default, alias = "userprofiles")]
+    pub users: Vec<SearchUser>,
+    #[serde(default, rename = "songCount")]
+    pub song_count: u64,
+    #[serde(default, rename = "albumCount")]
+    pub album_count: u64,
+    #[serde(default, rename = "artistCount")]
+    pub artist_count: u64,
+    #[serde(default, rename = "playlistCount")]
+    pub playlist_count: u64,
+    #[serde(default, alias = "userprofileCount")]
+    pub user_count: u64,
+    #[serde(default, rename = "hasMore")]
+    pub has_more: Option<bool>,
+}
+
+/// `search` 接口的完整结果：按请求 `type` 返回其中一个或多个分类。
+#[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct SearchResult {
-    pub songs: Vec<SearchSong>,
+    pub songs: Vec<Song>,
+    pub albums: Vec<SearchAlbum>,
+    pub artists: Vec<Artist>,
+    pub playlists: Vec<SearchPlaylist>,
+    pub users: Vec<SearchUser>,
+    /// 各分类命中总数，供 UI 判断分页是否还有下一页。
+    pub song_count: u64,
+    pub album_count: u64,
+    pub artist_count: u64,
+    pub playlist_count: u64,
+    pub user_count: u64,
+    /// 接口直接给出的 `hasMore`；部分分类（如专辑）不返回该字段。
+    pub has_more: Option<bool>,
+}
+
+impl From<RawSearchResult> for SearchResult {
+    fn from(raw: RawSearchResult) -> Self {
+        Self {
+            songs: raw
+                .songs
+                .into_iter()
+                .map(|mut song| {
+                    let artist = song
+                        .artists
+                        .first()
+                        .map(|artist| artist.name.as_str())
+                        .unwrap_or("未知歌手")
+                        .to_string();
+                    let album = song.album.take();
+                    let publish_time = song
+                        .publish_time
+                        .or_else(|| album.as_ref().and_then(|album| album.publish_time));
+                    let cover_url = album
+                        .as_ref()
+                        .and_then(|album| album.pic_url.clone())
+                        .or_else(|| {
+                            album.as_ref().and_then(|album| {
+                                album
+                                    .pic_id
+                                    .map(|id| format!("https://p3.music.126.net/{id}.jpg"))
+                            })
+                        });
+                    let album_name = album.map(|album| album.name).unwrap_or_default();
+                    Song::new(
+                        song.id,
+                        song.name,
+                        artist,
+                        std::time::Duration::from_millis(song.duration),
+                    )
+                    .with_meta(album_name, cover_url, publish_time)
+                    .with_audio_url(song.audio_url.clone())
+                })
+                .collect(),
+            albums: raw.albums,
+            artists: raw.artists,
+            playlists: raw.playlists,
+            users: raw.users,
+            song_count: raw.song_count,
+            album_count: raw.album_count,
+            artist_count: raw.artist_count,
+            playlist_count: raw.playlist_count,
+            user_count: raw.user_count,
+            has_more: raw.has_more,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[non_exhaustive]
 pub struct SearchResponse {
-    pub result: SearchResult,
+    pub result: RawSearchResult,
 }
 
 /// `song_detail` 请求，传单个歌曲 ID。
@@ -225,6 +426,9 @@ pub struct SongDetailResponse {
 #[derive(Clone, Debug, Deserialize)]
 #[non_exhaustive]
 pub struct SongUrlData {
+    #[serde(default)]
+    pub id: Option<u64>,
+    #[serde(default)]
     pub url: Option<String>,
 }
 

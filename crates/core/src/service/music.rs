@@ -11,13 +11,13 @@ use ncm_api_rs::error::NcmError;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::library::model::{Lyric, LyricLine, Playlist, Song};
+use crate::library::model::{Lyric, LyricLine, Playlist};
 use crate::service::cookie::CookieStore;
 use crate::service::dto::{
     LikeRequest, LyricRequest, LyricResponse, PlaylistDetailRequest, PlaylistDetailResponse,
     QrCheckRequest, QrCheckResponse, QrCreateData, QrCreateRequest, QrCreateResponse, QrKeyRequest,
-    QrKeyResponse, QrLoginStatus, SearchRequest, SearchResponse, SongDetailRequest,
-    SongDetailResponse, SongUrlRequest, SongUrlResponse,
+    QrKeyResponse, QrLoginStatus, SearchRequest, SearchResponse, SearchResult, SongDetailRequest,
+    SongDetailResponse, SongDetailsRequest, SongUrlRequest, SongUrlResponse, SongUrlsRequest,
 };
 
 /// UI 可直接显示的服务错误；不 panic，也不泄漏 SDK 内部类型。
@@ -53,8 +53,8 @@ impl From<NcmError> for ServiceError {
 /// 网易云服务层。持有 API 客户端，并可选地绑定 cookie 持久化存储。
 #[derive(Clone)]
 pub struct MusicService {
-    client: ncm_api_rs::request::ApiClient,
-    cookie_store: Option<CookieStore>,
+    pub(super) client: ncm_api_rs::request::ApiClient,
+    pub(super) cookie_store: Option<CookieStore>,
 }
 
 impl MusicService {
@@ -103,30 +103,103 @@ impl MusicService {
         Ok(())
     }
 
-    /// 按请求搜索歌曲，把强类型响应映射为领域 `Song`。
-    pub async fn search(&self, request: &SearchRequest) -> Result<Vec<Song>, ServiceError> {
+    /// 按请求搜索，返回单曲、专辑、歌手、歌单、用户等全部命中分类。
+    pub async fn search(&self, request: &SearchRequest) -> Result<SearchResult, ServiceError> {
         let response = self.client.search(&query_from(request)).await?;
         check_response(&response.status, &response.body)?;
 
         let payload: SearchResponse = decode(response.body)?;
+        let mut raw = payload.result;
+        self.enrich_songs(&mut raw).await;
+        Ok(raw.into())
+    }
+
+    /// 搜索结果的单曲只有 `album.picId`，详情接口才给出 `al.picUrl`；
+    /// 一次批量请求把封面/专辑名/上架时间补齐。详情失败不影响搜索结果本身。
+    async fn enrich_songs(&self, result: &mut crate::service::dto::RawSearchResult) {
+        if result.songs.is_empty() {
+            return;
+        }
+        let ids: Vec<u64> = result.songs.iter().map(|song| song.id).collect();
+        let details = match self
+            .song_details(&SongDetailsRequest::new(ids.clone()))
+            .await
+        {
+            Ok(details) => details,
+            Err(error) => {
+                eprintln!("搜索结果补充歌曲详情失败：{error}");
+                return;
+            }
+        };
+        let urls = match self.song_urls(&SongUrlsRequest::new(ids)).await {
+            Ok(urls) => urls,
+            Err(error) => {
+                eprintln!("搜索结果补充播放地址失败：{error}");
+                std::collections::HashMap::new()
+            }
+        };
+        let mut by_id = std::collections::HashMap::new();
+        for song in details {
+            by_id.insert(song.id, song);
+        }
+        for song in &mut result.songs {
+            if let Some(detail) = by_id.get(&song.id) {
+                if let Some(album) = detail.album.as_ref() {
+                    if song
+                        .album
+                        .as_ref()
+                        .and_then(|a| a.pic_url.clone())
+                        .is_none()
+                    {
+                        let mut merged = song.album.take().unwrap_or_default();
+                        merged.pic_url = album.pic_url.clone();
+                        merged.pic_id = album.pic_id;
+                        if merged.name.is_empty() {
+                            merged.name = album.name.clone();
+                        }
+                        if merged.publish_time.is_none() {
+                            merged.publish_time = album.publish_time;
+                        }
+                        song.album = Some(merged);
+                    }
+                }
+                if song.publish_time.is_none() {
+                    song.publish_time = detail.publish_time;
+                }
+            }
+            if let Some(url) = urls.get(&song.id) {
+                song.audio_url = Some(url.clone());
+            }
+        }
+    }
+
+    /// 批量播放地址，按歌曲 ID 索引；无版权歌曲可能返回空 URL。
+    pub async fn song_urls(
+        &self,
+        request: &SongUrlsRequest,
+    ) -> Result<std::collections::HashMap<u64, String>, ServiceError> {
+        let response = self.client.song_url(&query_from(request)).await?;
+        check_response(&response.status, &response.body)?;
+        let payload: SongUrlResponse = decode(response.body)?;
         Ok(payload
-            .result
-            .songs
+            .data
             .into_iter()
-            .map(|song| {
-                let artist = song
-                    .artists
-                    .first()
-                    .map(|artist| artist.name.as_str())
-                    .unwrap_or("未知歌手");
-                Song::new(
-                    song.id,
-                    song.name,
-                    artist,
-                    Duration::from_millis(song.duration),
-                )
+            .filter_map(|item| {
+                let url = item.url?;
+                let id = item.id?;
+                Some((id, url))
             })
             .collect())
+    }
+
+    /// 批量歌曲详情。返回顺序与请求一致（接口本身按 ids 顺序响应）。
+    pub async fn song_details(
+        &self,
+        request: &SongDetailsRequest,
+    ) -> Result<Vec<crate::service::dto::SearchSong>, ServiceError> {
+        let response = self.client.song_detail(&query_from(request)).await?;
+        check_response(&response.status, &response.body)?;
+        Ok(decode::<SongDetailResponse>(response.body)?.songs)
     }
 
     /// 获取歌曲播放地址。空 URL（版权/会员限制）转成可显示错误。
@@ -236,11 +309,11 @@ impl MusicService {
     }
 }
 
-fn query_from(request: impl Into<ncm_api_rs::Query>) -> ncm_api_rs::Query {
+pub(super) fn query_from(request: impl Into<ncm_api_rs::Query>) -> ncm_api_rs::Query {
     request.into()
 }
 
-fn check_response(status: &i64, body: &Value) -> Result<(), ServiceError> {
+pub(super) fn check_response(status: &i64, body: &Value) -> Result<(), ServiceError> {
     if *status != 200 {
         return Err(ServiceError::Request(format!("HTTP 状态 {status}")));
     }
@@ -262,7 +335,7 @@ fn check_api_code(body: &Value) -> Result<(), ServiceError> {
     })
 }
 
-fn decode<T: DeserializeOwned>(body: Value) -> Result<T, ServiceError> {
+pub(super) fn decode<T: DeserializeOwned>(body: Value) -> Result<T, ServiceError> {
     serde_json::from_value(body).map_err(|error| ServiceError::MalformedResponse(error.to_string()))
 }
 
@@ -329,6 +402,41 @@ fn parse_stamp(tag: &str) -> Option<Duration> {
 mod tests {
     use super::*;
     use crate::service::cookie::CookieStore;
+
+    #[test]
+    fn search_response_keeps_all_result_categories() {
+        let payload: SearchResponse = decode(serde_json::json!({
+            "result": {
+                "songCount": 336,
+                "hasMore": true,
+                "songs": [{"id": 1, "name": "晴天", "ar": [{"name": "周杰伦"}], "dt": 269000}],
+                "albums": [{"id": 2, "name": "叶惠美", "artist": {"name": "周杰伦"}, "picUrl": "https://cover"}],
+                "artists": [{"id": 3, "name": "周杰伦"}],
+                "playlists": [{"id": 4, "name": " Jay Chou", "coverImgUrl": "https://playlist", "trackCount": 10}],
+                "users": [{"userId": 5, "nickname": "Tomato", "avatarUrl": "https://avatar"}]
+            }
+        }))
+        .unwrap();
+        assert_eq!(payload.result.songs[0].id, 1);
+        assert_eq!(payload.result.song_count, 336);
+        assert_eq!(payload.result.has_more, Some(true));
+        assert_eq!(payload.result.albums[0].artist.name, "周杰伦");
+        assert_eq!(payload.result.playlists[0].track_count, 10);
+        assert_eq!(payload.result.users[0].uid, 5);
+    }
+
+    #[test]
+    fn search_response_reads_user_count_alias() {
+        let payload: SearchResponse = decode(serde_json::json!({
+            "result": {
+                "userprofileCount": 9,
+                "userprofiles": [{"userId": 5, "nickname": "Tomato"}]
+            }
+        }))
+        .unwrap();
+        assert_eq!(payload.result.user_count, 9);
+        assert_eq!(payload.result.users[0].uid, 5);
+    }
 
     #[test]
     fn restores_applies_and_clears_cookie() {

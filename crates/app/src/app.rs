@@ -6,7 +6,6 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-mod cover;
 mod data;
 mod dialog;
 pub mod http;
@@ -32,13 +31,13 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     div, ease_out_quint, Animation, AnimationExt as _, AppContext as _, Context, ElementId, Entity,
     Focusable as _, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Render, ScrollHandle, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, WindowAppearance,
+    ParentElement as _, Render, RetainAllImageCache, ScrollHandle, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, Window, WindowAppearance,
 };
 use reyalpcisum_core::library::model::Song;
 use reyalpcisum_core::player::controller::{PlayerControllerCommand, PlayerControllerEvent};
 use reyalpcisum_core::service::cookie::CookieStore;
-use reyalpcisum_core::service::dto::SearchRequest;
+use reyalpcisum_core::service::dto::{SearchAlbum, SearchRequest, SearchType};
 use reyalpcisum_core::service::music::{MusicService, ServiceError};
 use tokio::sync::mpsc::{self, UnboundedSender};
 
@@ -46,8 +45,8 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 use self::metrics::sp as px;
 
 use state::{
-    NavPage, SearchFilter, SharedState, ThemeChoice, ViewState, SEARCH_PAGE_ALBUMS,
-    SEARCH_PAGE_SONGS,
+    LoginTab, NavPage, QrPreviewState, SearchFilter, SharedState, ThemeChoice, ViewState,
+    SEARCH_PAGE_ALBUMS, SEARCH_PAGE_SONGS,
 };
 
 /// 活跃歌词换行时的一次平滑重定位；用户的滚动/按下会立即中断它。
@@ -70,7 +69,19 @@ pub struct AppView {
     user_menu_open: bool,
     /// 演示用的登录状态：决定用户菜单显示 Sign in 还是 Sign out。
     signed_in: bool,
+    /// 登录页当前选中的方式与二维码预览状态。
+    login_tab: LoginTab,
+    qr_preview: QrPreviewState,
+    /// 登录表单状态跨帧持有，页面重绘不会清空输入。
+    login_account: Entity<InputState>,
+    login_password: Entity<InputState>,
     songs: Vec<Song>,
+    search_albums: Vec<SearchAlbum>,
+    song_count: u64,
+    album_count: u64,
+    song_has_more: bool,
+    album_has_more: bool,
+    search_more_loading: bool,
     search_status: SearchStatus,
     search_query: String,
     search_filter: SearchFilter,
@@ -104,7 +115,7 @@ pub struct AppView {
     active_lyric_index: Option<usize>,
     /// 正在进行的歌词重定位动画；用户滚动会直接清空它。
     lyrics_follow_anim: Option<LyricsFollowAnim>,
-    images: Entity<cover::RecentImageCache>,
+    images: Entity<RetainAllImageCache>,
     command_tx: UnboundedSender<PlayerControllerCommand>,
     search_task: Task<()>,
     toast_message: Option<String>,
@@ -136,7 +147,8 @@ impl AppView {
         });
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let service = restored_service();
-        let images = cover::RecentImageCache::new(24, cx);
+        // 封面缓存保留所有已加载图片，窗口生命周期内不会淘汰。
+        let images = RetainAllImageCache::new(cx);
 
         let subscription =
             cx.subscribe_in(&query, window, |this, state, event, _, cx| match event {
@@ -155,6 +167,9 @@ impl AppView {
                 .placeholder("Playlist name")
                 .default_value("New playlist")
         });
+        let login_account =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Email or phone number"));
+        let login_password = cx.new(|cx| InputState::new(window, cx).placeholder("Password"));
         // 设置页下拉框的选中项需要跨帧保留，统一在这里创建状态。
         let mut select = |items: Vec<&'static str>, selected: usize| {
             cx.new(|cx| {
@@ -191,6 +206,13 @@ impl AppView {
                 }
             });
 
+        let login_subscription =
+            cx.subscribe_in(&login_password, window, |this, _, event, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_login(cx);
+                }
+            });
+
         // 窗口失活（点击应用外部 / Alt-Tab）时关闭标题栏语境菜单。
         let activation_subscription = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
@@ -213,12 +235,22 @@ impl AppView {
             logout_confirm_open: false,
             user_menu_open: false,
             signed_in: true,
-            songs: Vec::new(),
+            login_tab: LoginTab::Qr,
+            qr_preview: QrPreviewState::Waiting,
+            login_account,
+            login_password,
             search_status: SearchStatus::Idle,
             search_query: String::new(),
+            songs: Vec::new(),
+            search_albums: Vec::new(),
+            song_count: 0,
+            album_count: 0,
+            song_has_more: false,
+            album_has_more: false,
+            search_more_loading: false,
             search_filter: SearchFilter::All,
-            search_song_cursor: SEARCH_PAGE_SONGS,
-            search_album_cursor: SEARCH_PAGE_ALBUMS,
+            search_song_cursor: 0,
+            search_album_cursor: 0,
             last_search_scroll_load: None,
             search_revision: 0,
             selected_song_id: None,
@@ -265,6 +297,7 @@ impl AppView {
             _subscriptions: vec![
                 subscription,
                 create_playlist_subscription,
+                login_subscription,
                 theme_subscription,
                 activation_subscription,
             ],
@@ -465,15 +498,51 @@ impl AppView {
         self.show_preview_toast("Signed out in this preview", cx);
     }
 
-    pub(super) fn toggle_sign_in(&mut self, cx: &mut Context<Self>) {
-        self.signed_in = !self.signed_in;
+    pub(super) fn open_sign_in(&mut self, cx: &mut Context<Self>) {
+        self.close_user_menu(cx);
+        self.go_to_view(NavPage::Login, None, cx);
+    }
+
+    /// 切换登录方式时回到二维码的初始提示，避免上一次的扫码状态残留。
+    pub(super) fn set_login_tab(&mut self, tab: LoginTab, cx: &mut Context<Self>) {
+        self.login_tab = tab;
+        self.qr_preview = QrPreviewState::Waiting;
         cx.notify();
-        let message = if self.signed_in {
-            "Signed in in this preview"
-        } else {
-            "Signed out in this preview"
-        };
-        self.show_preview_toast(message, cx);
+    }
+
+    pub(super) fn refresh_qr_preview(&mut self, cx: &mut Context<Self>) {
+        self.qr_preview = QrPreviewState::Waiting;
+        cx.notify();
+        self.show_preview_toast("QR code refreshed in this preview", cx);
+    }
+
+    /// 预览一次扫码流程：等待扫码 -> 手机确认 -> 登录完成。
+    pub(super) fn advance_qr_preview(&mut self, cx: &mut Context<Self>) {
+        match self.qr_preview {
+            QrPreviewState::Waiting => {
+                self.qr_preview = QrPreviewState::Scanned;
+                cx.notify();
+                self.show_preview_toast("Scanned, please confirm on your phone", cx);
+            }
+            QrPreviewState::Scanned => {
+                self.qr_preview = QrPreviewState::Waiting;
+                self.signed_in = true;
+                self.go_to_view(NavPage::Home, None, cx);
+                self.show_preview_toast("Signed in in this preview", cx);
+            }
+        }
+    }
+
+    pub(super) fn submit_login(&mut self, cx: &mut Context<Self>) {
+        let account = self.login_account.read(cx).value().trim().to_string();
+        let password = self.login_password.read(cx).value().to_string();
+        if account.is_empty() || password.is_empty() {
+            self.show_preview_toast("Enter your account and password", cx);
+            return;
+        }
+        self.signed_in = true;
+        self.go_to_view(NavPage::Home, None, cx);
+        self.show_preview_toast("Signed in in this preview", cx);
     }
 
     pub(super) fn show_preview_toast(
@@ -565,8 +634,14 @@ impl AppView {
 
         self.search_query = keywords.clone();
         self.search_filter = SearchFilter::All;
-        self.search_song_cursor = SEARCH_PAGE_SONGS;
-        self.search_album_cursor = SEARCH_PAGE_ALBUMS;
+        self.search_song_cursor = 0;
+        self.search_album_cursor = 0;
+        self.songs.clear();
+        self.search_albums.clear();
+        self.song_count = 0;
+        self.album_count = 0;
+        self.song_has_more = false;
+        self.album_has_more = false;
         self.search_revision += 1;
         let revision = self.search_revision;
         self.search_status = SearchStatus::Loading;
@@ -574,26 +649,46 @@ impl AppView {
 
         let service = self.service.clone();
         let (sender, receiver) = tokio::sync::oneshot::channel();
+        let song_request =
+            SearchRequest::new(keywords.clone()).with_limit(SEARCH_PAGE_SONGS as u32);
+        let album_request = SearchRequest::new(keywords)
+            .with_limit(SEARCH_PAGE_ALBUMS as u32)
+            .with_kind(SearchType::Album);
         runtime::handle().spawn(async move {
-            let result = service.search(&SearchRequest::new(keywords)).await;
-            let _ = sender.send(result);
+            let songs = service.search(&song_request).await;
+            let albums = service.search(&album_request).await;
+            let _ = sender.send((songs, albums));
         });
 
         self.search_task = cx.spawn(async move |this, cx| {
             let result = match receiver.await {
                 Ok(result) => result,
-                Err(_) => Err(ServiceError::Request("Search request was cancelled".into())),
+                Err(_) => (
+                    Err(ServiceError::Request("Search request was cancelled".into())),
+                    Err(ServiceError::Request("Search request was cancelled".into())),
+                ),
             };
             let _ = this.update(cx, |view, cx| {
                 if view.search_revision != revision {
                     return;
                 }
                 match result {
-                    Ok(result) => {
-                        view.songs = result.songs;
+                    (Ok(songs), Ok(albums)) => {
+                        view.song_count = songs.song_count;
+                        view.album_count = albums.album_count;
+                        view.song_has_more = songs
+                            .has_more
+                            .unwrap_or(view.song_count > songs.songs.len() as u64);
+                        view.album_has_more = albums
+                            .has_more
+                            .unwrap_or(view.album_count > albums.albums.len() as u64);
+                        view.search_song_cursor = songs.songs.len();
+                        view.search_album_cursor = albums.albums.len();
+                        view.songs = songs.songs;
+                        view.search_albums = albums.albums;
                         view.search_status = SearchStatus::Idle;
                     }
-                    Err(error) => {
+                    (Err(error), _) | (_, Err(error)) => {
                         eprintln!("Search failed: {error}");
                         view.search_status = SearchStatus::Failed(error.to_string());
                     }
@@ -613,35 +708,96 @@ impl AppView {
 
     /// 单曲/专辑 tab 的搜索结果是滚动加载的，这里推进一页游标。
     /// 返回是否真的前进了（到底后返回 false，避免自动填充死循环）。
-    fn advance_search_cursor(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.nav != NavPage::Search {
+    fn advance_search_cursor(
+        &mut self,
+        filter: Option<SearchFilter>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.nav != NavPage::Search || self.search_more_loading {
             return false;
         }
 
-        let loaded = match self.search_filter {
-            SearchFilter::Songs => {
-                let total = views::search_song_count();
-                let cursor = (self.search_song_cursor + SEARCH_PAGE_SONGS).min(total);
-                if cursor == self.search_song_cursor {
-                    return false;
-                }
-                self.search_song_cursor = cursor;
-                cursor
-            }
-            SearchFilter::Albums => {
-                let total = views::search_album_count();
-                let cursor = (self.search_album_cursor + SEARCH_PAGE_ALBUMS).min(total);
-                if cursor == self.search_album_cursor {
-                    return false;
-                }
-                self.search_album_cursor = cursor;
-                cursor
-            }
+        let (kind, limit, offset, has_more, total) = match filter.unwrap_or(self.search_filter) {
+            SearchFilter::Songs => (
+                SearchType::Single,
+                SEARCH_PAGE_SONGS as u32,
+                self.search_song_cursor as u32,
+                self.song_has_more,
+                self.song_count,
+            ),
+            SearchFilter::Albums => (
+                SearchType::Album,
+                SEARCH_PAGE_ALBUMS as u32,
+                self.search_album_cursor as u32,
+                self.album_has_more,
+                self.album_count,
+            ),
             SearchFilter::All => return false,
         };
+        if !has_more || offset as u64 >= total {
+            return false;
+        }
+
+        self.search_more_loading = true;
         self.last_search_scroll_load = Some(Instant::now());
-        cx.notify();
-        loaded > 0
+        let revision = self.search_revision;
+        let request = SearchRequest::new(self.search_query.clone())
+            .with_limit(limit)
+            .with_offset(offset)
+            .with_kind(kind);
+        let service = self.service.clone();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        runtime::handle().spawn(async move {
+            let result = service.search(&request).await;
+            let _ = sender.send((kind, result));
+        });
+
+        self.search_task = cx.spawn(async move |this, cx| {
+            let result = match receiver.await {
+                Ok(result) => result,
+                Err(_) => (
+                    kind,
+                    Err(ServiceError::Request("Search request was cancelled".into())),
+                ),
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.search_more_loading = false;
+                if view.search_revision != revision {
+                    return;
+                }
+                match result {
+                    (SearchType::Single, Ok(result)) => {
+                        let added = result.songs.len();
+                        let total = result.song_count;
+                        view.song_has_more = result
+                            .has_more
+                            .unwrap_or(total > (offset as usize + added) as u64);
+                        view.song_count = total;
+                        view.songs.extend(result.songs);
+                        view.search_song_cursor += added;
+                        view.search_status = SearchStatus::Idle;
+                    }
+                    (SearchType::Album, Ok(result)) => {
+                        let added = result.albums.len();
+                        let total = result.album_count;
+                        view.album_has_more = result
+                            .has_more
+                            .unwrap_or(total > (offset as usize + added) as u64);
+                        view.album_count = total;
+                        view.search_albums.extend(result.albums);
+                        view.search_album_cursor += added;
+                        view.search_status = SearchStatus::Idle;
+                    }
+                    (_, Err(error)) => {
+                        eprintln!("Search more failed: {error}");
+                        view.search_status = SearchStatus::Failed(error.to_string());
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            });
+        });
+        true
     }
 
     /// 滚动监听：位置到阈值就推进一页（不看滚动方向，向上滚也允许多加载）。
@@ -655,14 +811,18 @@ impl AppView {
         {
             return;
         }
-        self.advance_search_cursor(cx);
+        self.advance_search_cursor(None, cx);
     }
 
     /// 当前 tab 是否还有下一页可加载。
-    fn search_can_advance(&self) -> bool {
-        match self.search_filter {
-            SearchFilter::Songs => self.search_song_cursor < views::search_song_count(),
-            SearchFilter::Albums => self.search_album_cursor < views::search_album_count(),
+    fn search_can_advance(&self, filter: Option<SearchFilter>) -> bool {
+        match filter.unwrap_or(self.search_filter) {
+            SearchFilter::Songs => {
+                self.song_has_more && (self.search_song_cursor as u64) < self.song_count
+            }
+            SearchFilter::Albums => {
+                self.album_has_more && (self.search_album_cursor as u64) < self.album_count
+            }
             SearchFilter::All => false,
         }
     }
@@ -679,10 +839,13 @@ impl AppView {
     }
 
     fn fill_search_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.nav != NavPage::Search || !self.search_can_advance() || !self.search_near_bottom() {
+        if self.nav != NavPage::Search
+            || !self.search_can_advance(None)
+            || !self.search_near_bottom()
+        {
             return;
         }
-        if self.advance_search_cursor(cx) {
+        if self.advance_search_cursor(None, cx) {
             // 继续下一帧填充，直到内容超出一屏或游标到底。
             cx.on_next_frame(window, |this, window, cx| {
                 this.fill_search_results(window, cx);
@@ -722,10 +885,16 @@ impl AppView {
             return;
         }
         let song_ids = self.songs.iter().map(Song::id).collect();
+        let start_url = self
+            .songs
+            .iter()
+            .find(|song| song.id() == song_id)
+            .and_then(|song| song.audio_url().map(str::to_string));
         self.selected_song_id = Some(song_id);
         self.send_command(PlayerControllerCommand::PlayQueueAt {
             song_ids,
             start_song_id: song_id,
+            start_url,
         });
     }
 
@@ -762,7 +931,8 @@ impl Render for AppView {
         let layout = metrics::Layout::from_window(window);
 
         // 窗口变大后单曲/专辑结果可能又装不满视口，继续按游标补充。
-        if self.nav == NavPage::Search && self.search_can_advance() && self.search_near_bottom() {
+        if self.nav == NavPage::Search && self.search_can_advance(None) && self.search_near_bottom()
+        {
             self.schedule_search_fill(window, cx);
         }
 
@@ -838,7 +1008,7 @@ impl Render for AppView {
         // 不再叠在浅色标题栏/播放条上，四角就不会出现白边。
         let immersive_open = lyrics_open >= 0.999;
         let root_background = if immersive_open {
-            metrics::immersive_background()
+            data::immersive_tint(self.shared.read(cx).player().track())
         } else {
             metrics::surface()
         };

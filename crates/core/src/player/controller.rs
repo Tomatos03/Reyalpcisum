@@ -21,9 +21,11 @@ pub enum PlayerControllerCommand {
         song_ids: Vec<u64>,
     },
     /// 替换队列并从指定歌曲开始播放，便于 UI 从搜索结果中部启动。
+    /// `start_url` 是 UI 搜索时已解析的播放地址，传入后不再重复请求。
     PlayQueueAt {
         song_ids: Vec<u64>,
         start_song_id: u64,
+        start_url: Option<String>,
     },
     /// 播放指定歌曲 ID。
     PlaySong {
@@ -186,24 +188,25 @@ impl PlayerController {
             PlayerControllerCommand::PlayQueue { song_ids } => {
                 self.queue.replace_songs(song_ids);
                 self.queue.start();
-                self.load_current().await?;
+                self.load_current(None).await?;
             }
             PlayerControllerCommand::PlayQueueAt {
                 song_ids,
                 start_song_id,
+                start_url,
             } => {
                 self.queue.replace_songs(song_ids);
                 self.queue.start_at(start_song_id);
-                self.load_current().await?;
+                self.load_current(start_url).await?;
             }
             PlayerControllerCommand::PlaySong { song_id } => {
                 self.queue.replace_songs(vec![song_id]);
                 self.queue.start();
-                self.load_current().await?;
+                self.load_current(None).await?;
             }
             PlayerControllerCommand::Next => {
                 if self.queue.next().is_some() {
-                    self.load_current().await?;
+                    self.load_current(None).await?;
                 } else {
                     self.emit(PlayerControllerEvent::EndOfQueue)?;
                     self.emit(PlayerControllerEvent::StateChanged {
@@ -217,9 +220,9 @@ impl PlayerController {
                     .position()
                     .is_some_and(|position| position >= Duration::from_secs(3));
                 if played_long {
-                    self.load_current().await?;
+                    self.load_current(None).await?;
                 } else if self.queue.previous().is_some() {
-                    self.load_current().await?;
+                    self.load_current(None).await?;
                 } else {
                     self.emit(PlayerControllerEvent::EndOfQueue)?;
                 }
@@ -290,7 +293,7 @@ impl PlayerController {
                 PlayerEvent::EndOfStream => {
                     self.emit_state(PlaybackState::Ended)?;
                     if self.queue.next().is_some() {
-                        self.load_current().await?;
+                        self.load_current(None).await?;
                     } else {
                         self.emit(PlayerControllerEvent::EndOfQueue)?;
                     }
@@ -334,7 +337,7 @@ impl PlayerController {
         self.emit(PlayerControllerEvent::DurationChanged { duration })
     }
 
-    async fn load_current(&mut self) -> Result<(), ControllerError> {
+    async fn load_current(&mut self, url_override: Option<String>) -> Result<(), ControllerError> {
         self.last_position = None;
         self.last_duration = None;
         let Some(song_id) = self.queue.current() else {
@@ -344,11 +347,18 @@ impl PlayerController {
             })?;
             return Ok(());
         };
-        self.load_song(song_id).await
+        self.load_song(song_id, url_override).await
     }
 
-    async fn load_song(&mut self, song_id: u64) -> Result<(), ControllerError> {
-        let url = self.service.song_url(&SongUrlRequest::new(song_id)).await?;
+    async fn load_song(
+        &mut self,
+        song_id: u64,
+        url_override: Option<String>,
+    ) -> Result<(), ControllerError> {
+        let url = match url_override {
+            Some(url) => url,
+            None => self.service.song_url(&SongUrlRequest::new(song_id)).await?,
+        };
         let detail = self
             .service
             .song_detail(&SongDetailRequest::new(song_id))

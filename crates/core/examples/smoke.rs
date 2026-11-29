@@ -16,7 +16,7 @@ async fn main() {
     let service = MusicService::new(None);
 
     let request = SearchRequest::new("晴天");
-    let songs = match service.search(&request).await {
+    let songs = match service.search(&request).await.map(|result| result.songs) {
         Ok(songs) => songs,
         Err(error) => {
             eprintln!("搜索失败：{error}");
