@@ -19,6 +19,7 @@ mod sidebar;
 pub mod state;
 pub mod theme;
 mod titlebar;
+mod tray;
 mod views;
 pub(crate) mod window_rounding;
 
@@ -30,14 +31,15 @@ use gpui::component::{ActiveTheme, IndexPath};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     div, ease_out_quint, Animation, AnimationExt as _, AppContext as _, Context, ElementId, Entity,
-    Focusable as _, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
+    FocusHandle, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, Render, RetainAllImageCache, ScrollHandle, StatefulInteractiveElement as _,
     Styled as _, Subscription, Task, Window, WindowAppearance,
 };
 use reyalpcisum_core::library::model::Song;
+use reyalpcisum_core::library::queue::RepeatMode;
 use reyalpcisum_core::player::controller::{PlayerControllerCommand, PlayerControllerEvent};
 use reyalpcisum_core::service::cookie::CookieStore;
-use reyalpcisum_core::service::dto::{SearchAlbum, SearchRequest, SearchType};
+use reyalpcisum_core::service::dto::{LikeRequest, SearchAlbum, SearchRequest, SearchType};
 use reyalpcisum_core::service::music::{MusicService, ServiceError};
 use tokio::sync::mpsc::{self, UnboundedSender};
 
@@ -98,13 +100,20 @@ pub struct AppView {
     settings: HashMap<&'static str, bool>,
     /// 主题偏好与已应用到组件主题的模式（避免每帧重复切换）。
     theme_choice: ThemeChoice,
+    /// 托盘图标主题；跟随系统时与窗口外观一致。
+    tray_theme_choice: ThemeChoice,
     applied_dark: Option<bool>,
     /// 设置页的下拉选择状态（跨帧持有，避免每帧重建菜单）。
     theme_select: Entity<SelectState<SearchableVec<&'static str>>>,
+    tray_theme_select: Entity<SelectState<SearchableVec<&'static str>>>,
     close_action_select: Entity<SelectState<SearchableVec<&'static str>>>,
     output_device_select: Entity<SelectState<SearchableVec<&'static str>>>,
     shared: Entity<SharedState>,
     service: MusicService,
+    /// 托盘“显示主面板”需要把焦点交回根视图。
+    focus_handle: FocusHandle,
+    /// 系统托盘；独立的明暗两版简化波形图标跟随界面主题。
+    tray: tray::AppTray,
     /// 沉浸页歌词列表的滚动位置（滚动条隐藏，只保留滚动能力）。
     lyrics_scroll: ScrollHandle,
     /// 内容区滚动位置：搜索结果接近底部时自动加载下一页。
@@ -118,6 +127,7 @@ pub struct AppView {
     images: Entity<RetainAllImageCache>,
     command_tx: UnboundedSender<PlayerControllerCommand>,
     search_task: Task<()>,
+    favorite_task: Task<()>,
     toast_message: Option<String>,
     toast_visible: bool,
     toast_task: Task<()>,
@@ -128,6 +138,7 @@ pub struct AppView {
     /// 页面/播放条控件当前悬停的 key（驱动各控件的参考稿过渡）。
     hovered_page: Option<String>,
     _playback_task: Task<()>,
+    _tray_task: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -149,6 +160,8 @@ impl AppView {
         let service = restored_service();
         // 封面缓存保留所有已加载图片，窗口生命周期内不会淘汰。
         let images = RetainAllImageCache::new(cx);
+        let focus_handle = cx.focus_handle().tab_stop(true);
+        focus_handle.focus(window, cx);
 
         let subscription =
             cx.subscribe_in(&query, window, |this, state, event, _, cx| match event {
@@ -182,6 +195,7 @@ impl AppView {
             })
         };
         let theme_select = select(vec!["Light", "Dark", "Follow system"], 2);
+        let tray_theme_select = select(vec!["Light", "Dark", "Follow system"], 2);
         let close_action_select = select(vec!["Quit app", "Minimize to tray"], 0);
         let output_device_select =
             select(vec!["System default", "Built-in speakers", "Headphones"], 0);
@@ -190,6 +204,20 @@ impl AppView {
             |this, _, event: &SelectEvent<SearchableVec<&'static str>>, cx| {
                 if let SelectEvent::Confirm(Some(value)) = event {
                     this.theme_choice = match *value {
+                        "Dark" => ThemeChoice::Dark,
+                        "Follow system" => ThemeChoice::System,
+                        _ => ThemeChoice::Light,
+                    };
+                    cx.notify();
+                }
+            },
+        );
+
+        let tray_theme_subscription = cx.subscribe(
+            &tray_theme_select,
+            |this, _, event: &SelectEvent<SearchableVec<&'static str>>, cx| {
+                if let SelectEvent::Confirm(Some(value)) = event {
+                    this.tray_theme_choice = match *value {
                         "Dark" => ThemeChoice::Dark,
                         "Follow system" => ThemeChoice::System,
                         _ => ThemeChoice::Light,
@@ -222,6 +250,16 @@ impl AppView {
 
         let playback_task =
             playback::start(service.clone(), cx.entity().downgrade(), command_rx, cx);
+
+        let (tray_tx, mut tray_rx) = mpsc::unbounded_channel();
+        let tray = tray::AppTray::start(tray_tx);
+        let tray_task = cx.spawn(async move |this, cx| {
+            while let Some(command) = runtime::scope(tray_rx.recv()).await {
+                let _ = this.update_in(cx, |view, window, cx| {
+                    view.handle_tray_command(command, window, cx);
+                });
+            }
+        });
 
         Self {
             query,
@@ -273,12 +311,16 @@ impl AppView {
                 ("settings-clear-history", false),
             ]),
             theme_select,
+            tray_theme_select,
             close_action_select,
             output_device_select,
             theme_choice: ThemeChoice::System,
+            tray_theme_choice: ThemeChoice::System,
             applied_dark: None,
             shared,
             service,
+            focus_handle,
+            tray,
             lyrics_scroll: ScrollHandle::new(),
             content_scroll: ScrollHandle::new(),
             centered_lyric: None,
@@ -287,6 +329,7 @@ impl AppView {
             images,
             command_tx,
             search_task: Task::ready(()),
+            favorite_task: Task::ready(()),
             toast_message: None,
             toast_visible: false,
             toast_task: Task::ready(()),
@@ -294,11 +337,13 @@ impl AppView {
             hovered_control: None,
             hovered_page: None,
             _playback_task: playback_task,
+            _tray_task: tray_task,
             _subscriptions: vec![
                 subscription,
                 create_playlist_subscription,
                 login_subscription,
                 theme_subscription,
+                tray_theme_subscription,
                 activation_subscription,
             ],
         }
@@ -576,6 +621,14 @@ impl AppView {
         event: PlayerControllerEvent,
         cx: &mut Context<Self>,
     ) {
+        // 只有会改变托盘标题/菜单的事件才回写，避免每帧 D-Bus 往返。
+        let sync_tray = matches!(
+            &event,
+            PlayerControllerEvent::StateChanged { .. }
+                | PlayerControllerEvent::TrackInfoChanged { .. }
+                | PlayerControllerEvent::RepeatModeChanged { .. }
+        );
+
         if let PlayerControllerEvent::CurrentSongChanged {
             song_id: Some(song_id),
         } = &event
@@ -623,6 +676,16 @@ impl AppView {
             shared.player_mut().apply(event);
             cx.notify();
         });
+        if sync_tray {
+            let shared = self.shared.read(cx);
+            let player = shared.player();
+            let title = player
+                .track()
+                .map(|track| track.title().to_string())
+                .unwrap_or_else(|| "Reyalpcisum".to_string());
+            self.tray
+                .sync(player.state().is_playing(), &title, player.repeat());
+        }
         cx.notify();
     }
 
@@ -907,6 +970,65 @@ impl AppView {
         self.send_command(command);
     }
 
+    fn cycle_repeat(&self, cx: &Context<Self>) {
+        let mode = match self.shared.read(cx).player().repeat() {
+            RepeatMode::None => RepeatMode::All,
+            RepeatMode::All => RepeatMode::One,
+            RepeatMode::One => RepeatMode::None,
+        };
+        self.send_command(PlayerControllerCommand::SetRepeat { mode });
+    }
+
+    /// 托盘菜单只发命令；状态仍由视图的播放事件回写。
+    fn handle_tray_command(
+        &mut self,
+        command: tray::TrayCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match command {
+            tray::TrayCommand::ShowMainWindow => {
+                window.activate_window();
+                self.focus_handle.focus(window, cx);
+            }
+            tray::TrayCommand::TogglePlayback => self.toggle_playback(),
+            tray::TrayCommand::Previous => {
+                self.send_command(PlayerControllerCommand::Previous);
+            }
+            tray::TrayCommand::Next => self.send_command(PlayerControllerCommand::Next),
+            tray::TrayCommand::ToggleRepeat => self.cycle_repeat(cx),
+            tray::TrayCommand::AddFavorite => self.add_favorite(cx),
+            tray::TrayCommand::Quit => {
+                self.tray.shutdown();
+                cx.quit();
+            }
+        }
+    }
+
+    /// 托盘“加入喜欢”：没有当前歌曲时给出明确提示。
+    fn add_favorite(&mut self, cx: &mut Context<Self>) {
+        let Some(song_id) = self.shared.read(cx).player().song_id() else {
+            self.show_preview_toast("No song is playing", cx);
+            return;
+        };
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.show_preview_toast("Adding to favorites…", cx);
+        self.favorite_task = cx.spawn(async move |_, cx| {
+            let result = runtime::scope(service.like_song(&LikeRequest::new(song_id))).await;
+            let _ = view.update(cx, |this, cx| {
+                let message = match result {
+                    Ok(()) => "Added to favorites".to_string(),
+                    Err(ServiceError::Api { code: 301, .. }) => {
+                        "Sign in to Netease Cloud Music first".to_string()
+                    }
+                    Err(error) => format!("Could not add to favorites: {error}"),
+                };
+                this.show_preview_toast(message, cx);
+            });
+        });
+    }
+
     fn setting_enabled(&self, key: &'static str) -> bool {
         self.settings.get(key).copied().unwrap_or(false)
     }
@@ -921,9 +1043,17 @@ impl Render for AppView {
             ThemeChoice::System => window.appearance() == WindowAppearance::Dark,
         };
         metrics::set_dark(dark);
+        // 托盘主题独立选择；"跟随系统" 与窗口外观保持一致。
+        let tray_dark = match self.tray_theme_choice {
+            ThemeChoice::Light => false,
+            ThemeChoice::Dark => true,
+            ThemeChoice::System => window.appearance() == WindowAppearance::Dark,
+        };
+        self.tray.set_theme(tray_dark);
         if self.applied_dark != Some(dark) {
             self.applied_dark = Some(dark);
             theme::apply_mode(dark, cx);
+            self.tray.set_theme(dark);
         }
 
         // 本帧整体等比缩放：窗口全屏/变大时字号、间距与控件一起放大。
@@ -1018,6 +1148,7 @@ impl Render for AppView {
             .overflow_hidden()
             .flex()
             .flex_col()
+            .track_focus(&self.focus_handle)
             .bg(root_background)
             .text_color(cx.theme().foreground)
             // 参考稿的搜索框靠浏览器原生焦点失焦；GPUI 需要手动处理：

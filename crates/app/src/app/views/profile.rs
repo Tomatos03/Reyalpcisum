@@ -37,6 +37,10 @@ impl AppView {
             .id("settings-theme-select")
             .w(px(150.0))
             .into_any_element();
+        let tray_theme_select = Select::new(&self.tray_theme_select)
+            .id("settings-tray-theme-select")
+            .w(px(150.0))
+            .into_any_element();
         let close_action_select = Select::new(&self.close_action_select)
             .id("settings-close-action-select")
             .w(px(170.0))
@@ -90,6 +94,12 @@ impl AppView {
             setting_row(cx, "Theme", "Light / Dark / Follow system", theme_select),
             setting_row(
                 cx,
+                "Tray theme",
+                "Light / Dark / Follow system",
+                tray_theme_select,
+            ),
+            setting_row(
+                cx,
                 "Compact list",
                 "Show more tracks in the song list.",
                 compact,
@@ -97,6 +107,12 @@ impl AppView {
         ];
 
         let system_rows: Vec<AnyElement> = vec![
+            setting_row(
+                cx,
+                "System tray",
+                &self.tray.status(),
+                div().into_any_element(),
+            ),
             setting_row(
                 cx,
                 "On window close",

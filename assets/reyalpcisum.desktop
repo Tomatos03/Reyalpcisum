@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Reyalpcisum
+GenericName=Music Player
+Comment=GPUI 自绘的网易云音乐客户端
+Exec=reyalpcisum
+Icon=reyalpcisum
+Terminal=false
+Categories=Audio;Music;Player;
+MimeType=audio/mpeg;audio/flac;audio/x-vorbis+ogg;audio/x-wav;audio/mp4;audio/opus;
+StartupNotify=true
+StartupWMClass=reyalpcisum

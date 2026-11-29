@@ -60,9 +60,9 @@ Linux 专用、GPUI 自绘、低内存的网易云音乐客户端骨架。目标
 
 Apple 灰背景 + 黑/灰文字 + Apple 蓝强调；去掉主色渐变和频谱动画；封面保留 24 条有界 LRU 缓存，逐字歌词按播放进度点亮，减少动态效果时整行显示。配色只在 `crates/app/src/theme.rs` 声明，视图层只读 `cx.theme()`。
 
-### 7. Linux 系统集成（下一步）
+### 7. Linux 系统集成（完成）
 
-`xdg-desktop-portal`（`ashpd`）打开文件/目录；`ksni` 托盘；设置页与快捷键；`.desktop` 文件与 `app_id = "reyalpcisum"` 对应。
+`xdg-desktop-portal`（`ashpd`）打开文件/目录；`ksni` 托盘使用独立的简化波形图标，亮色/暗色主题各一版（`assets/reyalpcisum-tray-light.svg`、`assets/reyalpcisum-tray-dark.svg`，随界面主题切换）；设置页与快捷键；`.desktop` 文件与 `app_id = "reyalpcisum"` 对应。
 
 ### 8. 发布与内存
 
