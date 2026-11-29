@@ -14,10 +14,10 @@ use serde_json::Value;
 use crate::library::model::{Lyric, LyricLine, Playlist, Song};
 use crate::service::cookie::CookieStore;
 use crate::service::dto::{
-    LyricRequest, LyricResponse, PlaylistDetailRequest, PlaylistDetailResponse, QrCheckRequest,
-    QrCheckResponse, QrCreateData, QrCreateRequest, QrCreateResponse, QrKeyRequest, QrKeyResponse,
-    QrLoginStatus, SearchRequest, SearchResponse, SongDetailRequest, SongDetailResponse,
-    SongUrlRequest, SongUrlResponse,
+    LikeRequest, LyricRequest, LyricResponse, PlaylistDetailRequest, PlaylistDetailResponse,
+    QrCheckRequest, QrCheckResponse, QrCreateData, QrCreateRequest, QrCreateResponse, QrKeyRequest,
+    QrKeyResponse, QrLoginStatus, SearchRequest, SearchResponse, SongDetailRequest,
+    SongDetailResponse, SongUrlRequest, SongUrlResponse,
 };
 
 /// UI 可直接显示的服务错误；不 panic，也不泄漏 SDK 内部类型。
@@ -154,6 +154,13 @@ impl MusicService {
         check_response(&response.status, &response.body)?;
         let payload: SongDetailResponse = decode(response.body)?;
         Ok(payload.songs.into_iter().next())
+    }
+
+    /// 把歌曲加入或移出“我喜欢的音乐”。
+    pub async fn like_song(&self, request: &LikeRequest) -> Result<(), ServiceError> {
+        let response = self.client.song_like(&query_from(request)).await?;
+        check_response(&response.status, &response.body)?;
+        Ok(())
     }
 
     /// 获取歌词并解析为领域 `Lyric`。没有歌词行时返回空的 `Lyric`。

@@ -112,6 +112,32 @@ impl From<&SongUrlRequest> for Query {
     }
 }
 
+/// `song_like` 请求。默认加入“我喜欢的音乐”。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LikeRequest {
+    id: u64,
+    liked: bool,
+}
+
+impl LikeRequest {
+    pub fn new(id: u64) -> Self {
+        Self { id, liked: true }
+    }
+
+    pub fn with_liked(mut self, liked: bool) -> Self {
+        self.liked = liked;
+        self
+    }
+}
+
+impl From<&LikeRequest> for Query {
+    fn from(request: &LikeRequest) -> Self {
+        Query::new()
+            .param("id", &request.id.to_string())
+            .param("like", if request.liked { "true" } else { "false" })
+    }
+}
+
 /// `lyric` 请求。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LyricRequest {
