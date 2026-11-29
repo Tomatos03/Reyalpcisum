@@ -231,7 +231,7 @@ pub static ALBUMS: LazyLock<Vec<UiAlbum>> = LazyLock::new(|| {
 });
 
 pub fn format_duration(seconds: u64) -> String {
-    format!("{}:{:02}", seconds / 60, seconds % 60)
+    format!("{:02}:{:02}", seconds / 60, seconds % 60)
 }
 
 /// 沉浸页背景不能是固定值：用真实曲目 ID 选一个稳定中性色给基础暗色轻微染色。

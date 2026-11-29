@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use gpui::assets::IconName;
-use gpui::base::{h_flex, transition, Easing, StyledExt as _, Transition};
+use gpui::base::{h_flex, transition, Disableable as _, Easing, StyledExt as _, Transition};
 use gpui::component::{
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     Icon, Sizable as _,
@@ -34,6 +34,9 @@ pub(super) fn clock(duration: Duration) -> String {
         .unwrap_or(&padded)
         .to_string()
 }
+
+/// 已喜欢状态用的实心爱心；形状与内置的 Heart 图标一致。
+const FILLED_HEART_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M2 9.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5c0 2.29-1.5 4-3 5.5l-5.492 5.313a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5" fill="currentColor"/></svg>"#;
 
 /// 与 HTML `volumePercentFromPointer` 一致：线性换算，不做边缘吸附。
 pub(super) fn volume_percent_from_y(y: f32, top: f32, bottom: f32) -> u32 {
@@ -145,8 +148,9 @@ impl super::AppView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let player = self.shared.read(cx).player().clone();
-        let playing = player.state().is_playing();
-        let favorite = self.shared.read(cx).favorite();
+        let has_track = player.track().is_some();
+        let playing = has_track && player.state().is_playing();
+        let favorite = has_track && self.shared.read(cx).favorite();
         let shuffle = player.shuffle();
         let repeat = player.repeat();
         let volume = self.shared.read(cx).display_volume();
@@ -182,19 +186,15 @@ impl super::AppView {
             cx,
         );
 
-        let demo_track = player.track().is_none();
-        let duration = if demo_track {
-            Duration::from_secs(188)
-        } else {
-            player.duration()
-        };
-        let position = if demo_track {
-            Duration::from_secs(75)
-        } else {
-            player.position()
-        };
+        // 没有当前歌曲时进度与时间全部回到零，不再用示例曲目填充。
+        let duration = player.duration();
+        let position = player.position();
         // 拖动进度条时优先展示预览值（f64 保留原有的进度精度）。
-        let scrub = self.shared.read(cx).scrub_preview();
+        let scrub = if has_track {
+            self.shared.read(cx).scrub_preview()
+        } else {
+            None
+        };
         let progress = match scrub {
             Some((fraction, _)) => fraction as f64,
             None if duration.is_zero() => 0.0_f64,
@@ -205,12 +205,16 @@ impl super::AppView {
         let title = player
             .track()
             .map(|track| track.title().to_string())
-            .unwrap_or_else(|| "Moon River".to_string());
+            .unwrap_or_else(|| "Nothing playing".to_string());
         let artist = player
             .track()
             .map(|track| track.artist().to_string())
-            .unwrap_or_else(|| "Frank Ocean".to_string());
-        let monogram = title.chars().next().unwrap_or('M').to_string();
+            .unwrap_or_else(|| "Pick a song to start listening".to_string());
+        let monogram = player
+            .track()
+            .and_then(|track| track.title().chars().next())
+            .unwrap_or('?')
+            .to_string();
         let player_width = layout.viewport_width;
         let now_playing_width = if player_width <= 650.0 {
             110.0
@@ -261,7 +265,8 @@ impl super::AppView {
                         .into_any_element()
                 })
                 .into_any_element(),
-            None => div()
+            // 有歌曲但没有封面时退回首字母；完全没有歌曲时用中性音符占位。
+            None if has_track => div()
                 .w(px(artwork_width))
                 .h(px(artwork_height))
                 .rounded(px(10.0))
@@ -273,6 +278,20 @@ impl super::AppView {
                 .font_weight(FontWeight::BOLD)
                 .text_color(metrics::surface_raised())
                 .child(monogram)
+                .into_any_element(),
+            None => div()
+                .w(px(artwork_width))
+                .h(px(artwork_height))
+                .rounded(px(10.0))
+                .bg(metrics::dark_surface())
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    Icon::new(IconName::Music2)
+                        .with_size(px(18.0))
+                        .text_color(metrics::muted()),
+                )
                 .into_any_element(),
         };
 
@@ -299,6 +318,11 @@ impl super::AppView {
             metrics::muted()
         };
         let favorite_fg = metrics::mix(favorite_base_fg, metrics::blue(), favorite_t);
+        let favorite_icon = if favorite {
+            Icon::new(IconName::Heart).data(FILLED_HEART_SVG)
+        } else {
+            Icon::new(IconName::Heart)
+        };
         let repeat_icon = if repeat == RepeatMode::One {
             IconName::Repeat1
         } else {
@@ -449,16 +473,23 @@ impl super::AppView {
                                         cx,
                                     ))
                                     .icon(
-                                        Icon::new(IconName::Heart)
+                                        favorite_icon
                                             .with_size(px(15.0))
                                             .text_color(favorite_fg),
                                     )
-                                    .tooltip(if favorite {
+                                    .tooltip(if !has_track {
+                                        "No track to like"
+                                    } else if favorite {
                                         "Remove from Liked"
                                     } else {
                                         "Add to Liked"
                                     })
-                                    .accessibility_label("Add to Liked")
+                                    .accessibility_label(if has_track {
+                                        "Add to Liked"
+                                    } else {
+                                        "No track to like"
+                                    })
+                                    .disabled(!has_track)
                                     .with_size(px(20.0))
                                     .w(px(29.0))
                                     .h(px(29.0))
@@ -494,7 +525,9 @@ impl super::AppView {
                             .overflow_hidden()
                             .rounded(px(15.0))
                             .bg(metrics::surface_control())
-                            .hover(|style| style.bg(metrics::surface_hover()))
+                            .when(has_track, |el| {
+                                el.hover(|style| style.bg(metrics::surface_hover()))
+                            })
                             .child(
                                 div()
                                     .absolute()
@@ -504,6 +537,11 @@ impl super::AppView {
                                     .w(relative((1.0 - progress) as f32))
                                     .rounded_tr(px(15.0))
                                     .rounded_br(px(15.0))
+                                    // 空进度时遮罩铺满整条；也要带左圆角才不会盖住底层圆角。
+                                    .when(progress <= 0.0, |el| {
+                                        el.rounded_tl(px(15.0))
+                                            .rounded_bl(px(15.0))
+                                    })
                                     .bg(metrics::player_progress_remaining()),
                             )
                             .child(
@@ -528,23 +566,25 @@ impl super::AppView {
                                     .text_color(metrics::surface_raised())
                                     .child(clock(duration)),
                             )
-                            // 整条进度区都是拖动热区：按下预览、松手 seek。
-                            .child({
+                            // 没有歌曲时不注册进度拖动热区，只显示空进度。
+                            .when(has_track, |el| {
                                 let view = cx.entity();
-                                canvas(
-                                    move |bounds, window, _| {
-                                        window.insert_hitbox(bounds, HitboxBehavior::Normal)
-                                    },
-                                    move |_, hitbox, window, _| {
-                                        // 沉浸页展开时播放条是透明的，不注册拖动监听：
-                                        // 否则会和沉浸页的进度条抢同一次拖拽。
-                                        if !immersive {
-                                            register_scrub_pointer(window, &view, &hitbox);
-                                        }
-                                    },
+                                el.child(
+                                    canvas(
+                                        move |bounds, window, _| {
+                                            window.insert_hitbox(bounds, HitboxBehavior::Normal)
+                                        },
+                                        move |_, hitbox, window, _| {
+                                            // 沉浸页展开时播放条是透明的，不注册拖动监听：
+                                            // 否则会和沉浸页的进度条抢同一次拖拽。
+                                            if !immersive {
+                                                register_scrub_pointer(window, &view, &hitbox);
+                                            }
+                                        },
+                                    )
+                                    .absolute()
+                                    .inset_0(),
                                 )
-                                .absolute()
-                                .inset_0()
                             }),
                     )
                     .child(
@@ -570,6 +610,7 @@ impl super::AppView {
                                     .icon(Icon::new(IconName::SkipBack).with_size(px(16.0)))
                                     .tooltip("Previous")
                                     .accessibility_label("Previous")
+                                    .disabled(!has_track)
                                     .w(px(if player_width <= 650.0 { 30.0 } else { 48.0 }))
                                     .h(px(control_height))
                                     .min_w(px(if player_width <= 650.0 { 30.0 } else { 48.0 }))
@@ -599,6 +640,7 @@ impl super::AppView {
                                     )
                                     .tooltip(if playing { "Pause" } else { "Play" })
                                     .accessibility_label(if playing { "Pause" } else { "Play" })
+                                    .disabled(!has_track)
                                     .with_size(px(24.0))
                                     .w(px(if player_width <= 650.0 { 30.0 } else { 48.0 }))
                                     .h(px(control_height))
@@ -620,6 +662,7 @@ impl super::AppView {
                                     .icon(Icon::new(IconName::SkipForward).with_size(px(16.0)))
                                     .tooltip("Next")
                                     .accessibility_label("Next")
+                                    .disabled(!has_track)
                                     .w(px(if player_width <= 650.0 { 30.0 } else { 48.0 }))
                                     .h(px(control_height))
                                     .min_w(px(if player_width <= 650.0 { 30.0 } else { 48.0 }))
@@ -794,7 +837,8 @@ impl super::AppView {
                                                 ),
                                         ),
                                 )
-                                .tooltip("Volume")
+                                // 展开后不再显示 "Volume" 文本提示，避免遮挡长杯体。
+                                .when(!volume_expanded, |button| button.tooltip("Volume"))
                                 .accessibility_label("Volume")
                                 .w(px(icon_width))
                                 .h(px(cup_height))
