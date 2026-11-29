@@ -498,6 +498,130 @@ pub struct PlaylistDetailResponse {
     pub playlist: PlaylistDetail,
 }
 
+/// `login` 请求（邮箱 + 密码）。SDK 会对密码做 MD5。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmailLoginRequest {
+    email: String,
+    password: String,
+}
+
+impl EmailLoginRequest {
+    pub fn new(email: impl Into<String>, password: impl Into<String>) -> Self {
+        Self {
+            email: email.into(),
+            password: password.into(),
+        }
+    }
+}
+
+impl From<&EmailLoginRequest> for Query {
+    fn from(request: &EmailLoginRequest) -> Self {
+        Query::new()
+            .param("email", &request.email)
+            .param("password", &request.password)
+    }
+}
+
+/// `login_cellphone` 请求（手机号 + 密码或验证码）。
+///
+/// 验证码优先：传入 `captcha` 时 SDK 会忽略 `password`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PhoneLoginRequest {
+    phone: String,
+    password: Option<String>,
+    captcha: Option<String>,
+    countrycode: String,
+}
+
+impl PhoneLoginRequest {
+    pub fn with_password(phone: impl Into<String>, password: impl Into<String>) -> Self {
+        Self {
+            phone: phone.into(),
+            password: Some(password.into()),
+            captcha: None,
+            countrycode: "86".to_string(),
+        }
+    }
+
+    pub fn with_captcha(phone: impl Into<String>, captcha: impl Into<String>) -> Self {
+        Self {
+            phone: phone.into(),
+            password: None,
+            captcha: Some(captcha.into()),
+            countrycode: "86".to_string(),
+        }
+    }
+
+    pub fn with_countrycode(mut self, countrycode: impl Into<String>) -> Self {
+        self.countrycode = countrycode.into();
+        self
+    }
+}
+
+impl From<&PhoneLoginRequest> for Query {
+    fn from(request: &PhoneLoginRequest) -> Self {
+        let mut query = Query::new()
+            .param("phone", &request.phone)
+            .param("countrycode", &request.countrycode);
+        if let Some(password) = &request.password {
+            query = query.param("password", password);
+        }
+        if let Some(captcha) = &request.captcha {
+            query = query.param("captcha", captcha);
+        }
+        query
+    }
+}
+
+/// `captcha_sent` 请求（手机号）。默认区号 86。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptchaSentRequest {
+    phone: String,
+    ctcode: String,
+}
+
+impl CaptchaSentRequest {
+    pub fn new(phone: impl Into<String>) -> Self {
+        Self {
+            phone: phone.into(),
+            ctcode: "86".to_string(),
+        }
+    }
+
+    pub fn with_ctcode(mut self, ctcode: impl Into<String>) -> Self {
+        self.ctcode = ctcode.into();
+        self
+    }
+}
+
+impl From<&CaptchaSentRequest> for Query {
+    fn from(request: &CaptchaSentRequest) -> Self {
+        Query::new()
+            .param("phone", &request.phone)
+            .param("ctcode", &request.ctcode)
+    }
+}
+
+/// `login_refresh` 请求（无参数）。二维码登录的 cookie 不支持刷新。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RefreshLoginRequest;
+
+impl From<&RefreshLoginRequest> for Query {
+    fn from(_: &RefreshLoginRequest) -> Self {
+        Query::new()
+    }
+}
+
+/// `logout` 请求（无参数）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LogoutRequest;
+
+impl From<&LogoutRequest> for Query {
+    fn from(_: &LogoutRequest) -> Self {
+        Query::new()
+    }
+}
+
 /// `login_qr_key` 请求（无参数）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct QrKeyRequest;
@@ -522,7 +646,9 @@ impl QrCreateRequest {
 
 impl From<&QrCreateRequest> for Query {
     fn from(request: &QrCreateRequest) -> Self {
-        Query::new().param("key", &request.key)
+        Query::new()
+            .param("key", &request.key)
+            .param("qrimg", "true")
     }
 }
 
@@ -584,4 +710,69 @@ pub enum QrLoginStatus {
     WaitingConfirm,
     Success { cookie: Option<String> },
     Unexpected { code: i64, message: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn email_login_query_uses_plain_password() {
+        let query = Query::from(&EmailLoginRequest::new("me@163.com", "secret"));
+        assert_eq!(query.get("email"), Some("me@163.com"));
+        assert_eq!(query.get("password"), Some("secret"));
+        assert_eq!(query.params.len(), 2);
+    }
+
+    #[test]
+    fn phone_login_query_uses_password_or_captcha() {
+        let query = Query::from(&PhoneLoginRequest::with_password("13800000000", "secret"));
+        assert_eq!(query.get("phone"), Some("13800000000"));
+        assert_eq!(query.get("password"), Some("secret"));
+        assert_eq!(query.get("countrycode"), Some("86"));
+        assert_eq!(query.get("captcha"), None);
+
+        let query = Query::from(&PhoneLoginRequest::with_captcha("13800000000", "1234"));
+        assert_eq!(query.get("captcha"), Some("1234"));
+        assert_eq!(query.get("password"), None);
+        assert_eq!(query.get("phone"), Some("13800000000"));
+    }
+
+    #[test]
+    fn phone_login_query_accepts_custom_countrycode() {
+        let request =
+            PhoneLoginRequest::with_password("+12025550123", "secret").with_countrycode("1");
+        let query = Query::from(&request);
+        assert_eq!(query.get("countrycode"), Some("1"));
+        assert_eq!(query.get("phone"), Some("+12025550123"));
+    }
+
+    #[test]
+    fn captcha_sent_query_defaults_to_china() {
+        let query = Query::from(&CaptchaSentRequest::new("13800000000"));
+        assert_eq!(query.get("phone"), Some("13800000000"));
+        assert_eq!(query.get("ctcode"), Some("86"));
+
+        let query = Query::from(&CaptchaSentRequest::new("13800000000").with_ctcode("1"));
+        assert_eq!(query.get("ctcode"), Some("1"));
+    }
+
+    #[test]
+    fn logout_query_is_empty() {
+        let query = Query::from(&LogoutRequest);
+        assert!(query.params.is_empty());
+    }
+
+    #[test]
+    fn refresh_query_is_empty() {
+        let query = Query::from(&RefreshLoginRequest);
+        assert!(query.params.is_empty());
+    }
+
+    #[test]
+    fn qr_create_query_asks_for_qrimg() {
+        let query = Query::from(&QrCreateRequest::new("qr-key"));
+        assert_eq!(query.get("key"), Some("qr-key"));
+        assert_eq!(query.get("qrimg"), Some("true"));
+    }
 }

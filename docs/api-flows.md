@@ -1,6 +1,6 @@
 # API 与播放流程说明
 
-本文说明 Reyalpcisum 中四类运行时流程：二维码登录、Cookie 生命周期、GStreamer 播放、MPRIS 桌面媒体控制。
+本文说明 Reyalpcisum 中五类运行时流程：账号登录与会话恢复、二维码登录、Cookie 与会话缓存生命周期、GStreamer 播放、MPRIS 桌面媒体控制。
 
 本文是流程说明，不是参数字典。具体字段以 `crates/core/src/service/dto.rs` 和 SDK 响应为准。
 
@@ -8,8 +8,9 @@
 
 - [读图约定](#读图约定)
 - [总体分层](#总体分层)
+- [账号登录与会话恢复](#账号登录与会话恢复)
 - [二维码登录](#二维码登录)
-- [Cookie 生命周期](#cookie-生命周期)
+- [Cookie 与会话缓存生命周期](#cookie-与会话缓存生命周期)
 - [GStreamer 播放流程](#gstreamer-播放流程)
 - [MPRIS 媒体控制流程](#mpris-媒体控制流程)
 - [验证入口](#验证入口)
@@ -17,7 +18,10 @@
 ## 读图约定
 
 - **调用方**：UI、命令行探针或测试入口；本文不假定具体界面实现。
-- **MusicService**：封装 `ncm-api-rs`，负责请求构造、响应解码、错误转换。
+- **MusicService**：封装 `ncm-api-rs`，负责请求构造、响应解码、错误转换；所有克隆共享同一个 `ApiClient`。
+- **CookieStore**：持久化 `cookie.txt`，只接受包含 `MUSIC_U` 的会话。
+- **ProfileStore**：持久化 `session.json` 中的最小用户资料与 `refreshable` 标记。
+- **AuthFlow**：登录页与启动恢复状态机；用 revision 阻止旧异步任务写 UI。
 - **PlayerController**：播放流程和播放状态的唯一拥有者；持有队列、服务层、播放引擎。
 - **GstreamerPlayer**：只执行 GStreamer 播放命令并上报底层事件，不自己保存桌面状态。
 - **MprisBridge**：只把 MPRIS 方法转成控制器命令，并把控制器事件同步到 D-Bus。
@@ -75,20 +79,133 @@ flowchart TB
 关键边界：
 
 - `MusicService` 不依赖播放器；只返回领域数据或可显示错误。
+- 登录页状态机在 `AppView / AuthFlow`；`MusicService` 只负责请求、cookie 与共享客户端，不做界面状态判断。
 - `GstreamerPlayer` 不访问网络；它只播放已解析出的 URL。
 - `PlayerController` 是 MPRIS 与 UI 的共同入口，避免两套控制逻辑各自改状态。
+
+## 账号登录与会话恢复
+
+### 目标
+
+把邮箱/手机号登录、启动恢复、会话刷新、缓存展示和失效清理收敛到一条可验证链路：服务端明确确认前不把“仅有 cookie”当成已登录；网络错误不误清会话；登录态变化对所有服务持有者生效。
+
+### 参与方
+
+- **AuthFlow**：登录页与启动恢复的状态机，位于 `crates/app/src/app/auth.rs`；持有任务、revision、按钮状态与错误文案。
+- **AppView**：持有 `AuthState`、用户资料缓存入口和 `MusicService`，负责首页/标题栏/个人页渲染。
+- **MusicService**：封装 `ncm-api-rs`，负责登录请求、cookie 提取与共享 API 客户端。
+- **CookieStore / ProfileStore**：分别持久化 `cookie.txt` 与 `session.json`，权限均为 `0600`。
+- **ApiClient**：所有 `MusicService` 克隆共享同一个实例；cookie 变化对下一次请求生效。
+
+### 登录接口映射
+
+| 场景 | 服务方法 | 关键参数 / 行为 |
+|---|---|---|
+| 邮箱登录 | `login_email` | `email` / `password`；SDK 内部对密码做 MD5 |
+| 手机密码登录 | `login_phone` | `phone` / `password`，默认 `countrycode=86` |
+| 手机验证码登录 | `login_phone_with_captcha` | `phone` / `captcha`；验证码优先 |
+| 发送验证码 | `send_login_captcha` | `phone` / `ctcode=86`；UI 60 秒冷却 |
+| 会话刷新 | `refresh_login` | 仅账号密码登录可用；二维码 cookie 不刷新 |
+| 登录状态 | `login_status` | 校验会话并返回最小用户资料 |
+| 应用会话 | `apply_cookie` | 校验 `MUSIC_U`、写盘、更新共享客户端 |
+| 清除会话 | `clear_cookie` | 清空共享客户端与 cookie 文件 |
+
+### 邮箱与手机登录
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UI as 登录页
+    participant AF as AuthFlow
+    participant SVC as MusicService
+    participant CS as CookieStore
+    participant PS as ProfileStore
+    participant NCM as 网易云 API
+
+    UI->>AF: 提交账号与凭据
+    AF->>AF: 校验输入，设置 login_busy
+    AF->>SVC: login_email / login_phone / login_phone_with_captcha
+    SVC->>NCM: 登录请求
+    NCM-->>SVC: code 200 与 cookie
+    SVC->>SVC: 提取 cookie，要求 MUSIC_U
+    SVC-->>AF: cookie
+    AF->>SVC: apply_cookie(cookie)
+    SVC->>CS: save cookie.txt 0600
+    SVC->>SVC: 更新共享 ApiClient
+    AF->>PS: 清除上一账号缓存
+    AF->>AF: AuthState = SignedIn
+    AF->>SVC: load_home → login_status
+    SVC-->>AF: UserProfile
+    AF->>PS: save session.json (uid/nickname/avatar/refreshable)
+```
+
+登录失败时不进入 `SignedIn`，错误文案显示在登录页。验证码发送成功只设置冷却，不直接登录。
+
+### 启动恢复状态
+
+| 状态 | 触发条件 | 界面与请求 |
+|---|---|---|
+| `SignedOut` | 无有效 cookie；cookie 文件缺少 `MUSIC_U` | 清理孤立 `session.json`，显示未登录首页，不发登录态请求 |
+| `Restoring` | 有有效 cookie，但没有缓存资料 | 按未登录渲染并显示 “Restoring your session…”，后台校验后再确认 |
+| `SignedIn` | 有有效 cookie + 缓存资料，或服务端确认登录 | 先展示缓存昵称/头像；后台校验并更新缓存 |
+
+启动顺序：
+
+1. `CookieStore::load` → 只包含 `MUSIC_U` 的 cookie 才算有效；否则清理孤立缓存。
+2. `ProfileStore::load` → 读取 `uid` / `nickname` / `avatar_url` / `refreshable`。
+3. 若 `refreshable=true`，后台先调用 `login_refresh` 并应用新 cookie；刷新失败只记日志，不退出登录。
+4. 并发调用 `login_status`、最近播放、收藏专辑。
+5. `login_status` 返回有效资料则确认 `SignedIn` 并刷新 `session.json`；返回空资料或任一请求返回 301 则清理会话。
+
+### 共享会话
+
+`MusicService` 内部把 `ApiClient` 放在 `Arc<Mutex<...>>` 中。请求前只克隆客户端快照，不持锁跨 `await`。
+
+因此 `AppView`、`AppHost`、播放控制器持有的服务克隆共享登录态：登录、刷新或退出后，**下一次请求**使用新 cookie；已经发出的请求仍可能使用旧快照，这是可接受的最终一致行为。
+
+### 退出登录
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UI as 标题栏或个人页
+    participant AF as AuthFlow
+    participant SVC as MusicService
+    participant CS as CookieStore
+    participant PS as ProfileStore
+    participant NCM as 网易云 API
+
+    UI->>AF: 确认退出
+    AF->>SVC: clone service（保留旧 cookie）
+    AF->>AF: 停止二维码/登录/验证码任务
+    AF->>AF: AuthState = SignedOut，清空首页账号数据
+    AF->>CS: clear
+    AF->>PS: clear
+    AF->>NCM: 用旧 cookie 调用 logout
+    Note over AF,NCM: 服务端失败只记录日志，不阻止本地退出
+```
+
+### 边界
+
+- 网络错误只显示失败状态，不清 cookie 和缓存；只有 301 或明确返回空资料才清理会话。
+- 离线时缓存资料可能继续显示：当前缓存没有 TTL，也没有“未验证”标记。
+- 运行中会话过期依赖下一次请求兜底，没有定时校验或 301 后自动刷新重试。
+- revision 阻止旧异步结果写 UI，但不 abort 已发出的 HTTP 请求。
+- cookie 与资料缓存都是 `0600` 明文文件，没有接入系统 keyring。
+
+---
 
 ## 二维码登录
 
 ### 目标
 
-从网易云获取二维码 key，展示给用户扫码，并把 803 返回的 cookie 交给 `MusicService::accept_qr_login` 处理。
+从网易云获取二维码 key，由 `qrurl` 本地生成实际可扫描的二维码，轮询扫码状态，并把 803 返回的会话 cookie 安全交给 `MusicService`。
 
 ### 参与方
 
-- **调用方**：发起登录、展示二维码、轮询状态。
-- **MusicService**：调用 SDK 的三个登录接口，解析响应。
-- **ApiClient**：`ncm-api-rs` 的底层客户端。
+- **调用方**：登录页状态机 AuthFlow；负责展示二维码、状态文案、倒计时与错误。
+- **MusicService**：调用 `login_qr_key` / `login_qr_create` / `login_qr_check`，解析响应并提取 cookie。
+- **qrcode crate**：根据 `qrurl` 生成二维码模块，再由 UI 编码成 PNG；SDK 不生成二维码图片。
 - **网易云接口**：`unikey`、`qr/create`、`qr/check`。
 
 ### 时序
@@ -96,133 +213,172 @@ flowchart TB
 ```mermaid
 sequenceDiagram
     autonumber
-    participant UI as 调用方
+    participant UI as 登录页
+    participant AF as AuthFlow
     participant SVC as MusicService
     participant API as ApiClient
     participant NCM as 网易云接口
 
-    UI->>SVC: qr_key(QrKeyRequest)
+    UI->>AF: 进入二维码登录
+    AF->>SVC: qr_key(QrKeyRequest)
     SVC->>API: login_qr_key
     API->>NCM: 请求 unikey
     NCM-->>API: code 200 与 unikey
     API-->>SVC: ApiResponse
-    SVC->>SVC: 校验并解码 QrKeyResponse
-    SVC-->>UI: key
+    SVC-->>AF: key
 
-    UI->>SVC: qr_create(QrCreateRequest key)
+    AF->>SVC: qr_create(QrCreateRequest key, qrimg=true)
     SVC->>API: login_qr_create
-    Note over API: SDK 本地生成登录链接，不访问 NCM
-    API-->>SVC: qrurl 与 qrimg
-    SVC-->>UI: QrCreateData
-    UI->>UI: 用 qrurl 渲染二维码
+    Note over API: SDK 0.1.0 不访问 NCM，只返回本地 qrurl
+    API-->>SVC: qrurl（qrimg 为空）
+    SVC-->>AF: QrCreateData
+    AF->>AF: qrurl → qrcode → PNG → 显示
 
-    loop 每 2-3 秒轮询
-        UI->>SVC: qr_check(QrCheckRequest key)
+    loop 每 2 秒轮询
+        AF->>SVC: qr_check(QrCheckRequest key)
         SVC->>API: login_qr_check
         API->>NCM: 查询扫码状态
         NCM-->>API: code 与 message
         API-->>SVC: ApiResponse
-        SVC->>SVC: 解码 QrCheckResponse
-        SVC-->>UI: QrLoginStatus
+        SVC->>SVC: 解析 800-803，提取 cookie
+        SVC-->>AF: QrLoginStatus
 
         alt code 800
-            UI->>UI: 结束轮询并重新获取 key
+            AF->>AF: 等待 1 秒后自动换码
+            AF->>SVC: 再次 qr_key → qr_create
+            Note over AF: 最多自动换 3 次，之后提示手动刷新
         else code 801
-            UI->>UI: 等待扫码，继续轮询
+            AF->>AF: 等待扫码，继续轮询
         else code 802
-            UI->>UI: 等待手机确认，继续轮询
+            AF->>AF: 等待手机确认，继续轮询
         else code 803
-            UI->>SVC: accept_qr_login(Success cookie)
-            Note over UI,SVC: 结束轮询；保存流程见下一节
+            AF->>AF: apply_cookie(cookie) 并进入已登录
+            Note over AF,SVC: 结束轮询；后续见“账号登录与会话恢复”
         else 其他 code
-            UI->>UI: 显示 Unexpected 并结束轮询
+            AF->>AF: 显示 Unexpected 并结束轮询
         end
     end
 ```
 
 ### 字段映射
 
-| 步骤 | 请求结构 | 响应结构 | 关键字段 |
-|---|---|---|---|
-| 获取 key | `QrKeyRequest` | `QrKeyResponse` | `unikey` |
-| 生成二维码 | `QrCreateRequest` | `QrCreateResponse` | `data.qrurl`、`data.qrimg` |
-| 检查状态 | `QrCheckRequest` | `QrCheckResponse` | `code`、`message`、`cookie` |
+| 步骤 | 请求结构 | 响应结构 | 关键字段 | 本项目处理 |
+|---|---|---|---|---|
+| 获取 key | `QrKeyRequest` | `QrKeyResponse` | `unikey` | 作为后续请求 key |
+| 生成二维码 | `QrCreateRequest` | `QrCreateResponse` | `data.qrurl`、`data.qrimg` | 请求带 `key` 和 `qrimg=true`；只使用 `qrurl` 生成本地图 |
+| 检查状态 | `QrCheckRequest` | `QrCheckResponse` | `code`、`message`、`cookie` | 从响应体和 `Set-Cookie` 提取会话 cookie，要求含 `MUSIC_U` |
 
 ### 状态语义
 
 | 状态码 | `QrLoginStatus` | 含义 |
 |---|---|---|
-| 800 | `Expired` | 二维码过期，需要重新生成 |
+| 800 | `Expired` | 二维码过期；自动换新码，最多 3 次，之后交还用户 |
 | 801 | `WaitingScan` | 已生成，等待扫码 |
-| 802 | `WaitingConfirm` | 已扫码，等待手机确认 |
-| 803 | `Success { cookie }` | 登录成功，返回凭据 |
+| 802 | `WaitingConfirm` | 已扫码，等待手机确认；二维码上叠加灰色覆层并显示确认提示 |
+| 803 | `Success { cookie }` | 登录成功；cookie 无 `MUSIC_U` 时视为失败 |
 | 其他 | `Unexpected` | 非预期状态，按错误处理 |
 
 ### 边界
 
 - 800-803 是流程状态，不是接口失败；`qr_check` 不走统一的 `check_api_code`。
-- HTTP 非 200 和网络异常转成 `ServiceError`，供 UI 显示。
-- SDK 的 `login_qr_create` 不生成图片，`qrimg` 为空字符串；本项目用 `qrurl` 自行渲染二维码。
-- 803 优先使用响应体中的 `cookie` 字符串；若没有，则把 `ApiResponse.cookie` 响应 cookie 列表按分号拼接；两者都可能为空。
+- HTTP 非 200 和网络异常转成 `ServiceError`，供登录页显示。
+- 二维码 PNG 在本地生成，不展示假二维码；`qrimg` 为空不影响可用性。
+- 803 的 cookie 可能来自响应体 `cookie` 或 `Set-Cookie`；提取时会剥离 `Path` / `Expires` / `Max-Age` / `Domain` 等属性。
+- 切页、退出、重新登录通过 revision 让旧轮询结果失效；不会取消已经发出的 HTTP 请求。
 
-## Cookie 生命周期
+## Cookie 与会话缓存生命周期
 
 ### 目标
 
-把登录凭据持久化到 Linux XDG 配置目录，并在启动、登录成功、退出登录三个时机正确读写。
+把登录凭据与最小用户资料持久化到 Linux XDG 配置目录，并在启动恢复、登录成功、刷新成功、退出登录四个时机正确读写。
 
 路径：
 
 ```text
 <config_home>/reyalpcisum/cookie.txt
+<config_home>/reyalpcisum/session.json
 ```
 
-`XDG_CONFIG_HOME` 必须是绝对路径；否则回退到 `$HOME/.config`。cookie 文件权限固定为 `0600`。
+`XDG_CONFIG_HOME` 必须是绝对路径；否则回退到 `$HOME/.config`。两个文件权限均为 `0600`。
 
-### 三个时机
+### 保存内容
+
+| 文件 | 内容 | 说明 |
+|---|---|---|
+| `cookie.txt` | `MUSIC_U=...; __csrf=...` | 凭据；`has_cookie()` 只认包含 `MUSIC_U` 的文件 |
+| `session.json` | `profile`、`refreshable` | `profile` 含 `uid` / `nickname` / `avatar_url`；`refreshable=false` 表示二维码登录，跳过 `login_refresh` |
+
+`session.json` 损坏时会删除缓存并按“有 cookie、无缓存”的 `Restoring` 状态处理。
+
+### 四个时机
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant App as 应用
+    participant App as AppView / AuthFlow
     participant Store as CookieStore
+    participant Profile as ProfileStore
     participant SVC as MusicService
-    participant API as ApiClient
+    participant API as 共享 ApiClient
+    participant NCM as 网易云 API
 
-    Note over App,API: 时机一 启动恢复
-    App->>SVC: MusicService::from_cookie_store(store)
+    Note over App,NCM: 时机一 启动恢复
+    App->>SVC: has_cookie()
     SVC->>Store: load
-    Store-->>SVC: Option<String>
-    SVC->>API: create_client(cookie)
+    Store-->>SVC: 仅 MUSIC_U cookie 有效
+    App->>Profile: load session.json
+    Profile-->>App: CachedSession
+    App->>SVC: from_cookie_store / refresh_login
+    SVC->>NCM: login_refresh（仅 refreshable）
+    SVC->>API: 更新 cookie（若刷新成功）
 
-    Note over App,API: 时机二 二维码登录成功
-    App->>SVC: accept_qr_login(Success cookie)
-    SVC->>API: set_cookie
+    Note over App,NCM: 时机二 登录成功
+    App->>SVC: apply_cookie(cookie)
     SVC->>Store: save 0600
+    SVC->>API: set_cookie
+    App->>SVC: login_status
+    SVC-->>App: UserProfile
+    App->>Profile: save session.json 0600
 
-    Note over App,API: 时机三 退出登录
+    Note over App,NCM: 时机三 运行中失效
+    SVC-->>App: ServiceError::AuthRequired
+    App->>Store: clear
+    App->>Profile: clear
+    App->>API: clear_cookie（共享客户端）
+
+    Note over App,NCM: 时机四 退出登录
+    App->>SVC: clone service（保留旧 cookie）
     App->>SVC: clear_cookie
-    SVC->>API: 重建为无 cookie 客户端
     SVC->>Store: clear
+    App->>Profile: clear
+    App->>NCM: logout（用旧 cookie）
 ```
 
 ### 方法职责
 
 | 对象 | 方法 | 行为 |
 |---|---|---|
-| `CookieStore` | `load()` | 读取并 `trim`；不存在或空文件返回 `None` |
+| `CookieStore` | `load()` | 读取并 `trim`；不存在、空文件或缺少 `MUSIC_U` 都不作为有效登录 |
 | `CookieStore` | `save(cookie)` | 创建目录后覆盖写入，权限 `0600` |
 | `CookieStore` | `clear()` | 删除文件；不存在视为成功 |
-| `MusicService` | `from_cookie_store(store)` | 用已保存 cookie 构造服务 |
-| `MusicService` | `apply_cookie(cookie)` | 更新当前会话；绑定 `CookieStore` 时同时持久化 |
-| `MusicService` | `accept_qr_login(status)` | 只对 `Success` 调用 `apply_cookie` |
-| `MusicService` | `clear_cookie()` | 清除会话与文件 |
+| `ProfileStore` | `load()` | 读取 `CachedSession`；JSON 损坏时删除并返回 `None` |
+| `ProfileStore` | `save(session)` | 写入最小资料和 `refreshable`，权限 `0600` |
+| `ProfileStore` | `clear()` | 删除 `session.json` |
+| `MusicService` | `from_cookie_store(store)` | 只把有效会话 cookie 注入客户端 |
+| `MusicService` | `has_cookie()` | 判断持久 cookie 是否包含 `MUSIC_U` |
+| `MusicService` | `apply_cookie(cookie)` | 校验 `MUSIC_U`；先写盘，再更新共享 `ApiClient` |
+| `MusicService` | `clear_cookie()` | 清 cookie 文件并重建为无 cookie 客户端 |
+| `MusicService` | `accept_qr_login(status)` | 只对 `Success` 且 cookie 有效时调用 `apply_cookie` |
 
 ### 边界
 
-- `MusicService::new(cookie)` 不绑定存储，只影响当前会话。
-- 803 成功但没拿到 cookie 时，`accept_qr_login` 不写文件。
-- 若 `XDG_CONFIG_HOME` 与 `HOME` 都不存在，`CookieStore::new` 返回 `io::Error`。
+- 网络错误不清 cookie、不删缓存；只有明确失效才清理。
+- 所有 `MusicService` 克隆共享 `ApiClient`，但请求前克隆客户端快照；在途请求仍可能带旧 cookie。
+- `login_refresh` 只用于账号密码登录；二维码 cookie 的 `refreshable=false`。
+- 退出时服务端 logout 失败只记日志，本地会话仍清理。
+- cookie 与资料都是 `0600` 明文，没有系统 keyring；缓存没有 TTL 或“未验证”标记。
+
+---
 
 ## GStreamer 播放流程
 

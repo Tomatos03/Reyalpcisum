@@ -4,27 +4,41 @@
 
 use std::fmt;
 use std::io;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use ncm_api_rs::create_client;
 use ncm_api_rs::error::NcmError;
+use ncm_api_rs::request::ApiResponse;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::library::model::{Lyric, LyricLine, Playlist};
 use crate::service::cookie::CookieStore;
 use crate::service::dto::{
-    LikeRequest, LyricRequest, LyricResponse, PlaylistDetailRequest, PlaylistDetailResponse,
-    QrCheckRequest, QrCheckResponse, QrCreateData, QrCreateRequest, QrCreateResponse, QrKeyRequest,
-    QrKeyResponse, QrLoginStatus, SearchRequest, SearchResponse, SearchResult, SongDetailRequest,
-    SongDetailResponse, SongDetailsRequest, SongUrlRequest, SongUrlResponse, SongUrlsRequest,
+    CaptchaSentRequest, EmailLoginRequest, LikeRequest, LyricRequest, LyricResponse,
+    PhoneLoginRequest, PlaylistDetailRequest, PlaylistDetailResponse, QrCheckRequest, QrCreateData,
+    QrCreateRequest, QrCreateResponse, QrKeyRequest, QrKeyResponse, QrLoginStatus,
+    RefreshLoginRequest, SearchRequest, SearchResponse, SearchResult, SongDetailRequest,
+    SongDetailResponse, SongDetailsRequest,
+    SongUrlRequest, SongUrlResponse, SongUrlsRequest,
 };
 
 /// UI 可直接显示的服务错误；不 panic，也不泄漏 SDK 内部类型。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServiceError {
     Request(String),
-    Api { code: i64, message: String },
+    Api {
+        code: i64,
+        message: String,
+    },
+    /// 网易云 API 301：需要登录或登录已失效。
+    AuthRequired(String),
+    /// 3xx 没有被跟随，响应不是预期的 API JSON。
+    Redirect {
+        code: i64,
+        message: String,
+    },
     MalformedResponse(String),
 }
 
@@ -33,6 +47,10 @@ impl fmt::Display for ServiceError {
         match self {
             Self::Request(message) => write!(f, "网络请求失败：{message}"),
             Self::Api { code, message } => write!(f, "接口返回 {code}：{message}"),
+            Self::AuthRequired(message) => write!(f, "需要登录（301）：{message}"),
+            Self::Redirect { code, message } => {
+                write!(f, "请求被重定向（{code}）：{message}")
+            }
             Self::MalformedResponse(message) => write!(f, "返回数据无法解析：{message}"),
         }
     }
@@ -43,53 +61,85 @@ impl std::error::Error for ServiceError {}
 impl From<NcmError> for ServiceError {
     fn from(error: NcmError) -> Self {
         match error {
+            NcmError::AuthRequired(message)
+            | NcmError::Api {
+                code: 301,
+                msg: message,
+            } => Self::AuthRequired(message),
+            NcmError::Api { code, msg } if (300..400).contains(&code) => {
+                Self::Redirect { code, message: msg }
+            }
             NcmError::Api { code, msg } => Self::Api { code, message: msg },
-            NcmError::AuthRequired(message) => Self::Api { code: 301, message },
             other => Self::Request(other.to_string()),
         }
     }
 }
 
-/// 网易云服务层。持有 API 客户端，并可选地绑定 cookie 持久化存储。
+/// 网易云服务层。所有克隆共享同一个 API 客户端，登录态变化会同步给所有使用者。
 #[derive(Clone)]
 pub struct MusicService {
-    pub(super) client: ncm_api_rs::request::ApiClient,
+    pub(super) client: Arc<StdMutex<ncm_api_rs::request::ApiClient>>,
     pub(super) cookie_store: Option<CookieStore>,
 }
 
 impl MusicService {
     pub fn new(cookie: Option<String>) -> Self {
         Self {
-            client: create_client(cookie),
+            client: Arc::new(StdMutex::new(create_client(cookie))),
             cookie_store: None,
         }
     }
 
-    /// 从持久化存储恢复 cookie 并构造服务。
+    /// 从持久化存储恢复有效的会话 cookie 并构造服务。
     pub fn from_cookie_store(store: CookieStore) -> io::Result<Self> {
-        let cookie = store.load()?;
+        let cookie = restore_session_cookie(&store);
         Ok(Self {
-            client: create_client(cookie),
+            client: Arc::new(StdMutex::new(create_client(cookie))),
             cookie_store: Some(store),
         })
     }
 
-    /// 应用新 cookie 并持久化；未绑定存储时只更新当前会话。
+    /// 取出当前 API 客户端快照；请求前克隆，避免持锁跨 await。
+    pub(super) fn api(&self) -> ncm_api_rs::request::ApiClient {
+        self.client
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// 应用新 cookie 并持久化；先写盘再更新共享客户端。
     pub fn apply_cookie(&mut self, cookie: String) -> io::Result<()> {
-        self.client.set_cookie(cookie.clone());
+        if !has_session_cookie(&cookie) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cookie 中没有有效会话",
+            ));
+        }
         if let Some(store) = &self.cookie_store {
             store.save(&cookie)?;
         }
+        self.client
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .set_cookie(cookie);
         Ok(())
     }
 
-    /// 退出登录：丢弃会话 cookie 并清除持久化内容。
+    /// 退出登录：丢弃共享会话 cookie 并清除持久化内容。
     pub fn clear_cookie(&mut self) -> io::Result<()> {
-        self.client = create_client(None);
         if let Some(store) = &self.cookie_store {
             store.clear()?;
         }
+        *self.client.lock().unwrap_or_else(|error| error.into_inner()) = create_client(None);
         Ok(())
+    }
+
+    /// 是否存在有效的持久化登录 cookie。
+    pub fn has_cookie(&self) -> bool {
+        self.cookie_store
+            .as_ref()
+            .and_then(restore_session_cookie)
+            .is_some()
     }
 
     /// 把二维码登录成功返回的 cookie 接到当前服务。
@@ -103,9 +153,53 @@ impl MusicService {
         Ok(())
     }
 
+    /// 邮箱登录。返回可直接交给 `apply_cookie` 持久化的 cookie。
+    pub async fn login_email(&self, email: &str, password: &str) -> Result<String, ServiceError> {
+        let request = EmailLoginRequest::new(email, password);
+        let response = self.api().login(&query_from(&request)).await?;
+        check_response(&response.status, &response.body)?;
+        require_login_cookie(&response)
+    }
+
+    /// 手机号 + 密码登录。
+    pub async fn login_phone(&self, phone: &str, password: &str) -> Result<String, ServiceError> {
+        let request = PhoneLoginRequest::with_password(phone, password);
+        let response = self.api().login_cellphone(&query_from(&request)).await?;
+        check_response(&response.status, &response.body)?;
+        require_login_cookie(&response)
+    }
+
+    /// 手机号 + 短信验证码登录；验证码存在时 SDK 会忽略密码。
+    pub async fn login_phone_with_captcha(
+        &self,
+        phone: &str,
+        captcha: &str,
+    ) -> Result<String, ServiceError> {
+        let request = PhoneLoginRequest::with_captcha(phone, captcha);
+        let response = self.api().login_cellphone(&query_from(&request)).await?;
+        check_response(&response.status, &response.body)?;
+        require_login_cookie(&response)
+    }
+
+    /// 刷新账号登录态；不支持二维码登录返回的 cookie。
+    /// 返回新 cookie，由调用方决定是否应用与持久化。
+    pub async fn refresh_login(&self) -> Result<String, ServiceError> {
+        let request = RefreshLoginRequest;
+        let response = self.api().login_refresh(&query_from(&request)).await?;
+        check_response(&response.status, &response.body)?;
+        require_login_cookie(&response)
+    }
+
+    /// 向手机号发送登录验证码。
+    pub async fn send_login_captcha(&self, phone: &str) -> Result<(), ServiceError> {
+        let request = CaptchaSentRequest::new(phone);
+        let response = self.api().captcha_sent(&query_from(&request)).await?;
+        check_response(&response.status, &response.body)
+    }
+
     /// 按请求搜索，返回单曲、专辑、歌手、歌单、用户等全部命中分类。
     pub async fn search(&self, request: &SearchRequest) -> Result<SearchResult, ServiceError> {
-        let response = self.client.search(&query_from(request)).await?;
+        let response = self.api().search(&query_from(request)).await?;
         check_response(&response.status, &response.body)?;
 
         let payload: SearchResponse = decode(response.body)?;
@@ -178,7 +272,7 @@ impl MusicService {
         &self,
         request: &SongUrlsRequest,
     ) -> Result<std::collections::HashMap<u64, String>, ServiceError> {
-        let response = self.client.song_url(&query_from(request)).await?;
+        let response = self.api().song_url(&query_from(request)).await?;
         check_response(&response.status, &response.body)?;
         let payload: SongUrlResponse = decode(response.body)?;
         Ok(payload
@@ -197,14 +291,14 @@ impl MusicService {
         &self,
         request: &SongDetailsRequest,
     ) -> Result<Vec<crate::service::dto::SearchSong>, ServiceError> {
-        let response = self.client.song_detail(&query_from(request)).await?;
+        let response = self.api().song_detail(&query_from(request)).await?;
         check_response(&response.status, &response.body)?;
         Ok(decode::<SongDetailResponse>(response.body)?.songs)
     }
 
     /// 获取歌曲播放地址。空 URL（版权/会员限制）转成可显示错误。
     pub async fn song_url(&self, request: &SongUrlRequest) -> Result<String, ServiceError> {
-        let response = self.client.song_url(&query_from(request)).await?;
+        let response = self.api().song_url(&query_from(request)).await?;
         check_response(&response.status, &response.body)?;
 
         let payload: SongUrlResponse = decode(response.body)?;
@@ -223,7 +317,7 @@ impl MusicService {
         &self,
         request: &SongDetailRequest,
     ) -> Result<Option<crate::service::dto::SearchSong>, ServiceError> {
-        let response = self.client.song_detail(&query_from(request)).await?;
+        let response = self.api().song_detail(&query_from(request)).await?;
         check_response(&response.status, &response.body)?;
         let payload: SongDetailResponse = decode(response.body)?;
         Ok(payload.songs.into_iter().next())
@@ -231,14 +325,14 @@ impl MusicService {
 
     /// 把歌曲加入或移出“我喜欢的音乐”。
     pub async fn like_song(&self, request: &LikeRequest) -> Result<(), ServiceError> {
-        let response = self.client.song_like(&query_from(request)).await?;
+        let response = self.api().song_like(&query_from(request)).await?;
         check_response(&response.status, &response.body)?;
         Ok(())
     }
 
     /// 获取歌词并解析为领域 `Lyric`。没有歌词行时返回空的 `Lyric`。
     pub async fn lyric(&self, request: &LyricRequest) -> Result<Lyric, ServiceError> {
-        let response = self.client.lyric(&query_from(request)).await?;
+        let response = self.api().lyric(&query_from(request)).await?;
         check_response(&response.status, &response.body)?;
 
         let payload: LyricResponse = decode(response.body)?;
@@ -250,7 +344,7 @@ impl MusicService {
         &self,
         request: &PlaylistDetailRequest,
     ) -> Result<Playlist, ServiceError> {
-        let response = self.client.playlist_detail(&query_from(request)).await?;
+        let response = self.api().playlist_detail(&query_from(request)).await?;
         check_response(&response.status, &response.body)?;
 
         let payload: PlaylistDetailResponse = decode(response.body)?;
@@ -263,48 +357,55 @@ impl MusicService {
 
     /// 生成二维码登录用的 key。
     pub async fn qr_key(&self, request: &QrKeyRequest) -> Result<String, ServiceError> {
-        let response = self.client.login_qr_key(&query_from(request)).await?;
+        let response = self.api().login_qr_key(&query_from(request)).await?;
         check_response(&response.status, &response.body)?;
         let payload: QrKeyResponse = decode(response.body)?;
         Ok(payload.unikey)
     }
 
-    /// 按 key 生成二维码内容。SDK 不生成图片，`qrimg` 可能为空，由 UI 渲染 `qrurl`。
+    /// 按 key 生成二维码内容；`qrimg` 返回纯 base64（不带 data URL 前缀）。
     pub async fn qr_create(&self, request: &QrCreateRequest) -> Result<QrCreateData, ServiceError> {
-        let response = self.client.login_qr_create(&query_from(request)).await?;
+        let response = self.api().login_qr_create(&query_from(request)).await?;
         check_response(&response.status, &response.body)?;
         let payload: QrCreateResponse = decode(response.body)?;
-        Ok(payload.data)
+        let mut data = payload.data;
+        data.qrimg = qrimg_base64(&data.qrimg);
+        Ok(data)
     }
 
     /// 轮询扫码状态；800-803 是流程状态，不按接口错误处理。
     pub async fn qr_check(&self, request: &QrCheckRequest) -> Result<QrLoginStatus, ServiceError> {
-        let response = self.client.login_qr_check(&query_from(request)).await?;
+        let response = self.api().login_qr_check(&query_from(request)).await?;
         if response.status != 200 {
             return Err(ServiceError::Request(format!(
                 "HTTP 状态 {}",
                 response.status
             )));
         }
-        let header_cookies = response.cookie.clone();
-        let payload: QrCheckResponse = decode(response.body)?;
-        let cookie = payload.cookie.or_else(|| {
-            if header_cookies.is_empty() {
-                None
-            } else {
-                Some(header_cookies.join("; "))
-            }
-        });
+        // 扫码成功时 cookie 可能出现在 Set-Cookie 或 body["cookie"]（字符串/对象）。
+        let cookie = extract_login_cookie(&response).filter(|value| has_session_cookie(value));
+        let code = response
+            .body
+            .get("code")
+            .and_then(|value| {
+                value
+                    .as_i64()
+                    .or_else(|| value.as_str()?.parse::<i64>().ok())
+            })
+            .ok_or_else(|| ServiceError::MalformedResponse("扫码响应缺少 code".to_string()))?;
+        let message = response
+            .body
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
 
-        Ok(match payload.code {
+        Ok(match code {
             800 => QrLoginStatus::Expired,
             801 => QrLoginStatus::WaitingScan,
             802 => QrLoginStatus::WaitingConfirm,
             803 => QrLoginStatus::Success { cookie },
-            code => QrLoginStatus::Unexpected {
-                code,
-                message: payload.message,
-            },
+            code => QrLoginStatus::Unexpected { code, message },
         })
     }
 }
@@ -313,9 +414,126 @@ pub(super) fn query_from(request: impl Into<ncm_api_rs::Query>) -> ncm_api_rs::Q
     request.into()
 }
 
+/// Set-Cookie 属性不是 cookie 本身，持久化时要丢弃。
+const COOKIE_ATTRIBUTES: &[&str] = &[
+    "path",
+    "expires",
+    "max-age",
+    "domain",
+    "httponly",
+    "secure",
+    "samesite",
+    "priority",
+    "comment",
+    "commenturl",
+    "version",
+    "partitioned",
+];
+
+fn cookie_pair(part: &str) -> Option<(String, String)> {
+    let (name, value) = part.trim().split_once('=')?;
+    let name = name.trim();
+    let value = value.trim().trim_matches('"');
+    let name_lower = name.to_ascii_lowercase();
+    if name.is_empty()
+        || value.is_empty()
+        || COOKIE_ATTRIBUTES.contains(&name_lower.as_str())
+        || matches!(
+            value.to_ascii_lowercase().as_str(),
+            "deleted" | "expired" | "removed" | "null"
+        )
+    {
+        return None;
+    }
+    Some((name.to_string(), value.to_string()))
+}
+
+fn push_cookie_pair(pairs: &mut Vec<(String, String)>, part: &str) {
+    let Some((name, value)) = cookie_pair(part) else {
+        return;
+    };
+    // 同一 name 保留后出现的值：body 中的 cookie 优先于响应头。
+    if let Some(existing) = pairs.iter_mut().find(|(key, _)| key == &name) {
+        existing.1 = value;
+    } else {
+        pairs.push((name, value));
+    }
+}
+
+/// 从 `ApiResponse.cookie`（Set-Cookie 头）与 `body["cookie"]` 中提取可持久化的 cookie。
+///
+/// body 中的 cookie 可能是 `"k=v; k2=v2"` 字符串，也可能是名值对象。
+pub(super) fn extract_login_cookie(response: &ApiResponse) -> Option<String> {
+    let mut pairs = Vec::new();
+    for header in &response.cookie {
+        for part in header.split(';') {
+            push_cookie_pair(&mut pairs, part);
+        }
+    }
+    match response.body.get("cookie") {
+        Some(Value::String(cookies)) => {
+            for part in cookies.split(';') {
+                push_cookie_pair(&mut pairs, part);
+            }
+        }
+        Some(Value::Object(cookies)) => {
+            for (name, value) in cookies {
+                let value = match value {
+                    Value::String(value) => value.clone(),
+                    Value::Number(value) => value.to_string(),
+                    _ => continue,
+                };
+                push_cookie_pair(&mut pairs, &format!("{name}={value}"));
+            }
+        }
+        _ => {}
+    }
+    if pairs.is_empty() {
+        return None;
+    }
+    Some(
+        pairs
+            .into_iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("; "),
+    )
+}
+
+fn require_login_cookie(response: &ApiResponse) -> Result<String, ServiceError> {
+    extract_login_cookie(response)
+        .filter(|value| has_session_cookie(value))
+        .ok_or_else(|| {
+            ServiceError::MalformedResponse("登录成功但响应中没有可用的会话 cookie".to_string())
+        })
+}
+
+/// 网易云的有效登录会话至少有 `MUSIC_U`；只有 NMTID/__csrf 不算已登录。
+fn has_session_cookie(cookies: &str) -> bool {
+    cookies
+        .split(';')
+        .any(|part| part.trim_start().starts_with("MUSIC_U="))
+}
+
+/// 只把包含有效会话的 cookie 当作可恢复登录态。
+fn restore_session_cookie(store: &CookieStore) -> Option<String> {
+    store
+        .load()
+        .ok()
+        .flatten()
+        .filter(|cookie| has_session_cookie(cookie))
+}
+
 pub(super) fn check_response(status: &i64, body: &Value) -> Result<(), ServiceError> {
     if *status != 200 {
-        return Err(ServiceError::Request(format!("HTTP 状态 {status}")));
+        return Err(match *status {
+            301 => ServiceError::AuthRequired(api_message(body, "需要登录")),
+            300..=399 => ServiceError::Redirect {
+                code: *status,
+                message: api_message(body, "请求被重定向"),
+            },
+            _ => ServiceError::Request(format!("HTTP 状态 {status}")),
+        });
     }
     check_api_code(body)
 }
@@ -325,18 +543,34 @@ fn check_api_code(body: &Value) -> Result<(), ServiceError> {
     if code == 200 {
         return Ok(());
     }
-    let message = body
-        .get("msg")
+    let message = api_message(body, "接口返回错误");
+    match code {
+        301 => Err(ServiceError::AuthRequired(message)),
+        300..=399 => Err(ServiceError::Redirect { code, message }),
+        _ => Err(ServiceError::Api { code, message }),
+    }
+}
+
+fn api_message(body: &Value, fallback: &str) -> String {
+    body.get("msg")
         .and_then(Value::as_str)
-        .unwrap_or("接口返回错误");
-    Err(ServiceError::Api {
-        code,
-        message: message.to_string(),
-    })
+        .filter(|message| !message.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
 }
 
 pub(super) fn decode<T: DeserializeOwned>(body: Value) -> Result<T, ServiceError> {
     serde_json::from_value(body).map_err(|error| ServiceError::MalformedResponse(error.to_string()))
+}
+
+/// API 可能把二维码图片返回为 data URL；服务层统一收敛为纯 base64。
+fn qrimg_base64(qrimg: &str) -> String {
+    match qrimg.split_once(",") {
+        Some((prefix, data)) if prefix.starts_with("data:") && prefix.contains(";base64") => {
+            data.to_string()
+        }
+        _ => qrimg.to_string(),
+    }
 }
 
 /// 把 LRC 文本解析为歌词行。`[ar:...]` 等元数据没有有效时间戳，会被忽略；
@@ -461,5 +695,181 @@ mod tests {
         service.clear_cookie().unwrap();
         assert_eq!(store.load().unwrap(), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clones_share_the_same_client() {
+        let mut service = MusicService::new(None);
+        let observer = service.clone();
+        assert!(Arc::ptr_eq(&service.client, &observer.client));
+        service.apply_cookie("MUSIC_U=shared".to_string()).unwrap();
+        // 两个句柄指向同一个 ApiClient；apply_cookie 写的是共享实例。
+        let _ = observer.api();
+    }
+
+    #[test]
+    fn only_session_cookie_counts_as_saved_login() {
+        let dir = std::env::temp_dir().join(format!(
+            "reyalpcisum-service-session-test-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let store = CookieStore::from_config_dir(&dir, "reyalpcisum");
+        store.save("NMTID=guest; __csrf=tracker").unwrap();
+        let service = MusicService::from_cookie_store(store.clone()).unwrap();
+        assert!(!service.has_cookie());
+
+        store.save("MUSIC_U=member; __csrf=tracker").unwrap();
+        let service = MusicService::from_cookie_store(store).unwrap();
+        assert!(service.has_cookie());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn service_error_maps_auth_and_redirect_codes() {
+        assert_eq!(
+            ServiceError::from(NcmError::AuthRequired("need login".into())),
+            ServiceError::AuthRequired("need login".into())
+        );
+        assert_eq!(
+            ServiceError::from(NcmError::Api {
+                code: 301,
+                msg: "need login".into(),
+            }),
+            ServiceError::AuthRequired("need login".into())
+        );
+        assert_eq!(
+            ServiceError::from(NcmError::Api {
+                code: 307,
+                msg: "moved".into(),
+            }),
+            ServiceError::Redirect {
+                code: 307,
+                message: "moved".into(),
+            }
+        );
+    }
+
+    fn api_response(body: Value, cookie: &[&str]) -> ApiResponse {
+        ApiResponse {
+            status: 200,
+            body,
+            cookie: cookie.iter().map(|header| header.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn extract_login_cookie_strips_set_cookie_attributes() {
+        let response = api_response(
+            serde_json::json!({ "code": 200 }),
+            &[
+                "MUSIC_U=token; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0",
+                "__csrf=abc123; Domain=music.163.com; HttpOnly; Secure; SameSite=None",
+                "NMTID=removed; Path=/; Max-Age=0",
+            ],
+        );
+        assert_eq!(
+            extract_login_cookie(&response).as_deref(),
+            Some("MUSIC_U=token; __csrf=abc123")
+        );
+    }
+
+    #[test]
+    fn extract_login_cookie_merges_body_string_and_object() {
+        let response = api_response(
+            serde_json::json!({
+                "code": 200,
+                "cookie": "MUSIC_U=from-body; __csrf=body-csrf"
+            }),
+            &["MUSIC_U=from-header; Path=/", "__csrf=header-csrf"],
+        );
+        assert_eq!(
+            extract_login_cookie(&response).as_deref(),
+            Some("MUSIC_U=from-body; __csrf=body-csrf")
+        );
+
+        let response = api_response(
+            serde_json::json!({
+                "code": 200,
+                "cookie": { "MUSIC_U": "object-token", "__csrf": 42 }
+            }),
+            &[],
+        );
+        assert_eq!(
+            extract_login_cookie(&response).as_deref(),
+            Some("MUSIC_U=object-token; __csrf=42")
+        );
+    }
+
+    #[test]
+    fn extract_login_cookie_skips_empty_values() {
+        let response = api_response(
+            serde_json::json!({ "code": 200, "cookie": "NMTID=; MUSIC_U=deleted; __csrf=live" }),
+            &[],
+        );
+        assert_eq!(
+            extract_login_cookie(&response).as_deref(),
+            Some("__csrf=live")
+        );
+        assert_eq!(
+            extract_login_cookie(&api_response(serde_json::json!({}), &[])),
+            None
+        );
+    }
+
+    #[test]
+    fn login_requires_a_session_cookie() {
+        let response = api_response(
+            serde_json::json!({ "code": 200, "cookie": "NMTID=live; __csrf=live" }),
+            &[],
+        );
+        assert_eq!(
+            require_login_cookie(&response),
+            Err(ServiceError::MalformedResponse(
+                "登录成功但响应中没有可用的会话 cookie".to_string()
+            ))
+        );
+        assert_eq!(
+            extract_login_cookie(&response).filter(|value| has_session_cookie(value)),
+            None
+        );
+    }
+
+    #[test]
+    fn qrimg_deserializes_data_url_and_service_strips_prefix() {
+        let payload: QrCreateResponse = decode(serde_json::json!({
+            "code": 200,
+            "data": {
+                "qrurl": "https://example.com/qr",
+                "qrimg": "data:image/png;base64,iVBORw0KGgo="
+            }
+        }))
+        .unwrap();
+        assert_eq!(payload.data.qrimg, "data:image/png;base64,iVBORw0KGgo=");
+        assert_eq!(qrimg_base64(&payload.data.qrimg), "iVBORw0KGgo=");
+        assert_eq!(qrimg_base64("iVBORw0KGgo="), "iVBORw0KGgo=");
+    }
+
+    #[test]
+    fn check_response_maps_3xx_status_and_body_code() {
+        let body = serde_json::json!({ "code": 301, "msg": "need login" });
+        assert_eq!(
+            check_response(&301, &body),
+            Err(ServiceError::AuthRequired("need login".into()))
+        );
+
+        let body = serde_json::json!({ "msg": "moved" });
+        assert_eq!(
+            check_response(&307, &body),
+            Err(ServiceError::Redirect {
+                code: 307,
+                message: "moved".into(),
+            })
+        );
+
+        assert_eq!(
+            check_response(&500, &serde_json::json!({})),
+            Err(ServiceError::Request("HTTP 状态 500".into()))
+        );
     }
 }

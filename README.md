@@ -38,7 +38,7 @@ Linux 专用、GPUI 自绘、低内存的网易云音乐客户端骨架。目标
 
 ### 3. 网易云 API（已完成）
 
-引入 `ncm-api-rs`，封一个服务层：`search` / `playlist_detail` / `song_url` / `lyric` / 二维码登录；cookie 落到 XDG 配置目录。用 `tokio` 异步，错误先转成 UI 可显示的状态而不是 panic。
+引入 `ncm-api-rs`，封一个服务层：`search` / `playlist_detail` / `song_url` / `lyric` / 登录与二维码登录；cookie 与最小用户资料分别落到 XDG 配置目录的 `cookie.txt` / `session.json`，启动先展示缓存再校验。用 `tokio` 异步，错误先转成 UI 可显示的状态而不是 panic。
 
 验收：命令行子命令或测试能拿到搜索结果与播放 URL；失败时有明确错误文案。
 

@@ -235,6 +235,16 @@ pub fn primary_foreground() -> Hsla {
     themed(color(0xFFFFFF), color(0x101115))
 }
 
+/// 扫码后等待手机确认时覆盖在二维码上的灰层。
+pub fn qr_confirmation_overlay() -> Hsla {
+    alpha(0x1D1D1FB8)
+}
+
+/// 二维码灰层上的提示文字。
+pub fn qr_confirmation_foreground() -> Hsla {
+    color(0xFFFFFF)
+}
+
 pub fn destructive() -> Hsla {
     themed(color(0xFF3B30), color(0xFF7770))
 }

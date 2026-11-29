@@ -6,3 +6,4 @@ pub mod catalog;
 pub mod cookie;
 pub mod dto;
 pub mod music;
+pub mod profile;

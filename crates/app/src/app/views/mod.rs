@@ -27,7 +27,7 @@ impl AppView {
 
         let body: AnyElement = match self.nav {
             NavPage::Home => {
-                if self.signed_in {
+                if self.auth_state.is_signed_in() {
                     self.render_home_page(&layout, window, cx)
                         .into_any_element()
                 } else {

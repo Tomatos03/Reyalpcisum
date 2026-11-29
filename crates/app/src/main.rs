@@ -12,7 +12,9 @@ use std::sync::Arc;
 use gpui::{px, AppContext as _};
 
 /// Wayland app_id / X11 桌面条目匹配用。
-const APP_ID: &str = "reyalpcisum";
+pub(crate) const APP_ID: &str = "reyalpcisum";
+/// 与桌面条目的 Name 保持一致，标题栏品牌也读这里。
+pub(crate) const APP_NAME: &str = "Reyalpcisum";
 
 fn main() {
     // SDK 使用 reqwest/tokio；在网络请求时保持 tokio 运行时上下文。

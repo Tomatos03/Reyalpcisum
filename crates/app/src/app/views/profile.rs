@@ -71,13 +71,22 @@ impl AppView {
             .hover(logout_bg)
             .active(m::destructive_soft_active())
             .shadow(false);
-        let user_name = if self.signed_in { "Music User" } else { "Not signed in" };
-        let user_detail = if self.signed_in {
+        let signed_in = self.auth_state.is_signed_in();
+        let user_name = if signed_in {
+            self.home_user
+                .as_ref()
+                .filter(|profile| !profile.nickname.is_empty())
+                .map(|profile| profile.nickname.clone())
+                .unwrap_or_else(|| "Music User".to_string())
+        } else {
+            "Not signed in".to_string()
+        };
+        let user_detail = if signed_in {
             "Manage your account and playback."
         } else {
             "Sign in to see your profile and sync your library."
         };
-        let user_avatar: AnyElement = if self.signed_in {
+        let user_avatar: AnyElement = if signed_in {
             avatar_square().into_any_element()
         } else {
             div()
@@ -93,25 +102,33 @@ impl AppView {
                 .child(Icon::new(IconName::User).w(px(21.0)).h(px(21.0)))
                 .into_any_element()
         };
-
-        let logout = Button::new("profile-logout")
-            .custom(logout_variant)
-            .min_h(px(32.0))
-            .flex_shrink_0()
-            .gap(px(7.0))
-            .ml_auto()
-            .px(px(12.0))
-            .rounded(px(9.0))
-            .text_size(m::text_px(11.0))
-            .font_weight(FontWeight(550.0))
-            .accessibility_label("Sign out")
-            .icon(Icon::new(IconName::LogOut).w(px(13.0)).h(px(13.0)))
-            .label("Sign out".to_string())
-            .on_hover(page_hover(&view, "profile-logout"))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.open_logout_confirm(cx);
-            }))
-            .into_any_element();
+        let account_action: AnyElement = if signed_in {
+            Button::new("profile-logout")
+                .custom(logout_variant)
+                .min_h(px(32.0))
+                .flex_shrink_0()
+                .gap(px(7.0))
+                .ml_auto()
+                .px(px(12.0))
+                .rounded(px(9.0))
+                .text_size(m::text_px(11.0))
+                .font_weight(FontWeight(550.0))
+                .accessibility_label("Sign out")
+                .icon(Icon::new(IconName::LogOut).w(px(13.0)).h(px(13.0)))
+                .label("Sign out".to_string())
+                .on_hover(page_hover(&view, "profile-logout"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_logout_confirm(cx);
+                }))
+                .into_any_element()
+        } else {
+            soft_button(cx, window, "profile-sign-in", "Sign in")
+                .ml_auto()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_sign_in(cx);
+                }))
+                .into_any_element()
+        };
 
         let appearance_rows: Vec<AnyElement> = vec![
             setting_row(cx, "Theme", "Light / Dark / Follow system", theme_select),
@@ -186,7 +203,7 @@ impl AppView {
                                 .child(user_detail),
                         ),
                     )
-                    .child(logout),
+                    .child(account_action),
             )
             .child(settings_group("Appearance", appearance_rows))
             .child(settings_group("System", system_rows))

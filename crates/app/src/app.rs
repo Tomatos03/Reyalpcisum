@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+mod auth;
 mod close_action;
 mod close_dialog;
 mod data;
@@ -42,9 +43,11 @@ use gpui::{
 use reyalpcisum_core::library::model::Song;
 use reyalpcisum_core::library::queue::RepeatMode;
 use reyalpcisum_core::player::controller::{PlayerControllerCommand, PlayerControllerEvent};
+use reyalpcisum_core::service::catalog::{CatalogAlbum, PageRequest, UserProfile};
 use reyalpcisum_core::service::cookie::CookieStore;
 use reyalpcisum_core::service::dto::{LikeRequest, SearchAlbum, SearchRequest, SearchType};
 use reyalpcisum_core::service::music::{MusicService, ServiceError};
+use reyalpcisum_core::service::profile::{CachedSession, ProfileStore};
 
 // 所有参考稿像素都经过窗口缩放，窗口全屏/缩小时整体等比变化。
 use self::metrics::sp as px;
@@ -52,9 +55,13 @@ use self::metrics::sp as px;
 use close_action::CloseAction;
 use host::AppHost;
 use state::{
-    LoginTab, NavPage, QrPreviewState, SearchFilter, SharedState, ThemeChoice, ViewState,
+    AuthState, LoginTab, NavPage, QrStatus, SearchFilter, SharedState, ThemeChoice, ViewState,
     SEARCH_PAGE_ALBUMS, SEARCH_PAGE_SONGS,
 };
+
+/// 首页各区块一次取几条。
+const HOME_RECENT_LIMIT: u32 = 6;
+const HOME_ALBUM_LIMIT: u32 = 6;
 
 /// 活跃歌词换行时的一次平滑重定位；用户的滚动/按下会立即中断它。
 #[derive(Clone, Copy)]
@@ -72,17 +79,39 @@ pub struct AppView {
     create_playlist_open: bool,
     /// 退出登录的二次确认弹窗。
     logout_confirm_open: bool,
+
     /// 标题栏用户区的下拉菜单。
     user_menu_open: bool,
-    /// 演示用的登录状态：决定用户菜单显示 Sign in 还是 Sign out。
-    signed_in: bool,
-    /// 登录页当前选中的方式与二维码预览状态。
+    /// 会话状态：有 cookie 与服务端已确认登录是两件事。
+    auth_state: AuthState,
+    /// 当前 cookie 是否来自可刷新的账号登录（二维码 cookie 不可刷新）。
+    session_refreshable: bool,
+    /// 最小用户资料缓存；与 cookie 一起生效、一起清除。
+    profile_store: Option<ProfileStore>,
+    /// 登录页当前选中的方式、真实二维码会话和表单状态。
     login_tab: LoginTab,
-    qr_preview: QrPreviewState,
-    /// 登录表单状态跨帧持有，页面重绘不会清空输入。
+    qr_status: QrStatus,
+    qr_key: String,
+    qr_image: Option<std::sync::Arc<gpui::Image>>,
+    phone_code_mode: bool,
+    login_busy: bool,
+    captcha_sending: bool,
+    captcha_sent: bool,
+    login_error: Option<String>,
+    login_revision: u64,
+    captcha_revision: u64,
     login_account: Entity<InputState>,
     login_password: Entity<InputState>,
+    login_code: Entity<InputState>,
     songs: Vec<Song>,
+    /// 首页三块数据各自持有加载状态，避免一处失败拖垮整页。
+    home_user: Option<UserProfile>,
+    home_user_state: HomeLoadState,
+    home_recent: Vec<Song>,
+    home_recent_state: HomeLoadState,
+    home_albums: Vec<CatalogAlbum>,
+    home_albums_state: HomeLoadState,
+    home_revision: u64,
     search_albums: Vec<SearchAlbum>,
     song_count: u64,
     album_count: u64,
@@ -132,9 +161,15 @@ pub struct AppView {
     /// 正在进行的歌词重定位动画；用户滚动会直接清空它。
     lyrics_follow_anim: Option<LyricsFollowAnim>,
     images: Entity<RetainAllImageCache>,
+    /// 长寿命宿主保存播放/托盘命令；窗口重建不中断播放。
     host: AppHost,
     search_task: Task<()>,
+    home_task: Task<()>,
     favorite_task: Task<()>,
+    qr_task: Task<()>,
+    login_task: Task<()>,
+    captcha_task: Task<()>,
+    restore_task: Task<()>,
     toast_message: Option<String>,
     toast_visible: bool,
     toast_task: Task<()>,
@@ -151,6 +186,15 @@ pub struct AppView {
 enum SearchStatus {
     Idle,
     Loading,
+    Failed(String),
+}
+
+/// 首页区块统一的加载状态。
+#[derive(Clone, Debug)]
+enum HomeLoadState {
+    Idle,
+    Loading,
+    Ready,
     Failed(String),
 }
 
@@ -192,7 +236,13 @@ impl AppView {
         });
         let login_account =
             cx.new(|cx| InputState::new(window, cx).placeholder("Email or phone number"));
-        let login_password = cx.new(|cx| InputState::new(window, cx).placeholder("Password"));
+        let login_password = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Password")
+                .masked(true)
+        });
+        let login_code =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Verification code"));
         // 设置页下拉框的选中项需要跨帧保留，统一在这里创建状态。
         let mut select = |items: Vec<&'static str>, selected: usize| {
             cx.new(|cx| {
@@ -263,6 +313,12 @@ impl AppView {
                     this.submit_login(cx);
                 }
             });
+        let login_code_subscription =
+            cx.subscribe_in(&login_code, window, |this, _, event, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) && this.phone_code_mode {
+                    this.submit_login(cx);
+                }
+            });
 
         // 系统级关窗（Alt+F4 / 窗口管理器）也走同一份确认流程。
         let weak_view = cx.entity().downgrade();
@@ -278,7 +334,31 @@ impl AppView {
             }
         });
 
-        Self {
+        let profile_store = ProfileStore::new(crate::APP_ID).ok();
+        let has_cookie = service.has_cookie();
+        let cached_session = profile_store
+            .as_ref()
+            .and_then(|store| store.load().ok())
+            .flatten();
+        let (auth_state, cached_profile, session_refreshable) = if !has_cookie {
+            if let Some(store) = &profile_store {
+                if let Err(error) = store.clear() {
+                    eprintln!("Clearing orphaned session cache failed: {error}");
+                }
+            }
+            (AuthState::SignedOut, None, false)
+        } else if let Some(session) = cached_session {
+            (AuthState::SignedIn, Some(session.profile), session.refreshable)
+        } else {
+            (AuthState::Restoring, None, false)
+        };
+        let cached_home_state = if cached_profile.is_some() {
+            HomeLoadState::Ready
+        } else {
+            HomeLoadState::Idle
+        };
+
+        let mut view = Self {
             query,
             new_playlist_input,
             playlists: vec![
@@ -289,13 +369,32 @@ impl AppView {
             create_playlist_open: false,
             logout_confirm_open: false,
             user_menu_open: false,
-            signed_in: true,
+            auth_state,
+            session_refreshable,
+            profile_store,
             login_tab: LoginTab::Qr,
-            qr_preview: QrPreviewState::Waiting,
+            qr_status: QrStatus::Idle,
+            qr_key: String::new(),
+            qr_image: None,
+            phone_code_mode: false,
+            login_busy: false,
+            captcha_sending: false,
+            captcha_sent: false,
+            login_error: None,
+            login_revision: 0,
+            captcha_revision: 0,
             login_account,
             login_password,
+            login_code,
             search_status: SearchStatus::Idle,
             search_query: String::new(),
+            home_user: cached_profile,
+            home_user_state: cached_home_state,
+            home_recent: Vec::new(),
+            home_recent_state: HomeLoadState::Idle,
+            home_albums: Vec::new(),
+            home_albums_state: HomeLoadState::Idle,
+            home_revision: 0,
             songs: Vec::new(),
             search_albums: Vec::new(),
             song_count: 0,
@@ -347,7 +446,12 @@ impl AppView {
             images,
             host,
             search_task: Task::ready(()),
+            home_task: Task::ready(()),
             favorite_task: Task::ready(()),
+            qr_task: Task::ready(()),
+            login_task: Task::ready(()),
+            captcha_task: Task::ready(()),
+            restore_task: Task::ready(()),
             toast_message: None,
             toast_visible: false,
             toast_task: Task::ready(()),
@@ -358,11 +462,161 @@ impl AppView {
                 subscription,
                 create_playlist_subscription,
                 login_subscription,
+                login_code_subscription,
                 theme_subscription,
                 tray_theme_subscription,
                 close_action_subscription,
                 activation_subscription,
             ],
+        };
+        view.restore_session(cx);
+        view
+    }
+
+    /// 首页三个区块在 tokio 运行时并发请求，结果回到主线程视图各自更新。
+    /// 已缓存的头像与昵称会保留到服务端确认，避免启动时闪烁。
+    fn load_home(&mut self, cx: &mut Context<Self>) {
+        self.home_revision += 1;
+        let revision = self.home_revision;
+        self.home_recent.clear();
+        self.home_albums.clear();
+        // Restoring 也需要发起校验请求，只有明确的 SignedOut 才跳过。
+        if self.auth_state == AuthState::SignedOut {
+            self.home_user = None;
+            self.home_user_state = HomeLoadState::Idle;
+            self.home_recent_state = HomeLoadState::Idle;
+            self.home_albums_state = HomeLoadState::Idle;
+            cx.notify();
+            return;
+        }
+        self.home_user_state = HomeLoadState::Loading;
+        self.home_recent_state = HomeLoadState::Loading;
+        self.home_albums_state = HomeLoadState::Loading;
+        cx.notify();
+
+        let service = self.service.clone();
+        let (user_tx, user_rx) = tokio::sync::oneshot::channel();
+        let (recent_tx, recent_rx) = tokio::sync::oneshot::channel();
+        let (albums_tx, albums_rx) = tokio::sync::oneshot::channel();
+
+        let user_service = service.clone();
+        runtime::handle().spawn(async move {
+            let result = user_service.login_status().await;
+            let _ = user_tx.send(result);
+        });
+        let recent_service = service.clone();
+        runtime::handle().spawn(async move {
+            let result = recent_service
+                .recently_played_songs(HOME_RECENT_LIMIT)
+                .await;
+            let _ = recent_tx.send(result);
+        });
+        runtime::handle().spawn(async move {
+            let request = PageRequest::new(HOME_ALBUM_LIMIT, 0);
+            let result = service.favorited_albums(&request).await;
+            let _ = albums_tx.send(result);
+        });
+
+        self.home_task = cx.spawn(async move |this, cx| {
+            let user = match user_rx.await {
+                Ok(result) => result,
+                Err(_) => Err(ServiceError::Request(
+                    "Login status request was cancelled".into(),
+                )),
+            };
+            let recent = match recent_rx.await {
+                Ok(result) => result,
+                Err(_) => Err(ServiceError::Request(
+                    "Recent plays request was cancelled".into(),
+                )),
+            };
+            let albums = match albums_rx.await {
+                Ok(result) => result,
+                Err(_) => Err(ServiceError::Request(
+                    "Saved albums request was cancelled".into(),
+                )),
+            };
+            let _ = this.update(cx, |view, cx| {
+                if view.home_revision != revision {
+                    return;
+                }
+                let mut invalid_session = false;
+                match user {
+                    Ok(Some(profile)) => {
+                        let session =
+                            CachedSession::new(profile.clone(), view.session_refreshable);
+                        if let Some(store) = &view.profile_store {
+                            if let Err(error) = store.save(&session) {
+                                eprintln!("Saving session cache failed: {error}");
+                            }
+                        }
+                        view.home_user = Some(profile);
+                        view.home_user_state = HomeLoadState::Ready;
+                        view.auth_state = AuthState::SignedIn;
+                    }
+                    Ok(None) => invalid_session = true,
+                    Err(error) => {
+                        if matches!(error, ServiceError::AuthRequired(_)) {
+                            invalid_session = true;
+                        } else {
+                            eprintln!("Home profile failed: {error}");
+                            view.home_user_state = HomeLoadState::Failed(error.to_string());
+                        }
+                    }
+                }
+                match recent {
+                    Ok(songs) => {
+                        view.home_recent = songs;
+                        view.home_recent_state = HomeLoadState::Ready;
+                    }
+                    Err(error) => {
+                        if matches!(error, ServiceError::AuthRequired(_)) {
+                            invalid_session = true;
+                        } else {
+                            eprintln!("Recent plays failed: {error}");
+                            view.home_recent_state = HomeLoadState::Failed(error.to_string());
+                        }
+                    }
+                }
+                match albums {
+                    Ok(albums) => {
+                        view.home_albums = albums;
+                        view.home_albums_state = HomeLoadState::Ready;
+                    }
+                    Err(error) => {
+                        if matches!(error, ServiceError::AuthRequired(_)) {
+                            invalid_session = true;
+                        } else {
+                            eprintln!("Saved albums failed: {error}");
+                            view.home_albums_state = HomeLoadState::Failed(error.to_string());
+                        }
+                    }
+                }
+                if invalid_session {
+                    view.invalidate_session();
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// cookie 失效或用户退出：清掉内存状态、cookie 与资料缓存。
+    fn invalidate_session(&mut self) {
+        self.auth_state = AuthState::SignedOut;
+        self.session_refreshable = false;
+        self.home_user = None;
+        self.home_user_state = HomeLoadState::Idle;
+        self.home_recent.clear();
+        self.home_recent_state = HomeLoadState::Idle;
+        self.home_albums.clear();
+        self.home_albums_state = HomeLoadState::Idle;
+        if let Some(store) = &self.profile_store {
+            if let Err(error) = store.clear() {
+                eprintln!("Clearing session cache failed: {error}");
+            }
+        }
+        if let Err(error) = self.service.clear_cookie() {
+            eprintln!("Clearing expired session failed: {error}");
         }
     }
 
@@ -528,7 +782,7 @@ impl AppView {
 
         dialog::confirm_dialog(
             "Sign out?",
-            "This will sign out of the current account. Preview mode will not disconnect anything.",
+            "This will sign out of the current account and clear your saved session.",
             cancel,
             confirm,
             progress,
@@ -554,10 +808,7 @@ impl AppView {
     }
 
     fn confirm_logout(&mut self, cx: &mut Context<Self>) {
-        self.logout_confirm_open = false;
-        self.signed_in = false;
-        cx.notify();
-        self.show_preview_toast("Signed out in this preview", cx);
+        self.perform_logout(cx);
     }
 
     /// 关窗入口：询问框已打开时直接关主窗口，否则按偏好执行。
@@ -575,50 +826,14 @@ impl AppView {
 
     pub(super) fn open_sign_in(&mut self, cx: &mut Context<Self>) {
         self.close_user_menu(cx);
-        self.go_to_view(NavPage::Login, None, cx);
-    }
-
-    /// 切换登录方式时回到二维码的初始提示，避免上一次的扫码状态残留。
-    pub(super) fn set_login_tab(&mut self, tab: LoginTab, cx: &mut Context<Self>) {
-        self.login_tab = tab;
-        self.qr_preview = QrPreviewState::Waiting;
-        cx.notify();
-    }
-
-    pub(super) fn refresh_qr_preview(&mut self, cx: &mut Context<Self>) {
-        self.qr_preview = QrPreviewState::Waiting;
-        cx.notify();
-        self.show_preview_toast("QR code refreshed in this preview", cx);
-    }
-
-    /// 预览一次扫码流程：等待扫码 -> 手机确认 -> 登录完成。
-    pub(super) fn advance_qr_preview(&mut self, cx: &mut Context<Self>) {
-        match self.qr_preview {
-            QrPreviewState::Waiting => {
-                self.qr_preview = QrPreviewState::Scanned;
-                cx.notify();
-                self.show_preview_toast("Scanned, please confirm on your phone", cx);
-            }
-            QrPreviewState::Scanned => {
-                self.qr_preview = QrPreviewState::Waiting;
-                self.signed_in = true;
-                self.go_to_view(NavPage::Home, None, cx);
-                self.show_preview_toast("Signed in in this preview", cx);
-            }
+        if self.nav != NavPage::Login {
+            self.go_to_view(NavPage::Login, None, cx);
+        }
+        if self.login_tab == LoginTab::Qr {
+            self.start_qr_login(cx);
         }
     }
 
-    pub(super) fn submit_login(&mut self, cx: &mut Context<Self>) {
-        let account = self.login_account.read(cx).value().trim().to_string();
-        let password = self.login_password.read(cx).value().to_string();
-        if account.is_empty() || password.is_empty() {
-            self.show_preview_toast("Enter your account and password", cx);
-            return;
-        }
-        self.signed_in = true;
-        self.go_to_view(NavPage::Home, None, cx);
-        self.show_preview_toast("Signed in in this preview", cx);
-    }
 
     pub(super) fn show_preview_toast(
         &mut self,
@@ -1165,6 +1380,7 @@ impl Render for AppView {
             window,
             cx,
         );
+
         // 沉浸页完全展开后，把背后的常规界面透明化：覆盖层圆角的抗锯齿
         // 不再叠在浅色标题栏/播放条上，四角就不会出现白边。
         let immersive_open = lyrics_open >= 0.999;

@@ -39,12 +39,34 @@ pub enum LoginTab {
     Qr,
 }
 
-/// 二维码登录的界面状态；当前为预览流程，不发起真实网络请求。
+/// 会话状态：区分“本地有 cookie/缓存”和“服务端已确认登录”。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum QrPreviewState {
+pub enum AuthState {
     #[default]
+    SignedOut,
+    /// 有 cookie 但没有缓存资料，等待服务端确认；此时不按已登录渲染。
+    Restoring,
+    /// 已由缓存或服务端确认，可以展示账号界面。
+    SignedIn,
+}
+
+impl AuthState {
+    pub fn is_signed_in(self) -> bool {
+        matches!(self, Self::SignedIn)
+    }
+}
+
+/// 二维码登录的真实轮询状态。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum QrStatus {
+    #[default]
+    Idle,
+    Loading,
+    Refreshing,
     Waiting,
     Scanned,
+    Expired,
+    Failed(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -342,4 +364,16 @@ pub fn lyric_segments(player: &PlayerSnapshot, reduce_motion: bool) -> LyricSegm
 pub fn format_duration(duration: Duration) -> String {
     let total = duration.as_secs();
     format!("{:02}:{:02}", total / 60, total % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restoring_session_is_not_reported_as_signed_in() {
+        assert!(!AuthState::Restoring.is_signed_in());
+        assert!(!AuthState::SignedOut.is_signed_in());
+        assert!(AuthState::SignedIn.is_signed_in());
+    }
 }

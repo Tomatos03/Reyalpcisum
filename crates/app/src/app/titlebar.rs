@@ -90,8 +90,16 @@ impl AppView {
 
         let has_value = !self.query.read(cx).value().is_empty();
         let user_menu_open = self.user_menu_open;
-        let signed_in = self.signed_in;
-        let user_name = if signed_in { "Music User" } else { "Not signed in" };
+        let signed_in = self.auth_state.is_signed_in();
+        let user_name = if signed_in {
+            self.home_user
+                .as_ref()
+                .filter(|profile| !profile.nickname.is_empty())
+                .map(|profile| profile.nickname.clone())
+                .unwrap_or_else(|| "Music User".to_string())
+        } else {
+            "Not signed in".to_string()
+        };
         let auth_label = if signed_in { "Sign out" } else { "Sign in" };
         let auth_icon = if signed_in {
             IconName::LogOut
@@ -232,7 +240,7 @@ impl AppView {
                         div()
                             .text_size(m::text_px(12.0))
                             .font_weight(FontWeight(650.0))
-                            .child(user_name),
+                            .child(user_name.clone()),
                     )
                     .child(
                         div()
@@ -270,7 +278,7 @@ impl AppView {
                     .active(|style| style.bg(m::active_black()))
                     .on_click(cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
-                        if this.signed_in {
+                        if this.auth_state.is_signed_in() {
                             this.open_logout_confirm(cx);
                         } else {
                             this.open_sign_in(cx);
@@ -381,7 +389,7 @@ impl AppView {
                             .text_size(m::text_px(11.0))
                             .line_height(m::line_px(11.0))
                             .font_weight(FontWeight(650.0))
-                            .child(user_name),
+                            .child(user_name.clone()),
                     ),
                 )
             })

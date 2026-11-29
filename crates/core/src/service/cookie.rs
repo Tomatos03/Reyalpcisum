@@ -8,6 +8,17 @@ use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+/// 按 XDG 约定解析配置根目录。`XDG_CONFIG_HOME` 必须是绝对路径。
+pub(crate) fn config_home() -> io::Result<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| Path::new(value).is_absolute())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "XDG_CONFIG_HOME 和 HOME 均未设置")
+        })
+}
+
 /// 某个应用的 cookie 存储位置；当前路径为 `<config_home>/<app_id>/cookie.txt`。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CookieStore {
@@ -17,15 +28,7 @@ pub struct CookieStore {
 impl CookieStore {
     /// 按 XDG 约定解析配置目录。`XDG_CONFIG_HOME` 必须是绝对路径。
     pub fn new(app_id: &str) -> io::Result<Self> {
-        let config_home = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|value| Path::new(value).is_absolute())
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "XDG_CONFIG_HOME 和 HOME 均未设置")
-            })?;
-
-        Ok(Self::from_config_dir(config_home, app_id))
+        Ok(Self::from_config_dir(config_home()?, app_id))
     }
 
     /// 显式指定配置目录，便于不依赖进程环境使用。
