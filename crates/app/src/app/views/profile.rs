@@ -106,13 +106,9 @@ impl AppView {
             ),
         ];
 
+        let tray_status = self.host.tray_status();
         let system_rows: Vec<AnyElement> = vec![
-            setting_row(
-                cx,
-                "System tray",
-                &self.tray.status(),
-                div().into_any_element(),
-            ),
+            setting_row(cx, "System tray", &tray_status, div().into_any_element()),
             setting_row(
                 cx,
                 "On window close",

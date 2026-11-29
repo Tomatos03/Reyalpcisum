@@ -30,6 +30,23 @@ pub enum SearchFilter {
 pub const SEARCH_PAGE_SONGS: usize = 8;
 pub const SEARCH_PAGE_ALBUMS: usize = 10;
 
+/// 登录页的三种方式，布局参考 YesPlayMusic 的账号/二维码页面。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LoginTab {
+    Email,
+    Phone,
+    #[default]
+    Qr,
+}
+
+/// 二维码登录的界面状态；当前为预览流程，不发起真实网络请求。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QrPreviewState {
+    #[default]
+    Waiting,
+    Scanned,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavPage {
     Home,
@@ -40,6 +57,7 @@ pub enum NavPage {
     Search,
     Profile,
     Playlist,
+    Login,
 }
 
 /// One browser-like history entry for the main window's views.
@@ -62,6 +80,7 @@ impl NavPage {
             Self::Search => "Search",
             Self::Profile => "Account",
             Self::Playlist => "Playlist",
+            Self::Login => "Sign in",
         }
     }
 }

@@ -29,6 +29,8 @@ fn main() {
     gpui::application()
         .with_http_client(http_client)
         .with_assets(gpui::assets::AllAssets)
+        // Linux 默认最后一个窗口关闭即退出；托盘后台运行需要显式退出。
+        .with_quit_mode(gpui::QuitMode::Explicit)
         .run(|cx| {
             // 必须先 init，再创建任何 gpui-kit 组件 / 窗口。
             gpui::init(cx);
@@ -46,9 +48,9 @@ fn main() {
 
             // 播放控制器与托盘服务由长寿命宿主持有，窗口重建时不中断。
             let service = app::restored_service();
-            let host = app::host::AppHost::start(service.clone(), cx);
             let shared = cx.new(|_| app::state::SharedState::new());
+            let host = app::host::AppHost::start(service, shared, cx);
 
-            app::open_main_window(cx, shared, host, service).expect("打开主窗口失败");
+            app::open_main_window(cx, host, None).expect("打开主窗口失败");
         });
 }

@@ -26,9 +26,15 @@ impl AppView {
         let layout = m::Layout::from_window(window);
 
         let body: AnyElement = match self.nav {
-            NavPage::Home => self
-                .render_home_page(&layout, window, cx)
-                .into_any_element(),
+            NavPage::Home => {
+                if self.signed_in {
+                    self.render_home_page(&layout, window, cx)
+                        .into_any_element()
+                } else {
+                    self.render_signed_out_home_page(&layout, window, cx)
+                        .into_any_element()
+                }
+            }
             NavPage::Songs => self
                 .render_songs_page(&layout, window, cx)
                 .into_any_element(),

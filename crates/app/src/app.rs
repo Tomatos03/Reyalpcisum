@@ -6,6 +6,8 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+mod close_action;
+mod close_dialog;
 mod data;
 mod dialog;
 pub mod host;
@@ -31,10 +33,11 @@ use gpui::component::select::{SearchableVec, SelectEvent, SelectState};
 use gpui::component::{ActiveTheme, IndexPath};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, ease_out_quint, Animation, AnimationExt as _, AppContext as _, Context, ElementId, Entity,
-    FocusHandle, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Render, RetainAllImageCache, ScrollHandle, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, Window, WindowAppearance,
+    div, ease_out_quint, size, Animation, AnimationExt as _, App, AppContext as _, Bounds, Context,
+    ElementId, Entity, FocusHandle, Focusable as _, FontWeight, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement as _, Render, RetainAllImageCache, ScrollHandle,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions,
 };
 use reyalpcisum_core::library::model::Song;
 use reyalpcisum_core::library::queue::RepeatMode;
@@ -46,6 +49,7 @@ use reyalpcisum_core::service::music::{MusicService, ServiceError};
 // 所有参考稿像素都经过窗口缩放，窗口全屏/缩小时整体等比变化。
 use self::metrics::sp as px;
 
+use close_action::CloseAction;
 use host::AppHost;
 use state::{
     LoginTab, NavPage, QrPreviewState, SearchFilter, SharedState, ThemeChoice, ViewState,
@@ -99,6 +103,9 @@ pub struct AppView {
     view_history: Vec<ViewState>,
     history_index: usize,
     settings: HashMap<&'static str, bool>,
+    /// 记住的关窗行为；为 Ask 时每次询问。
+    close_preference: CloseAction,
+
     /// 主题偏好与已应用到组件主题的模式（避免每帧重复切换）。
     theme_choice: ThemeChoice,
     /// 托盘图标主题；跟随系统时与窗口外观一致。
@@ -113,8 +120,7 @@ pub struct AppView {
     service: MusicService,
     /// 托盘“显示主面板”需要把焦点交回根视图。
     focus_handle: FocusHandle,
-    /// 系统托盘；独立的明暗两版简化波形图标跟随界面主题。
-    tray: tray::AppTray,
+
     /// 沉浸页歌词列表的滚动位置（滚动条隐藏，只保留滚动能力）。
     lyrics_scroll: ScrollHandle,
     /// 内容区滚动位置：搜索结果接近底部时自动加载下一页。
@@ -198,9 +204,10 @@ impl AppView {
                 )
             })
         };
+        let close_preference = CloseAction::load();
         let theme_select = select(vec!["Light", "Dark", "Follow system"], 2);
         let tray_theme_select = select(vec!["Light", "Dark", "Follow system"], 2);
-        let close_action_select = select(vec!["Quit app", "Minimize to tray"], 0);
+        let close_action_select = select(CloseAction::LABELS.to_vec(), close_preference.index());
         let output_device_select =
             select(vec!["System default", "Built-in speakers", "Headphones"], 0);
         let theme_subscription = cx.subscribe(
@@ -231,6 +238,18 @@ impl AppView {
             },
         );
 
+        let close_action_subscription = cx.subscribe(
+            &close_action_select,
+            |this, _, event: &SelectEvent<SearchableVec<&'static str>>, cx| {
+                if let SelectEvent::Confirm(Some(value)) = event {
+                    let action = CloseAction::from_label(value);
+                    this.close_preference = action;
+                    action.save();
+                    cx.notify();
+                }
+            },
+        );
+
         let create_playlist_subscription =
             cx.subscribe_in(&new_playlist_input, window, |this, _, event, _, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
@@ -245,14 +264,19 @@ impl AppView {
                 }
             });
 
+        // 系统级关窗（Alt+F4 / 窗口管理器）也走同一份确认流程。
+        let weak_view = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = weak_view.update(cx, |this, cx| this.request_close(window, cx));
+            false
+        });
+
         // 窗口失活（点击应用外部 / Alt-Tab）时关闭标题栏语境菜单。
         let activation_subscription = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 this.close_user_menu(cx);
             }
         });
-
-        let tray = tray::AppTray::start(host.tray_sender());
 
         Self {
             query,
@@ -302,7 +326,9 @@ impl AppView {
                 ("settings-compact", false),
                 ("settings-history", true),
                 ("settings-clear-history", false),
+                ("settings-remember-close", false),
             ]),
+            close_preference,
             theme_select,
             tray_theme_select,
             close_action_select,
@@ -313,7 +339,6 @@ impl AppView {
             shared,
             service,
             focus_handle,
-            tray,
             lyrics_scroll: ScrollHandle::new(),
             content_scroll: ScrollHandle::new(),
             centered_lyric: None,
@@ -335,6 +360,7 @@ impl AppView {
                 login_subscription,
                 theme_subscription,
                 tray_theme_subscription,
+                close_action_subscription,
                 activation_subscription,
             ],
         }
@@ -534,6 +560,19 @@ impl AppView {
         self.show_preview_toast("Signed out in this preview", cx);
     }
 
+    /// 关窗入口：询问框已打开时直接关主窗口，否则按偏好执行。
+    pub(super) fn request_close(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.host.close_dialog_is_open() {
+            self.host.close_main_window(cx);
+            return;
+        }
+        match self.close_preference {
+            CloseAction::Ask => self.host.open_close_dialog(cx),
+            CloseAction::Quit => self.host.quit(cx),
+            CloseAction::Minimize => self.host.close_main_window(cx),
+        }
+    }
+
     pub(super) fn open_sign_in(&mut self, cx: &mut Context<Self>) {
         self.close_user_menu(cx);
         self.go_to_view(NavPage::Login, None, cx);
@@ -674,8 +713,8 @@ impl AppView {
                 .track()
                 .map(|track| track.title().to_string())
                 .unwrap_or_else(|| "Reyalpcisum".to_string());
-            self.tray
-                .sync(player.state().is_playing(), &title, player.repeat());
+            self.host
+                .tray_sync(player.state().is_playing(), &title, player.repeat());
         }
         cx.notify();
     }
@@ -979,6 +1018,7 @@ impl AppView {
     ) {
         match command {
             tray::TrayCommand::ShowMainWindow { token } => {
+                // 把 SNI 给的用户手势 token 交给 GPUI；compositor 才允许激活/恢复窗口。
                 if let Some(token) = token {
                     window.set_activation_token(token);
                 }
@@ -992,10 +1032,7 @@ impl AppView {
             tray::TrayCommand::Next => self.send_command(PlayerControllerCommand::Next),
             tray::TrayCommand::ToggleRepeat => self.cycle_repeat(cx),
             tray::TrayCommand::AddFavorite => self.add_favorite(cx),
-            tray::TrayCommand::Quit => {
-                self.tray.shutdown();
-                cx.quit();
-            }
+            tray::TrayCommand::Quit => self.host.open_close_dialog(cx),
         }
     }
 
@@ -1043,11 +1080,11 @@ impl Render for AppView {
             ThemeChoice::Dark => true,
             ThemeChoice::System => window.appearance() == WindowAppearance::Dark,
         };
-        self.tray.set_theme(tray_dark);
+        self.host.tray_set_theme(tray_dark);
         if self.applied_dark != Some(dark) {
             self.applied_dark = Some(dark);
             theme::apply_mode(dark, cx);
-            self.tray.set_theme(dark);
+            self.host.tray_set_theme(dark);
         }
 
         // 本帧整体等比缩放：窗口全屏/变大时字号、间距与控件一起放大。
@@ -1234,29 +1271,41 @@ impl Render for AppView {
     }
 }
 
-/// 打开主窗口；托盘 token 由 `Window::set_activation_token` 运行时注入。
+/// 打开主窗口。托盘激活 token 由 `Window::set_activation_token` 运行时注入。
 pub(crate) fn open_main_window(
-    cx: &mut gpui::App,
-    shared: Entity<SharedState>,
+    cx: &mut App,
     host: AppHost,
-    service: MusicService,
+    token: Option<String>,
 ) -> anyhow::Result<gpui::WindowHandle<AppView>> {
-    let bounds = gpui::Bounds::centered(
-        None,
-        gpui::size(px(1480.0), px(940.0)),
-        cx,
-    );
-    let options = gpui::WindowOptions {
-        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
-        window_min_size: Some(gpui::size(px(800.0), px(600.0))),
-        window_decorations: Some(gpui::WindowDecorations::Client),
-        window_background: gpui::WindowBackgroundAppearance::Transparent,
+    let shared = host.shared.clone();
+    let service = host.service.clone();
+    let bounds = Bounds::centered(None, size(px(1480.0), px(940.0)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(800.0), px(600.0))),
+        window_decorations: Some(WindowDecorations::Client),
+        window_background: WindowBackgroundAppearance::Transparent,
         app_id: Some("reyalpcisum".to_string()),
         ..Default::default()
     };
-    cx.open_window(options, move |window, cx| {
-        cx.new(|cx| AppView::new(window, cx, shared, host, service))
-    })
+
+    let host_for_view = host.clone();
+    let result = cx.open_window(options, move |window, cx| {
+        if let Some(token) = token.clone() {
+            window.set_activation_token(token);
+        }
+        cx.new(|cx| AppView::new(window, cx, shared, host_for_view.clone(), service))
+    });
+    if let Ok(handle) = &result {
+        let main_id = handle.window_id();
+        let host_for_close = host;
+        std::mem::forget(cx.on_window_closed(move |cx, id| {
+            if id == main_id {
+                host_for_close.close_dialog_window(cx);
+            }
+        }));
+    }
+    result
 }
 
 pub(crate) fn restored_service() -> MusicService {

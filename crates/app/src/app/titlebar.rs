@@ -238,8 +238,7 @@ impl AppView {
                         if this.signed_in {
                             this.open_logout_confirm(cx);
                         } else {
-                            this.close_user_menu(cx);
-                            this.toggle_sign_in(cx);
+                            this.open_sign_in(cx);
                         }
                     }))
                     .child(
@@ -639,13 +638,13 @@ fn window_control(
                 }
             });
         })
-        .on_click(cx.listener(move |_, _, window, cx| match kind {
+        .on_click(cx.listener(move |this, _, window, cx| match kind {
             WindowControl::Minimize => window.minimize_window(),
             WindowControl::Zoom => {
                 window.toggle_fullscreen();
                 cx.notify();
             }
-            WindowControl::Close => window.remove_window(),
+            WindowControl::Close => this.request_close(window, cx),
         }))
         .child(Icon::new(icon).w(px(12.0)).h(px(12.0)).text_color(fg))
         .into_any_element()
