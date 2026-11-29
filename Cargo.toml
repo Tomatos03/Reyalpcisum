@@ -7,6 +7,9 @@ resolver = "2"
 # exposes the border size and radius (same patch approach as mditor).
 [patch.crates-io]
 gpui-component = { path = "vendor/gpui-component" }
+# 运行时注入 XDG activation token：Wayland 托盘恢复窗口需要 SNI 持有的 token。
+gpui-pre = { path = "vendor/gpui-pre" }
+gpui-pre-linux = { path = "vendor/gpui-pre-linux" }
 
 [workspace.package]
 version = "0.1.0"
