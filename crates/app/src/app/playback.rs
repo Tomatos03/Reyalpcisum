@@ -1,12 +1,12 @@
 //! 在 GPUI 前台任务中独占驱动播放控制器。
 //!
 //! GStreamer 命令要求同一线程调用，因此控制器不放在视图里，
-//! 而是由单个任务持有；视图只通过通道发送命令、接收事件。
+//! 而是由单个长寿命任务持有；视图只通过通道发送命令、接收事件。
 
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
-use gpui::{AsyncApp, Context, Task, WeakEntity};
+use gpui::AsyncApp;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use reyalpcisum_core::player::controller::{
@@ -15,60 +15,58 @@ use reyalpcisum_core::player::controller::{
 use reyalpcisum_core::player::model::PlaybackState;
 use reyalpcisum_core::service::music::MusicService;
 
+use super::host::ActiveView;
 use super::runtime as tokio_scope;
-use super::AppView;
 
 struct PlaybackRuntime {
-    view: WeakEntity<AppView>,
+    view: ActiveView,
     commands: UnboundedReceiver<PlayerControllerCommand>,
     events: Receiver<PlayerControllerEvent>,
 }
 
-pub(super) fn start(
+pub(super) async fn run(
     service: MusicService,
-    view: WeakEntity<AppView>,
+    view: ActiveView,
     commands: UnboundedReceiver<PlayerControllerCommand>,
-    cx: &mut Context<AppView>,
-) -> Task<()> {
-    cx.spawn(async move |_, cx| {
-        let (mut controller, events) = match PlayerController::new(service) {
-            Ok(pair) => pair,
-            Err(error) => {
-                publish(
-                    &view,
-                    PlayerControllerEvent::Failed {
-                        message: error.to_string(),
-                    },
-                    cx,
-                );
-                return;
-            }
-        };
+    cx: &mut AsyncApp,
+) {
+    let (mut controller, events) = match PlayerController::new(service) {
+        Ok(pair) => pair,
+        Err(error) => {
+            publish(
+                &view,
+                PlayerControllerEvent::Failed {
+                    message: error.to_string(),
+                },
+                cx,
+            );
+            return;
+        }
+    };
 
-        let mut runtime = PlaybackRuntime {
-            view,
-            commands,
-            events,
-        };
-        runtime.publish_snapshot(&controller, cx);
+    let mut runtime = PlaybackRuntime {
+        view,
+        commands,
+        events,
+    };
+    runtime.publish_snapshot(&controller, cx);
 
-        loop {
-            while let Ok(command) = runtime.commands.try_recv() {
-                if let Err(error) = tokio_scope::scope(controller.handle(command)).await {
-                    runtime.report_error(error.to_string(), cx);
-                }
-            }
-
-            if let Err(error) = tokio_scope::scope(controller.poll_events()).await {
+    loop {
+        while let Ok(command) = runtime.commands.try_recv() {
+            if let Err(error) = tokio_scope::scope(controller.handle(command)).await {
                 runtime.report_error(error.to_string(), cx);
             }
-            runtime.drain_events(cx);
-
-            cx.background_executor()
-                .timer(Duration::from_millis(50))
-                .await;
         }
-    })
+
+        if let Err(error) = tokio_scope::scope(controller.poll_events()).await {
+            runtime.report_error(error.to_string(), cx);
+        }
+        runtime.drain_events(cx);
+
+        cx.background_executor()
+            .timer(Duration::from_millis(50))
+            .await;
+    }
 }
 
 impl PlaybackRuntime {
@@ -117,6 +115,8 @@ impl PlaybackRuntime {
     }
 }
 
-fn publish(view: &WeakEntity<AppView>, event: PlayerControllerEvent, cx: &mut AsyncApp) {
-    let _ = view.update(cx, |view, cx| view.apply_playback_event(event, cx));
+fn publish(view: &ActiveView, event: PlayerControllerEvent, cx: &mut AsyncApp) {
+    let current = view.lock().ok().and_then(|guard| guard.clone());
+    let Some(current) = current else { return };
+    let _ = current.update(cx, |view, cx| view.apply_playback_event(event, cx));
 }

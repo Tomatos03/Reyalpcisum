@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 mod data;
 mod dialog;
+pub mod host;
 pub mod http;
 mod immersive;
 mod metrics;
@@ -41,11 +42,11 @@ use reyalpcisum_core::player::controller::{PlayerControllerCommand, PlayerContro
 use reyalpcisum_core::service::cookie::CookieStore;
 use reyalpcisum_core::service::dto::{LikeRequest, SearchAlbum, SearchRequest, SearchType};
 use reyalpcisum_core::service::music::{MusicService, ServiceError};
-use tokio::sync::mpsc::{self, UnboundedSender};
 
 // 所有参考稿像素都经过窗口缩放，窗口全屏/缩小时整体等比变化。
 use self::metrics::sp as px;
 
+use host::AppHost;
 use state::{
     LoginTab, NavPage, QrPreviewState, SearchFilter, SharedState, ThemeChoice, ViewState,
     SEARCH_PAGE_ALBUMS, SEARCH_PAGE_SONGS,
@@ -125,7 +126,7 @@ pub struct AppView {
     /// 正在进行的歌词重定位动画；用户滚动会直接清空它。
     lyrics_follow_anim: Option<LyricsFollowAnim>,
     images: Entity<RetainAllImageCache>,
-    command_tx: UnboundedSender<PlayerControllerCommand>,
+    host: AppHost,
     search_task: Task<()>,
     favorite_task: Task<()>,
     toast_message: Option<String>,
@@ -137,8 +138,6 @@ pub struct AppView {
     hovered_control: Option<String>,
     /// 页面/播放条控件当前悬停的 key（驱动各控件的参考稿过渡）。
     hovered_page: Option<String>,
-    _playback_task: Task<()>,
-    _tray_task: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -150,14 +149,19 @@ enum SearchStatus {
 }
 
 impl AppView {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>, shared: Entity<SharedState>) -> Self {
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        shared: Entity<SharedState>,
+        host: AppHost,
+        service: MusicService,
+    ) -> Self {
         let query = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Search songs, albums, artists...")
                 .clean_on_escape()
         });
-        let (command_tx, command_rx) = mpsc::unbounded_channel();
-        let service = restored_service();
+        host.bind_view(cx.entity().downgrade());
         // 封面缓存保留所有已加载图片，窗口生命周期内不会淘汰。
         let images = RetainAllImageCache::new(cx);
         let focus_handle = cx.focus_handle().tab_stop(true);
@@ -248,18 +252,7 @@ impl AppView {
             }
         });
 
-        let playback_task =
-            playback::start(service.clone(), cx.entity().downgrade(), command_rx, cx);
-
-        let (tray_tx, mut tray_rx) = mpsc::unbounded_channel();
-        let tray = tray::AppTray::start(tray_tx);
-        let tray_task = cx.spawn(async move |this, cx| {
-            while let Some(command) = runtime::scope(tray_rx.recv()).await {
-                let _ = this.update_in(cx, |view, window, cx| {
-                    view.handle_tray_command(command, window, cx);
-                });
-            }
-        });
+        let tray = tray::AppTray::start(host.tray_sender());
 
         Self {
             query,
@@ -327,7 +320,7 @@ impl AppView {
             active_lyric_index: None,
             lyrics_follow_anim: None,
             images,
-            command_tx,
+            host,
             search_task: Task::ready(()),
             favorite_task: Task::ready(()),
             toast_message: None,
@@ -336,8 +329,6 @@ impl AppView {
             hovered_nav: None,
             hovered_control: None,
             hovered_page: None,
-            _playback_task: playback_task,
-            _tray_task: tray_task,
             _subscriptions: vec![
                 subscription,
                 create_playlist_subscription,
@@ -940,7 +931,7 @@ impl AppView {
     }
 
     fn send_command(&self, command: PlayerControllerCommand) {
-        let _ = self.command_tx.send(command);
+        let _ = self.host.commands.send(command);
     }
 
     fn play_song_id(&mut self, song_id: u64) {
@@ -987,7 +978,10 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         match command {
-            tray::TrayCommand::ShowMainWindow => {
+            tray::TrayCommand::ShowMainWindow { token } => {
+                if let Some(token) = token {
+                    window.set_activation_token(token);
+                }
                 window.activate_window();
                 self.focus_handle.focus(window, cx);
             }
@@ -1240,7 +1234,32 @@ impl Render for AppView {
     }
 }
 
-fn restored_service() -> MusicService {
+/// 打开主窗口；托盘 token 由 `Window::set_activation_token` 运行时注入。
+pub(crate) fn open_main_window(
+    cx: &mut gpui::App,
+    shared: Entity<SharedState>,
+    host: AppHost,
+    service: MusicService,
+) -> anyhow::Result<gpui::WindowHandle<AppView>> {
+    let bounds = gpui::Bounds::centered(
+        None,
+        gpui::size(px(1480.0), px(940.0)),
+        cx,
+    );
+    let options = gpui::WindowOptions {
+        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+        window_min_size: Some(gpui::size(px(800.0), px(600.0))),
+        window_decorations: Some(gpui::WindowDecorations::Client),
+        window_background: gpui::WindowBackgroundAppearance::Transparent,
+        app_id: Some("reyalpcisum".to_string()),
+        ..Default::default()
+    };
+    cx.open_window(options, move |window, cx| {
+        cx.new(|cx| AppView::new(window, cx, shared, host, service))
+    })
+}
+
+pub(crate) fn restored_service() -> MusicService {
     let Ok(store) = CookieStore::new("reyalpcisum") else {
         return MusicService::new(None);
     };

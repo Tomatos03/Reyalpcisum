@@ -4,18 +4,12 @@
 //! cargo run -p reyalpcisum-app             # 开发构建
 //! cargo run -p reyalpcisum-app --release   # 低内存发布构建
 //! ```
-//!
-//! 当前为第 6 步：视觉打磨把封面、主题色、歌词和克制动效接起来。
 
 mod app;
 
 use std::sync::Arc;
 
-use app::AppView;
-use gpui::{
-    px, size, AppContext as _, Bounds, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
-    WindowOptions,
-};
+use gpui::{px, AppContext as _};
 
 /// Wayland app_id / X11 桌面条目匹配用。
 const APP_ID: &str = "reyalpcisum";
@@ -50,27 +44,11 @@ fn main() {
             // 方形 1px 外框会在圆角外露出白边；vendored patch 允许关掉它。
             gpui::component::set_window_border_size(px(0.0));
 
-            let bounds = Bounds::centered(None, size(px(1480.0), px(940.0)), cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(800.0), px(600.0))),
-                window_decorations: Some(WindowDecorations::Client),
-                window_background: WindowBackgroundAppearance::Transparent,
-                app_id: Some(APP_ID.to_string()),
-                ..Default::default()
-            };
-
-            // 主窗口与 OSD 歌词窗口共享同一份播放状态实体。
+            // 播放控制器与托盘服务由长寿命宿主持有，窗口重建时不中断。
+            let service = app::restored_service();
+            let host = app::host::AppHost::start(service.clone(), cx);
             let shared = cx.new(|_| app::state::SharedState::new());
 
-            // open_window 会挂上 Root：弹窗、通知、tooltip 后续可直接用。
-            let main_shared = shared.clone();
-            gpui::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| AppView::new(window, cx, main_shared))
-            })
-            .expect("打开主窗口失败");
-
-            // 歌词展示已由主窗口内的沉浸式页面承载，不再额外创建独立窗口。
-            drop(shared);
+            app::open_main_window(cx, shared, host, service).expect("打开主窗口失败");
         });
 }

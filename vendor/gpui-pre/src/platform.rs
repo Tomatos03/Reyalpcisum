@@ -1268,6 +1268,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         answers: &[PromptButton],
     ) -> Option<oneshot::Receiver<usize>>;
     fn activate(&self);
+    /// 供 Wayland 托盘在激活前注入已有的 XDG activation token。
+    /// 其它平台无需支持。
+    fn set_activation_token(&self, _token: String) {}
     /// Requests that the operating system draw attention to this window.
     fn request_attention(&self) {}
     fn is_active(&self) -> bool;

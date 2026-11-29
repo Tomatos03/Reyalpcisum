@@ -55,15 +55,25 @@ static TRAY_PIXMAPS_LIGHT: LazyLock<Vec<Icon>> =
 static TRAY_PIXMAPS_DARK: LazyLock<Vec<Icon>> =
     LazyLock::new(|| vec![tray_pixmap(TRAY_DARK_22), tray_pixmap(TRAY_DARK_44)]);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrayCommand {
-    ShowMainWindow,
+    ShowMainWindow { token: Option<String> },
     TogglePlayback,
     Previous,
     Next,
     ToggleRepeat,
     AddFavorite,
     Quit,
+}
+
+/// SNI 的 activation token 可能比点击事件稍晚到；短重试由 ksni 文档建议。
+fn show_window_command() -> TrayCommand {
+    let mut token = ksni::current_xdg_activation_token();
+    if token.is_none() {
+        std::thread::sleep(Duration::from_millis(2));
+        token = ksni::current_xdg_activation_token();
+    }
+    TrayCommand::ShowMainWindow { token }
 }
 
 struct TrayState {
@@ -138,7 +148,7 @@ impl ksni::Tray for TrayState {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        let _ = self.commands.send(TrayCommand::ShowMainWindow);
+        let _ = self.commands.send(show_window_command());
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -148,7 +158,7 @@ impl ksni::Tray for TrayState {
                 label: "Show Main Window".into(),
                 icon_name: "window".into(),
                 activate: Box::new(|tray: &mut Self| {
-                    let _ = tray.commands.send(TrayCommand::ShowMainWindow);
+                    let _ = tray.commands.send(show_window_command());
                 }),
                 ..Default::default()
             }

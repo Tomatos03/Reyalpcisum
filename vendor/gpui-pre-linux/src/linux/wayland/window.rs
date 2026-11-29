@@ -127,6 +127,8 @@ pub struct WaylandWindowState {
     visibility: WindowVisibility,
     tiling: Tiling,
     window_bounds: Bounds<Pixels>,
+    /// 外部注入的 XDG activation token（托盘 SNI 提供），激活窗口时优先使用。
+    activation_token: Option<String>,
     client: WaylandClientStatePtr,
     handle: AnyWindowHandle,
     active: bool,
@@ -626,6 +628,7 @@ impl WaylandWindowState {
             visibility: WindowVisibility::Visible,
             tiling: Tiling::default(),
             window_bounds: options.bounds,
+            activation_token: None,
             in_progress_configure: None,
             resize_throttle: false,
             client,
@@ -1856,7 +1859,22 @@ impl PlatformWindow for WaylandWindow {
         None
     }
 
+    fn set_activation_token(&self, token: String) {
+        self.borrow_mut().activation_token = Some(token);
+    }
+
     fn activate(&self) {
+        // 托盘点击时 compositor 给出的 token 有用户手势语义，优先使用。
+        // 必须让 borrow_mut() 的临时 guard 先释放，否则再次 borrow() 会 panic。
+        let external_token = self.borrow_mut().activation_token.take();
+        if let Some(token) = external_token {
+            let state = self.borrow();
+            if let Some(activation) = &state.globals.activation {
+                activation.activate(token, &state.surface);
+            }
+            return;
+        }
+
         // Try to request an activation token. Even though the activation is likely going to be rejected,
         // KWin and Mutter can use the app_id to visually indicate we're requesting attention.
         let state = self.borrow();

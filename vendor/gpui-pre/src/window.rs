@@ -6670,6 +6670,12 @@ impl Window {
         self.platform_window.activate();
     }
 
+    /// 注入已有的 XDG activation token，下一次 `activate_window()` 将使用它。
+    /// Wayland 托盘需要用 SNI 提供的 token，否则 compositor 会拒绝激活。
+    pub fn set_activation_token(&self, token: String) {
+        self.platform_window.set_activation_token(token);
+    }
+
     /// Requests that the operating system draw attention to this window.
     pub fn request_attention(&self) {
         self.platform_window.request_attention();
