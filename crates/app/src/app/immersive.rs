@@ -90,32 +90,46 @@ fn register_immersive_volume_pointer(
     });
 }
 
-const DEMO_LINES: [&str; 24] = [
-    "Some things are better left unsaid",
-    "Let stillness linger in this moment",
-    "Light from the window settles on my shoulders",
-    "Hand what's left unsaid to the rhythm",
-    "Walking familiar streets and unfamiliar crossroads",
-    "There's always a melody worth waiting for",
-    "When night gently wraps the city",
-    "May you still hear your own voice",
-    "Some things are better left unsaid",
-    "Let the quiet carry what words cannot",
-    "Light from the window settles on my shoulders",
-    "Hand what's left unsaid to the rhythm",
-    "Walking familiar streets and unfamiliar crossroads",
-    "There's always a melody worth waiting for",
-    "When night gently wraps the city",
-    "May you still hear your own voice",
-    "Some things are better left unsaid",
-    "Let stillness linger in this moment",
-    "Light from the window settles on my shoulders",
-    "Hand what's left unsaid to the rhythm",
-    "Walking familiar streets and unfamiliar crossroads",
-    "There's always a melody worth waiting for",
-    "When night gently wraps the city",
-    "May you still hear your own voice",
-];
+/// 沉浸页统一空状态：曲目或歌词缺失时不填充演示内容，只给一句说明。
+fn immersive_empty_state(title: &str, detail: &str, s: f32) -> AnyElement {
+    div()
+        .w_full()
+        .v_flex()
+        .items_center()
+        .justify_center()
+        .text_center()
+        .gap(px(12.0 * s))
+        .child(
+            div()
+                .w(px(68.0 * s))
+                .h(px(68.0 * s))
+                .rounded(px(20.0 * s))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(m::alpha(0xFFFFFF14))
+                .child(
+                    Icon::new(IconName::Music2)
+                        .w(px(30.0 * s))
+                        .h(px(30.0 * s))
+                        .text_color(m::alpha(0xFFFFFFB8)),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(21.0 * s + 3.0))
+                .font_weight(FontWeight(650.0))
+                .text_color(m::immersive_text())
+                .child(title.to_string()),
+        )
+        .child(
+            div()
+                .text_size(px(13.0 * s + 3.0))
+                .text_color(m::alpha(0xFFFFFF9E))
+                .child(detail.to_string()),
+        )
+        .into_any_element()
+}
 
 /// 全屏页内的图标按钮：背景/前景按参考稿 180ms 过渡，保留按下阻尼反馈。
 fn immersive_icon_button<F>(
@@ -226,12 +240,16 @@ impl super::AppView {
         let title = player
             .track()
             .map(|track| track.title().to_string())
-            .unwrap_or_else(|| "Not playing".to_string());
+            .unwrap_or_default();
         let artist = player
             .track()
             .map(|track| track.artist().to_string())
             .unwrap_or_default();
-        let initial = title.chars().next().unwrap_or('M').to_string();
+        let initial = title
+            .chars()
+            .next()
+            .map(|c| c.to_string())
+            .unwrap_or_default();
 
         // 封面：对齐 HTML 生成图的 400×400 构图（圆环 75%/47%，字 96px）。
         let art_side = px(if narrow {
@@ -323,38 +341,17 @@ impl super::AppView {
                 .into_any_element(),
         };
 
-        // 实际歌词为空时使用参考 HTML 的八行演示文案，按其总时长均分时间点。
-        let real_lines = player.lyric().lines();
-        let demo_span = if player.duration().is_zero() {
-            Duration::from_secs(8)
-        } else {
-            player.duration().div_f64(DEMO_LINES.len() as f64)
-        };
-        let lyric_data: Vec<(Duration, String)> = if real_lines.is_empty() {
-            DEMO_LINES
+        let lyric_data: Vec<(Duration, String)> = player
+            .lyric()
+            .lines()
+            .iter()
+            .map(|line| (line.time(), line.text().to_string()))
+            .collect();
+        let active_index = active_time.and_then(|time| {
+            lyric_data
                 .iter()
-                .enumerate()
-                .map(|(ix, text)| (demo_span.mul_f64(ix as f64), (*text).to_string()))
-                .collect()
-        } else {
-            real_lines
-                .iter()
-                .map(|line| (line.time(), line.text().to_string()))
-                .collect()
-        };
-        let active_index = active_time
-            .and_then(|time| {
-                lyric_data
-                    .iter()
-                    .position(|(line_time, _)| *line_time == time)
-            })
-            .or_else(|| {
-                if real_lines.is_empty() && !lyric_data.is_empty() {
-                    Some(3)
-                } else {
-                    None
-                }
-            });
+                .position(|(line_time, _)| *line_time == time)
+        });
 
         let active_font = (window.viewport_size().width.as_f32() * 0.019).clamp(19.0 * s, 24.0 * s);
         let lyric_font = (window.viewport_size().width.as_f32() * 0.0165).clamp(17.0 * s, 21.0 * s);
@@ -370,6 +367,10 @@ impl super::AppView {
         // 活跃行记录给打断逻辑用：用户滚动时把当前行标记为已处理，
         // 这样同一行不会在下一帧又触发一次居中。
         self.active_lyric_index = active_index;
+        if active_index.is_none() {
+            self.centered_lyric = None;
+            self.lyrics_follow_anim = None;
+        }
         // 只有活跃歌词进入下一行时才重新定位，且用平滑滚动而不是瞬间跳转。
         if let Some(index) = active_index {
             if self.centered_lyric != Some(index) {
@@ -880,6 +881,7 @@ impl super::AppView {
                     )),
             );
 
+        let has_lyrics = !lyric_rows.is_empty();
         let lyrics_list = div()
             .id("immersive-lyrics-lines")
             .track_scroll(&self.lyrics_scroll)
@@ -889,8 +891,13 @@ impl super::AppView {
             .overflow_y_scroll()
             .max_h(px(lyrics_max_height))
             .pr(scaled(8.0))
+            .when(!has_lyrics, |el| {
+                el.h(px(lyrics_max_height)).items_center().justify_center()
+            })
             .when(narrow, |el| el.pt(scaled(4.0)).pb(scaled(4.0)))
-            .when(!narrow, |el| el.pt(scaled(280.0)).pb(scaled(280.0)))
+            .when(!narrow && has_lyrics, |el| {
+                el.pt(scaled(280.0)).pb(scaled(280.0))
+            })
             // 歌词空白处可拖动窗口；歌词行自己会 stop_propagation。
             // 按下也视为用户介入：先中断正在进行的重定位。
             .on_mouse_down(
@@ -904,7 +911,14 @@ impl super::AppView {
             .on_scroll(cx.listener(|this, _: &gpui::ScrollEvent, _, _| {
                 this.interrupt_lyrics_follow();
             }))
-            .children(lyric_rows);
+            .children(lyric_rows)
+            .when(!has_lyrics, |el| {
+                el.child(immersive_empty_state(
+                    "No lyrics available",
+                    "Lyrics for this song aren't available yet.",
+                    s,
+                ))
+            });
 
         let mut right = div().min_w_0().v_flex();
         right = if narrow {
@@ -980,7 +994,20 @@ impl super::AppView {
                     .justify_center()
                     .when(narrow, |el| el.flex_none())
                     .when(!narrow, |el| el.flex_1().min_h_0())
-                    .child(content.child(left).child(right)),
+                    .child(if has_song {
+                        content.child(left).child(right).into_any_element()
+                    } else {
+                        content
+                            .h_full()
+                            .items_center()
+                            .justify_center()
+                            .child(immersive_empty_state(
+                                "Nothing playing",
+                                "Choose a song from your library to start listening.",
+                                s,
+                            ))
+                            .into_any_element()
+                    }),
             );
         // 覆盖层也要与窗口圆角一致（对应 HTML 桌面容器的 overflow: hidden）。
         super::window_rounding::round_untiled(overlay, window)
