@@ -102,6 +102,16 @@ impl PlaybackState {
     }
 }
 
+/// 系统音频输出设备：`id` 传给 GStreamer sink 的 `device` 属性。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioDevice {
+    pub id: String,
+    /// 下拉框里的短名称。
+    pub display_name: String,
+    /// 完整描述，供 tooltip / 无障碍标签展示。
+    pub description: String,
+}
+
 /// UI 或服务层向播放内核发出的意图。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlayerCommand {
@@ -119,6 +129,10 @@ pub enum PlayerCommand {
     /// 音量百分比，取值范围 0..=100；适配层负责钳制异常值。
     SetVolume {
         volume: u32,
+    },
+    /// 切换音频输出；`None` 恢复系统默认设备。
+    SetAudioDevice {
+        device: Option<String>,
     },
 }
 

@@ -168,8 +168,11 @@ impl Lyric {
     }
 
     /// 返回不晚于给定时刻的最后一行下标，便于 UI 计算当前行与下一行。
+    /// `Lyric::new` 已按时间排序，因此用二分定位而不是逐行扫描。
     pub fn line_index_at(&self, elapsed: Duration) -> Option<usize> {
-        self.lines.iter().rposition(|line| line.time <= elapsed)
+        self.lines
+            .partition_point(|line| line.time <= elapsed)
+            .checked_sub(1)
     }
 }
 

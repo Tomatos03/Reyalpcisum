@@ -5612,6 +5612,8 @@ dependencies = [
  "qrcode",
  "reqwest",
  "reyalpcisum-core",
+ "reyalpcisum-desktop-lyrics",
+ "rust-i18n",
  "tokio",
 ]
 
@@ -5625,6 +5627,16 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "reyalpcisum-desktop-lyrics"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cosmic-text",
+ "resvg 0.45.1",
+ "x11rb",
 ]
 
 [[package]]

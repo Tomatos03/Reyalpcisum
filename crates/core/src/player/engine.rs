@@ -12,7 +12,9 @@ use std::time::Duration;
 use gst::prelude::*;
 use gstreamer as gst;
 
-use crate::player::model::{PlaybackState, PlayerCommand, PlayerError, PlayerEvent};
+use crate::player::model::{
+    AudioDevice, PlaybackState, PlayerCommand, PlayerError, PlayerEvent,
+};
 
 /// GStreamer 播放引擎。持有 playbin、事件通道和 bus watch 守卫。
 pub struct GstreamerPlayer {
@@ -107,6 +109,10 @@ impl GstreamerPlayer {
                 self.pipeline
                     .set_property("volume", f64::from(percent) / 100.0);
             }
+            PlayerCommand::SetAudioDevice { device } => {
+                let sink = self.create_audio_sink(device.as_deref())?;
+                self.pipeline.set_property("audio-sink", sink);
+            }
         }
         Ok(())
     }
@@ -122,6 +128,88 @@ impl GstreamerPlayer {
         let time: gst::ClockTime = self.pipeline.query_duration()?;
         Some(Duration::from_millis(time.mseconds()))
     }
+
+    /// 让设备提供者自己创建 sink 元素，避免假设
+    /// `pulsesink device=<id>` 在所有平台上都成立。
+    fn create_audio_sink(&self, id: Option<&str>) -> Result<Option<gst::Element>, PlayerError> {
+        let Some(id) = id else {
+            return Ok(None);
+        };
+        let (_, device) = monitored_audio_devices()
+            .into_iter()
+            .find(|(device, _)| device.id == id)
+            .ok_or_else(|| PlayerError::Create(format!("音频设备已不可用：{id}")))?;
+        let sink = device.create_element(None).map_err(|error| {
+            PlayerError::Create(format!("创建音频输出元素失败：{error}"))
+        })?;
+        Ok(Some(sink))
+    }
+}
+
+/// 枚举系统音频输出设备（Audio/Sink）。只保留 PulseAudio / PipeWire
+/// 提供的 sink，它们的 `node.name` 是可跨重启保存的稳定身份。
+pub fn list_audio_devices() -> Vec<AudioDevice> {
+    monitored_audio_devices()
+        .into_iter()
+        .map(|(device, _)| device)
+        .collect()
+}
+
+/// 同时返回 GStreamer 设备对象，供 `create_element()` 使用。
+fn monitored_audio_devices() -> Vec<(AudioDevice, gst::Device)> {
+    if gst::init().is_err() {
+        return Vec::new();
+    }
+    let monitor = gst::DeviceMonitor::new();
+    // 这只是粗筛：Audio/Sink 祖先类。真正的 provider 校验在下面。
+    monitor.add_filter(Some("Audio/Sink"), None);
+    let mut devices: Vec<(AudioDevice, gst::Device)> = monitor
+        .devices()
+        .into_iter()
+        .filter_map(|device| {
+            let properties = device.properties()?;
+            match properties.name().as_str() {
+                "pulse-proplist" | "pipewire-proplist" => {}
+                _ => return None,
+            }
+            let id = properties.get::<String>("node.name").ok()?;
+            if id.is_empty() {
+                return None;
+            }
+            // 优先用 PulseAudio / PipeWire 的短别名，避免下拉框显示不下；
+            // 没有别名时才回退到完整描述。
+            let display_name = [
+                "node.nick",
+                "device.nick",
+                "node.description",
+                "device.description",
+            ]
+            .iter()
+            .find_map(|key| properties.get::<String>(*key).ok())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| device.display_name().to_string());
+            let description = [
+                "node.description",
+                "device.description",
+            ]
+            .iter()
+            .find_map(|key| properties.get::<String>(*key).ok())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| display_name.clone());
+            Some((
+                AudioDevice {
+                    id,
+                    display_name,
+                    description,
+                },
+                device,
+            ))
+        })
+        .collect();
+    devices.sort_by(|a, b| a.0.id.cmp(&b.0.id));
+    devices.dedup_by(|a, b| a.0.id == b.0.id);
+    devices.sort_by(|a, b| a.0.display_name.cmp(&b.0.display_name));
+    devices
 }
 
 impl Drop for GstreamerPlayer {
@@ -216,6 +304,7 @@ fn emit(sender: &Sender<PlayerEvent>, event: PlayerEvent) -> bool {
 fn state_error(error: gst::StateChangeError) -> PlayerError {
     PlayerError::State(error.to_string())
 }
+
 
 fn from_gst_state(state: gst::State) -> Option<PlaybackState> {
     match state {

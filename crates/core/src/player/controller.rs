@@ -31,6 +31,14 @@ pub enum PlayerControllerCommand {
     PlaySong {
         song_id: u64,
     },
+    /// 把歌曲追加到当前队列末尾，不打断正在播放的曲目。
+    Enqueue {
+        song_ids: Vec<u64>,
+    },
+    /// 按新顺序替换队列；当前曲目继续播放，不重新加载地址。
+    ReorderQueue {
+        song_ids: Vec<u64>,
+    },
     Next,
     Previous,
     Pause,
@@ -43,6 +51,10 @@ pub enum PlayerControllerCommand {
     },
     SetVolume {
         volume: u32,
+    },
+    /// 切换音频输出设备；`None` 恢复系统默认。
+    SetOutputDevice {
+        device: Option<String>,
     },
     SetRepeat {
         mode: RepeatMode,
@@ -175,6 +187,11 @@ impl PlayerController {
         self.volume
     }
 
+    /// 当前播放位置，供 MPRIS 启动时发布快照。
+    pub fn position(&self) -> Duration {
+        self.player.position().unwrap_or_default()
+    }
+
     pub fn is_shuffled(&self) -> bool {
         self.queue.is_shuffled()
     }
@@ -203,6 +220,17 @@ impl PlayerController {
                 self.queue.replace_songs(vec![song_id]);
                 self.queue.start();
                 self.load_current(None).await?;
+            }
+            PlayerControllerCommand::Enqueue { song_ids } => {
+                self.queue.append(&song_ids);
+            }
+            PlayerControllerCommand::ReorderQueue { song_ids } => {
+                let was_shuffled = self.queue.is_shuffled();
+                // replace_songs 会保留 current_song，因此不需要重新加载当前曲目。
+                self.queue.replace_songs(song_ids);
+                if was_shuffled {
+                    self.emit(PlayerControllerEvent::ShuffleChanged { enabled: false })?;
+                }
             }
             PlayerControllerCommand::Next => {
                 if self.queue.next().is_some() {
@@ -254,6 +282,10 @@ impl PlayerController {
                 self.emit(PlayerControllerEvent::VolumeChanged {
                     volume: self.volume,
                 })?;
+            }
+            PlayerControllerCommand::SetOutputDevice { device } => {
+                self.player
+                    .handle(&PlayerCommand::SetAudioDevice { device })?;
             }
             PlayerControllerCommand::SetRepeat { mode } => {
                 self.queue.set_repeat(mode);

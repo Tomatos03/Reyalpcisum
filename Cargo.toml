@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "crates/app"]
+members = ["crates/core", "crates/lyrics", "crates/app"]
 resolver = "2"
 
 # gpui-component 0.8.1 upstream hard-codes a square 1px client window border,

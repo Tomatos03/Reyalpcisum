@@ -48,6 +48,17 @@ impl PlaybackQueue {
         self.shuffle
     }
 
+    /// 把歌曲追加到队列末尾，不打断当前播放。
+    /// 随机模式下新歌曲也进入播放顺序的末尾。
+    pub fn append(&mut self, ids: &[u64]) {
+        self.song_ids.extend_from_slice(ids);
+        if self.shuffle {
+            self.play_order.extend_from_slice(ids);
+        } else {
+            self.play_order = self.song_ids.clone();
+        }
+    }
+
     /// 启用随机播放。`order` 必须是 `song_ids` 的一个排列，由服务层生成。
     /// 切换时按歌曲 ID 保持当前歌曲；若它不在新顺序里，`next` 会从第一首开始。
     pub fn enable_shuffle(&mut self, order: Vec<u64>) {
@@ -261,6 +272,19 @@ mod tests {
         assert_eq!(queue.cursor(), Some(1));
         assert_eq!(queue.song_ids(), &[9u64, 2, 8]);
         assert_eq!(queue.next(), Some(8));
+    }
+
+    #[test]
+    fn reordering_keeps_current_song_and_applies_new_order() {
+        let mut queue = PlaybackQueue::new(vec![1, 2, 3, 4]);
+        assert_eq!(queue.start_at(2), Some(2));
+
+        queue.replace_songs(vec![1, 3, 4, 2]);
+
+        assert_eq!(queue.current(), Some(2));
+        assert_eq!(queue.play_order(), &[1, 3, 4, 2]);
+        assert_eq!(queue.cursor(), Some(3));
+        assert_eq!(queue.next(), Some(1));
     }
 
     #[test]

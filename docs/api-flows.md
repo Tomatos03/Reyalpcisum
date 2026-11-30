@@ -155,7 +155,7 @@ sequenceDiagram
 2. `ProfileStore::load` → 读取 `uid` / `nickname` / `avatar_url` / `refreshable`。
 3. 若 `refreshable=true`，后台先调用 `login_refresh` 并应用新 cookie；刷新失败只记日志，不退出登录。
 4. 并发调用 `login_status`、最近播放、收藏专辑。
-5. `login_status` 返回有效资料则确认 `SignedIn` 并刷新 `session.json`；返回空资料或任一请求返回 301 则清理会话。
+5. `login_status` 从 `/api/w/nuser/account/get` 响应的**顶层** `profile` 读取用户资料（兼容旧的 `data.profile` 包装）；返回有效资料则确认 `SignedIn` 并刷新 `session.json`，返回空资料或任一请求返回 301 则清理会话。
 
 ### 共享会话
 
