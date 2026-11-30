@@ -10,6 +10,7 @@ use ksni::blocking::{Handle as TrayHandle, TrayMethods as _};
 use ksni::menu::StandardItem;
 use ksni::{Category, Icon, MenuItem, Status, ToolTip};
 use reyalpcisum_core::library::queue::RepeatMode;
+use rust_i18n::t;
 use tokio::sync::mpsc::UnboundedSender;
 
 /// 托盘图标是独立简化波形，不从软件图标反色派生；命名按使用场景：
@@ -85,11 +86,11 @@ struct TrayState {
 }
 
 impl TrayState {
-    fn repeat_label(&self) -> &'static str {
+    fn repeat_label(&self) -> String {
         match self.repeat {
-            RepeatMode::None => "Off",
-            RepeatMode::All => "All",
-            RepeatMode::One => "One",
+            RepeatMode::None => t!("tray.repeat_off").to_string(),
+            RepeatMode::All => t!("tray.repeat_all").to_string(),
+            RepeatMode::One => t!("tray.repeat_one").to_string(),
         }
     }
 
@@ -152,10 +153,14 @@ impl ksni::Tray for TrayState {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let toggle_label = if self.playing { "Pause" } else { "Play" };
+        let toggle_label = if self.playing {
+            t!("player.pause")
+        } else {
+            t!("player.play")
+        };
         vec![
             StandardItem {
-                label: "Show Main Window".into(),
+                label: t!("tray.show_window").to_string(),
                 icon_name: "window".into(),
                 activate: Box::new(|tray: &mut Self| {
                     let _ = tray.commands.send(show_window_command());
@@ -173,7 +178,7 @@ impl ksni::Tray for TrayState {
             }
             .into(),
             StandardItem {
-                label: "Previous".into(),
+                label: t!("player.previous").to_string(),
                 activate: Box::new(|tray: &mut Self| {
                     let _ = tray.commands.send(TrayCommand::Previous);
                 }),
@@ -181,7 +186,7 @@ impl ksni::Tray for TrayState {
             }
             .into(),
             StandardItem {
-                label: "Next".into(),
+                label: t!("player.next").to_string(),
                 activate: Box::new(|tray: &mut Self| {
                     let _ = tray.commands.send(TrayCommand::Next);
                 }),
@@ -189,7 +194,7 @@ impl ksni::Tray for TrayState {
             }
             .into(),
             StandardItem {
-                label: format!("Repeat: {}", self.repeat_label()),
+                label: t!("tray.repeat", label = self.repeat_label()).to_string(),
                 icon_name: "media-playlist-repeat".into(),
                 activate: Box::new(|tray: &mut Self| {
                     let _ = tray.commands.send(TrayCommand::ToggleRepeat);
@@ -198,7 +203,7 @@ impl ksni::Tray for TrayState {
             }
             .into(),
             StandardItem {
-                label: "Add to Favorites".into(),
+                label: t!("tray.add_favorite").to_string(),
                 activate: Box::new(|tray: &mut Self| {
                     let _ = tray.commands.send(TrayCommand::AddFavorite);
                 }),
@@ -207,7 +212,7 @@ impl ksni::Tray for TrayState {
             .into(),
             MenuItem::Separator,
             StandardItem {
-                label: "Quit".into(),
+                label: t!("tray.quit").to_string(),
                 icon_name: "application-exit".into(),
                 activate: Box::new(|tray: &mut Self| {
                     let _ = tray.commands.send(TrayCommand::Quit);
@@ -221,12 +226,11 @@ impl ksni::Tray for TrayState {
 
 pub struct AppTray {
     handle: Option<TrayHandle<TrayState>>,
-    error: Option<String>,
     dark_icon: bool,
 }
 
 impl AppTray {
-    /// 启动托盘；失败时保留文案供设置页显示，不影响主界面。
+    /// 启动托盘；失败时记录到标准错误，不影响主界面。
     pub fn start(commands: UnboundedSender<TrayCommand>) -> Self {
         let (tx, rx) = sync_channel(1);
         std::thread::spawn(move || {
@@ -244,24 +248,29 @@ impl AppTray {
         match rx.recv_timeout(Duration::from_secs(2)) {
             Ok(Ok(handle)) => Self {
                 handle: Some(handle),
-                error: None,
                 dark_icon: false,
             },
-            Ok(Err(error)) => Self {
-                handle: None,
-                error: Some(error),
-                dark_icon: false,
-            },
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Self {
-                handle: None,
-                error: Some("Tray startup timed out".into()),
-                dark_icon: false,
-            },
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Self {
-                handle: None,
-                error: Some("Tray startup failed".into()),
-                dark_icon: false,
-            },
+            Ok(Err(error)) => {
+                eprintln!("Starting system tray failed: {error}");
+                Self {
+                    handle: None,
+                    dark_icon: false,
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                eprintln!("Starting system tray timed out");
+                Self {
+                    handle: None,
+                    dark_icon: false,
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                eprintln!("Starting system tray failed: worker disconnected");
+                Self {
+                    handle: None,
+                    dark_icon: false,
+                }
+            }
         }
     }
 
@@ -287,14 +296,12 @@ impl AppTray {
         }
     }
 
-    pub fn status(&self) -> String {
-        match &self.handle {
-            Some(handle) if !handle.is_closed() => "Enabled".into(),
-            Some(_) => "Service stopped".into(),
-            None => format!(
-                "Unavailable: {}",
-                self.error.as_deref().unwrap_or("Unknown reason")
-            ),
+    /// 语言切换后让 SNI 客户端重新读取菜单文案。
+    pub fn refresh_labels(&self) {
+        if let Some(handle) = &self.handle {
+            handle.update(|state| {
+                state.title = state.title.clone();
+            });
         }
     }
 

@@ -1,24 +1,35 @@
 //! 首页视图：欢迎卡片、最近播放、收藏专辑都来自 API，不再填充静态演示数据。
 
+use rust_i18n::t;
+
+use std::ops::Range;
+
 use gpui::base::{h_flex, StyledExt as _};
 use gpui::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui::component::ActiveTheme;
 
 use gpui::{
     div, img, AnyElement, Context, ElementId, Entity, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement, ObjectFit, ParentElement as _, RetainAllImageCache,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
+    IntoElement, ObjectFit, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Window,
 };
 use reyalpcisum_core::library::model::Song;
 use reyalpcisum_core::service::catalog::CatalogAlbum;
 
+use crate::app::image_cache::BoundedImageCache;
+
 // 参考稿像素在渲染时按窗口大小等比缩放。
 use super::super::metrics as m;
 use super::super::metrics::sp as px;
-use super::super::state::{AuthState, NavPage};
+
+use super::super::state::{AuthState, CollectionRef, NavPage};
 use super::super::{AppView, HomeLoadState};
 
 use super::common::*;
+use super::content_widgets::{
+    content_list_state, virtual_grid_height, virtual_rows, ContentEmpty, ContentSkeleton,
+    VirtualListSpec,
+};
 
 const COVER_COLORS: [u32; 4] = [0x303035, 0x45454B, 0x5A5A61, 0x77777E];
 
@@ -35,49 +46,41 @@ fn cover_mark(text: &str, fallback: char) -> String {
         .to_string()
 }
 
-/// 三块内容共用的状态渲染：加载 / 失败重试 / 空 / 正常内容。
+/// 三块内容共用的状态渲染：骨架 / 失败重试 / 空 / 正常内容。
 fn home_section_content(
     cx: &mut Context<AppView>,
     state: &HomeLoadState,
     loading: &str,
-    empty: &str,
+    empty: ContentEmpty<'_>,
     retry_id: &'static str,
     is_empty: bool,
+    skeleton: ContentSkeleton,
     content: AnyElement,
 ) -> AnyElement {
-    match state {
-        HomeLoadState::Idle | HomeLoadState::Loading => div()
-            .py(px(18.0))
-            .child(note_text(cx, loading))
-            .into_any_element(),
-        HomeLoadState::Failed(error) => div()
-            .py(px(18.0))
-            .v_flex()
-            .gap(px(8.0))
-            .child(note_text(cx, error))
-            .child(
-                link_button(cx, retry_id, "Retry")
-                    .on_click(cx.listener(|this, _, _, cx| this.load_home(cx))),
-            )
-            .into_any_element(),
-        HomeLoadState::Ready if is_empty => div()
-            .py(px(18.0))
-            .child(note_text(cx, empty))
-            .into_any_element(),
-        HomeLoadState::Ready => content,
-    }
+    content_list_state(
+        cx,
+        state,
+        loading,
+        empty,
+        retry_id,
+        AppView::load_home,
+        is_empty,
+        skeleton,
+        content,
+    )
 }
 
 /// 最近播放磁贴：用曲目 ID 做 ElementId，封面走共享图片缓存，首字灰阶兜底。
 fn recent_song_tile(
     cx: &mut Context<AppView>,
     window: &mut Window,
-    images: &Entity<RetainAllImageCache>,
+    images: &Entity<BoundedImageCache>,
     song: &Song,
 ) -> Button {
-    let key = format!("home-recent-{}", song.id());
+    let song_id = song.id();
+    let key = format!("home-recent-{song_id}");
     let t = page_hover_t(&key, window, cx, 300);
-    let view = cx.entity();
+    let _view = cx.entity();
     let bg = m::mix(m::soft_black(), m::hover_black(), t);
     let variant = ButtonCustomVariant::new(cx)
         .color(bg)
@@ -88,7 +91,7 @@ fn recent_song_tile(
 
     let title = song.title().to_string();
     let artist = if song.artist().is_empty() {
-        "Unknown artist".to_string()
+        t!("common.unknown_artist").to_string()
     } else {
         song.artist().to_string()
     };
@@ -118,7 +121,7 @@ fn recent_song_tile(
         .filter(|url| !url.is_empty())
         .map(str::to_string)
     {
-        Some(url) => img(url)
+        Some(url) => img(crate::app::image_url::row(&url))
             .image_cache(images)
             .id(("home-recent-cover", song.id()))
             .w(px(42.0))
@@ -133,14 +136,24 @@ fn recent_song_tile(
 
     Button::new(ElementId::NamedInteger("home-recent".into(), song.id()))
         .custom(variant)
-        .accessibility_label(format!("Play {title}"))
+        .accessibility_label(t!("common.play_title", title = title))
         .flex_1()
         .min_w_0()
         .mt(px(-1.0 * t))
         .h(px(64.0))
         .p(px(11.0))
         .rounded(px(12.0))
-        .on_hover(page_hover(&view, &key))
+        .on_hover(page_hover(&key))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            let song = this
+                .home_recent
+                .iter()
+                .find(|song| song.id() == song_id)
+                .cloned();
+            if let Some(song) = song {
+                this.play_queue(vec![song], song_id, cx);
+            }
+        }))
         .child(
             h_flex()
                 .w_full()
@@ -176,12 +189,16 @@ fn recent_song_tile(
 fn home_album_card(
     cx: &mut Context<AppView>,
     window: &mut Window,
-    images: &Entity<RetainAllImageCache>,
+    images: &Entity<BoundedImageCache>,
     album: &CatalogAlbum,
+    max_width: f32,
 ) -> AnyElement {
+    let album_id = album.id;
+    let album_name = album.name.clone();
+    let album_cover = album.cover_url.clone();
     let key = format!("home-album-{}", album.id);
     let t = page_hover_t(&key, window, cx, 450);
-    let view = cx.entity();
+    let _view = cx.entity();
     let foreground = cx.theme().foreground;
     let muted = cx.theme().muted_foreground;
     let color = cover_color(album.id);
@@ -190,8 +207,9 @@ fn home_album_card(
         let mark = mark.clone();
         move || {
             div()
-                .absolute()
-                .inset_0()
+                .w_full()
+                .h_full()
+                .rounded(px(13.0))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -203,15 +221,15 @@ fn home_album_card(
                 .into_any_element()
         }
     };
+    // 封面作为普通子节点参与布局，圆角裁剪由外层 overflow_hidden 统一完成。
     let artwork: AnyElement = match album.cover_url.as_str() {
         "" => fallback(),
-        url => img(url.to_string())
+        url => img(crate::app::image_url::card(url))
             .image_cache(images)
             .id(("home-album-cover", album.id))
-            .absolute()
-            .inset_0()
             .w_full()
             .h_full()
+            .rounded(px(13.0))
             .object_fit(ObjectFit::Cover)
             .with_fallback(fallback)
             .into_any_element(),
@@ -223,10 +241,22 @@ fn home_album_card(
         .opacity(1.0 - 0.1 * t)
         .flex_1()
         .min_w_0()
+        .max_w(px(max_width))
         .v_flex()
         .cursor_pointer()
         .active(|style| style.opacity(0.78))
-        .on_hover(page_hover(&view, &key))
+        .on_hover(page_hover(&key))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.go_to_view(
+                NavPage::Playlist,
+                Some(CollectionRef::album(
+                    album_id,
+                    album_name.clone(),
+                    album_cover.clone(),
+                )),
+                cx,
+            );
+        }))
         .child(
             div()
                 .relative()
@@ -268,12 +298,13 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let restoring = self.auth_state == AuthState::Restoring;
-        let explore = soft_button(cx, window, "home-guest-explore", "Explore music").on_click(
+        let explore = soft_button(cx, window, "home-guest-explore", &t!("home.explore_music"))
+            .on_click(
             cx.listener(|this, _, _, cx| {
                 this.go_to_view(NavPage::Discover, None, cx);
             }),
         );
-        let sign_in = primary_button(cx, window, "home-guest-sign-in", "Sign in")
+        let sign_in = primary_button(cx, window, "home-guest-sign-in", &t!("auth.sign_in"))
             .w_full()
             .h(px(40.0))
             .mt(px(4.0))
@@ -288,7 +319,7 @@ impl AppView {
                 cx,
                 layout,
                 None,
-                "Home",
+                &t!("nav.home"),
                 None,
                 Some(explore.into_any_element()),
             ))
@@ -323,9 +354,9 @@ impl AppView {
                             .line_height(m::line_px(28.0))
                             .font_weight(FontWeight(680.0))
                             .child(if restoring {
-                                "Restoring your session…"
+                                t!("home.restoring")
                             } else {
-                                "Your music starts here"
+                                t!("home.starts_here")
                             }),
                     )
                     .child(
@@ -335,9 +366,9 @@ impl AppView {
                             .line_height(m::line_px(19.0))
                             .text_color(cx.theme().muted_foreground)
                             .child(if restoring {
-                                "Checking your saved sign-in. You can still explore music while we verify."
+                                t!("home.verifying")
                             } else {
-                                "Sign in to see recently played songs and the albums in your library."
+                                t!("home.sign_in_hint")
                             }),
                     )
                     .child(div().mt(px(10.0)).w(px(160.0)).child(sign_in))
@@ -346,7 +377,7 @@ impl AppView {
                             .mt(px(2.0))
                             .text_size(m::text_px(11.0))
                             .text_color(cx.theme().muted_foreground)
-                            .child("You can still explore music without signing in."),
+                            .child(t!("home.guest_hint")),
                     ),
             )
     }
@@ -357,23 +388,19 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let explore = soft_button(cx, window, "home-explore", "Explore music").on_click(
+        let explore = soft_button(cx, window, "home-explore", &t!("home.explore_music"))
+            .on_click(
             cx.listener(|this, _, _, cx| {
                 this.go_to_view(NavPage::Discover, None, cx);
             }),
         );
-        let refresh = link_button(cx, "home-refresh", "Refresh")
-            .on_click(cx.listener(|this, _, _, cx| this.load_home(cx)));
-        let actions = h_flex()
-            .items_center()
-            .gap(px(18.0))
-            .child(explore.into_any_element())
-            .child(refresh.into_any_element());
+        let actions = h_flex().items_center().child(explore.into_any_element());
         let see_all =
-            link_button(cx, "home-see-all", "See all").on_click(cx.listener(|this, _, _, cx| {
-                this.go_to_view(NavPage::Playlist, None, cx);
+            link_button(cx, "home-see-all", &t!("common.see_all")).on_click(cx.listener(|this, _, _, cx| {
+                this.go_to_view(NavPage::RecentlyPlayed, None, cx);
             }));
-        let view_albums = link_button(cx, "home-view-albums", "View albums").on_click(cx.listener(
+        let view_albums = link_button(cx, "home-view-albums", &t!("home.view_albums"))
+            .on_click(cx.listener(
             |this, _, _, cx| {
                 this.go_to_view(NavPage::Albums, None, cx);
             },
@@ -381,21 +408,21 @@ impl AppView {
 
         let welcome_title = match (&self.home_user, &self.home_user_state) {
             (Some(profile), HomeLoadState::Ready | HomeLoadState::Loading) => {
-                format!("Welcome back, {}", profile.nickname)
+                t!("home.welcome_back_name", name = profile.nickname).to_string()
             }
-            _ => "Welcome back".to_string(),
+            _ => t!("home.welcome_back").to_string(),
         };
         let welcome_detail = match &self.home_user_state {
             HomeLoadState::Failed(error) => error.clone(),
             HomeLoadState::Ready if self.home_user.is_none() => {
-                "Sign in to personalize this space.".to_string()
+                t!("home.personalize_hint").to_string()
             }
-            _ => "Pick up where you left off, or find something new to listen to.".to_string(),
+            _ => t!("home.pick_up_hint").to_string(),
         };
         let avatar: AnyElement = match &self.home_user {
             Some(profile) if !profile.avatar_url.is_empty() => {
                 let mark = cover_mark(&profile.nickname, '♪');
-                img(profile.avatar_url.clone())
+                img(crate::app::image_url::avatar(&profile.avatar_url))
                     .image_cache(&self.images)
                     .id(("home-avatar", profile.uid))
                     .w(px(66.0))
@@ -408,62 +435,108 @@ impl AppView {
             _ => symbol_square(66.0, "♫").into_any_element(),
         };
 
-        let recent_rows: Vec<AnyElement> = self
-            .home_recent
-            .chunks(layout.quick_columns.max(1))
-            .map(|chunk| {
-                h_flex()
-                    .w_full()
-                    .gap(px(12.0))
-                    .children(
-                        chunk
-                            .iter()
-                            .map(|song| recent_song_tile(cx, window, &self.images, song)),
-                    )
-                    .into_any_element()
-            })
-            .collect();
+        // 网格按行虚拟化：接口数据即使超量，也只为可见行创建卡片元素。
+        let recent_columns = layout.quick_columns.max(1);
+        let recent_rows = (self.home_recent.len() + recent_columns - 1) / recent_columns;
+        let recent_row_height = px(64.0 + 14.0);
+        let recent_scroll = self.home_recent_scroll.clone();
+        let recent_grid = virtual_rows(
+            cx,
+            &self.smooth_scroll,
+            VirtualListSpec {
+                id: "home-recent-grid",
+                scroll: recent_scroll,
+                row_height: recent_row_height,
+                rows: recent_rows,
+                height: virtual_grid_height(window, recent_rows, recent_row_height),
+            },
+            move |this, visible_range: Range<usize>, window, cx| {
+                this.home_recent
+                    .chunks(recent_columns)
+                    .enumerate()
+                    .filter(|(index, _)| visible_range.contains(index))
+                    .map(|(_, chunk)| {
+                        h_flex()
+                            .w_full()
+                            .gap(px(12.0))
+                            .children(
+                                chunk
+                                    .iter()
+                                    .map(|song| recent_song_tile(cx, window, &this.images, song)),
+                            )
+                            .into_any_element()
+                    })
+                    .collect()
+            },
+        );
         let recent_content = home_section_content(
             cx,
             &self.home_recent_state,
-            "Loading recent plays…",
-            "No recent plays yet. Play something to see it here.",
+            &t!("common.loading_recent"),
+            ContentEmpty {
+                glyph: "♪",
+                title: &t!("home.no_recent"),
+                detail: &t!("home.no_recent_hint"),
+                action: None,
+            },
             "home-recent-retry",
-            recent_rows.is_empty(),
-            div()
-                .v_flex()
-                .gap(px(14.0))
-                .children(recent_rows)
-                .into_any_element(),
+            recent_rows == 0,
+            ContentSkeleton::Songs {
+                rows: 3,
+                small: false,
+            },
+            recent_grid,
         );
 
-        let album_rows: Vec<AnyElement> = self
-            .home_albums
-            .chunks(layout.album_columns.max(1))
-            .map(|chunk| {
-                h_flex()
-                    .w_full()
-                    .gap(px(19.0))
-                    .children(
-                        chunk
-                            .iter()
-                            .map(|album| home_album_card(cx, window, &self.images, album)),
-                    )
-                    .into_any_element()
-            })
-            .collect();
+        let album_columns = layout.album_columns.max(1);
+        let card_width = layout.card_width();
+        let album_rows = (self.home_albums.len() + album_columns - 1) / album_columns;
+        let album_row_height = px(card_width + 46.0 + 19.0);
+        let album_scroll = self.home_album_scroll.clone();
+        let album_grid = virtual_rows(
+            cx,
+            &self.smooth_scroll,
+            VirtualListSpec {
+                id: "home-album-grid",
+                scroll: album_scroll,
+                row_height: album_row_height,
+                rows: album_rows,
+                height: virtual_grid_height(window, album_rows, album_row_height),
+            },
+            move |this, visible_range: Range<usize>, window, cx| {
+                this.home_albums
+                    .chunks(album_columns)
+                    .enumerate()
+                    .filter(|(index, _)| visible_range.contains(index))
+                    .map(|(_, chunk)| {
+                        h_flex()
+                            .w_full()
+                            .gap(px(19.0))
+                            .children(chunk.iter().map(|album| {
+                                home_album_card(cx, window, &this.images, album, card_width)
+                            }))
+                            .into_any_element()
+                    })
+                    .collect()
+            },
+        );
         let album_content = home_section_content(
             cx,
             &self.home_albums_state,
-            "Loading saved albums…",
-            "No saved albums yet. Albums you save will show up here.",
+            &t!("home.loading_albums"),
+            ContentEmpty {
+                glyph: "◉",
+                title: &t!("home.no_albums"),
+                detail: &t!("home.no_albums_hint"),
+                action: None,
+            },
             "home-albums-retry",
-            album_rows.is_empty(),
-            div()
-                .v_flex()
-                .gap(px(19.0))
-                .children(album_rows)
-                .into_any_element(),
+            album_rows == 0,
+            ContentSkeleton::Grid {
+                cards: 3,
+                columns: layout.album_columns,
+            },
+            album_grid,
         );
 
         div()
@@ -474,7 +547,7 @@ impl AppView {
                 cx,
                 layout,
                 None,
-                "Home",
+                &t!("nav.home"),
                 None,
                 Some(actions.into_any_element()),
             ))
@@ -515,7 +588,7 @@ impl AppView {
                     .v_flex()
                     .gap(px(14.0))
                     .child(section_heading(
-                        "Recently played",
+                        &t!("nav.recent"),
                         Some(see_all.into_any_element()),
                     ))
                     .child(recent_content),
@@ -525,7 +598,7 @@ impl AppView {
                     .mb(px(37.0))
                     .v_flex()
                     .child(section_heading(
-                        "Albums in your library",
+                        &t!("home.library_albums"),
                         Some(view_albums.into_any_element()),
                     ))
                     .child(album_content),

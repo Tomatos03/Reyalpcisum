@@ -1,5 +1,7 @@
 //! 登录页：邮箱 / 手机号 / 二维码三种真实登录方式，视觉遵循 Apple Style。
 
+use rust_i18n::t;
+
 use gpui::base::StyledExt as _;
 use gpui::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui::component::input::{Input, InputState};
@@ -44,8 +46,8 @@ impl AppView {
                 cx,
                 layout,
                 None,
-                "Sign in",
-                Some("Scan to sign in, or use your account."),
+                &t!("auth.sign_in"),
+                Some(&t!("login.subtitle")),
                 None,
             ))
             .child(
@@ -71,7 +73,7 @@ impl AppView {
                                     .child(self.login_tab_link(
                                         LoginTab::Email,
                                         "login-email",
-                                        "Email",
+                                        &t!("login.email"),
                                         tab,
                                         cx,
                                     ))
@@ -79,7 +81,7 @@ impl AppView {
                                     .child(self.login_tab_link(
                                         LoginTab::Phone,
                                         "login-phone",
-                                        "Phone",
+                                        &t!("login.phone"),
                                         tab,
                                         cx,
                                     ))
@@ -87,7 +89,7 @@ impl AppView {
                                     .child(self.login_tab_link(
                                         LoginTab::Qr,
                                         "login-qr",
-                                        "QR code",
+                                        &t!("login.qr_code"),
                                         tab,
                                         cx,
                                     )),
@@ -105,14 +107,14 @@ impl AppView {
 
     fn render_qr_sign_in(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let prompt = match &self.qr_status {
-            QrStatus::Idle => "Choose a sign-in method",
-            QrStatus::Loading => "Preparing the sign-in code…",
-            QrStatus::Refreshing => "This code expired. Getting a new one…",
-            QrStatus::Waiting => "Open the Netease Cloud Music app to scan this code",
+            QrStatus::Idle => t!("login.choose_method").to_string(),
+            QrStatus::Loading => t!("login.preparing").to_string(),
+            QrStatus::Refreshing => t!("login.refreshing").to_string(),
+            QrStatus::Waiting => t!("login.scan_hint").to_string(),
             // 802 的提示移到二维码覆层上，避免和遮罩内文案重复。
-            QrStatus::Scanned => "",
-            QrStatus::Expired => "This code expired. Refresh to get another one.",
-            QrStatus::Failed(message) => message.as_str(),
+            QrStatus::Scanned => String::new(),
+            QrStatus::Expired => t!("login.code_expired").to_string(),
+            QrStatus::Failed(message) => message.clone(),
         };
 
         div()
@@ -155,7 +157,7 @@ impl AppView {
                                                 .line_height(m::line_px(18.0))
                                                 .font_weight(FontWeight(650.0))
                                                 .text_color(m::qr_confirmation_foreground())
-                                                .child("Waiting for confirmation"),
+                                                .child(t!("login.waiting")),
                                         )
                                         .child(
                                             div()
@@ -163,7 +165,7 @@ impl AppView {
                                                 .line_height(m::line_px(18.0))
                                                 .font_weight(FontWeight(650.0))
                                                 .text_color(m::qr_confirmation_foreground())
-                                                .child("on your phone"),
+                                                .child(t!("login.on_phone")),
                                         ),
                                 )
                             }),
@@ -175,7 +177,7 @@ impl AppView {
                     .line_height(m::line_px(17.0))
                     .text_color(cx.theme().foreground)
                     .text_center()
-                    .child(prompt.to_string()),
+                    .child(prompt),
             )
             .child(
                 Button::new("login-qr-refresh")
@@ -187,15 +189,13 @@ impl AppView {
                             .active(m::blue_soft_active())
                             .shadow(false),
                     )
-                    .label(
-                        if self.qr_status == QrStatus::Loading {
-                            "Preparing…".to_string()
-                        } else if self.qr_status == QrStatus::Refreshing {
-                            "Refreshing…".to_string()
-                        } else {
-                            "Refresh code".to_string()
-                        },
-                    )
+                    .label(if self.qr_status == QrStatus::Loading {
+                        "Preparing…".to_string()
+                    } else if self.qr_status == QrStatus::Refreshing {
+                        "Refreshing…".to_string()
+                    } else {
+                        t!("login.refresh_code").to_string()
+                    })
                     .h(px(24.0))
                     .text_size(m::text_px(11.0))
                     .font_weight(FontWeight(600.0))
@@ -223,9 +223,9 @@ impl AppView {
                 .text_size(m::text_px(11.0))
                 .text_color(m::color(0x6E6E73))
                 .child(if self.qr_status == QrStatus::Loading {
-                    "Loading code"
+                    t!("login.loading_code")
                 } else {
-                    "Code unavailable"
+                    t!("login.code_unavailable")
                 })
                 .into_any_element(),
         }
@@ -238,10 +238,20 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let account_label = match tab {
-            LoginTab::Email => "Email address",
-            _ => "Phone number",
+            LoginTab::Email => t!("login.email_address").to_string(),
+            _ => t!("login.phone_number").to_string(),
+        };
+        let submit_label = if self.login_busy {
+            t!("login.signing_in").to_string()
+        } else {
+            t!("auth.sign_in").to_string()
         };
         let use_code = tab == LoginTab::Phone && self.phone_code_mode;
+        let password_label = if use_code {
+            t!("login.verification_code")
+        } else {
+            t!("login.password")
+        };
 
         div()
             .v_flex()
@@ -256,35 +266,28 @@ impl AppView {
                         .gap(px(9.0))
                         .child(self.auth_method_link(
                             "login-method-password",
-                            "Password",
+                            &t!("login.password"),
                             !self.phone_code_mode,
                             cx,
                         ))
                         .child(div().text_color(m::muted()).child("·"))
                         .child(self.auth_method_link(
                             "login-method-code",
-                            "Verification code",
+                            &t!("login.verification_code"),
                             self.phone_code_mode,
                             cx,
                         )),
                 )
             })
-            .child(field_label(account_label, cx.theme().muted_foreground))
+            .child(field_label(&account_label, cx.theme().muted_foreground))
             .child(text_field(
                 &self.login_account,
                 "login-account",
-                account_label,
+                &account_label,
                 false,
                 cx,
             ))
-            .child(field_label(
-                if use_code {
-                    "Verification code"
-                } else {
-                    "Password"
-                },
-                cx.theme().muted_foreground,
-            ))
+            .child(field_label(&password_label, cx.theme().muted_foreground))
             .child(if use_code {
                 div()
                     .h_flex()
@@ -299,7 +302,7 @@ impl AppView {
                     .child(
                         Input::new(&self.login_code)
                             .id("login-code")
-                            .aria_label("Verification code")
+                            .aria_label(t!("login.verification_code"))
                             .appearance(false)
                             .bordered(false)
                             .focus_bordered(false)
@@ -322,9 +325,9 @@ impl AppView {
                             .label(if self.captcha_sending {
                                 "Sending…".to_string()
                             } else if self.captcha_sent {
-                                "Code sent".to_string()
+                                t!("login.code_sent").to_string()
                             } else {
-                                "Send code".to_string()
+                                t!("login.send_code").to_string()
                             })
                             .text_size(m::text_px(11.0))
                             .font_weight(FontWeight(600.0))
@@ -336,26 +339,21 @@ impl AppView {
                 text_field(
                     &self.login_password,
                     "login-password",
-                    "Password",
+                    &t!("login.password"),
                     true,
                     cx,
                 )
-                .into_any_element()
+                    .into_any_element()
             })
             .child(
-                primary_button(
-                    cx,
-                    window,
-                    "login-submit",
-                    if self.login_busy { "Signing in…" } else { "Sign in" },
-                )
-                    .w_full()
-                    .h(px(43.0))
-                    .mt(px(8.0))
-                    .rounded(px(10.0))
-                    .text_size(m::text_px(13.0))
-                    .disabled(self.login_busy || self.captcha_sending)
-                    .on_click(cx.listener(|this, _, _, cx| this.submit_login(cx))),
+                primary_button(cx, window, "login-submit", &submit_label)
+                .w_full()
+                .h(px(43.0))
+                .mt(px(8.0))
+                .rounded(px(10.0))
+                .text_size(m::text_px(13.0))
+                .disabled(self.login_busy || self.captcha_sending)
+                .on_click(cx.listener(|this, _, _, cx| this.submit_login(cx))),
             )
     }
 
@@ -363,7 +361,7 @@ impl AppView {
         &self,
         tab: LoginTab,
         id: &'static str,
-        label: &'static str,
+        label: &str,
         active: LoginTab,
         cx: &mut Context<Self>,
     ) -> Button {
@@ -385,7 +383,7 @@ impl AppView {
     fn auth_method_link(
         &self,
         id: &'static str,
-        label: &'static str,
+        label: &str,
         selected: bool,
         cx: &mut Context<Self>,
     ) -> Button {
@@ -422,7 +420,7 @@ fn tab_variant(selected: bool, cx: &mut Context<AppView>) -> ButtonCustomVariant
 fn text_field(
     state: &gpui::Entity<InputState>,
     id: &'static str,
-    label: &'static str,
+    label: &str,
     masked: bool,
     cx: &mut Context<AppView>,
 ) -> impl IntoElement {
@@ -439,7 +437,7 @@ fn text_field(
         .child(
             Input::new(state)
                 .id(id)
-                .aria_label(label)
+                .aria_label(label.to_string())
                 .appearance(false)
                 .bordered(false)
                 .focus_bordered(false)
@@ -451,7 +449,6 @@ fn text_field(
                 .when(masked, |input| input.mask_toggle()),
         )
 }
-
 
 fn field_label(text: &str, color: Hsla) -> impl IntoElement {
     div()

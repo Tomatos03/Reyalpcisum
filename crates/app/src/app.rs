@@ -3,23 +3,31 @@
 //! 布局、尺寸与配色以 `linux_music_desktop.html` 为基准；网络与播放仍由
 //! core 的服务层和播放控制器负责。
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 mod auth;
 mod close_action;
 mod close_dialog;
-mod data;
 mod dialog;
+
 pub mod host;
 pub mod http;
+pub(crate) mod i18n;
+pub(crate) mod image_cache;
+pub(crate) mod image_url;
 mod immersive;
 mod metrics;
 mod motion;
 mod playback;
 mod player;
+mod presentation;
 pub mod runtime;
+mod settings_store;
 mod sidebar;
+mod smooth_scroll;
 pub mod state;
 pub mod theme;
 mod titlebar;
@@ -27,56 +35,131 @@ mod tray;
 mod views;
 pub(crate) mod window_rounding;
 
-use gpui::base::{transition, Easing, Transition};
+use gpui::base::{transition, Easing, Transition, VirtualListScrollHandle};
 use gpui::component::input::{Input, InputEvent, InputState};
 use gpui::component::scroll::{Scrollbar, ScrollbarAxis};
+
 use gpui::component::select::{SearchableVec, SelectEvent, SelectState};
+use gpui::component::slider::{SliderEvent, SliderState};
 use gpui::component::{ActiveTheme, IndexPath};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     div, ease_out_quint, size, Animation, AnimationExt as _, App, AppContext as _, Bounds, Context,
     ElementId, Entity, FocusHandle, Focusable as _, FontWeight, InteractiveElement as _,
-    IntoElement, MouseButton, ParentElement as _, Render, RetainAllImageCache, ScrollHandle,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions,
+    IntoElement, MouseButton, ParentElement as _, Render, ScrollHandle,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions,
 };
 use reyalpcisum_core::library::model::Song;
 use reyalpcisum_core::library::queue::RepeatMode;
 use reyalpcisum_core::player::controller::{PlayerControllerCommand, PlayerControllerEvent};
-use reyalpcisum_core::service::catalog::{CatalogAlbum, PageRequest, UserProfile};
+use reyalpcisum_core::player::engine::list_audio_devices;
+use reyalpcisum_core::player::model::AudioDevice;
+use reyalpcisum_core::service::catalog::{
+    AlbumDetail, AlbumDynamic, AlbumRequest, ArtistAlbumRequest, CatalogAlbum, CatalogPlaylist,
+    PageRequest, UserPlaylistRequest, UserProfile, UserRequest,
+};
 use reyalpcisum_core::service::cookie::CookieStore;
-use reyalpcisum_core::service::dto::{LikeRequest, SearchAlbum, SearchRequest, SearchType};
+use reyalpcisum_core::service::dto::{
+    LikeRequest, PlaylistDetailRequest, SearchAlbum, SearchRequest, SearchType,
+};
 use reyalpcisum_core::service::music::{MusicService, ServiceError};
 use reyalpcisum_core::service::profile::{CachedSession, ProfileStore};
+use rust_i18n::t;
 
+use self::image_cache::BoundedImageCache;
+use self::views::search::SearchSong;
 // 所有参考稿像素都经过窗口缩放，窗口全屏/缩小时整体等比变化。
 use self::metrics::sp as px;
 
 use close_action::CloseAction;
 use host::AppHost;
+use settings_store::{theme_index, StoredSettings};
 use state::{
-    AuthState, LoginTab, NavPage, QrStatus, SearchFilter, SharedState, ThemeChoice, ViewState,
-    SEARCH_PAGE_ALBUMS, SEARCH_PAGE_SONGS,
+    AuthState, CollectionKind, CollectionRef, DiscoverTab, LibraryFilter, LoginTab, NavPage,
+    ProgressState, QrStatus, SearchFilter, SharedState, ThemeChoice, ViewState,
+    PLAYLIST_PAGE_SONGS, SEARCH_PAGE_ALBUMS, SEARCH_PAGE_SONGS,
 };
+
+/// 启动时读取持久化语言；在创建组件与窗口前应用到全局 locale。
+pub(crate) fn initial_locale() -> i18n::LocaleChoice {
+    StoredSettings::load().locale
+}
+
+fn select_choices<V: Clone + PartialEq + 'static>(
+    items: Vec<i18n::ChoiceItem<V>>,
+    selected: usize,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<SelectState<SearchableVec<i18n::ChoiceItem<V>>>> {
+    cx.new(|cx| {
+        SelectState::new(
+            SearchableVec::new(items),
+            Some(IndexPath::new(selected)),
+            window,
+            cx,
+        )
+    })
+}
+
+fn theme_items() -> Vec<i18n::ChoiceItem<ThemeChoice>> {
+    vec![
+        i18n::ChoiceItem::key(ThemeChoice::Light, "theme.light"),
+        i18n::ChoiceItem::key(ThemeChoice::Dark, "theme.dark"),
+        i18n::ChoiceItem::key(ThemeChoice::System, "theme.system"),
+    ]
+}
+
+fn close_action_items() -> Vec<i18n::ChoiceItem<CloseAction>> {
+    vec![
+        i18n::ChoiceItem::key(CloseAction::Ask, "close.ask"),
+        i18n::ChoiceItem::key(CloseAction::Quit, "close.quit"),
+        i18n::ChoiceItem::key(CloseAction::Minimize, "close.tray"),
+    ]
+}
+
+fn load_more_items() -> Vec<i18n::ChoiceItem<bool>> {
+    vec![
+        i18n::ChoiceItem::key(true, "load_more.scroll"),
+        i18n::ChoiceItem::key(false, "load_more.button"),
+    ]
+}
 
 /// 首页各区块一次取几条。
 const HOME_RECENT_LIMIT: u32 = 6;
 const HOME_ALBUM_LIMIT: u32 = 6;
-
-/// 活跃歌词换行时的一次平滑重定位；用户的滚动/按下会立即中断它。
-#[derive(Clone, Copy)]
-struct LyricsFollowAnim {
-    from: f32,
-    to: f32,
-    started_at: Instant,
-    duration: Duration,
-}
+/// 列表页一次取几条，避免一次请求把整个音乐库拉进内存。
+const LIBRARY_SONG_LIMIT: u32 = 200;
+const LIBRARY_ALBUM_LIMIT: u32 = 200;
+const PLAYLIST_LIMIT: u32 = 60;
+const DISCOVER_LIMIT: u32 = 30;
+const LIKED_DETAIL_LIMIT: usize = 200;
+/// 曲目列表首屏行数，也是滚动到底时一次展开的行数。
+const LIST_PAGE_STEP: usize = 40;
+/// 喜欢列表详情按页补齐的后续页大小。
+const LIKED_DETAIL_PAGE: usize = 100;
+/// 前进/后退历史的最大条目数，避免长会话无限增长。
+const MAX_VIEW_HISTORY: usize = 50;
 
 pub struct AppView {
     query: Entity<InputState>,
     new_playlist_input: Entity<InputState>,
-    playlists: Vec<String>,
+    /// 侧边栏歌单来自账号接口，ID 用于打开真实歌单详情。
+    playlists: Vec<CatalogPlaylist>,
+    playlists_state: HomeLoadState,
+    playlists_revision: u64,
+    /// 当前打开的歌单内容；曲目详情按游标逐页展开。
+    playlist_songs: Vec<Song>,
+    playlist_song_ids: Vec<u64>,
+    playlist_song_cursor: usize,
+    playlist_more_loading: bool,
+    playlist_more_error: Option<String>,
+    last_playlist_scroll_load: Option<Instant>,
+    playlist_detail_state: HomeLoadState,
+    playlist_revision: u64,
     create_playlist_open: bool,
+    /// 专辑简介被截断时打开的全文阅读弹窗。
+    album_description_open: bool,
     /// 退出登录的二次确认弹窗。
     logout_confirm_open: bool,
 
@@ -103,7 +186,43 @@ pub struct AppView {
     login_account: Entity<InputState>,
     login_password: Entity<InputState>,
     login_code: Entity<InputState>,
+    /// 当前播放队列（搜索结果或某个列表页被点开时切到这里）。
     songs: Vec<Song>,
+    /// 曲目页：最近播放的歌曲。
+    library_songs: Vec<Song>,
+    library_songs_state: HomeLoadState,
+    library_revision: u64,
+    library_filter: LibraryFilter,
+    /// 列表渐进渲染：限制一次构建的曲目行数，页面滚动到底再展开。
+    library_visible: usize,
+    liked_visible: usize,
+    playlist_visible: usize,
+    last_list_scroll_load: Option<Instant>,
+    /// 收藏页：完整喜欢列表 ID 与按游标展开的详情。
+    liked_song_ids: Vec<u64>,
+    liked_songs: Vec<Song>,
+    liked_song_cursor: usize,
+    liked_more_loading: bool,
+    liked_more_error: Option<String>,
+    liked_last_load: Option<Instant>,
+    liked_state: HomeLoadState,
+    likes_revision: u64,
+    /// 专辑页：已收藏专辑。
+    library_albums: Vec<CatalogAlbum>,
+    library_albums_state: HomeLoadState,
+    albums_revision: u64,
+    /// 专辑详情末尾的同艺人推荐，来自 `artist_album` 接口。
+    album_similar: Vec<CatalogAlbum>,
+    /// 专辑详情头部的发行信息、简介与动态计数，全部来自专辑接口。
+    album_meta: AlbumDetail,
+    album_dynamic: Option<AlbumDynamic>,
+    /// 发现页：推荐歌单、新碟与分类。
+    discover_playlists: Vec<CatalogPlaylist>,
+    discover_albums: Vec<CatalogAlbum>,
+    discover_categories: Vec<String>,
+    discover_state: HomeLoadState,
+    discover_revision: u64,
+    discover_tab: DiscoverTab,
     /// 首页三块数据各自持有加载状态，避免一处失败拖垮整页。
     home_user: Option<UserProfile>,
     home_user_state: HomeLoadState,
@@ -125,47 +244,85 @@ pub struct AppView {
     search_album_cursor: usize,
     last_search_scroll_load: Option<Instant>,
     search_revision: u64,
+    /// 搜索歌曲的视图模型缓存：按 revision + 已加载数量失效，避免每次 render 全量转换。
+    search_song_views: RefCell<Option<(u64, usize, Rc<Vec<SearchSong>>)>>,
     selected_song_id: Option<u64>,
     playing: bool,
     nav: NavPage,
     playlist_name: String,
+    /// 详情页按 ID 取数据；歌单与专辑共用这一页面。
+    playlist_id: Option<u64>,
+    playlist_kind: CollectionKind,
+    playlist_cover: String,
     view_history: Vec<ViewState>,
     history_index: usize,
     settings: HashMap<&'static str, bool>,
+    /// 加载更多的方式：滚轮接近底部自动加载，或点击列表下方的按钮。
+    load_more_on_scroll: bool,
+    /// 滚轮补间状态，由独立 Entity 驱动，不触发主视图重建。
+    smooth_scroll: Entity<smooth_scroll::SmoothScroll>,
     /// 记住的关窗行为；为 Ask 时每次询问。
     close_preference: CloseAction,
 
     /// 主题偏好与已应用到组件主题的模式（避免每帧重复切换）。
     theme_choice: ThemeChoice,
+    /// 应用文案语言偏好；切换时同步全局 locale 并重绘所有窗口。
+    locale_choice: i18n::LocaleChoice,
+    locale_select: Entity<SelectState<SearchableVec<i18n::ChoiceItem<i18n::LocaleChoice>>>>,
     /// 托盘图标主题；跟随系统时与窗口外观一致。
     tray_theme_choice: ThemeChoice,
     applied_dark: Option<bool>,
     /// 设置页的下拉选择状态（跨帧持有，避免每帧重建菜单）。
-    theme_select: Entity<SelectState<SearchableVec<&'static str>>>,
-    tray_theme_select: Entity<SelectState<SearchableVec<&'static str>>>,
-    close_action_select: Entity<SelectState<SearchableVec<&'static str>>>,
-    output_device_select: Entity<SelectState<SearchableVec<&'static str>>>,
+    theme_select: Entity<SelectState<SearchableVec<i18n::ChoiceItem<ThemeChoice>>>>,
+    tray_theme_select: Entity<SelectState<SearchableVec<i18n::ChoiceItem<ThemeChoice>>>>,
+    close_action_select: Entity<SelectState<SearchableVec<i18n::ChoiceItem<CloseAction>>>>,
+    output_device_select: Entity<SelectState<SearchableVec<i18n::ChoiceItem<String>>>>,
+    /// 真实系统音频输出设备；下拉框显示 display_name，保存/应用使用 id。
+    audio_devices: Vec<AudioDevice>,
+    output_device: String,
+    load_more_select: Entity<SelectState<SearchableVec<i18n::ChoiceItem<bool>>>>,
+    /// 桌面歌词背景透明程度滑块（0–100%），拖动时换算为 opacity 写入 lyrics 配置。
+    transparency_slider: Entity<SliderState>,
     shared: Entity<SharedState>,
+    /// 高频进度独立实体；进度刷新时不应连带整个 AppView。
+    progress: Entity<ProgressState>,
+    /// 播放条里的进度条/时间由独立 Entity 渲染，隔离 20Hz 的失效范围。
+    player_progress: Entity<player::PlayerProgressView>,
     service: MusicService,
     /// 托盘“显示主面板”需要把焦点交回根视图。
     focus_handle: FocusHandle,
 
-    /// 沉浸页歌词列表的滚动位置（滚动条隐藏，只保留滚动能力）。
-    lyrics_scroll: ScrollHandle,
+    /// 沉浸页实时区（歌词列与进度条）独立渲染，避免 20Hz 进度重绘整棵树。
+    immersive_lyrics: Entity<immersive::ImmersiveLyricsView>,
+    immersive_progress: Entity<immersive::ImmersiveProgressView>,
     /// 内容区滚动位置：搜索结果接近底部时自动加载下一页。
     content_scroll: ScrollHandle,
-    /// 已发起自动定位的歌词行；只在活跃行变化时重新发起。
-    centered_lyric: Option<usize>,
-    /// 当前正在播放的歌词行；打断重定位时用来标记"这一行已经处理过"。
-    active_lyric_index: Option<usize>,
-    /// 正在进行的歌词重定位动画；用户滚动会直接清空它。
-    lyrics_follow_anim: Option<LyricsFollowAnim>,
-    images: Entity<RetainAllImageCache>,
+    album_description_scroll: ScrollHandle,
+    fullscreen_overlay_scroll: ScrollHandle,
+    /// 虚拟列表各自的滚动位置；数据分页更新时不应把用户滚回顶部。
+    home_recent_scroll: VirtualListScrollHandle,
+    home_album_scroll: VirtualListScrollHandle,
+    discover_playlist_scroll: VirtualListScrollHandle,
+    discover_album_scroll: VirtualListScrollHandle,
+    library_album_scroll: VirtualListScrollHandle,
+    library_song_scroll: VirtualListScrollHandle,
+    liked_song_scroll: VirtualListScrollHandle,
+    playlist_song_scroll: VirtualListScrollHandle,
+    search_song_scroll: VirtualListScrollHandle,
+    search_album_scroll: VirtualListScrollHandle,
+    images: Entity<BoundedImageCache>,
     /// 长寿命宿主保存播放/托盘命令；窗口重建不中断播放。
     host: AppHost,
     search_task: Task<()>,
     home_task: Task<()>,
+    library_task: Task<()>,
+    likes_task: Task<()>,
+    albums_task: Task<()>,
+    discover_task: Task<()>,
+    playlists_task: Task<()>,
+    playlist_task: Task<()>,
     favorite_task: Task<()>,
+    album_favorite_task: Task<()>,
     qr_task: Task<()>,
     login_task: Task<()>,
     captcha_task: Task<()>,
@@ -173,12 +330,6 @@ pub struct AppView {
     toast_message: Option<String>,
     toast_visible: bool,
     toast_task: Task<()>,
-    /// 侧边栏当前悬停的条目 key（驱动 320ms 背景/文字色过渡）。
-    hovered_nav: Option<String>,
-    /// 标题栏窗口按钮当前悬停的按钮 key（驱动 240ms 背景/图标色过渡）。
-    hovered_control: Option<String>,
-    /// 页面/播放条控件当前悬停的 key（驱动各控件的参考稿过渡）。
-    hovered_page: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -198,6 +349,14 @@ enum HomeLoadState {
     Failed(String),
 }
 
+/// 长列表的数据源：虚拟列表按可见区间触发对应数据源的分页加载。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SongListSource {
+    Library,
+    Liked,
+    Playlist,
+}
+
 impl AppView {
     pub fn new(
         window: &mut Window,
@@ -208,14 +367,33 @@ impl AppView {
     ) -> Self {
         let query = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Search songs, albums, artists...")
+                .placeholder(t!("search.input_placeholder"))
                 .clean_on_escape()
         });
         host.bind_view(cx.entity().downgrade());
-        // 封面缓存保留所有已加载图片，窗口生命周期内不会淘汰。
-        let images = RetainAllImageCache::new(cx);
+        // 封面缓存按 LRU 淘汰，限制解码图片与 GPU 纹理的内存占用。
+        let images = BoundedImageCache::new(cx);
         let focus_handle = cx.focus_handle().tab_stop(true);
         focus_handle.focus(window, cx);
+        let progress = host.progress.clone();
+        let smooth_scroll = cx.new(|_| smooth_scroll::SmoothScroll::new(true));
+        let player_progress =
+            cx.new(|_| player::PlayerProgressView::new(shared.clone(), progress.clone()));
+        let immersive_lyrics = cx.new(|_| {
+            immersive::ImmersiveLyricsView::new(
+                shared.clone(),
+                progress.clone(),
+                smooth_scroll.clone(),
+                host.commands.clone(),
+            )
+        });
+        let immersive_progress = cx.new(|_| {
+            immersive::ImmersiveProgressView::new(
+                shared.clone(),
+                progress.clone(),
+                host.active_view.clone(),
+            )
+        });
 
         let subscription =
             cx.subscribe_in(&query, window, |this, state, event, _, cx| match event {
@@ -231,58 +409,121 @@ impl AppView {
 
         let new_playlist_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Playlist name")
-                .default_value("New playlist")
+                .placeholder(t!("playlist.name_placeholder"))
+                .default_value(t!("playlist.new_default"))
         });
         let login_account =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Email or phone number"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(t!("login.account_placeholder")));
         let login_password = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Password")
+                .placeholder(t!("login.password"))
                 .masked(true)
         });
-        let login_code =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Verification code"));
-        // 设置页下拉框的选中项需要跨帧保留，统一在这里创建状态。
-        let mut select = |items: Vec<&'static str>, selected: usize| {
-            cx.new(|cx| {
-                SelectState::new(
-                    SearchableVec::new(items),
-                    Some(IndexPath::new(selected)),
-                    window,
-                    cx,
-                )
-            })
+        let login_code = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t!("login.verification_code"))
+        });
+        let stored = StoredSettings::load();
+        let locale_choice = stored.locale;
+        // 语言选项是稳定值 + 运行时文案，切换语言后无需重建下拉框。
+        let locale_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(vec![
+                    i18n::ChoiceItem::key(i18n::LocaleChoice::En, "language.en"),
+                    i18n::ChoiceItem::key(i18n::LocaleChoice::ZhCn, "language.zh_cn"),
+                ]),
+                Some(IndexPath::new(locale_choice.index())),
+                window,
+                cx,
+            )
+        });
+        let theme_choice = stored.theme;
+        let tray_theme_choice = stored.tray_theme;
+        let load_more_on_scroll = stored.load_more_on_scroll;
+        let saved_booleans = stored.booleans;
+        let output_device = stored.output_device;
+        let audio_devices = list_audio_devices();
+        // 下拉项的值是稳定的设备 ID；显示文案单独查词库，系统默认可随语言切换。
+        let device_items =
+            std::iter::once(i18n::ChoiceItem::key(
+                String::new(),
+                "device.system_default",
+            ))
+            .chain(audio_devices.iter().map(|device| {
+                i18n::ChoiceItem::text(device.id.clone(), device.display_name.clone())
+            }))
+            .collect::<Vec<_>>();
+        let selected_device = if output_device.is_empty() {
+            None
+        } else {
+            audio_devices
+                .iter()
+                .find(|device| device.id == output_device || device.display_name == output_device)
         };
+        let selected_device_id = selected_device
+            .map(|device| device.id.clone())
+            .unwrap_or_default();
+        let selected_device_index = selected_device.map(|device| device).map_or(0, |device| {
+            audio_devices
+                .iter()
+                .position(|item| item.id == device.id)
+                .map_or(0, |index| index + 1)
+        });
         let close_preference = CloseAction::load();
-        let theme_select = select(vec!["Light", "Dark", "Follow system"], 2);
-        let tray_theme_select = select(vec!["Light", "Dark", "Follow system"], 2);
-        let close_action_select = select(CloseAction::LABELS.to_vec(), close_preference.index());
-        let output_device_select =
-            select(vec!["System default", "Built-in speakers", "Headphones"], 0);
+        let theme_select = select_choices(theme_items(), theme_index(theme_choice), window, cx);
+        let tray_theme_select =
+            select_choices(theme_items(), theme_index(tray_theme_choice), window, cx);
+        let close_action_select =
+            select_choices(close_action_items(), close_preference.index(), window, cx);
+        let load_more_select = select_choices(
+            load_more_items(),
+            if load_more_on_scroll { 0 } else { 1 },
+            window,
+            cx,
+        );
+        let output_device_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(device_items),
+                Some(IndexPath::new(selected_device_index)),
+                window,
+                cx,
+            )
+        });
         let theme_subscription = cx.subscribe(
             &theme_select,
-            |this, _, event: &SelectEvent<SearchableVec<&'static str>>, cx| {
+            |this, _, event: &SelectEvent<SearchableVec<i18n::ChoiceItem<ThemeChoice>>>, cx| {
                 if let SelectEvent::Confirm(Some(value)) = event {
-                    this.theme_choice = match *value {
-                        "Dark" => ThemeChoice::Dark,
-                        "Follow system" => ThemeChoice::System,
-                        _ => ThemeChoice::Light,
-                    };
+                    this.theme_choice = *value;
+                    this.save_settings();
                     cx.notify();
+                }
+            },
+        );
+
+        let locale_subscription = cx.subscribe_in(
+            &locale_select,
+            window,
+            |this,
+             _,
+             event: &SelectEvent<SearchableVec<i18n::ChoiceItem<i18n::LocaleChoice>>>,
+             window,
+             cx| {
+                if let SelectEvent::Confirm(Some(value)) = event {
+                    let choice = *value;
+                    this.locale_choice = choice;
+                    this.save_settings();
+                    i18n::switch(choice, cx);
+                    this.sync_locale_placeholders(window, cx);
+                    this.host.tray_refresh_labels();
                 }
             },
         );
 
         let tray_theme_subscription = cx.subscribe(
             &tray_theme_select,
-            |this, _, event: &SelectEvent<SearchableVec<&'static str>>, cx| {
+            |this, _, event: &SelectEvent<SearchableVec<i18n::ChoiceItem<ThemeChoice>>>, cx| {
                 if let SelectEvent::Confirm(Some(value)) = event {
-                    this.tray_theme_choice = match *value {
-                        "Dark" => ThemeChoice::Dark,
-                        "Follow system" => ThemeChoice::System,
-                        _ => ThemeChoice::Light,
-                    };
+                    this.tray_theme_choice = *value;
+                    this.save_settings();
                     cx.notify();
                 }
             },
@@ -290,11 +531,60 @@ impl AppView {
 
         let close_action_subscription = cx.subscribe(
             &close_action_select,
-            |this, _, event: &SelectEvent<SearchableVec<&'static str>>, cx| {
+            |this, _, event: &SelectEvent<SearchableVec<i18n::ChoiceItem<CloseAction>>>, cx| {
                 if let SelectEvent::Confirm(Some(value)) = event {
-                    let action = CloseAction::from_label(value);
+                    let action = *value;
                     this.close_preference = action;
                     action.save();
+                    cx.notify();
+                }
+            },
+        );
+
+        let transparency_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(100.0)
+                .step(1.0)
+                .default_value(100.0 - reyalpcisum_desktop_lyrics::opacity() as f32)
+        });
+        let transparency_subscription =
+            cx.subscribe(&transparency_slider, |_, _, event: &SliderEvent, cx| {
+                let transparency = match event {
+                    SliderEvent::Change(value) | SliderEvent::Release(value) => {
+                        value.end().round().clamp(0.0, 100.0) as u8
+                    }
+                };
+                reyalpcisum_desktop_lyrics::set_opacity(100u8.saturating_sub(transparency));
+                cx.notify();
+            });
+
+        let output_device_subscription = cx.subscribe(
+            &output_device_select,
+            |this, _, event: &SelectEvent<SearchableVec<i18n::ChoiceItem<String>>>, cx| {
+                if let SelectEvent::Confirm(Some(value)) = event {
+                    let device = if value.is_empty() {
+                        None
+                    } else {
+                        Some(value.clone())
+                    };
+                    this.output_device = device.clone().unwrap_or_default();
+                    this.save_settings();
+                    let _ = this
+                        .host
+                        .commands
+                        .send(PlayerControllerCommand::SetOutputDevice { device });
+                    cx.notify();
+                }
+            },
+        );
+
+        let load_more_subscription = cx.subscribe(
+            &load_more_select,
+            |this, _, event: &SelectEvent<SearchableVec<i18n::ChoiceItem<bool>>>, cx| {
+                if let SelectEvent::Confirm(Some(value)) = event {
+                    this.load_more_on_scroll = *value;
+                    this.save_settings();
                     cx.notify();
                 }
             },
@@ -348,7 +638,11 @@ impl AppView {
             }
             (AuthState::SignedOut, None, false)
         } else if let Some(session) = cached_session {
-            (AuthState::SignedIn, Some(session.profile), session.refreshable)
+            (
+                AuthState::SignedIn,
+                Some(session.profile),
+                session.refreshable,
+            )
         } else {
             (AuthState::Restoring, None, false)
         };
@@ -358,15 +652,34 @@ impl AppView {
             HomeLoadState::Idle
         };
 
+        // 控制器在播放任务里创建，启动时把已保存的输出设备排入命令队列，
+        // 队列会在播放器就绪后按序消费。
+        let _ = host
+            .commands
+            .send(PlayerControllerCommand::SetOutputDevice {
+                device: if selected_device_id.is_empty() {
+                    None
+                } else {
+                    Some(selected_device_id.clone())
+                },
+            });
+
         let mut view = Self {
             query,
             new_playlist_input,
-            playlists: vec![
-                "Recently Played".to_string(),
-                "Chill".to_string(),
-                "Focus".to_string(),
-            ],
+            playlists: Vec::new(),
+            playlists_state: HomeLoadState::Idle,
+            playlists_revision: 0,
+            playlist_songs: Vec::new(),
+            playlist_song_ids: Vec::new(),
+            playlist_song_cursor: 0,
+            playlist_more_loading: false,
+            playlist_more_error: None,
+            last_playlist_scroll_load: None,
+            playlist_detail_state: HomeLoadState::Idle,
+            playlist_revision: 0,
             create_playlist_open: false,
+            album_description_open: false,
             logout_confirm_open: false,
             user_menu_open: false,
             auth_state,
@@ -396,6 +709,34 @@ impl AppView {
             home_albums_state: HomeLoadState::Idle,
             home_revision: 0,
             songs: Vec::new(),
+            library_songs: Vec::new(),
+            library_songs_state: HomeLoadState::Idle,
+            library_revision: 0,
+            library_filter: LibraryFilter::All,
+            library_visible: LIST_PAGE_STEP,
+            liked_visible: LIST_PAGE_STEP,
+            playlist_visible: LIST_PAGE_STEP,
+            last_list_scroll_load: None,
+            liked_song_ids: Vec::new(),
+            liked_songs: Vec::new(),
+            liked_song_cursor: 0,
+            liked_more_loading: false,
+            liked_more_error: None,
+            liked_last_load: None,
+            liked_state: HomeLoadState::Idle,
+            likes_revision: 0,
+            library_albums: Vec::new(),
+            library_albums_state: HomeLoadState::Idle,
+            albums_revision: 0,
+            album_similar: Vec::new(),
+            album_meta: AlbumDetail::default(),
+            album_dynamic: None,
+            discover_playlists: Vec::new(),
+            discover_albums: Vec::new(),
+            discover_categories: Vec::new(),
+            discover_state: HomeLoadState::Idle,
+            discover_revision: 0,
+            discover_tab: DiscoverTab::ForYou,
             search_albums: Vec::new(),
             song_count: 0,
             album_count: 0,
@@ -407,10 +748,14 @@ impl AppView {
             search_album_cursor: 0,
             last_search_scroll_load: None,
             search_revision: 0,
+            search_song_views: RefCell::new(None),
             selected_song_id: None,
             playing: false,
             nav: NavPage::Home,
-            playlist_name: "Recently Played".to_string(),
+            playlist_name: t!("nav.recent").to_string(),
+            playlist_id: None,
+            playlist_kind: CollectionKind::Playlist,
+            playlist_cover: String::new(),
             view_history: vec![ViewState {
                 nav: NavPage::Home,
                 playlist: None,
@@ -418,36 +763,55 @@ impl AppView {
                 filter: SearchFilter::All,
             }],
             history_index: 0,
-            settings: HashMap::from([
-                ("settings-autoplay", true),
-                ("settings-normalize", false),
-                ("settings-crossfade", false),
-                ("settings-compact", false),
-                ("settings-history", true),
-                ("settings-clear-history", false),
-                ("settings-remember-close", false),
-            ]),
+            settings: saved_booleans,
+            load_more_on_scroll,
+            smooth_scroll,
             close_preference,
             theme_select,
             tray_theme_select,
             close_action_select,
+            locale_select,
             output_device_select,
-            theme_choice: ThemeChoice::System,
-            tray_theme_choice: ThemeChoice::System,
+            audio_devices,
+            output_device: selected_device_id,
+            load_more_select,
+            transparency_slider,
+            theme_choice,
+            locale_choice,
+            tray_theme_choice,
             applied_dark: None,
             shared,
             service,
             focus_handle,
-            lyrics_scroll: ScrollHandle::new(),
+            progress,
+            player_progress,
+            immersive_lyrics,
+            immersive_progress,
             content_scroll: ScrollHandle::new(),
-            centered_lyric: None,
-            active_lyric_index: None,
-            lyrics_follow_anim: None,
+            album_description_scroll: ScrollHandle::new(),
+            fullscreen_overlay_scroll: ScrollHandle::new(),
+            home_recent_scroll: VirtualListScrollHandle::new(),
+            home_album_scroll: VirtualListScrollHandle::new(),
+            discover_playlist_scroll: VirtualListScrollHandle::new(),
+            discover_album_scroll: VirtualListScrollHandle::new(),
+            library_album_scroll: VirtualListScrollHandle::new(),
+            library_song_scroll: VirtualListScrollHandle::new(),
+            liked_song_scroll: VirtualListScrollHandle::new(),
+            playlist_song_scroll: VirtualListScrollHandle::new(),
+            search_song_scroll: VirtualListScrollHandle::new(),
+            search_album_scroll: VirtualListScrollHandle::new(),
             images,
             host,
             search_task: Task::ready(()),
             home_task: Task::ready(()),
+            library_task: Task::ready(()),
+            likes_task: Task::ready(()),
+            albums_task: Task::ready(()),
+            discover_task: Task::ready(()),
+            playlists_task: Task::ready(()),
+            playlist_task: Task::ready(()),
             favorite_task: Task::ready(()),
+            album_favorite_task: Task::ready(()),
             qr_task: Task::ready(()),
             login_task: Task::ready(()),
             captcha_task: Task::ready(()),
@@ -455,21 +819,24 @@ impl AppView {
             toast_message: None,
             toast_visible: false,
             toast_task: Task::ready(()),
-            hovered_nav: None,
-            hovered_control: None,
-            hovered_page: None,
             _subscriptions: vec![
                 subscription,
                 create_playlist_subscription,
                 login_subscription,
                 login_code_subscription,
                 theme_subscription,
+                locale_subscription,
                 tray_theme_subscription,
                 close_action_subscription,
+                output_device_subscription,
+                transparency_subscription,
+                load_more_subscription,
                 activation_subscription,
             ],
         };
         view.restore_session(cx);
+        // 发现页依赖的 catalog 接口不需要登录，启动即加载，与账号状态解耦。
+        view.load_discover(cx);
         view
     }
 
@@ -482,16 +849,19 @@ impl AppView {
         self.home_albums.clear();
         // Restoring 也需要发起校验请求，只有明确的 SignedOut 才跳过。
         if self.auth_state == AuthState::SignedOut {
-            self.home_user = None;
-            self.home_user_state = HomeLoadState::Idle;
-            self.home_recent_state = HomeLoadState::Idle;
-            self.home_albums_state = HomeLoadState::Idle;
+            self.clear_account_data();
+            // 发现页不依赖登录：游客也能看到推荐歌单与新碟。
+            self.load_discover(cx);
             cx.notify();
             return;
         }
         self.home_user_state = HomeLoadState::Loading;
         self.home_recent_state = HomeLoadState::Loading;
         self.home_albums_state = HomeLoadState::Loading;
+        // 列表页与首页并行取数；侧边栏计数等它们回来后统一刷新。
+        self.load_library(cx);
+        self.load_library_albums(cx);
+        self.load_discover(cx);
         cx.notify();
 
         let service = self.service.clone();
@@ -521,19 +891,19 @@ impl AppView {
             let user = match user_rx.await {
                 Ok(result) => result,
                 Err(_) => Err(ServiceError::Request(
-                    "Login status request was cancelled".into(),
+                    t!("auth.login_status_cancelled").to_string(),
                 )),
             };
             let recent = match recent_rx.await {
                 Ok(result) => result,
                 Err(_) => Err(ServiceError::Request(
-                    "Recent plays request was cancelled".into(),
+                    t!("auth.recent_cancelled").to_string(),
                 )),
             };
             let albums = match albums_rx.await {
                 Ok(result) => result,
                 Err(_) => Err(ServiceError::Request(
-                    "Saved albums request was cancelled".into(),
+                    t!("auth.albums_cancelled").to_string(),
                 )),
             };
             let _ = this.update(cx, |view, cx| {
@@ -543,8 +913,7 @@ impl AppView {
                 let mut invalid_session = false;
                 match user {
                     Ok(Some(profile)) => {
-                        let session =
-                            CachedSession::new(profile.clone(), view.session_refreshable);
+                        let session = CachedSession::new(profile.clone(), view.session_refreshable);
                         if let Some(store) = &view.profile_store {
                             if let Err(error) = store.save(&session) {
                                 eprintln!("Saving session cache failed: {error}");
@@ -553,6 +922,12 @@ impl AppView {
                         view.home_user = Some(profile);
                         view.home_user_state = HomeLoadState::Ready;
                         view.auth_state = AuthState::SignedIn;
+                        // 喜欢列表与用户歌单需要 uid，只有登录态确认后才能请求。
+                        view.load_likes(cx);
+                        view.load_playlists(cx);
+                        if view.nav == NavPage::Playlist {
+                            view.load_playlist(cx);
+                        }
                     }
                     Ok(None) => invalid_session = true,
                     Err(error) => {
@@ -566,7 +941,9 @@ impl AppView {
                 }
                 match recent {
                     Ok(songs) => {
-                        view.home_recent = songs;
+                        // API 的 limit 参数并非总能生效，首页只保留一屏能展示的数量。
+                        view.home_recent =
+                            songs.into_iter().take(HOME_RECENT_LIMIT as usize).collect();
                         view.home_recent_state = HomeLoadState::Ready;
                     }
                     Err(error) => {
@@ -580,7 +957,8 @@ impl AppView {
                 }
                 match albums {
                     Ok(albums) => {
-                        view.home_albums = albums;
+                        view.home_albums =
+                            albums.into_iter().take(HOME_ALBUM_LIMIT as usize).collect();
                         view.home_albums_state = HomeLoadState::Ready;
                     }
                     Err(error) => {
@@ -600,16 +978,736 @@ impl AppView {
         });
     }
 
-    /// cookie 失效或用户退出：清掉内存状态、cookie 与资料缓存。
-    fn invalidate_session(&mut self) {
-        self.auth_state = AuthState::SignedOut;
-        self.session_refreshable = false;
+    /// 清空所有账号相关数据，并让进行中的请求因 revision 失效。
+    fn clear_account_data(&mut self) {
+        // 让仍在飞行的首页/搜索结果失效，否则旧响应会把已退出的账号状态带回来。
+        self.home_revision += 1;
+        self.search_revision += 1;
+        self.library_revision += 1;
+        self.likes_revision += 1;
+        self.albums_revision += 1;
+        self.discover_revision += 1;
+        self.playlists_revision += 1;
+        self.playlist_revision += 1;
         self.home_user = None;
         self.home_user_state = HomeLoadState::Idle;
         self.home_recent.clear();
         self.home_recent_state = HomeLoadState::Idle;
         self.home_albums.clear();
         self.home_albums_state = HomeLoadState::Idle;
+        self.library_songs.clear();
+        self.library_songs_state = HomeLoadState::Idle;
+        self.library_visible = LIST_PAGE_STEP;
+        self.liked_song_ids.clear();
+        self.liked_songs.clear();
+        self.liked_song_cursor = 0;
+        self.liked_more_loading = false;
+        self.liked_more_error = None;
+        self.liked_last_load = None;
+        self.liked_state = HomeLoadState::Idle;
+        self.liked_visible = LIST_PAGE_STEP;
+        self.library_albums.clear();
+        self.library_albums_state = HomeLoadState::Idle;
+        self.discover_playlists.clear();
+        self.discover_albums.clear();
+        self.discover_categories.clear();
+        self.discover_state = HomeLoadState::Idle;
+        self.playlists.clear();
+        self.playlists_state = HomeLoadState::Idle;
+        self.playlist_id = None;
+        self.playlist_kind = CollectionKind::Playlist;
+        self.playlist_cover.clear();
+        self.playlist_songs.clear();
+        self.playlist_song_ids.clear();
+        self.album_meta = AlbumDetail::default();
+        self.album_dynamic = None;
+        self.playlist_visible = LIST_PAGE_STEP;
+        self.last_list_scroll_load = None;
+        self.playlist_song_cursor = 0;
+        self.playlist_more_loading = false;
+        self.playlist_more_error = None;
+        self.last_playlist_scroll_load = None;
+        self.playlist_detail_state = HomeLoadState::Idle;
+        self.album_description_open = false;
+    }
+
+    /// 曲目页数据：最近播放来自真实接口，未登录时保持空状态。
+    fn load_library(&mut self, cx: &mut Context<Self>) {
+        self.library_revision += 1;
+        let revision = self.library_revision;
+        self.library_songs.clear();
+        self.library_visible = LIST_PAGE_STEP;
+        self.last_list_scroll_load = None;
+        if self.auth_state == AuthState::SignedOut {
+            self.library_songs_state = HomeLoadState::Idle;
+            return;
+        }
+        self.library_songs_state = HomeLoadState::Loading;
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.library_task = cx.spawn(async move |_, cx| {
+            let result = runtime::scope(service.recently_played_songs(LIBRARY_SONG_LIMIT)).await;
+            let _ = view.update(cx, |this, cx| {
+                if this.library_revision != revision {
+                    return;
+                }
+                match result {
+                    Ok(songs) => {
+                        this.library_songs = songs;
+                        this.library_songs_state = HomeLoadState::Ready;
+                    }
+                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(error) => {
+                        eprintln!("Library songs failed: {error}");
+                        this.library_songs_state = HomeLoadState::Failed(error.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// 收藏页数据：先取喜欢的 ID，再按 ID 批量补歌名/艺人/封面。
+    fn load_likes(&mut self, cx: &mut Context<Self>) {
+        self.likes_revision += 1;
+        let revision = self.likes_revision;
+        self.liked_song_ids.clear();
+        self.liked_songs.clear();
+        self.liked_visible = LIST_PAGE_STEP;
+        self.last_list_scroll_load = None;
+        let Some(uid) = self.home_user.as_ref().map(|user| user.uid) else {
+            self.liked_state = HomeLoadState::Idle;
+            return;
+        };
+        self.liked_state = HomeLoadState::Loading;
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.likes_task = cx.spawn(async move |_, cx| {
+            let result: Result<(Vec<u64>, Vec<Song>), ServiceError> = runtime::scope(async move {
+                let ids = service.liked_song_ids(&UserRequest::new(uid)).await?;
+                let shown: Vec<u64> = ids.iter().take(LIKED_DETAIL_LIMIT).copied().collect();
+                let songs = service.songs_by_ids(&shown).await?;
+                Ok((ids, songs))
+            })
+            .await;
+            let _ = view.update(cx, |this, cx| {
+                if this.likes_revision != revision {
+                    return;
+                }
+                match result {
+                    Ok((ids, songs)) => {
+                        this.liked_song_ids = ids;
+                        this.liked_songs = songs;
+                        // 游标按 ID 推进：接口返回的详情可能缺项，不能用歌曲数当游标。
+                        this.liked_song_cursor = this.liked_song_ids.len().min(LIKED_DETAIL_LIMIT);
+                        this.liked_more_loading = false;
+                        this.liked_more_error = None;
+                        this.liked_state = HomeLoadState::Ready;
+                    }
+                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(error) => {
+                        eprintln!("Liked songs failed: {error}");
+                        this.liked_state = HomeLoadState::Failed(error.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// 喜欢列表还有未展开详情的 ID 时可以继续补页。
+    fn liked_can_advance(&self) -> bool {
+        !self.liked_more_loading
+            && self.liked_more_error.is_none()
+            && self.liked_song_cursor < self.liked_song_ids.len()
+    }
+
+    /// 把下一页喜欢的歌曲 ID 补成详情；虚拟列表滚到接近末尾时自动调用。
+    fn advance_liked_cursor(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.liked_can_advance() {
+            return false;
+        }
+        let start = self.liked_song_cursor;
+        let end = (start + LIKED_DETAIL_PAGE).min(self.liked_song_ids.len());
+        let ids = self.liked_song_ids[start..end].to_vec();
+        self.liked_more_loading = true;
+        self.liked_more_error = None;
+        self.liked_last_load = Some(Instant::now());
+        let revision = self.likes_revision;
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.likes_task = cx.spawn(async move |_, cx| {
+            let result = runtime::scope(service.songs_by_ids(&ids)).await;
+            let _ = view.update(cx, |this, cx| {
+                this.liked_more_loading = false;
+                if this.likes_revision != revision {
+                    return;
+                }
+                match result {
+                    Ok(songs) => {
+                        this.liked_song_cursor = end;
+                        this.liked_songs.extend(songs);
+                    }
+                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(error) => {
+                        eprintln!("More liked songs failed: {error}");
+                        this.liked_more_error = Some(error.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        });
+        true
+    }
+
+    /// 列表复用页面滚动条：滚到阈值就推进喜欢列表的下一页。
+    fn maybe_load_liked_more(&mut self, cx: &mut Context<Self>) {
+        if !self.load_more_on_scroll {
+            return;
+        }
+        let viewing_liked = self.nav == NavPage::Favorites
+            || (self.nav == NavPage::Songs && self.library_filter == LibraryFilter::Liked);
+        if !viewing_liked || !self.content_near_bottom() {
+            return;
+        }
+        if self
+            .liked_last_load
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(250))
+        {
+            return;
+        }
+        // 失败后允许继续滚动重试，但要留出冷却时间避免逐帧重发。
+        if self.liked_more_error.is_some()
+            && self
+                .liked_last_load
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(3))
+        {
+            return;
+        }
+        self.liked_more_error = None;
+        self.advance_liked_cursor(cx);
+    }
+
+    /// 专辑页数据：已收藏专辑的完整列表。
+    fn load_library_albums(&mut self, cx: &mut Context<Self>) {
+        self.albums_revision += 1;
+        let revision = self.albums_revision;
+        self.library_albums.clear();
+        if self.auth_state == AuthState::SignedOut {
+            self.library_albums_state = HomeLoadState::Idle;
+            return;
+        }
+        self.library_albums_state = HomeLoadState::Loading;
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.albums_task = cx.spawn(async move |_, cx| {
+            let request = PageRequest::new(LIBRARY_ALBUM_LIMIT, 0);
+            let result = runtime::scope(service.favorited_albums(&request)).await;
+            let _ = view.update(cx, |this, cx| {
+                if this.albums_revision != revision {
+                    return;
+                }
+                match result {
+                    Ok(albums) => {
+                        this.library_albums = albums;
+                        this.library_albums_state = HomeLoadState::Ready;
+                    }
+                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(error) => {
+                        eprintln!("Saved albums failed: {error}");
+                        this.library_albums_state = HomeLoadState::Failed(error.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// 发现页数据：推荐歌单、新碟与曲风分类互不依赖，一起刷新。
+    fn load_discover(&mut self, cx: &mut Context<Self>) {
+        self.discover_revision += 1;
+        let revision = self.discover_revision;
+        self.discover_playlists.clear();
+        self.discover_albums.clear();
+        self.discover_categories.clear();
+        self.discover_state = HomeLoadState::Loading;
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.discover_task = cx.spawn(async move |_, cx| {
+            let (playlists, albums, categories) = runtime::scope(async move {
+                let request = PageRequest::new(DISCOVER_LIMIT, 0);
+                // 网络卡住时也要给骨架屏一个明确结局，而不是无限 Loading。
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    (
+                        service.recommended_playlists(&request).await,
+                        service.newest_albums().await,
+                        service.playlist_categories().await,
+                    )
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    let error = || ServiceError::Request(t!("common.timeout").to_string());
+                    (
+                        Err::<Vec<CatalogPlaylist>, _>(error()),
+                        Err::<Vec<CatalogAlbum>, _>(error()),
+                        Err::<Vec<String>, _>(error()),
+                    )
+                })
+            })
+            .await;
+            let _ = view.update(cx, |this, cx| {
+                if this.discover_revision != revision {
+                    return;
+                }
+                let auth_failed = matches!(&playlists, Err(ServiceError::AuthRequired(_)))
+                    || matches!(&albums, Err(ServiceError::AuthRequired(_)))
+                    || matches!(&categories, Err(ServiceError::AuthRequired(_)));
+                if auth_failed {
+                    if this.auth_state.is_signed_in() {
+                        this.invalidate_session();
+                    } else {
+                        // 游客访问需要登录的推荐接口时只是提示登录，不把游客态当成会话失效。
+                        this.discover_state = HomeLoadState::Failed(
+                            t!("discover.sign_in_hint").to_string(),
+                        );
+                    }
+                    cx.notify();
+                    return;
+                }
+                let failure = if let Err(error) = &playlists {
+                    Some(error.to_string())
+                } else if let Err(error) = &albums {
+                    Some(error.to_string())
+                } else {
+                    categories.as_ref().err().map(ToString::to_string)
+                };
+                if let Ok(items) = playlists {
+                    this.discover_playlists = items;
+                }
+                if let Ok(items) = albums {
+                    this.discover_albums = items;
+                }
+                if let Ok(items) = categories {
+                    this.discover_categories = items;
+                }
+                this.discover_state = match failure {
+                    Some(message) => {
+                        eprintln!("Discover failed: {message}");
+                        HomeLoadState::Failed(message)
+                    }
+                    None => HomeLoadState::Ready,
+                };
+                cx.notify();
+            });
+        });
+    }
+
+    /// 侧边栏歌单；需要在登录资料拿到 uid 之后调用。
+    fn load_playlists(&mut self, cx: &mut Context<Self>) {
+        self.playlists_revision += 1;
+        let revision = self.playlists_revision;
+        self.playlists.clear();
+        let Some(uid) = self.home_user.as_ref().map(|user| user.uid) else {
+            self.playlists_state = HomeLoadState::Idle;
+            return;
+        };
+        self.playlists_state = HomeLoadState::Loading;
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.playlists_task = cx.spawn(async move |_, cx| {
+            let request = UserPlaylistRequest::new(uid).with_page(PLAYLIST_LIMIT, 0);
+            let result = runtime::scope(service.user_playlists(&request)).await;
+            let _ = view.update(cx, |this, cx| {
+                if this.playlists_revision != revision {
+                    return;
+                }
+                match result {
+                    Ok(playlists) => {
+                        this.playlists = playlists;
+                        this.playlists_state = HomeLoadState::Ready;
+                        // go_to_view 已经发起详情请求时不重复拉取：翻页/就绪状态
+                        // 说明当前歌单有内容，冷启动时才是 Idle、需要在这里补上。
+                        if this.nav == NavPage::Playlist
+                            && matches!(this.playlist_detail_state, HomeLoadState::Idle)
+                        {
+                            this.load_playlist(cx);
+                        }
+                    }
+                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(error) => {
+                        eprintln!("User playlists failed: {error}");
+                        this.playlists_state = HomeLoadState::Failed(error.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// 打开歌单或专辑：两者共用同一个详情页，只是取曲目 ID 的接口不同。
+    /// 详情按 ID 请求，不依赖它是否出现在侧边栏列表里。
+    fn load_playlist(&mut self, cx: &mut Context<Self>) {
+        self.playlist_revision += 1;
+        let revision = self.playlist_revision;
+        self.playlist_songs.clear();
+        self.playlist_song_ids.clear();
+        self.album_similar.clear();
+        self.album_meta = AlbumDetail::default();
+        self.album_dynamic = None;
+        self.playlist_visible = LIST_PAGE_STEP;
+        self.playlist_song_cursor = 0;
+        self.playlist_more_loading = false;
+        self.playlist_more_error = None;
+        self.last_playlist_scroll_load = None;
+        let Some(id) = self.playlist_id else {
+            self.playlist_detail_state = HomeLoadState::Idle;
+            return;
+        };
+        let kind = self.playlist_kind;
+        self.playlist_detail_state = HomeLoadState::Loading;
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.playlist_task = cx.spawn(async move |_, cx| {
+            let result: Result<
+                (
+                    AlbumDetail,
+                    Vec<Song>,
+                    Vec<CatalogAlbum>,
+                    Option<AlbumDynamic>,
+                ),
+                ServiceError,
+            > = runtime::scope(async move {
+                let detail = match kind {
+                    CollectionKind::Album => service.album_detail(&AlbumRequest::new(id)).await?,
+                    CollectionKind::Playlist => {
+                        let playlist = service
+                            .playlist_detail(&PlaylistDetailRequest::new(id))
+                            .await?;
+                        AlbumDetail {
+                            name: playlist.name().to_string(),
+                            song_ids: playlist.song_ids().to_vec(),
+                            ..Default::default()
+                        }
+                    }
+                };
+                let first_ids: Vec<u64> = detail
+                    .song_ids
+                    .iter()
+                    .take(PLAYLIST_PAGE_SONGS)
+                    .copied()
+                    .collect();
+                let songs = if first_ids.is_empty() {
+                    Vec::new()
+                } else {
+                    service.songs_by_ids(&first_ids).await?
+                };
+                // 推荐与动态信息是附加信息，失败不应让曲目详情一起失败。
+                let is_album = kind == CollectionKind::Album;
+                let similar = if is_album && detail.artist_id != 0 {
+                    service
+                        .artist_albums(&ArtistAlbumRequest::new(detail.artist_id))
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let dynamic = if is_album {
+                    let request = AlbumRequest::new(id);
+                    service.album_dynamic(&request).await.ok()
+                } else {
+                    None
+                };
+                Ok((detail, songs, similar, dynamic))
+            })
+            .await;
+            let _ = view.update(cx, |this, cx| {
+                if this.playlist_revision != revision {
+                    return;
+                }
+                match result {
+                    Ok((detail, songs, similar, dynamic)) => {
+                        this.playlist_name = detail.name.clone();
+                        this.playlist_song_ids = detail.song_ids.clone();
+                        this.playlist_songs = songs;
+                        this.album_similar = similar;
+                        this.album_meta = detail;
+                        this.album_dynamic = dynamic;
+                        // 游标按 ID 推进：详情可能缺项，不能用歌曲数当游标。
+                        this.playlist_song_cursor =
+                            this.playlist_song_ids.len().min(PLAYLIST_PAGE_SONGS);
+                        this.playlist_more_loading = false;
+                        this.playlist_more_error = None;
+                        this.playlist_detail_state = HomeLoadState::Ready;
+                    }
+                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(error) => {
+                        eprintln!("Collection detail failed: {error}");
+                        this.playlist_detail_state = HomeLoadState::Failed(error.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// 收藏状态优先用专辑动态接口，接口缺失时回退到本地已收藏列表。
+    pub(crate) fn is_album_saved(&self, id: u64) -> bool {
+        self.album_dynamic
+            .map(|dynamic| dynamic.liked)
+            .unwrap_or_else(|| self.library_albums.iter().any(|album| album.id == id))
+    }
+
+    /// 详情页的“In your library”：写操作走 `album_sub`，成功后同步两处状态。
+    pub(super) fn toggle_album_favorite(&mut self, cx: &mut Context<Self>) {
+        if self.playlist_kind != CollectionKind::Album || !self.auth_state.is_signed_in() {
+            self.show_preview_toast(t!("album.sign_in_save").to_string(), cx);
+            return;
+        }
+        let Some(id) = self.playlist_id else {
+            return;
+        };
+        let subscribe = !self.is_album_saved(id);
+        let service = self.service.clone();
+        self.album_favorite_task = cx.spawn(async move |view, cx| {
+            let result = runtime::scope(service.subscribe_album(id, subscribe)).await;
+            let _ = view.update(cx, |this, cx| {
+                if this.playlist_id != Some(id) || this.playlist_kind != CollectionKind::Album {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        if subscribe {
+                            let album = CatalogAlbum {
+                                id,
+                                name: if this.album_meta.name.is_empty() {
+                                    this.playlist_name.clone()
+                                } else {
+                                    this.album_meta.name.clone()
+                                },
+                                artist: if this.album_meta.artist.is_empty() {
+                                    this.album_artist(id, &this.playlist_songs)
+                                } else {
+                                    this.album_meta.artist.clone()
+                                },
+                                cover_url: if this.album_meta.cover_url.is_empty() {
+                                    this.playlist_cover.clone()
+                                } else {
+                                    this.album_meta.cover_url.clone()
+                                },
+                            };
+                            if !this.library_albums.iter().any(|item| item.id == id) {
+                                this.library_albums.push(album);
+                            }
+                        } else {
+                            this.library_albums.retain(|album| album.id != id);
+                        }
+                        if let Some(dynamic) = &mut this.album_dynamic {
+                            dynamic.liked = subscribe;
+                            if subscribe {
+                                dynamic.liked_count = dynamic.liked_count.saturating_add(1);
+                            } else {
+                                dynamic.liked_count = dynamic.liked_count.saturating_sub(1);
+                            }
+                        }
+                        this.show_preview_toast(
+                            if subscribe {
+                                t!("album.added")
+                            } else {
+                                t!("album.removed")
+                            },
+                            cx,
+                        );
+                    }
+                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(error) => {
+                        eprintln!("Save album failed: {error}");
+                        this.show_preview_toast(
+                            t!("album.update_failed").to_string(),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// 还有未展开的曲目且没有并发请求时才允许推进游标。
+    fn playlist_can_advance(&self) -> bool {
+        self.nav == NavPage::Playlist
+            && !self.playlist_more_loading
+            && self.playlist_more_error.is_none()
+            && !matches!(self.playlist_detail_state, HomeLoadState::Failed(_))
+            && self.playlist_song_cursor < self.playlist_song_ids.len()
+    }
+
+    /// 把下一页曲目 ID 补成歌曲详情并追加到列表。
+    fn advance_playlist_cursor(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.playlist_can_advance() {
+            return false;
+        }
+        let start = self.playlist_song_cursor;
+        let end = (start + PLAYLIST_PAGE_SONGS).min(self.playlist_song_ids.len());
+        let ids = self.playlist_song_ids[start..end].to_vec();
+        let first_page = start == 0;
+        self.playlist_more_loading = true;
+        self.playlist_more_error = None;
+        self.last_playlist_scroll_load = Some(Instant::now());
+        let revision = self.playlist_revision;
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.playlist_task = cx.spawn(async move |_, cx| {
+            let result = runtime::scope(service.songs_by_ids(&ids)).await;
+            let _ = view.update(cx, |this, cx| {
+                this.playlist_more_loading = false;
+                if this.playlist_revision != revision {
+                    return;
+                }
+                match result {
+                    Ok(songs) => {
+                        // 缺失详情的 ID 也跳过，避免失败时游标停在同一页反复请求。
+                        this.playlist_song_cursor = end;
+                        this.playlist_songs.extend(songs);
+                        this.playlist_detail_state = HomeLoadState::Ready;
+                    }
+                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(error) => {
+                        eprintln!("Playlist songs failed: {error}");
+                        let message = error.to_string();
+                        if first_page {
+                            this.playlist_detail_state = HomeLoadState::Failed(message);
+                        } else {
+                            this.playlist_more_error = Some(message);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        });
+        true
+    }
+
+    /// 滚动到底部附近时推进一页；短间隔内只触发一次。
+    fn maybe_load_playlist_more(&mut self, cx: &mut Context<Self>) {
+        if !self.load_more_on_scroll || !self.content_near_bottom() {
+            return;
+        }
+        if self
+            .last_playlist_scroll_load
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(250))
+        {
+            return;
+        }
+        if self.playlist_more_error.is_some()
+            && self
+                .last_playlist_scroll_load
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(3))
+        {
+            return;
+        }
+        self.playlist_more_error = None;
+        self.advance_playlist_cursor(cx);
+    }
+
+    /// 把某个列表页设为播放队列并播放；封面、歌名和 URL 都来自当前列表。
+    fn play_queue(&mut self, songs: Vec<Song>, song_id: u64, cx: &mut Context<Self>) {
+        if !songs.iter().any(|song| song.id() == song_id) {
+            return;
+        }
+        self.songs = songs;
+        self.sync_favorite(song_id, cx);
+        self.play_song_id(song_id);
+    }
+
+    /// 播放新曲目时立即对齐收藏按钮，不等接口回填。
+    fn sync_favorite(&mut self, song_id: u64, cx: &mut Context<Self>) {
+        let liked = self.liked_song_ids.contains(&song_id);
+        reyalpcisum_desktop_lyrics::set_liked(liked);
+        self.shared.update(cx, |shared, cx| {
+            shared.set_favorite(liked);
+            cx.notify();
+        });
+    }
+
+    fn play_library_song(&mut self, song_id: u64, cx: &mut Context<Self>) {
+        let songs = self.library_songs.clone();
+        self.play_queue(songs, song_id, cx);
+    }
+
+    fn play_liked_song(&mut self, song_id: u64, cx: &mut Context<Self>) {
+        let songs = self.liked_songs.clone();
+        self.play_queue(songs, song_id, cx);
+    }
+
+    fn play_playlist_song(&mut self, song_id: u64, cx: &mut Context<Self>) {
+        let songs = self.playlist_songs.clone();
+        self.play_queue(songs, song_id, cx);
+    }
+
+    /// 收藏按钮：真实写入「我喜欢的音乐」，成功后更新列表与播放条状态。
+    pub(super) fn toggle_like(&mut self, cx: &mut Context<Self>) {
+        let Some(song_id) = self.shared.read(cx).player().song_id() else {
+            self.show_preview_toast(t!("immersive.no_song").to_string(), cx);
+            return;
+        };
+        let liked = !self.liked_song_ids.contains(&song_id);
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.favorite_task = cx.spawn(async move |_, cx| {
+            let result =
+                runtime::scope(service.like_song(&LikeRequest::new(song_id).with_liked(liked)))
+                    .await;
+            let _ = view.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        if liked {
+                            if !this.liked_song_ids.contains(&song_id) {
+                                this.liked_song_ids.push(song_id);
+                            }
+                            this.load_likes(cx);
+                        } else {
+                            this.liked_song_ids.retain(|id| *id != song_id);
+                            this.liked_songs.retain(|song| song.id() != song_id);
+                        }
+                        reyalpcisum_desktop_lyrics::set_liked(liked);
+                        this.shared.update(cx, |shared, cx| {
+                            shared.set_favorite(liked);
+                            cx.notify();
+                        });
+                        this.show_preview_toast(
+                            if liked {
+                                t!("player.add_liked")
+                            } else {
+                                t!("player.remove_liked")
+                            },
+                            cx,
+                        );
+                    }
+                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(ServiceError::Api { code: 301, .. }) => {
+                        this.show_preview_toast(
+                            t!("auth.sign_in_first").to_string(),
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        eprintln!("Like song failed: {error}");
+                        this.show_preview_toast(
+                            t!("player.liked_update_failed", error = error).to_string(),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// cookie 失效或用户退出：清掉内存状态、cookie 与资料缓存。
+    fn invalidate_session(&mut self) {
+        self.auth_state = AuthState::SignedOut;
+        self.session_refreshable = false;
+        self.clear_account_data();
         if let Some(store) = &self.profile_store {
             if let Err(error) = store.clear() {
                 eprintln!("Clearing session cache failed: {error}");
@@ -623,7 +1721,7 @@ impl AppView {
     pub(super) fn go_to_view(
         &mut self,
         nav: NavPage,
-        playlist: Option<&str>,
+        playlist: Option<CollectionRef>,
         cx: &mut Context<Self>,
     ) {
         let (query, filter) = if nav == NavPage::Search && !self.search_query.is_empty() {
@@ -631,9 +1729,17 @@ impl AppView {
         } else {
             (String::new(), SearchFilter::All)
         };
+        // “See all” 没有指定歌单时，退到侧边栏第一份歌单，避免停在无名空页。
+        let playlist = if nav == NavPage::Playlist && playlist.is_none() {
+            self.playlists.first().map(|item| {
+                CollectionRef::playlist(item.id, item.name.clone(), item.cover_url.clone())
+            })
+        } else {
+            playlist
+        };
         let next = ViewState {
             nav,
-            playlist: playlist.map(str::to_string),
+            playlist,
             query,
             filter,
         };
@@ -643,18 +1749,41 @@ impl AppView {
 
         self.view_history.truncate(self.history_index + 1);
         self.view_history.push(next);
+        if self.view_history.len() > MAX_VIEW_HISTORY {
+            let overflow = self.view_history.len() - MAX_VIEW_HISTORY;
+            self.view_history.drain(..overflow);
+        }
         self.history_index = self.view_history.len() - 1;
         let current = self.view_history[self.history_index].clone();
         self.apply_view(&current);
+        if current.nav == NavPage::Playlist {
+            self.load_playlist(cx);
+        }
+        if current.nav == NavPage::Discover && matches!(self.discover_state, HomeLoadState::Idle) {
+            self.load_discover(cx);
+        }
+        if current.nav == NavPage::RecentlyPlayed
+            && matches!(self.library_songs_state, HomeLoadState::Idle)
+        {
+            self.load_library(cx);
+        }
         cx.notify();
     }
 
     fn apply_view(&mut self, view: &ViewState) {
         self.nav = view.nav;
-        self.playlist_name = view
-            .playlist
-            .clone()
-            .unwrap_or_else(|| "Recently Played".to_string());
+        let collection = view.playlist.clone();
+        self.playlist_id = collection.as_ref().map(|item| item.id);
+        self.playlist_kind = collection
+            .as_ref()
+            .map_or(CollectionKind::Playlist, |item| item.kind);
+        self.playlist_cover = collection
+            .as_ref()
+            .map(|item| item.cover_url.clone())
+            .unwrap_or_default();
+        self.playlist_name = collection
+            .map(|item| item.name)
+            .unwrap_or_else(|| t!("nav.recent").to_string());
         self.search_query = view.query.clone();
         self.search_filter = view.filter;
     }
@@ -667,6 +1796,14 @@ impl AppView {
         self.history_index = target as usize;
         let view = self.view_history[self.history_index].clone();
         self.apply_view(&view);
+        if view.nav == NavPage::Playlist {
+            self.load_playlist(cx);
+        }
+        if view.nav == NavPage::RecentlyPlayed
+            && matches!(self.library_songs_state, HomeLoadState::Idle)
+        {
+            self.load_library(cx);
+        }
         cx.notify();
     }
 
@@ -679,8 +1816,16 @@ impl AppView {
     }
 
     pub(super) fn open_create_playlist(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.auth_state.is_signed_in() {
+            self.show_preview_toast(
+                t!("playlist.sign_in_create").to_string(),
+                cx,
+            );
+            self.open_sign_in(cx);
+            return;
+        }
         self.new_playlist_input.update(cx, |state, cx| {
-            state.set_value("New playlist", window, cx);
+            state.set_value(t!("playlist.new_default"), window, cx);
             state.focus(window, cx);
         });
         self.create_playlist_open = true;
@@ -692,12 +1837,54 @@ impl AppView {
         if name.is_empty() {
             return;
         }
-        if !self.playlists.contains(&name) {
-            self.playlists.push(name.clone());
+        if !self.auth_state.is_signed_in() {
+            self.create_playlist_open = false;
+            self.show_preview_toast(
+                t!("playlist.sign_in_create").to_string(),
+                cx,
+            );
+            self.open_sign_in(cx);
+            return;
         }
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
         self.create_playlist_open = false;
-        self.go_to_view(NavPage::Playlist, Some(&name), cx);
-        self.show_preview_toast(format!("Created playlist · {name}"), cx);
+        self.playlists_task = cx.spawn(async move |_, cx| {
+            let result = runtime::scope(service.create_playlist(&name)).await;
+            let _ = view.update(cx, |this, cx| {
+                match result {
+                    Ok(id) => {
+                        if !this.playlists.iter().any(|item| item.id == id) {
+                            this.playlists.push(CatalogPlaylist {
+                                id,
+                                name: name.clone(),
+                                cover_url: String::new(),
+                                track_count: 0,
+                            });
+                        }
+                        this.playlists_state = HomeLoadState::Ready;
+                        this.go_to_view(
+                            NavPage::Playlist,
+                            Some(CollectionRef::playlist(id, name.clone(), String::new())),
+                            cx,
+                        );
+                        this.show_preview_toast(
+                            t!("playlist.created", name = name).to_string(),
+                            cx,
+                        );
+                    }
+                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(error) => {
+                        eprintln!("Creating playlist failed: {error}");
+                        this.show_preview_toast(
+                            t!("playlist.create_failed", error = error).to_string(),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        });
     }
 
     fn render_create_playlist_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -739,7 +1926,7 @@ impl AppView {
                             .text_size(metrics::text_px(17.0))
                             .font_weight(FontWeight(650.0))
                             .text_color(metrics::text())
-                            .child("New playlist"),
+                            .child(t!("playlist.new_default")),
                     )
                     .child(
                         Input::new(&self.new_playlist_input)
@@ -759,6 +1946,82 @@ impl AppView {
             )
     }
 
+    /// 专辑简介全文：独立的阅读窗口，不复用确认对话框的双按钮布局。
+    fn render_album_description_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let close = dialog::dialog_button(
+            cx,
+            "album-description-close",
+            "Close",
+            dialog::DialogAction::Cancel,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.album_description_open = false;
+            cx.notify();
+        }));
+
+        div()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .right(px(0.0))
+            .bottom(px(0.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(metrics::alpha(0x00000033))
+            .occlude()
+            .child(
+                dialog::dialog_surface(1.0)
+                    .w(px(460.0))
+                    .max_w(px(460.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .text_size(metrics::text_px(17.0))
+                            .font_weight(FontWeight(650.0))
+                            .text_color(metrics::text())
+                            .child(self.album_meta.name.clone()),
+                    )
+                    .child({
+                        let scroll = self.album_description_scroll.clone();
+                        div()
+                            .relative()
+                            .max_h(px(360.0))
+                            .w_full()
+                            .child(
+                                div()
+                                    .id("album-description-scroll")
+                                    .max_h(px(360.0))
+                                    .w_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&scroll)
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .text_size(metrics::text_px(13.0))
+                                            .line_height(metrics::line_px(20.0))
+                                            .text_color(metrics::secondary())
+                                            .child(self.album_meta.description.clone()),
+                                    ),
+                            )
+                            .child(
+                                div().absolute().inset_0().child(
+                                    Scrollbar::new(&self.album_description_scroll)
+                                        .id("album-description-scrollbar")
+                                        .axis(ScrollbarAxis::Vertical)
+                                        .viewport_from_layout(),
+                                ),
+                            )
+                    })
+                    .child(close),
+            )
+    }
+
+    pub(super) fn open_album_description(&mut self, cx: &mut Context<Self>) {
+        self.album_description_open = true;
+        cx.notify();
+    }
+
     fn render_logout_confirm_dialog(
         &self,
         progress: f32,
@@ -773,7 +2036,7 @@ impl AppView {
         let confirm = dialog::dialog_button(
             cx,
             "logout-confirm",
-            "Sign out",
+            t!("auth.sign_out"),
             dialog::DialogAction::Destructive,
         )
         .on_click(cx.listener(|this, _, _, cx| {
@@ -781,8 +2044,8 @@ impl AppView {
         }));
 
         dialog::confirm_dialog(
-            "Sign out?",
-            "This will sign out of the current account and clear your saved session.",
+            t!("logout.title"),
+            t!("logout.message"),
             cancel,
             confirm,
             progress,
@@ -834,7 +2097,6 @@ impl AppView {
         }
     }
 
-
     pub(super) fn show_preview_toast(
         &mut self,
         message: impl Into<String>,
@@ -860,7 +2122,7 @@ impl AppView {
         cx.notify();
     }
 
-    /// 播放事件写入共享状态，主窗口和沉浸式播放页都会收到通知。
+    /// 共享快照已由播放任务写入；这里只同步当前主窗口自己的状态和托盘。
     pub(super) fn apply_playback_event(
         &mut self,
         event: PlayerControllerEvent,
@@ -880,47 +2142,9 @@ impl AppView {
         {
             self.selected_song_id = Some(*song_id);
         }
-        // 换曲时旧的进度预览已经无意义。
-        if matches!(event, PlayerControllerEvent::CurrentSongChanged { .. }) {
-            self.shared.update(cx, |shared, cx| {
-                if shared.scrub_preview().is_some() {
-                    shared.set_scrub_preview(None);
-                    shared.set_scrub_dragging(false);
-                    cx.notify();
-                }
-            });
-        }
         if let PlayerControllerEvent::StateChanged { state } = &event {
             self.playing = state.is_playing();
         }
-        // 播放内核回传的音量写回乐观值（拖拽中不回写，否则会把 UI 拉回旧值）。
-        if let PlayerControllerEvent::VolumeChanged { volume } = &event {
-            let volume = *volume;
-            self.shared.update(cx, |shared, cx| {
-                if !shared.volume_dragging() && shared.display_volume() != volume {
-                    shared.set_display_volume(volume);
-                    cx.notify();
-                }
-            });
-        }
-        // 拖动进度条松手后，等播放位置落到目标附近再清掉预览，避免回跳。
-        if let PlayerControllerEvent::PositionChanged { position } = &event {
-            let position = *position;
-            self.shared.update(cx, |shared, cx| {
-                if let Some((_, target)) = shared.scrub_preview() {
-                    if !shared.scrub_dragging()
-                        && position.abs_diff(target) <= Duration::from_millis(2000)
-                    {
-                        shared.set_scrub_preview(None);
-                        cx.notify();
-                    }
-                }
-            });
-        }
-        self.shared.update(cx, |shared, cx| {
-            shared.player_mut().apply(event);
-            cx.notify();
-        });
         if sync_tray {
             let shared = self.shared.read(cx);
             let player = shared.player();
@@ -972,8 +2196,12 @@ impl AppView {
             let result = match receiver.await {
                 Ok(result) => result,
                 Err(_) => (
-                    Err(ServiceError::Request("Search request was cancelled".into())),
-                    Err(ServiceError::Request("Search request was cancelled".into())),
+                    Err(ServiceError::Request(
+                        t!("search.cancelled").to_string(),
+                    )),
+                    Err(ServiceError::Request(
+                        t!("search.cancelled").to_string(),
+                    )),
                 ),
             };
             let _ = this.update(cx, |view, cx| {
@@ -1007,11 +2235,91 @@ impl AppView {
     }
 
     /// 内容区是否已接近底部（对齐参考稿 `maybeLoadMore` 的 160px 预加载距离）。
-    fn search_near_bottom(&self) -> bool {
+    fn content_near_bottom(&self) -> bool {
         let offset = self.content_scroll.offset().y;
         let max = self.content_scroll.max_offset().y;
         // GPUI 的滚动偏移是负值，`max + offset` 即离底部还剩多少。
         max + offset <= px(160.0)
+    }
+
+    /// 平滑滚动在捕获阶段接管事件后，分页仍需在冒泡 listener 之外触发。
+    fn maybe_load_more_on_scroll(&mut self, cx: &mut Context<Self>) {
+        self.maybe_load_search_more(cx);
+        self.maybe_load_playlist_more(cx);
+        self.maybe_load_liked_more(cx);
+        self.maybe_expand_visible_list(cx);
+    }
+
+    /// 页面滚到底部时多行展开：列表只构建当前可见的一段，避免进场卡顿。
+    fn maybe_expand_visible_list(&mut self, cx: &mut Context<Self>) {
+        if !self.load_more_on_scroll
+            || !self.content_near_bottom()
+            || self
+                .last_list_scroll_load
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(250))
+        {
+            return;
+        }
+        self.expand_visible_rows(false, cx);
+    }
+
+    /// 渐进列表展开下一页；按钮模式一次展开当前已加载的全部行。
+    /// 返回是否真的展开过，避免按钮点击重复通知。
+    fn expand_visible_rows(&mut self, to_end: bool, cx: &mut Context<Self>) -> bool {
+        let library = self.nav == NavPage::RecentlyPlayed
+            || (self.nav == NavPage::Songs && self.library_filter != LibraryFilter::Liked);
+        let liked = self.nav == NavPage::Favorites
+            || (self.nav == NavPage::Songs && self.library_filter == LibraryFilter::Liked);
+        let (current, total) = if library {
+            (self.library_visible, self.library_songs.len())
+        } else if liked {
+            (self.liked_visible, self.liked_songs.len())
+        } else if self.nav == NavPage::Playlist {
+            (self.playlist_visible, self.playlist_songs.len())
+        } else {
+            return false;
+        };
+        if current >= total {
+            return false;
+        }
+        let next = if to_end {
+            total
+        } else {
+            (current + LIST_PAGE_STEP).min(total)
+        };
+        if library {
+            self.library_visible = next;
+        } else if liked {
+            self.liked_visible = next;
+        } else {
+            self.playlist_visible = next;
+        }
+        self.last_list_scroll_load = Some(Instant::now());
+        cx.notify();
+        true
+    }
+
+    /// 按钮模式：先展开本地已加载的行，再按数据源补下一页。
+    fn load_more_current(&mut self, cx: &mut Context<Self>) {
+        if self.expand_visible_rows(true, cx) {
+            return;
+        }
+        let viewing_liked = self.nav == NavPage::Favorites
+            || (self.nav == NavPage::Songs && self.library_filter == LibraryFilter::Liked);
+        if viewing_liked {
+            self.liked_more_error = None;
+            self.advance_liked_cursor(cx);
+        } else if self.nav == NavPage::Playlist {
+            self.playlist_more_error = None;
+            self.advance_playlist_cursor(cx);
+        }
+        cx.notify();
+    }
+
+    /// 搜索页的单个结果区（单曲列表或专辑网格）按按钮补下一页。
+    fn load_more_search(&mut self, filter: SearchFilter, cx: &mut Context<Self>) {
+        self.advance_search_cursor(Some(filter), cx);
+        cx.notify();
     }
 
     /// 单曲/专辑 tab 的搜索结果是滚动加载的，这里推进一页游标。
@@ -1065,7 +2373,9 @@ impl AppView {
                 Ok(result) => result,
                 Err(_) => (
                     kind,
-                    Err(ServiceError::Request("Search request was cancelled".into())),
+                    Err(ServiceError::Request(
+                        t!("search.cancelled").to_string(),
+                    )),
                 ),
             };
             let _ = this.update(cx, |view, cx| {
@@ -1110,7 +2420,7 @@ impl AppView {
 
     /// 滚动监听：位置到阈值就推进一页（不看滚动方向，向上滚也允许多加载）。
     fn maybe_load_search_more(&mut self, cx: &mut Context<Self>) {
-        if !self.search_near_bottom() {
+        if !self.load_more_on_scroll || !self.content_near_bottom() {
             return;
         }
         if self
@@ -1135,32 +2445,6 @@ impl AppView {
         }
     }
 
-    /// 刚切到单曲/专辑 tab 时内容可能还没填满视口，参考稿会继续加载直到
-    /// 哨兵离开可视区。回调在下一帧执行，那时才能拿到新内容的高度，所以先
-    /// 等两帧再检查。
-    fn schedule_search_fill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.on_next_frame(window, |_this, window, cx| {
-            cx.on_next_frame(window, |this, window, cx| {
-                this.fill_search_results(window, cx);
-            });
-        });
-    }
-
-    fn fill_search_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.nav != NavPage::Search
-            || !self.search_can_advance(None)
-            || !self.search_near_bottom()
-        {
-            return;
-        }
-        if self.advance_search_cursor(None, cx) {
-            // 继续下一帧填充，直到内容超出一屏或游标到底。
-            cx.on_next_frame(window, |this, window, cx| {
-                this.fill_search_results(window, cx);
-            });
-        }
-    }
-
     /// 点击搜索框以外的位置时让它失焦（参考稿依赖浏览器原生焦点行为）。
     fn blur_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let focused = self.query.read(cx).focus_handle(cx).is_focused(window);
@@ -1169,19 +2453,6 @@ impl AppView {
         }
         window.blur(cx);
         cx.notify();
-    }
-
-    /// 用户滚动/按下歌词：立即中断进行中的重定位动画。
-    ///
-    /// 程序化居中走 `ScrollHandle::set_offset`，不产生 `ScrollEvent`，
-    /// 因此这里只响应真实的滚轮/触控滚动与按下。把 `centered_lyric` 标成
-    /// 当前行，避免同一行在下一帧又触发一次居中。
-    pub(super) fn interrupt_lyrics_follow(&mut self) {
-        if self.lyrics_follow_anim.take().is_some()
-            || self.centered_lyric != self.active_lyric_index
-        {
-            self.centered_lyric = self.active_lyric_index;
-        }
     }
 
     fn send_command(&self, command: PlayerControllerCommand) {
@@ -1253,35 +2524,70 @@ impl AppView {
 
     /// 托盘“加入喜欢”：没有当前歌曲时给出明确提示。
     fn add_favorite(&mut self, cx: &mut Context<Self>) {
-        let Some(song_id) = self.shared.read(cx).player().song_id() else {
-            self.show_preview_toast("No song is playing", cx);
-            return;
-        };
-        let service = self.service.clone();
-        let view = cx.entity().downgrade();
-        self.show_preview_toast("Adding to favorites…", cx);
-        self.favorite_task = cx.spawn(async move |_, cx| {
-            let result = runtime::scope(service.like_song(&LikeRequest::new(song_id))).await;
-            let _ = view.update(cx, |this, cx| {
-                let message = match result {
-                    Ok(()) => "Added to favorites".to_string(),
-                    Err(ServiceError::Api { code: 301, .. }) => {
-                        "Sign in to Netease Cloud Music first".to_string()
-                    }
-                    Err(error) => format!("Could not add to favorites: {error}"),
-                };
-                this.show_preview_toast(message, cx);
-            });
+        self.toggle_like(cx);
+    }
+
+    /// 语言切换后输入框占位符不会随 render 重算，必须显式同步。
+    fn sync_locale_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_playlist_input.update(cx, |state, cx| {
+            state.set_placeholder(t!("playlist.name_placeholder"), window, cx);
+        });
+        self.login_account.update(cx, |state, cx| {
+            state.set_placeholder(t!("login.account_placeholder"), window, cx);
+        });
+        self.login_password.update(cx, |state, cx| {
+            state.set_placeholder(t!("login.password"), window, cx);
+        });
+        self.login_code.update(cx, |state, cx| {
+            state.set_placeholder(t!("login.verification_code"), window, cx);
         });
     }
 
     fn setting_enabled(&self, key: &'static str) -> bool {
         self.settings.get(key).copied().unwrap_or(false)
     }
+
+    /// 任何设置变更后立即落盘，避免重启后丢失。
+    fn save_settings(&self) {
+        StoredSettings {
+            booleans: self.settings.clone(),
+            theme: self.theme_choice,
+            locale: self.locale_choice,
+            tray_theme: self.tray_theme_choice,
+            load_more_on_scroll: self.load_more_on_scroll,
+            output_device: self.output_device.clone(),
+        }
+        .save();
+    }
+
+    /// 设置页切换后同步到唯一的滚动补间状态。
+    fn sync_smooth_scroll(&mut self, cx: &mut Context<Self>) {
+        let enabled = self.setting_enabled("settings-smooth-scroll");
+        self.smooth_scroll
+            .update(cx, |smooth, _| smooth.set_enabled(enabled));
+    }
+
+    /// 每帧重建当前可滚动区域列表；虚拟列表在各自渲染时补充注册。
+    fn register_scroll_areas(&self, cx: &mut Context<Self>) {
+        let content = self.content_scroll.clone();
+        let dialog = self.album_description_scroll.clone();
+        let overlay = self.fullscreen_overlay_scroll.clone();
+        self.smooth_scroll.update(cx, |smooth, _| {
+            smooth.clear_areas();
+            smooth.register_area("app-content", content);
+            smooth.register_area("album-description", dialog);
+            smooth.register_area("immersive-overlay", overlay);
+        });
+    }
 }
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_smooth_scroll(cx);
+        self.register_scroll_areas(cx);
+        let page_scroll_y = self.content_scroll.offset().y;
+        let smooth = self.smooth_scroll.clone();
+        smooth.update(cx, |this, _| this.begin_frame(page_scroll_y));
         // 主题：下拉选择即时生效；"跟随系统" 跟随窗口的明暗外观。
         let dark = match self.theme_choice {
             ThemeChoice::Light => false,
@@ -1300,17 +2606,36 @@ impl Render for AppView {
             self.applied_dark = Some(dark);
             theme::apply_mode(dark, cx);
             self.host.tray_set_theme(dark);
+            // 桌面歌词 auto 主题跟随同一份系统明暗判断；只在变化时推送。
+            reyalpcisum_desktop_lyrics::set_system_dark(dark);
         }
 
         // 本帧整体等比缩放：窗口全屏/变大时字号、间距与控件一起放大。
         metrics::set_window_scale(metrics::window_scale(window));
-        let layout = metrics::Layout::from_window(window);
+        let mut layout = metrics::Layout::from_window(window);
+        // 窄窗口自动紧凑仍保留；窗口足够大时由设置项决定。
+        // 自动触发只作用于本帧 layout，不写回 settings，因此不会被持久化。
+        layout.small = layout.small || self.setting_enabled("settings-compact");
+        // 侧边栏折叠同理：窄窗口本来就折叠，宽窗口由设置项决定；
+        // 自动折叠不写回设置。宽度按参考稿曲线平滑过渡，文字与徽标同步淡入淡出。
+        let sidebar_collapsed = self.setting_enabled("settings-sidebar-collapsed");
+        let sidebar_expanded = transition(
+            ("sidebar-expanded", "value"),
+            if sidebar_collapsed { 0.0_f32 } else { 1.0_f32 },
+            Transition::new(Duration::from_millis(320)).easing(Easing::CubicBezier {
+                x1: 0.25,
+                y1: 0.1,
+                x2: 0.25,
+                y2: 1.0,
+            }),
+            window,
+            cx,
+        );
+        let sidebar_base_width = layout.sidebar_width;
+        layout.sidebar_width = 76.0 + (sidebar_base_width - 76.0) * sidebar_expanded;
 
-        // 窗口变大后单曲/专辑结果可能又装不满视口，继续按游标补充。
-        if self.nav == NavPage::Search && self.search_can_advance(None) && self.search_near_bottom()
-        {
-            self.schedule_search_fill(window, cx);
-        }
+        // 长列表用「虚拟列表 + 游标」组合：内容不足一屏时的补页由列表的可见
+        // 区间驱动，不再在外层滚动容器上逐帧填满，否则大歌单会一次拉完。
 
         // 沉浸式播放页：对齐 HTML 的 480ms 上滑/下滑。
         let lyrics_open = transition(
@@ -1385,7 +2710,7 @@ impl Render for AppView {
         // 不再叠在浅色标题栏/播放条上，四角就不会出现白边。
         let immersive_open = lyrics_open >= 0.999;
         let root_background = if immersive_open {
-            data::immersive_tint(self.shared.read(cx).player().track())
+            presentation::immersive_tint(self.shared.read(cx).player().track())
         } else {
             metrics::surface()
         };
@@ -1415,7 +2740,7 @@ impl Render for AppView {
                     .min_w_0()
                     .flex()
                     .when(immersive_open, |el| el.opacity(0.0))
-                    .child(self.render_sidebar(&layout, window, cx))
+                    .child(self.render_sidebar(&layout, sidebar_expanded, window, cx))
                     .child(
                         div()
                             .relative()
@@ -1428,10 +2753,6 @@ impl Render for AppView {
                                     .size_full()
                                     .overflow_y_scroll()
                                     .track_scroll(&self.content_scroll)
-                                    // 对齐参考稿：结果接近底部时自动加载下一页。
-                                    .on_scroll(cx.listener(|this, _: &gpui::ScrollEvent, _, cx| {
-                                        this.maybe_load_search_more(cx);
-                                    }))
                                     .when(!layout.fullscreen, |el| {
                                         el.rounded_br(window_rounding::radius())
                                     })
@@ -1473,16 +2794,27 @@ impl Render for AppView {
                     ),
             )
             .child(self.render_player_bar(&layout, immersive_open, window, cx))
+            // 菜单放在内容之后渲染，避免被滚动内容/播放条盖住。
+            .when(self.user_menu_open, |el| {
+                el.child(self.render_user_menu(&layout, cx))
+            })
             .when(lyrics_open > 0.0, |el| {
                 el.child(self.render_fullscreen_lyrics(window, cx, lyrics_open))
             })
             .when(self.create_playlist_open, |el| {
                 el.child(self.render_create_playlist_dialog(cx))
             })
+            .when(self.album_description_open, |el| {
+                el.child(self.render_album_description_dialog(cx))
+            })
             .when(confirm_dialog_open > 0.0, |el| {
                 el.child(self.render_logout_confirm_dialog(confirm_dialog_open, cx))
             })
-            .when_some(toast, |el, toast| el.child(toast));
+            .when_some(toast, |el, toast| el.child(toast))
+            .child(smooth_scroll::capture_layer(
+                &self.smooth_scroll,
+                &cx.entity(),
+            ));
         window_rounding::round_untiled(root, window)
     }
 }

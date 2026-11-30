@@ -4,6 +4,8 @@
 
 use std::time::Duration;
 
+use rust_i18n::t;
+
 use gpui::assets::IconName;
 use gpui::base::{h_flex, transition, Disableable as _, Easing, StyledExt as _, Transition};
 use gpui::component::{
@@ -16,14 +18,29 @@ use gpui::{
     canvas, div, img, point, relative, AnyElement, Bounds, Context, DispatchPhase, Entity,
     FontWeight, Hitbox, HitboxBehavior, Hsla, InteractiveElement as _, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _, Path, PathBuilder,
-    Pixels, Styled as _, StyledImage as _, Window,
+    Pixels, Styled as _, StyledImage as _, WeakEntity, Window,
 };
 use reyalpcisum_core::library::queue::RepeatMode;
 use reyalpcisum_core::player::controller::PlayerControllerCommand;
 
 use super::metrics::sp as px;
 use super::motion::motion;
-use super::{metrics, state::format_duration, window_rounding};
+use super::{
+    metrics,
+    state::{format_duration, NavPage, ProgressState, SharedState},
+    window_rounding,
+};
+
+/// 音量图标四级：0 静音、1..=33 低、34..=66 中、67..=100 高。
+/// 播放条的水杯与沉浸页共用，保证同一个音量在两处显示相同状态。
+pub(super) fn volume_icon(volume: u32) -> IconName {
+    match volume.min(100) {
+        0 => IconName::VolumeX,
+        1..=33 => IconName::Volume,
+        34..=66 => IconName::Volume1,
+        _ => IconName::Volume2,
+    }
+}
 
 /// `state::format_duration` pads minutes to two digits; the HTML footer shows `1:15`.
 pub(super) fn clock(duration: Duration) -> String {
@@ -35,8 +52,104 @@ pub(super) fn clock(duration: Duration) -> String {
         .to_string()
 }
 
+/// 播放条进度条与时间：单独 Entity，让 20Hz 进度只重绘这一小块。
+/// 父视图只传入布局尺寸，不在自己的 render 里读取进度。
+pub(super) struct PlayerProgressView {
+    shared: Entity<SharedState>,
+    progress: Entity<ProgressState>,
+    control_height: f32,
+    time_width: f32,
+    time_padding: f32,
+    time_font_size: f32,
+}
+
+impl PlayerProgressView {
+    pub(super) fn new(shared: Entity<SharedState>, progress: Entity<ProgressState>) -> Self {
+        Self {
+            shared,
+            progress,
+            control_height: 64.0,
+            time_width: 34.0,
+            time_padding: 0.0,
+            time_font_size: 10.0,
+        }
+    }
+
+    /// 父布局变化时更新尺寸；不需要 notify，因为父视图本来就在重绘。
+    pub(super) fn set_metrics(
+        &mut self,
+        control_height: f32,
+        time_width: f32,
+        time_padding: f32,
+        time_font_size: f32,
+    ) {
+        self.control_height = control_height;
+        self.time_width = time_width;
+        self.time_padding = time_padding;
+        self.time_font_size = time_font_size;
+    }
+}
+
+impl gpui::Render for PlayerProgressView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let progress_state = self.progress.read(cx);
+        let scrub = self.shared.read(cx).scrub_preview();
+        let duration = progress_state.duration();
+        let position = progress_state.position();
+        let progress = match scrub {
+            Some((fraction, _)) => fraction as f64,
+            None if duration.is_zero() => 0.0_f64,
+            None => (position.as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0),
+        };
+        let shown_position = scrub.map(|(_, target)| target).unwrap_or(position);
+
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .absolute()
+                    .right_0()
+                    .top_0()
+                    .h_full()
+                    .w(relative((1.0 - progress) as f32))
+                    .rounded_tr(px(15.0))
+                    .rounded_br(px(15.0))
+                    .when(progress <= 0.0, |el| {
+                        el.rounded_tl(px(15.0)).rounded_bl(px(15.0))
+                    })
+                    .bg(metrics::player_progress_remaining()),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w(px(self.time_width))
+                    .flex_shrink_0()
+                    .pl(px(self.time_padding))
+                    .text_size(metrics::text_px(self.time_font_size))
+                    .text_color(metrics::text())
+                    .child(clock(shown_position)),
+            )
+            .child(
+                div()
+                    .relative()
+                    .ml_auto()
+                    .w(px(self.time_width))
+                    .flex_shrink_0()
+                    .pr(px(self.time_padding))
+                    .text_right()
+                    .text_size(metrics::text_px(self.time_font_size))
+                    .text_color(metrics::surface_raised())
+                    .child(clock(duration)),
+            )
+    }
+}
+
 /// 已喜欢状态用的实心爱心；形状与内置的 Heart 图标一致。
-const FILLED_HEART_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M2 9.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5c0 2.29-1.5 4-3 5.5l-5.492 5.313a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5" fill="currentColor"/></svg>"#;
+/// 播放条与沉浸页共用，避免两处视觉不一致。
+pub(super) const FILLED_HEART_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M2 9.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5c0 2.29-1.5 4-3 5.5l-5.492 5.313a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5" fill="currentColor"/></svg>"#;
 
 /// 与 HTML `volumePercentFromPointer` 一致：线性换算，不做边缘吸附。
 pub(super) fn volume_percent_from_y(y: f32, top: f32, bottom: f32) -> u32 {
@@ -51,13 +164,13 @@ pub(super) fn volume_percent_from_y(y: f32, top: f32, bottom: f32) -> u32 {
 
 /// 播放条每个控件用自身 id 读取悬停进度，避免多个按钮共用同一状态。
 fn hover_progress(
-    view: &super::AppView,
+    _view: &super::AppView,
     key: &str,
     ms: u64,
     window: &mut Window,
     cx: &mut Context<super::AppView>,
 ) -> f32 {
-    let hovered = view.hovered_page.as_deref() == Some(key);
+    let hovered = super::motion::hovered_page(key);
     transition(
         format!("player-hover-{key}"),
         if hovered { 1.0_f32 } else { 0.0 },
@@ -110,7 +223,7 @@ impl super::AppView {
 
     /// 进度条按下/拖动：只更新预览，不改播放位置。
     pub(super) fn update_scrub(&self, fraction: f32, cx: &mut Context<Self>) {
-        let duration = self.shared.read(cx).player().duration();
+        let duration = self.progress.read(cx).duration();
         if duration.is_zero() {
             return;
         }
@@ -186,47 +299,25 @@ impl super::AppView {
             cx,
         );
 
-        // 没有当前歌曲时进度与时间全部回到零，不再用示例曲目填充。
-        let duration = player.duration();
-        let position = player.position();
-        // 拖动进度条时优先展示预览值（f64 保留原有的进度精度）。
-        let scrub = if has_track {
-            self.shared.read(cx).scrub_preview()
-        } else {
-            None
-        };
-        let progress = match scrub {
-            Some((fraction, _)) => fraction as f64,
-            None if duration.is_zero() => 0.0_f64,
-            None => (position.as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0),
-        };
-        let shown_position = scrub.map(|(_, target)| target).unwrap_or(position);
+        // 进度条与时间由 PlayerProgressView 独立渲染，
+        // 20Hz 进度不会让这里连同标题栏、侧栏和当前页面一起重建。
 
         let title = player
             .track()
             .map(|track| track.title().to_string())
-            .unwrap_or_else(|| "Nothing playing".to_string());
+            .unwrap_or_else(|| t!("player.nothing_playing").to_string());
         let artist = player
             .track()
             .map(|track| track.artist().to_string())
-            .unwrap_or_else(|| "Pick a song to start listening".to_string());
+            .unwrap_or_else(|| t!("player.start_hint").to_string());
         let monogram = player
             .track()
             .and_then(|track| track.title().chars().next())
             .unwrap_or('?')
             .to_string();
         let player_width = layout.viewport_width;
-        let now_playing_width = if player_width <= 650.0 {
-            110.0
-        } else if player_width <= 900.0 {
-            150.0
-        } else if player_width <= 1120.0 {
-            230.0
-        } else {
-            278.0
-        };
-
         let icon_width = if player_width <= 650.0 { 52.2 } else { 57.6 };
+        // 三个区域等分播放条剩余空间，进度条只保留最小可读宽度。
         let progress_min_width = if player_width <= 650.0 {
             68.0
         } else if player_width <= 900.0 {
@@ -234,6 +325,8 @@ impl super::AppView {
         } else {
             140.0
         };
+        // 开关按钮宽高比固定 0.9 : 1（58 × 64，紧凑模式 52.2 × 58）。
+        let lyrics_switch_width = icon_width;
         let compact_player = player_width <= 650.0;
         let artwork_width = if compact_player { 42.0 } else { 49.0 };
         let artwork_height = if compact_player { 48.0 } else { 49.0 };
@@ -242,7 +335,7 @@ impl super::AppView {
             .track()
             .and_then(|track| track.art_url().map(|url| (track.id(), url.to_string())))
         {
-            Some((id, url)) => img(url)
+            Some((id, url)) => img(crate::app::image_url::row(url))
                 .image_cache(&self.images)
                 .id(("player-artwork", id))
                 .w(px(artwork_width))
@@ -305,6 +398,8 @@ impl super::AppView {
         let repeat_t = hover_progress(self, "player-repeat", 260, window, cx);
         let volume_t = hover_progress(self, "player-volume", 260, window, cx);
         let queue_t = hover_progress(self, "player-queue", 260, window, cx);
+        let desktop_lyrics_t = hover_progress(self, "player-desktop-lyrics", 260, window, cx);
+        let desktop_lyrics_active = self.shared.read(cx).osd_enabled();
         let expand_t = hover_progress(self, "player-expand", 260, window, cx);
         let favorite_t = hover_progress(self, "player-favorite", 220, window, cx);
         let shuffle_bg = if shuffle {
@@ -334,9 +429,9 @@ impl super::AppView {
             RepeatMode::One => RepeatMode::None,
         };
         let repeat_tooltip = match repeat {
-            RepeatMode::None => "Turn on repeat all",
-            RepeatMode::All => "Turn on repeat one",
-            RepeatMode::One => "Turn off repeat",
+            RepeatMode::None => t!("player.repeat_all"),
+            RepeatMode::All => t!("player.repeat_one"),
+            RepeatMode::One => t!("player.repeat_off"),
         };
 
         let bar_height = if compact_player { 76.0 } else { 84.0 };
@@ -350,6 +445,9 @@ impl super::AppView {
         let empty_height = (cup_height * (1.0 - fill_ratio)).max(0.0);
         let fill_height = (cup_height - empty_height).max(0.0);
         let icon_top = cup_height - icon_bottom - icon_size;
+        // 上一首 / 播放 / 下一首是一个整体，宽度按 1 : 2 : 1 分配。
+        let transport_side_width = if player_width <= 650.0 { 24.0 } else { 36.0 };
+        let transport_play_width = transport_side_width * 2.0;
         let transport_surface = |width: f32, background: Hsla, button: Button| -> AnyElement {
             div()
                 .w(px(width))
@@ -382,6 +480,9 @@ impl super::AppView {
             13.0
         };
         let time_font_size = if compact_player { 9.0 } else { 10.0 };
+        self.player_progress.update(cx, |view, _| {
+            view.set_metrics(control_height, time_width, time_padding, time_font_size);
+        });
 
         div()
             .w_full()
@@ -422,11 +523,9 @@ impl super::AppView {
             // Now playing
             .child(
                 div()
-                    .w(px(now_playing_width))
+                    .flex_1()
                     .min_w(px(now_playing_min_width))
-                    .max_w(px(now_playing_width))
                     .h(px(now_playing_height))
-                    .flex_shrink(1.0)
                     .flex()
                     .items_center()
                     .pl(px(if compact_player { 6.0 } else { 7.0 }))
@@ -472,22 +571,18 @@ impl super::AppView {
                                         metrics::active_black(),
                                         cx,
                                     ))
-                                    .icon(
-                                        favorite_icon
-                                            .with_size(px(15.0))
-                                            .text_color(favorite_fg),
-                                    )
+                                    .icon(favorite_icon.with_size(px(15.0)).text_color(favorite_fg))
                                     .tooltip(if !has_track {
-                                        "No track to like"
+                                        t!("player.no_track_to_like")
                                     } else if favorite {
-                                        "Remove from Liked"
+                                        t!("player.remove_liked")
                                     } else {
-                                        "Add to Liked"
+                                        t!("player.add_liked")
                                     })
                                     .accessibility_label(if has_track {
-                                        "Add to Liked"
+                                        t!("player.add_liked")
                                     } else {
-                                        "No track to like"
+                                        t!("player.no_track_to_like")
                                     })
                                     .disabled(!has_track)
                                     .with_size(px(20.0))
@@ -497,222 +592,67 @@ impl super::AppView {
                                     .p(px(0.0))
                                     .rounded(px(8.0))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.shared.update(cx, |shared, cx| {
-                                            shared.toggle_favorite();
-                                            cx.notify();
-                                        });
+                                        this.toggle_like(cx);
                                     })),
                             )
                     }),
             )
             // The light base is played; the dark overlay is the remaining track.
             .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
+                div()
+                    .id("player-progress")
+                    .relative()
+                    .flex_basis(relative(0.0))
+                    .flex_grow(2.0)
+                    .flex_shrink(1.0)
+                    .min_w(px(progress_min_width))
+                    .h(px(control_height))
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .rounded(px(15.0))
+                    .bg(metrics::surface_control())
+                    .when(has_track, |el| {
+                        el.hover(|style| style.bg(metrics::surface_hover()))
+                    })
+                    // 进度填充与时间交给独立 Entity；父视图不读取 ProgressState。
+                    .child(self.player_progress.clone())
+                    // 没有歌曲时不注册进度拖动热区，只显示空进度。
+                    .when(has_track, |el| {
+                        let view = cx.entity();
+                        el.child(
+                            canvas(
+                                move |bounds, window, _| {
+                                    window.insert_hitbox(bounds, HitboxBehavior::Normal)
+                                },
+                                move |_, hitbox, window, _| {
+                                    // 沉浸页展开时播放条是透明的，不注册拖动监听：
+                                    // 否则会和沉浸页的进度条抢同一次拖拽。
+                                    if !immersive {
+                                        register_scrub_pointer(window, &view.downgrade(), &hitbox);
+                                    }
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .h(px(control_height))
+                    .flex_none()
+                    .flex()
                     .items_center()
                     .justify_center()
-                    .gap(px(8.0))
+                    .gap(px(1.0))
+                    .px(px(4.0))
+                    .rounded(px(15.0))
+                    .bg(metrics::surface_control())
                     .child(
-                        div()
-                            .id("player-progress")
-                            .relative()
-                            .flex_1()
-                            .min_w(px(progress_min_width))
-                            .h(px(control_height))
-                            .flex()
-                            .items_center()
-                            .overflow_hidden()
-                            .rounded(px(15.0))
-                            .bg(metrics::surface_control())
-                            .when(has_track, |el| {
-                                el.hover(|style| style.bg(metrics::surface_hover()))
-                            })
-                            .child(
-                                div()
-                                    .absolute()
-                                    .right_0()
-                                    .top_0()
-                                    .h_full()
-                                    .w(relative((1.0 - progress) as f32))
-                                    .rounded_tr(px(15.0))
-                                    .rounded_br(px(15.0))
-                                    // 空进度时遮罩铺满整条；也要带左圆角才不会盖住底层圆角。
-                                    .when(progress <= 0.0, |el| {
-                                        el.rounded_tl(px(15.0))
-                                            .rounded_bl(px(15.0))
-                                    })
-                                    .bg(metrics::player_progress_remaining()),
-                            )
-                            .child(
-                                div()
-                                    .relative()
-                                    .w(px(time_width))
-                                    .flex_shrink_0()
-                                    .pl(px(time_padding))
-                                    .text_size(metrics::text_px(time_font_size))
-                                    .text_color(metrics::text())
-                                    .child(clock(shown_position)),
-                            )
-                            .child(
-                                div()
-                                    .relative()
-                                    .ml_auto()
-                                    .w(px(time_width))
-                                    .flex_shrink_0()
-                                    .pr(px(time_padding))
-                                    .text_right()
-                                    .text_size(metrics::text_px(time_font_size))
-                                    .text_color(metrics::surface_raised())
-                                    .child(clock(duration)),
-                            )
-                            // 没有歌曲时不注册进度拖动热区，只显示空进度。
-                            .when(has_track, |el| {
-                                let view = cx.entity();
-                                el.child(
-                                    canvas(
-                                        move |bounds, window, _| {
-                                            window.insert_hitbox(bounds, HitboxBehavior::Normal)
-                                        },
-                                        move |_, hitbox, window, _| {
-                                            // 沉浸页展开时播放条是透明的，不注册拖动监听：
-                                            // 否则会和沉浸页的进度条抢同一次拖拽。
-                                            if !immersive {
-                                                register_scrub_pointer(window, &view, &hitbox);
-                                            }
-                                        },
-                                    )
-                                    .absolute()
-                                    .inset_0(),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .h(px(control_height))
-                            .flex()
-                            .items_center()
-                            .gap(px(1.0))
-                            .px(px(4.0))
-                            .rounded(px(15.0))
-                            .bg(metrics::surface_control())
-                            .child(
-                                Button::new("player-previous")
-                                    .custom(hover_variant(
-                                        prev_t,
-                                        transparent,
-                                        metrics::surface_hover(),
-                                        metrics::player_control(),
-                                        metrics::text(),
-                                        metrics::active_black(),
-                                        cx,
-                                    ))
-                                    .icon(Icon::new(IconName::SkipBack).with_size(px(16.0)))
-                                    .tooltip("Previous")
-                                    .accessibility_label("Previous")
-                                    .disabled(!has_track)
-                                    .w(px(if player_width <= 650.0 { 30.0 } else { 48.0 }))
-                                    .h(px(control_height))
-                                    .min_w(px(if player_width <= 650.0 { 30.0 } else { 48.0 }))
-                                    .p(px(0.0))
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        this.send_command(PlayerControllerCommand::Previous);
-                                    })),
-                            )
-                            .child(
-                                Button::new("player-play")
-                                    .custom(hover_variant(
-                                        play_t,
-                                        transparent,
-                                        metrics::surface_hover(),
-                                        metrics::text(),
-                                        metrics::text(),
-                                        metrics::active_black(),
-                                        cx,
-                                    ))
-                                    .icon(
-                                        Icon::new(if playing {
-                                            IconName::Pause
-                                        } else {
-                                            IconName::Play
-                                        })
-                                        .with_size(px(18.0)),
-                                    )
-                                    .tooltip(if playing { "Pause" } else { "Play" })
-                                    .accessibility_label(if playing { "Pause" } else { "Play" })
-                                    .disabled(!has_track)
-                                    .with_size(px(24.0))
-                                    .w(px(if player_width <= 650.0 { 30.0 } else { 48.0 }))
-                                    .h(px(control_height))
-                                    .min_w(px(if player_width <= 650.0 { 30.0 } else { 48.0 }))
-                                    .p(px(0.0))
-                                    .on_click(cx.listener(|this, _, _, _| this.toggle_playback())),
-                            )
-                            .child(
-                                Button::new("player-next")
-                                    .custom(hover_variant(
-                                        next_t,
-                                        transparent,
-                                        metrics::surface_hover(),
-                                        metrics::player_control(),
-                                        metrics::text(),
-                                        metrics::active_black(),
-                                        cx,
-                                    ))
-                                    .icon(Icon::new(IconName::SkipForward).with_size(px(16.0)))
-                                    .tooltip("Next")
-                                    .accessibility_label("Next")
-                                    .disabled(!has_track)
-                                    .w(px(if player_width <= 650.0 { 30.0 } else { 48.0 }))
-                                    .h(px(control_height))
-                                    .min_w(px(if player_width <= 650.0 { 30.0 } else { 48.0 }))
-                                    .p(px(0.0))
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        this.send_command(PlayerControllerCommand::Next);
-                                    })),
-                            ),
-                    )
-                    .child(transport_surface(
-                        icon_width,
-                        shuffle_bg,
-                        Button::new("player-shuffle")
+                        Button::new("player-previous")
                             .custom(hover_variant(
-                                shuffle_t,
-                                transparent,
-                                metrics::player_surface_hover(),
-                                metrics::player_control(),
-                                metrics::text(),
-                                if shuffle {
-                                    metrics::active_black()
-                                } else {
-                                    metrics::dark_surface()
-                                },
-                                cx,
-                            ))
-                            .icon(Icon::new(IconName::Shuffle).with_size(px(16.0)))
-                            .tooltip(if shuffle {
-                                "Turn off shuffle"
-                            } else {
-                                "Turn on shuffle"
-                            })
-                            .accessibility_label("Shuffle")
-                            .w(px(icon_width))
-                            .h(px(control_height))
-                            .min_w(px(icon_width))
-                            .p(px(0.0))
-                            .rounded(px(15.0))
-                            .on_click(cx.listener(move |this, _, _, _| {
-                                this.send_command(PlayerControllerCommand::SetShuffle {
-                                    enabled: !shuffle,
-                                });
-                            })),
-                    ))
-                    .child(transport_surface(
-                        icon_width,
-                        metrics::surface_control(),
-                        Button::new("player-repeat")
-                            .custom(hover_variant(
-                                repeat_t,
+                                prev_t,
                                 transparent,
                                 metrics::surface_hover(),
                                 metrics::player_control(),
@@ -720,24 +660,207 @@ impl super::AppView {
                                 metrics::active_black(),
                                 cx,
                             ))
-                            .icon(Icon::new(repeat_icon).with_size(px(16.0)))
-                            .tooltip(repeat_tooltip)
-                            .accessibility_label("Repeat")
-                            .w(px(icon_width))
+                            .icon(Icon::new(IconName::SkipBack).with_size(px(16.0)))
+                            .tooltip(t!("player.previous"))
+                            .accessibility_label(t!("player.previous"))
+                            .w(px(transport_side_width))
                             .h(px(control_height))
-                            .min_w(px(icon_width))
+                            .min_w(px(transport_side_width))
                             .p(px(0.0))
-                            .rounded(px(15.0))
                             .on_click(cx.listener(move |this, _, _, _| {
-                                this.send_command(PlayerControllerCommand::SetRepeat {
-                                    mode: next_repeat,
-                                });
+                                if has_track {
+                                    this.send_command(PlayerControllerCommand::Previous);
+                                }
                             })),
-                    )),
+                    )
+                    .child(
+                        Button::new("player-play")
+                            .custom(hover_variant(
+                                play_t,
+                                transparent,
+                                metrics::surface_hover(),
+                                metrics::text(),
+                                metrics::text(),
+                                metrics::active_black(),
+                                cx,
+                            ))
+                            .icon(
+                                Icon::new(if playing {
+                                    IconName::Pause
+                                } else {
+                                    IconName::Play
+                                })
+                                .with_size(px(18.0)),
+                            )
+                            .tooltip(if playing {
+                                t!("player.pause")
+                            } else {
+                                t!("player.play")
+                            })
+                            .accessibility_label(if playing {
+                                t!("player.pause")
+                            } else {
+                                t!("player.play")
+                            })
+                            .with_size(px(24.0))
+                            .w(px(transport_play_width))
+                            .h(px(control_height))
+                            .min_w(px(transport_play_width))
+                            .p(px(0.0))
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                if has_track {
+                                    this.toggle_playback();
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("player-next")
+                            .custom(hover_variant(
+                                next_t,
+                                transparent,
+                                metrics::surface_hover(),
+                                metrics::player_control(),
+                                metrics::text(),
+                                metrics::active_black(),
+                                cx,
+                            ))
+                            .icon(Icon::new(IconName::SkipForward).with_size(px(16.0)))
+                            .tooltip(t!("player.next"))
+                            .accessibility_label(t!("player.next"))
+                            .w(px(transport_side_width))
+                            .h(px(control_height))
+                            .min_w(px(transport_side_width))
+                            .p(px(0.0))
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                if has_track {
+                                    this.send_command(PlayerControllerCommand::Next);
+                                }
+                            })),
+                    ),
             )
+            .child(transport_surface(
+                icon_width,
+                shuffle_bg,
+                Button::new("player-shuffle")
+                    .custom(hover_variant(
+                        shuffle_t,
+                        transparent,
+                        metrics::player_surface_hover(),
+                        metrics::player_control(),
+                        metrics::text(),
+                        if shuffle {
+                            metrics::active_black()
+                        } else {
+                            metrics::dark_surface()
+                        },
+                        cx,
+                    ))
+                    .icon(Icon::new(IconName::Shuffle).with_size(px(16.0)))
+                    .tooltip(if shuffle {
+                        t!("player.shuffle_off")
+                    } else {
+                        t!("player.shuffle_on")
+                    })
+                    .accessibility_label(t!("player.shuffle"))
+                    .w(px(icon_width))
+                    .h(px(control_height))
+                    .min_w(px(icon_width))
+                    .p(px(0.0))
+                    .rounded(px(15.0))
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        this.send_command(PlayerControllerCommand::SetShuffle {
+                            enabled: !shuffle,
+                        });
+                    })),
+            ))
+            .child(transport_surface(
+                icon_width,
+                metrics::surface_control(),
+                Button::new("player-repeat")
+                    .custom(hover_variant(
+                        repeat_t,
+                        transparent,
+                        metrics::surface_hover(),
+                        metrics::player_control(),
+                        metrics::text(),
+                        metrics::active_black(),
+                        cx,
+                    ))
+                    .icon(Icon::new(repeat_icon).with_size(px(16.0)))
+                    .tooltip(repeat_tooltip)
+                    .accessibility_label(t!("player.repeat"))
+                    .w(px(icon_width))
+                    .h(px(control_height))
+                    .min_w(px(icon_width))
+                    .p(px(0.0))
+                    .rounded(px(15.0))
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        this.send_command(PlayerControllerCommand::SetRepeat { mode: next_repeat });
+                    })),
+            ))
+            .child(transport_surface(
+                lyrics_switch_width,
+                if desktop_lyrics_active {
+                    metrics::blue_soft()
+                } else {
+                    metrics::surface_control()
+                },
+                Button::new("player-desktop-lyrics")
+                    .custom(hover_variant(
+                        desktop_lyrics_t,
+                        transparent,
+                        metrics::surface_hover(),
+                        if desktop_lyrics_active {
+                            metrics::blue()
+                        } else {
+                            metrics::player_control()
+                        },
+                        metrics::blue(),
+                        metrics::mix(
+                            if desktop_lyrics_active {
+                                metrics::blue()
+                            } else {
+                                metrics::player_control()
+                            },
+                            metrics::active_black(),
+                            0.92,
+                        ),
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight(600.0))
+                            .text_color(if desktop_lyrics_active {
+                                metrics::blue()
+                            } else {
+                                metrics::player_control()
+                            })
+                            .child("词"),
+                    )
+                    .tooltip(if desktop_lyrics_active {
+                        t!("player.lyrics_off")
+                    } else {
+                        t!("player.lyrics_on")
+                    })
+                    .accessibility_label(if desktop_lyrics_active {
+                        t!("player.lyrics_off")
+                    } else {
+                        t!("player.lyrics_on")
+                    })
+                    .w(px(lyrics_switch_width))
+                    .h(px(control_height))
+                    .min_w(px(lyrics_switch_width))
+                    .p(px(0.0))
+                    .rounded(px(15.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.host.toggle_desktop_lyrics(cx);
+                    })),
+            ))
             .child(
                 h_flex()
                     .flex_shrink_0()
+                    .ml_auto()
                     .items_center()
                     .gap(px(8.0))
                     .when(!compact_player, |right| {
@@ -804,7 +927,7 @@ impl super::AppView {
                                                         .flex()
                                                         .justify_center()
                                                         .child(
-                                                            Icon::new(IconName::Volume2)
+                                                            Icon::new(volume_icon(volume))
                                                                 .with_size(px(icon_size))
                                                                 .text_color(
                                                                     metrics::player_control(),
@@ -830,7 +953,7 @@ impl super::AppView {
                                                         .flex()
                                                         .justify_center()
                                                         .child(
-                                                            Icon::new(IconName::Volume2)
+                                                            Icon::new(volume_icon(volume))
                                                                 .with_size(px(icon_size))
                                                                 .text_color(metrics::cover_white()),
                                                         ),
@@ -838,8 +961,10 @@ impl super::AppView {
                                         ),
                                 )
                                 // 展开后不再显示 "Volume" 文本提示，避免遮挡长杯体。
-                                .when(!volume_expanded, |button| button.tooltip("Volume"))
-                                .accessibility_label("Volume")
+                                .when(!volume_expanded, |button| {
+                                    button.tooltip(t!("player.volume", volume = volume))
+                                })
+                                .accessibility_label(t!("player.volume", volume = volume))
                                 .w(px(icon_width))
                                 .h(px(cup_height))
                                 .min_w(px(icon_width))
@@ -917,18 +1042,15 @@ impl super::AppView {
                                     cx,
                                 ))
                                 .icon(Icon::new(IconName::ListMusic).with_size(px(16.0)))
-                                .tooltip("Show lyrics")
-                                .accessibility_label("Queue and lyrics")
+                                .tooltip(t!("player.queue"))
+                                .accessibility_label(t!("player.queue"))
                                 .w(px(icon_width))
                                 .h(px(control_height))
                                 .min_w(px(icon_width))
                                 .p(px(0.0))
                                 .rounded(px(15.0))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.shared.update(cx, |shared, cx| {
-                                        shared.set_show_lyrics(true);
-                                        cx.notify();
-                                    });
+                                    this.go_to_view(NavPage::Queue, None, cx);
                                 })),
                         ))
                     })
@@ -946,8 +1068,8 @@ impl super::AppView {
                                 cx,
                             ))
                             .icon(Icon::new(IconName::ChevronUp).with_size(px(16.0)))
-                            .tooltip("Expand player")
-                            .accessibility_label("Expand player")
+                            .tooltip(t!("player.expand"))
+                            .accessibility_label(t!("player.expand"))
                             .w(px(icon_width))
                             .h(px(control_height))
                             .min_w(px(icon_width))
@@ -1208,7 +1330,7 @@ fn paint_volume_cup(window: &mut Window, bounds: Bounds<Pixels>, fill_ratio: f32
 /// 进度条拖动：按下开始预览，窗口内任意位置的 move 继续跟手，松手时才 seek。
 pub(super) fn register_scrub_pointer(
     window: &mut Window,
-    view: &Entity<super::AppView>,
+    view: &WeakEntity<super::AppView>,
     hitbox: &Hitbox,
 ) {
     let left = hitbox.bounds.left().as_f32();
@@ -1225,33 +1347,36 @@ pub(super) fn register_scrub_pointer(
             return;
         }
         let fraction = fraction_at(event.position.x.as_f32());
-        down_view.update(cx, |this, cx| this.update_scrub(fraction, cx));
+        let _ = down_view.update(cx, |this, cx| this.update_scrub(fraction, cx));
         cx.stop_propagation();
     });
 
     let move_view = view.clone();
     window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-        if phase != DispatchPhase::Bubble || !move_view.read(cx).shared.read(cx).scrub_dragging() {
+        let dragging = move_view
+            .read_with(cx, |this, app| this.shared.read(app).scrub_dragging())
+            .unwrap_or(false);
+        if phase != DispatchPhase::Bubble || !dragging {
             return;
         }
         if event.pressed_button != Some(MouseButton::Left) {
-            move_view.update(cx, |this, cx| this.finish_scrub(cx));
+            let _ = move_view.update(cx, |this, cx| this.finish_scrub(cx));
             return;
         }
         let fraction = fraction_at(event.position.x.as_f32());
-        move_view.update(cx, |this, cx| this.update_scrub(fraction, cx));
+        let _ = move_view.update(cx, |this, cx| this.update_scrub(fraction, cx));
     });
 
     let up_view = view.clone();
     window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-        if phase != DispatchPhase::Bubble
-            || event.button != MouseButton::Left
-            || !up_view.read(cx).shared.read(cx).scrub_dragging()
-        {
+        let dragging = up_view
+            .read_with(cx, |this, app| this.shared.read(app).scrub_dragging())
+            .unwrap_or(false);
+        if phase != DispatchPhase::Bubble || event.button != MouseButton::Left || !dragging {
             return;
         }
         let fraction = fraction_at(event.position.x.as_f32());
-        up_view.update(cx, |this, cx| {
+        let _ = up_view.update(cx, |this, cx| {
             this.update_scrub(fraction, cx);
             this.finish_scrub(cx);
         });
@@ -1341,9 +1466,24 @@ fn register_volume_pointer(window: &mut Window, view: &Entity<super::AppView>, h
 
 #[cfg(test)]
 mod tests {
+    use gpui::assets::IconName;
     use gpui::{point, px, size, Bounds};
 
-    use super::{cup_air_path, cup_water_edges, cup_water_path, volume_percent_from_y};
+    use super::{
+        cup_air_path, cup_water_edges, cup_water_path, volume_icon, volume_percent_from_y,
+    };
+
+    #[test]
+    fn volume_icon_reflects_the_level() {
+        assert!(matches!(volume_icon(0), IconName::VolumeX));
+        assert!(matches!(volume_icon(1), IconName::Volume));
+        assert!(matches!(volume_icon(33), IconName::Volume));
+        assert!(matches!(volume_icon(34), IconName::Volume1));
+        assert!(matches!(volume_icon(66), IconName::Volume1));
+        assert!(matches!(volume_icon(67), IconName::Volume2));
+        assert!(matches!(volume_icon(100), IconName::Volume2));
+        assert!(matches!(volume_icon(120), IconName::Volume2));
+    }
 
     #[test]
     fn volume_drag_follows_track_position() {

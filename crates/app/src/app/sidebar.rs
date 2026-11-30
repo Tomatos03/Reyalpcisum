@@ -1,6 +1,11 @@
 //! 左侧导航栏：Library / Explore / Playlists 三组入口与新建歌单。
+//!
+//! 三个计数分别来自最近播放、收藏专辑与喜欢列表接口；
+//! 歌单列表来自用户歌单接口（`self.playlists`）。
 
 use std::time::Duration;
+
+use rust_i18n::t;
 
 use gpui::assets::IconName;
 use gpui::base::{h_flex, transition, Easing, StyledExt as _, Transition};
@@ -13,7 +18,8 @@ use gpui::{
 
 use super::metrics as m;
 use super::metrics::sp as px;
-use super::state::NavPage;
+use super::motion::set_hovered;
+use super::state::{CollectionKind, CollectionRef, NavPage};
 use super::window_rounding;
 use super::AppView;
 
@@ -33,92 +39,131 @@ fn transparent() -> gpui::Hsla {
     m::alpha(0x00000000)
 }
 
+/// 数量为 0 时隐藏徽标，不展示扎眼的「0」。
+fn count_badge(count: usize) -> Option<String> {
+    (count > 0).then(|| count.to_string())
+}
+
 impl AppView {
     pub(super) fn render_sidebar(
         &self,
         layout: &m::Layout,
+        expanded: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        // 动画结束时宽度才到 76，此时才真正移除文字节点；过渡期间靠透明度淡化。
         let compact = layout.sidebar_width <= 76.0;
+        // 专辑详情借用了 Playlist 视图状态，侧边栏仍然属于 Albums。
+        let showing_album =
+            self.nav == NavPage::Playlist && self.playlist_kind == CollectionKind::Album;
         let library = div()
             .v_flex()
-            .when(!compact, |el| el.child(section_label("Library")))
+            .when(!compact, |el| {
+                el.child(section_label("library", t!("nav.library"), expanded))
+            })
             .child(nav_item(
                 cx,
                 window,
                 "sidebar-home".to_string(),
-                "Home".to_string(),
+                t!("nav.home").to_string(),
                 IconName::House,
                 None,
                 self.nav == NavPage::Home,
-                self.hovered_nav.as_deref() == Some("sidebar-home"),
+                crate::app::motion::hovered_page("sidebar-home"),
                 NavPage::Home,
                 None,
                 compact,
+                expanded,
             ))
             .child(nav_item(
                 cx,
                 window,
                 "sidebar-songs".to_string(),
-                "Songs".to_string(),
+                t!("nav.songs").to_string(),
                 IconName::Music2,
-                Some("128"),
+                count_badge(self.library_songs.len()),
                 self.nav == NavPage::Songs,
-                self.hovered_nav.as_deref() == Some("sidebar-songs"),
+                crate::app::motion::hovered_page("sidebar-songs"),
                 NavPage::Songs,
                 None,
                 compact,
+                expanded,
+            ))
+            .child(nav_item(
+                cx,
+                window,
+                "sidebar-recent".to_string(),
+                t!("nav.recent").to_string(),
+                IconName::ListMusic,
+                count_badge(self.library_songs.len()),
+                self.nav == NavPage::RecentlyPlayed,
+                crate::app::motion::hovered_page("sidebar-recent"),
+                NavPage::RecentlyPlayed,
+                None,
+                compact,
+                expanded,
             ))
             .child(nav_item(
                 cx,
                 window,
                 "sidebar-albums".to_string(),
-                "Albums".to_string(),
+                t!("nav.albums").to_string(),
                 IconName::Disc3,
-                Some("24"),
-                self.nav == NavPage::Albums,
-                self.hovered_nav.as_deref() == Some("sidebar-albums"),
+                count_badge(self.library_albums.len()),
+                self.nav == NavPage::Albums || showing_album,
+                crate::app::motion::hovered_page("sidebar-albums"),
                 NavPage::Albums,
                 None,
                 compact,
+                expanded,
             ))
             .child(nav_item(
                 cx,
                 window,
                 "sidebar-favorites".to_string(),
-                "My Likes".to_string(),
+                t!("nav.favorites").to_string(),
                 IconName::Heart,
-                Some("12"),
+                count_badge(self.liked_song_ids.len()),
                 self.nav == NavPage::Favorites,
-                self.hovered_nav.as_deref() == Some("sidebar-favorites"),
+                crate::app::motion::hovered_page("sidebar-favorites"),
                 NavPage::Favorites,
                 None,
                 compact,
+                expanded,
             ));
 
         let explore = div()
             .v_flex()
-            .when(!compact, |el| el.child(section_label("Explore")))
+            .when(!compact, |el| {
+                el.child(section_label("explore", t!("nav.explore"), expanded))
+            })
             .child(nav_item(
                 cx,
                 window,
                 "sidebar-discover".to_string(),
-                "Discover".to_string(),
+                t!("nav.discover").to_string(),
                 IconName::Compass,
                 None,
                 self.nav == NavPage::Discover,
-                self.hovered_nav.as_deref() == Some("sidebar-discover"),
+                crate::app::motion::hovered_page("sidebar-discover"),
                 NavPage::Discover,
                 None,
                 compact,
+                expanded,
             ));
 
-        let mut playlists = div()
-            .v_flex()
-            .when(!compact, |el| el.child(section_label("Playlists")));
-        for name in &self.playlists {
-            let active = self.nav == NavPage::Playlist && self.playlist_name == *name;
+        // 分组标题固定在滚动区上方，只有歌单条目参与滚动。
+        let playlists_label = div().v_flex().when(!compact, |el| {
+            el.child(section_label("playlists", t!("nav.playlists"), expanded))
+        });
+        let mut playlists = div().v_flex();
+        // 歌单项完全由用户歌单接口提供；详情按 ID 请求，名字只用于展示。
+        for playlist in &self.playlists {
+            let name = &playlist.name;
+            let active = !showing_album
+                && self.nav == NavPage::Playlist
+                && self.playlist_id == Some(playlist.id);
             let icon = match name.as_str() {
                 "Recently Played" => IconName::ListMusic,
                 "Chill" => IconName::Disc,
@@ -126,7 +171,7 @@ impl AppView {
                 _ => IconName::ListMusic,
             };
             let key = format!("sidebar-playlist-{name}");
-            let hovered = self.hovered_nav.as_deref() == Some(key.as_str());
+            let hovered = crate::app::motion::hovered_page(key.as_str());
             playlists = playlists.child(nav_item(
                 cx,
                 window,
@@ -137,8 +182,13 @@ impl AppView {
                 active,
                 hovered,
                 NavPage::Playlist,
-                Some(name.clone()),
+                Some(CollectionRef::playlist(
+                    playlist.id,
+                    playlist.name.clone(),
+                    playlist.cover_url.clone(),
+                )),
                 compact,
+                expanded,
             ));
         }
 
@@ -153,21 +203,36 @@ impl AppView {
                 el.rounded_bl(window_rounding::radius())
             })
             .pt(px(15.0))
-            .px(px(if compact { 9.0 } else { 14.0 }))
-            .pb(px(if compact { 60.0 } else { 17.0 }))
+            .px(px(9.0 + 5.0 * expanded))
+            .pb(px(60.0 - 43.0 * expanded))
             .text_color(cx.theme().foreground)
             .child(library)
             .child(drag_spacer("sidebar-gap-library", 25.0))
             .child(explore)
             .child(drag_spacer("sidebar-gap-explore", 25.0))
-            .child(playlists)
-            .child(create_playlist_button(
-                window,
-                cx,
-                compact,
-                self.hovered_nav.as_deref() == Some("sidebar-create-playlist"),
-            ))
-            .child(div().flex_1().id("sidebar-bottom-drag").on_mouse_down(
+            .child(playlists_label)
+            // 歌单过多时只滚动列表，不移动底部按钮；滚动条隐藏以保持简洁。
+            .child(
+                div()
+                    .id("sidebar-playlists-scroll")
+                    .v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .scrollbar_width(px(0.0))
+                    .child(playlists),
+            )
+            // 创建歌单属于账号能力；游客侧边栏不展示这个入口。
+            .when(self.auth_state.is_signed_in(), |el| {
+                el.child(create_playlist_button(
+                    window,
+                    cx,
+                    compact,
+                    expanded,
+                    crate::app::motion::hovered_page("sidebar-create-playlist"),
+                ))
+            })
+            .child(div().h(px(12.0)).id("sidebar-bottom-drag").on_mouse_down(
                 MouseButton::Left,
                 |_, window, _| {
                     window.start_window_move();
@@ -186,9 +251,11 @@ fn drag_spacer(id: &'static str, height: f32) -> impl IntoElement {
         })
 }
 
-fn section_label(label: &'static str) -> impl IntoElement {
+/// 分组标题：元素 ID 用稳定的英文 key，文案按当前语言解析。
+fn section_label(key: &'static str, label: impl Into<gpui::SharedString>, opacity: f32) -> impl IntoElement {
     div()
-        .id(format!("sidebar-label-{}", label))
+        .id(format!("sidebar-label-{}", key))
+        .opacity(opacity)
         .on_mouse_down(MouseButton::Left, |_, window, _| {
             window.start_window_move();
         })
@@ -197,13 +264,14 @@ fn section_label(label: &'static str) -> impl IntoElement {
         .text_size(m::text_px(10.0))
         .font_weight(FontWeight(700.0))
         .text_color(m::muted())
-        .child(label)
+        .child(label.into())
 }
 
 fn create_playlist_button(
     window: &mut Window,
     cx: &mut Context<AppView>,
     compact: bool,
+    expanded: f32,
     hovered: bool,
 ) -> impl IntoElement {
     let hover_t = transition(
@@ -215,7 +283,7 @@ fn create_playlist_button(
     );
     let fg = m::mix(m::secondary(), m::text(), hover_t);
     let bg = m::mix(transparent(), m::hover_black(), hover_t);
-    let view = cx.entity();
+    let _view = cx.entity();
     div()
         .id("sidebar-new-playlist")
         .cursor_pointer()
@@ -226,25 +294,16 @@ fn create_playlist_button(
         .flex()
         .items_center()
         .justify_center()
-        .when(!compact, |el| el.justify_start().gap(px(10.0)).px(px(12.0)))
-        .when(compact, |el| el.px(px(0.0)))
+        .when(!compact, |el| el.justify_start().gap(px(10.0)))
+        .px(px(12.0 * expanded))
         .rounded(px(10.0))
         .text_size(m::text_px(13.0))
         .text_color(fg)
         .bg(bg)
         .active(|style| style.opacity(0.92))
-        .on_hover(move |hovered, _, cx| {
-            view.update(cx, |this, cx| {
-                if *hovered {
-                    if this.hovered_nav.as_deref() != Some("sidebar-create-playlist") {
-                        this.hovered_nav = Some("sidebar-create-playlist".to_string());
-                        cx.notify();
-                    }
-                } else if this.hovered_nav.as_deref() == Some("sidebar-create-playlist") {
-                    this.hovered_nav = None;
-                    cx.notify();
-                }
-            });
+        .on_hover(move |hovered, window, cx| {
+            set_hovered(cx, "sidebar-create-playlist", *hovered);
+            window.refresh();
         })
         .on_click(cx.listener(|this, _, window, cx| {
             this.open_create_playlist(window, cx);
@@ -256,7 +315,9 @@ fn create_playlist_button(
                 .flex_shrink_0()
                 .text_color(fg),
         )
-        .when(!compact, |el| el.child("New Playlist"))
+        .when(!compact, |el| {
+            el.child(div().opacity(expanded).child(t!("playlist.new")))
+        })
 }
 
 fn nav_item(
@@ -265,12 +326,13 @@ fn nav_item(
     key: String,
     label: String,
     icon: IconName,
-    count: Option<&'static str>,
+    count: Option<String>,
     active: bool,
     hovered: bool,
     page: NavPage,
-    playlist: Option<String>,
+    playlist: Option<CollectionRef>,
     compact: bool,
+    expanded: f32,
 ) -> impl IntoElement {
     let label = SharedString::from(label);
     let active_t = transition(
@@ -300,7 +362,7 @@ fn nav_item(
     // 数字徽标和文字使用同一套选中/悬停过渡：选中时一起变蓝，
     // 否则会出现背景已高亮但数字仍是灰色的情况。
     let count_fg = m::mix(m::mix(m::muted(), m::text(), hover_t), m::blue(), active_t);
-    let view = cx.entity();
+    let _view = cx.entity();
     let hover_key = key.clone();
     div()
         .id(ElementId::Name(key.into()))
@@ -324,22 +386,13 @@ fn nav_item(
         .text_color(fg)
         .bg(bg)
         .active(|style| style.opacity(0.9))
-        .on_hover(move |hovered, _, cx| {
+        .on_hover(move |hovered, window, cx| {
             let key = hover_key.clone();
-            view.update(cx, |this, cx| {
-                if *hovered {
-                    if this.hovered_nav.as_deref() != Some(key.as_str()) {
-                        this.hovered_nav = Some(key);
-                        cx.notify();
-                    }
-                } else if this.hovered_nav.as_deref() == Some(key.as_str()) {
-                    this.hovered_nav = None;
-                    cx.notify();
-                }
-            });
+            set_hovered(cx, key.as_str(), *hovered);
+            window.refresh();
         })
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.go_to_view(page, playlist.as_deref(), cx);
+            this.go_to_view(page, playlist.clone(), cx);
         }))
         .child(
             h_flex()
@@ -357,12 +410,19 @@ fn nav_item(
                         .text_color(fg),
                 )
                 .when(!compact, |row| {
-                    row.child(div().truncate().text_color(fg).child(label.clone()))
+                    row.child(
+                        div()
+                            .truncate()
+                            .text_color(fg)
+                            .opacity(expanded)
+                            .child(label.clone()),
+                    )
                 })
                 .when_some((!compact).then_some(count).flatten(), |row, value| {
                     row.ml_auto()
                         .text_size(m::text_px(10.0))
                         .text_color(count_fg)
+                        .opacity(expanded)
                         .child(value)
                 }),
         )

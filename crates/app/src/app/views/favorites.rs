@@ -1,20 +1,26 @@
-//! 收藏页视图。
+//! 收藏页视图：数据来自“我喜欢的音乐”接口，不再使用静态演示数据。
+//!
+//! 数量取 `liked_song_ids`（`likelist` 接口），行内容取 `liked_songs`
+//! （`songs_by_ids` 接口，由 `likelist` 返回的 ID 批量补全）。
+
+use rust_i18n::t;
 
 use gpui::base::{h_flex, StyledExt as _};
 use gpui::component::ActiveTheme;
 use gpui::prelude::FluentBuilder as _;
 
-use gpui::{
-    div, AnyElement, Context, FontWeight, IntoElement, ParentElement as _, Styled as _, Window,
-};
+use gpui::{div, Context, FontWeight, IntoElement, ParentElement as _, Styled as _, Window};
 
 // 参考稿像素在渲染时按窗口大小等比缩放。
-use super::super::data::{UiTrack, TRACKS};
 use super::super::metrics as m;
 use super::super::metrics::sp as px;
-use super::super::AppView;
+use super::super::{AppView, SongListSource};
 
 use super::common::*;
+use super::content_widgets::{
+    content_empty_state, content_list_state, song_virtual_table, ContentEmpty, ContentSkeleton,
+    VirtualSongTable,
+};
 
 impl AppView {
     pub(super) fn render_favorites_page(
@@ -24,19 +30,95 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let small = layout.small;
-        let liked: Vec<&UiTrack> = TRACKS.iter().filter(|track| track.liked).collect();
-        let play = primary_button(cx, window, "favorites-play", "▶ Play");
-        let rows: Vec<AnyElement> = liked
-            .iter()
-            .map(|track| demo_song_row(cx, window, track, "favorites", small).into_any_element())
-            .collect();
-        let count = liked.len();
-        let favorite = self.shared.read(cx).favorite();
+        let count = self.liked_song_ids.len();
+        let first_id = self.liked_songs.first().map(|song| song.id());
+        // 点播放把整份喜欢列表设为队列，并从第一首开始。
+        let play = primary_button(cx, window, "favorites-play", &t!("player.play")).on_click(cx.listener(
+            move |this, _, _, cx| {
+                if let Some(song_id) = first_id {
+                    this.play_liked_song(song_id, cx);
+                    cx.notify();
+                } else {
+                    this.show_preview_toast(t!("favorites.nothing_to_play").to_string(), cx);
+                }
+            },
+        ));
+
+        let content = div()
+            .v_flex()
+            .w_full()
+            .child(song_head(small))
+            .child(song_virtual_table(
+                self,
+                cx,
+                &self.smooth_scroll,
+                window,
+                VirtualSongTable {
+                    id: "favorites-liked-virtual",
+                    id_prefix: "favorites",
+                    small,
+                    source: SongListSource::Liked,
+                    limit: self.liked_visible,
+                    play: AppView::play_liked_song,
+                    scroll: self.liked_song_scroll.clone(),
+                    rows: self.liked_songs.len(),
+                },
+            ))
+            .when(
+                !self.load_more_on_scroll
+                    && (self.liked_visible < self.liked_songs.len()
+                        || self.liked_song_cursor < self.liked_song_ids.len()),
+                |el| {
+                    el.child(load_more_row(
+                        load_more_button(
+                            cx,
+                            window,
+                            "favorites-load-more",
+                            self.liked_more_loading,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.load_more_current(cx))),
+                    ))
+                },
+            )
+            .into_any_element();
+
+        // 未登录时 liked 接口不会请求，直接展示登录引导。
+        let sign_in_action = primary_button(cx, window, "favorites-sign-in", &t!("auth.sign_in"))
+            .on_click(cx.listener(|this, _, _, cx| this.open_sign_in(cx)))
+            .into_any_element();
+        let sign_in = content_empty_state(
+            cx,
+            "♥",
+            &t!("favorites.empty"),
+            &t!("favorites.sign_in_hint"),
+            Some(sign_in_action),
+        );
+
+        let list = if self.auth_state.is_signed_in() {
+            content_list_state(
+                cx,
+                &self.liked_state,
+                &t!("common.loading_liked_songs"),
+                ContentEmpty {
+                    glyph: "♥",
+                    title: &t!("favorites.empty"),
+                    detail: &t!("favorites.empty_hint"),
+                    action: None,
+                },
+                "favorites-retry",
+                AppView::load_likes,
+                self.liked_songs.is_empty(),
+                ContentSkeleton::Songs { rows: 5, small },
+                content,
+            )
+        } else {
+            sign_in
+        };
 
         div()
             .v_flex()
             .w_full()
-            .child(heading(cx, layout, None, "My Likes", None, None))
+            .child(heading(cx, layout, None, &t!("nav.favorites"), None, None))
             .child(
                 h_flex()
                     .w_full()
@@ -56,32 +138,29 @@ impl AppView {
                                     .text_size(m::text_px(10.0))
                                     .font_weight(FontWeight(650.0))
                                     .text_color(cx.theme().muted_foreground)
-                                    .child("PLAYLIST".to_string()),
+                                    .child(t!("favorites.playlist_label")),
                             )
                             .child(
                                 div()
                                     .mt(px(5.0))
                                     .text_size(m::text_px(24.0))
                                     .font_weight(FontWeight(700.0))
-                                    .child("Liked Songs".to_string()),
+                                    .child(t!("favorites.liked_songs")),
                             )
                             .child(
                                 div()
                                     .mt(px(4.0))
                                     .text_size(m::text_px(11.0))
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(format!(
-                                        "{count} songs · Curated by you{}",
-                                        if favorite { " · Liked" } else { "" }
-                                    )),
+                                    .child(t!("favorites.count_curated", count = count)),
                             ),
                     )
                     .when(!small, |el| el.child(play)),
             )
             .child(div().mb(px(16.0)).v_flex().child(section_heading(
-                "Liked tracks",
-                Some(note_text(cx, &format!("{count} songs")).into_any_element()),
+                &t!("favorites.liked_tracks"),
+                Some(note_text(cx, &t!("common.count_songs", count = count)).into_any_element()),
             )))
-            .child(song_table(rows, small))
+            .child(list)
     }
 }

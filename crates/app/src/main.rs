@@ -7,6 +7,9 @@
 
 mod app;
 
+// 应用自己的文案词库；组件层词库由 gpui-component 自身注册。
+rust_i18n::i18n!("locales", fallback = "en");
+
 use std::sync::Arc;
 
 use gpui::{px, AppContext as _};
@@ -34,6 +37,8 @@ fn main() {
         // Linux 默认最后一个窗口关闭即退出；托盘后台运行需要显式退出。
         .with_quit_mode(gpui::QuitMode::Explicit)
         .run(|cx| {
+            // locale 是 GPUI 响应式系统之外的全局状态，必须在组件与窗口创建前设好。
+            app::i18n::apply(app::initial_locale());
             // 必须先 init，再创建任何 gpui-kit 组件 / 窗口。
             gpui::init(cx);
             app::theme::apply(cx);
@@ -51,7 +56,8 @@ fn main() {
             // 播放控制器与托盘服务由长寿命宿主持有，窗口重建时不中断。
             let service = app::restored_service();
             let shared = cx.new(|_| app::state::SharedState::new());
-            let host = app::host::AppHost::start(service, shared, cx);
+            let progress = cx.new(|_| app::state::ProgressState::new());
+            let host = app::host::AppHost::start(service, shared, progress, cx);
 
             app::open_main_window(cx, host, None).expect("打开主窗口失败");
         });

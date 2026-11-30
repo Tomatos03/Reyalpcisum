@@ -1,0 +1,253 @@
+//! 最近播放页：独立于歌曲页，只展示最近播放的真实曲目。
+
+use rust_i18n::t;
+
+use gpui::base::{h_flex, StyledExt as _};
+use gpui::component::ActiveTheme;
+use gpui::prelude::FluentBuilder as _;
+
+use gpui::{
+    div, img, point, AnyElement, BoxShadow, Context, FontWeight, Hsla, InteractiveElement as _,
+    IntoElement, ObjectFit, ParentElement as _, Styled as _, StyledImage as _, Window,
+};
+
+use super::super::metrics as m;
+use super::super::metrics::sp as px;
+use super::super::{AppView, SongListSource};
+
+use super::common::*;
+use super::content_widgets::{
+    content_empty_state, content_list_state, song_virtual_table, ContentEmpty, ContentSkeleton,
+    VirtualSongTable,
+};
+
+const COVER_COLORS: [u32; 4] = [0x303035, 0x45454B, 0x5A5A61, 0x77777E];
+
+fn cover_color(id: u64) -> Hsla {
+    m::color(COVER_COLORS[(id % COVER_COLORS.len() as u64) as usize])
+}
+
+fn cover_mark(text: &str, fallback: char) -> String {
+    text.chars()
+        .find(|c| !c.is_whitespace())
+        .map(|c| c.to_ascii_uppercase())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+impl AppView {
+    pub(super) fn render_recent_page(
+        &self,
+        layout: &m::Layout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let small = layout.small;
+        let signed_in = self.auth_state.is_signed_in();
+        let first = self.library_songs.first();
+
+        let hero = if signed_in {
+            self.render_recent_hero(cx, window, first, small)
+        } else {
+            div().into_any_element()
+        };
+
+        let sign_in_action =
+            primary_button(cx, window, "recent-sign-in", &t!("auth.sign_in"))
+            .on_click(cx.listener(|this, _, _, cx| this.open_sign_in(cx)))
+            .into_any_element();
+        let sign_in = content_empty_state(
+            cx,
+            "♪",
+            &t!("recent.sign_in"),
+            &t!("recent.sign_in_hint"),
+            Some(sign_in_action),
+        );
+
+        let content = div()
+            .v_flex()
+            .w_full()
+            .child(song_head(small))
+            .child(song_virtual_table(
+                self,
+                cx,
+                &self.smooth_scroll,
+                window,
+                VirtualSongTable {
+                    id: "recent-songs-virtual",
+                    id_prefix: "recent",
+                    small,
+                    source: SongListSource::Library,
+                    limit: self.library_visible,
+                    play: AppView::play_library_song,
+                    scroll: self.library_song_scroll.clone(),
+                    rows: self.library_songs.len(),
+                },
+            ))
+            .when(
+                !self.load_more_on_scroll && self.library_visible < self.library_songs.len(),
+                |el| {
+                    el.child(load_more_row(
+                        load_more_button(cx, window, "recent-load-more", false)
+                            .on_click(cx.listener(|this, _, _, cx| this.load_more_current(cx))),
+                    ))
+                },
+            )
+            .into_any_element();
+
+        let list = if signed_in {
+            content_list_state(
+                cx,
+                &self.library_songs_state,
+                &t!("common.loading_recent"),
+                ContentEmpty {
+                    glyph: "♪",
+                    title: &t!("home.no_recent"),
+                    detail: &t!("home.no_recent_hint"),
+                    action: None,
+                },
+                "recent-retry",
+                AppView::load_library,
+                self.library_songs.is_empty(),
+                ContentSkeleton::Songs { rows: 5, small },
+                content,
+            )
+        } else {
+            sign_in
+        };
+
+        div()
+            .v_flex()
+            .w_full()
+            .child(heading(cx, layout, None, &t!("nav.recent"), None, None))
+            .when(signed_in, |el| el.child(hero))
+            .child(div().mt(px(40.0)).child(list))
+    }
+
+    /// 轻量概览卡片：跟随主题的中性灰底、极淡阴影与蓝色主按钮，不使用渐变。
+    fn render_recent_hero(
+        &self,
+        cx: &mut Context<Self>,
+        window: &mut Window,
+        first: Option<&reyalpcisum_core::library::model::Song>,
+        small: bool,
+    ) -> AnyElement {
+        let cover_size = if small { 62.0 } else { 76.0 };
+        let first_id = first.map(|song| song.id());
+        let (title, detail) = match first {
+            Some(song) => {
+                let artist = if song.artist().is_empty() {
+                    t!("common.unknown_artist").to_string()
+                } else {
+                    song.artist().to_string()
+                };
+                (song.title().to_string(), artist)
+            }
+            None => (
+                t!("home.no_recent").to_string(),
+                t!("home.no_recent_hint").to_string(),
+            ),
+        };
+        let mark = cover_mark(&title, '♪');
+        let color = cover_color(first_id.unwrap_or(0));
+        let fallback = {
+            let mark = mark.clone();
+            move || {
+                div()
+                    .w(px(cover_size))
+                    .h(px(cover_size))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(14.0))
+                    .bg(color)
+                    .text_color(m::cover_white())
+                    .text_size(m::text_px(24.0))
+                    .font_weight(FontWeight(650.0))
+                    .child(mark.clone())
+                    .into_any_element()
+            }
+        };
+        let cover: AnyElement = match first
+            .and_then(|song| song.cover_url())
+            .filter(|url| !url.is_empty())
+            .map(str::to_string)
+        {
+            Some(url) => img(crate::app::image_url::hero(&url))
+                .image_cache(&self.images)
+                .id(("recent-hero-cover", first_id.unwrap_or(0)))
+                .w(px(cover_size))
+                .h(px(cover_size))
+                .rounded(px(14.0))
+                .object_fit(ObjectFit::Cover)
+                .with_fallback(fallback)
+                .into_any_element(),
+            None => fallback(),
+        };
+
+        let play = primary_button(cx, window, "recent-play", "▶ Play").on_click(cx.listener(
+            move |this, _, _, cx| {
+                if let Some(song_id) = first_id {
+                    this.play_library_song(song_id, cx);
+                } else {
+                    this.show_preview_toast(t!("recent.empty").to_string(), cx);
+                }
+                cx.notify();
+            },
+        ));
+
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(24.0))
+            .when(small, |el| el.flex_col().items_start())
+            .p(px(if small { 20.0 } else { 28.0 }))
+            .rounded(px(20.0))
+            .bg(m::surface_group())
+            .shadow(vec![BoxShadow {
+                color: m::alpha(0x0000000A),
+                offset: point(px(0.0), px(4.0)),
+                blur_radius: px(12.0),
+                spread_radius: px(0.0),
+                inset: false,
+            }])
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(22.0))
+                    .child(cover)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(m::text_px(11.0))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(t!("recent.pick_up").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(8.0))
+                                    .truncate()
+                                    .text_size(m::text_px(19.0))
+                                    .font_weight(FontWeight(680.0))
+                                    .text_color(cx.theme().foreground)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(6.0))
+                                    .truncate()
+                                    .text_size(m::text_px(11.0))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(detail),
+                            ),
+                    ),
+            )
+            .child(play)
+            .into_any_element()
+    }
+}

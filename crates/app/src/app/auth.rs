@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{Context, Image, ImageFormat, Task};
+use rust_i18n::t;
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageBuffer, ImageEncoder, Rgba};
 use qrcode::{Color, QrCode};
@@ -133,7 +134,7 @@ impl AppView {
                     });
                 }
                 Ok(Err(error)) => eprintln!("Refreshing session failed: {error}"),
-                Err(_) => eprintln!("Session refresh was cancelled"),
+                Err(_) => eprintln!("{}", t!("auth.refresh_cancelled")),
             }
             let _ = this.update(cx, |view, cx| {
                 if view.login_revision == revision {
@@ -211,7 +212,8 @@ impl AppView {
                 Err(_) => {
                     let _ = this.update(cx, |view, cx| {
                         if view.login_revision == revision {
-                            view.qr_status = QrStatus::Failed("Code request was cancelled".into());
+                            view.qr_status =
+                                QrStatus::Failed(t!("auth.code_request_cancelled").to_string());
                             cx.notify();
                         }
                     });
@@ -234,7 +236,9 @@ impl AppView {
                 let poll_key = key.clone();
                 let check_service = poll_service.clone();
                 runtime::handle().spawn(async move {
-                    let result = check_service.qr_check(&QrCheckRequest::new(&poll_key)).await;
+                    let result = check_service
+                        .qr_check(&QrCheckRequest::new(&poll_key))
+                        .await;
                     let _ = sender.send(result);
                 });
 
@@ -256,7 +260,9 @@ impl AppView {
                 match status {
                     QrLoginStatus::WaitingScan => {
                         let _ = this.update(cx, |view, cx| {
-                            if view.login_revision == revision && view.qr_status != QrStatus::Waiting {
+                            if view.login_revision == revision
+                                && view.qr_status != QrStatus::Waiting
+                            {
                                 view.qr_status = QrStatus::Waiting;
                                 cx.notify();
                             }
@@ -264,7 +270,9 @@ impl AppView {
                     }
                     QrLoginStatus::WaitingConfirm => {
                         let _ = this.update(cx, |view, cx| {
-                            if view.login_revision == revision && view.qr_status != QrStatus::Scanned {
+                            if view.login_revision == revision
+                                && view.qr_status != QrStatus::Scanned
+                            {
                                 view.qr_status = QrStatus::Scanned;
                                 cx.notify();
                             }
@@ -278,9 +286,8 @@ impl AppView {
                             match cookie {
                                 Some(cookie) => view.finish_login(Some(cookie), false, cx),
                                 None => {
-                                    view.qr_status = QrStatus::Failed(
-                                        "Sign-in succeeded but no session was returned".into(),
-                                    );
+                                    view.qr_status =
+                                        QrStatus::Failed(t!("auth.no_session").to_string());
                                     cx.notify();
                                 }
                             }
@@ -292,8 +299,9 @@ impl AppView {
                             let _ = this.update(cx, |view, cx| {
                                 if view.login_revision == revision {
                                     view.qr_status = QrStatus::Expired;
-                                    view.login_error =
-                                        Some("Could not get a fresh code. Refresh manually.".into());
+                                    view.login_error = Some(
+                                        t!("auth.code_refresh_failed").to_string(),
+                                    );
                                     cx.notify();
                                 }
                             });
@@ -345,8 +353,9 @@ impl AppView {
                             Err(_) => {
                                 let _ = this.update(cx, |view, cx| {
                                     if view.login_revision == revision {
-                                        view.qr_status =
-                                            QrStatus::Failed("Code refresh was cancelled".into());
+                                        view.qr_status = QrStatus::Failed(
+                                            t!("auth.code_refresh_cancelled").to_string(),
+                                        );
                                         cx.notify();
                                     }
                                 });
@@ -396,9 +405,9 @@ impl AppView {
         };
         if invalid {
             self.login_error = Some(if use_code {
-                "Enter your phone number and verification code".into()
+                t!("auth.enter_phone_code").to_string()
             } else {
-                "Enter your account and password".into()
+                t!("auth.enter_account").to_string()
             });
             cx.notify();
             return;
@@ -418,7 +427,7 @@ impl AppView {
                 (LoginTab::Email, _) => service.login_email(&account, &password).await,
                 (LoginTab::Phone, true) => service.login_phone_with_captcha(&account, &code).await,
                 (LoginTab::Phone, false) => service.login_phone(&account, &password).await,
-                (LoginTab::Qr, _) => unreachable!("QR sign-in does not use the account form"),
+                (LoginTab::Qr, _) => unreachable!("{}", t!("auth.qr_no_form")),
             };
             let _ = sender.send(result);
         });
@@ -426,7 +435,9 @@ impl AppView {
         self.login_task = cx.spawn(async move |this, cx| {
             let result = match receiver.await {
                 Ok(result) => result,
-                Err(_) => Err(ServiceError::Request("Sign-in request was cancelled".into())),
+                Err(_) => Err(ServiceError::Request(
+                    t!("auth.request_cancelled").to_string(),
+                )),
             };
             let _ = this.update(cx, |view, cx| {
                 if view.login_revision != revision {
@@ -455,7 +466,7 @@ impl AppView {
         }
         let phone = self.login_account.read(cx).value().trim().to_string();
         if phone.is_empty() {
-            self.login_error = Some("Enter your phone number first".into());
+            self.login_error = Some(t!("auth.enter_phone_first").to_string());
             cx.notify();
             return;
         }
@@ -477,9 +488,9 @@ impl AppView {
         self.captcha_task = cx.spawn(async move |this, cx| {
             let result = match receiver.await {
                 Ok(result) => result,
-                Err(_) => {
-                    Err(ServiceError::Request("Verification code request was cancelled".into()))
-                }
+                Err(_) => Err(ServiceError::Request(
+                    t!("auth.code_request_cancelled").to_string(),
+                )),
             };
             let sent = match result {
                 Ok(()) => {
@@ -487,7 +498,10 @@ impl AppView {
                         if view.captcha_revision == revision {
                             view.captcha_sending = false;
                             view.captcha_sent = true;
-                            view.show_preview_toast("Verification code sent", cx);
+                            view.show_preview_toast(
+                                t!("login.code_sent").to_string(),
+                                cx,
+                            );
                             cx.notify();
                         }
                     });
@@ -538,14 +552,15 @@ impl AppView {
             }
         });
         self.load_home(cx);
-        self.show_preview_toast("Signed out", cx);
+        self.show_preview_toast(t!("auth.signed_out").to_string(), cx);
     }
 
     /// 登录成功后按 cookie 建立会话，首页再依据真实登录状态加载资料。
     fn finish_login(&mut self, cookie: Option<String>, refreshable: bool, cx: &mut Context<Self>) {
         if let Some(cookie) = cookie {
             if let Err(error) = self.service.apply_cookie(cookie) {
-                self.login_error = Some(format!("Could not save sign-in: {error}"));
+                self.login_error =
+                    Some(t!("auth.save_failed", error = error).to_string());
                 cx.notify();
                 return;
             }
@@ -569,7 +584,7 @@ impl AppView {
         self.qr_image = None;
         self.go_to_view(NavPage::Home, None, cx);
         self.load_home(cx);
-        self.show_preview_toast("Signed in", cx);
+        self.show_preview_toast(t!("auth.signed_in").to_string(), cx);
     }
 
     /// 让旧的异步回写失效；已经发出的 HTTP 请求不在此处强制 abort。
@@ -608,15 +623,17 @@ fn spawn_qr_request(
 /// 服务错误转成登录页可显示的英文文案；保留接口给出的细节值。
 fn describe_auth_error(error: &ServiceError) -> String {
     match error {
-        ServiceError::AuthRequired(_) => "Your session has expired. Please sign in again.".into(),
-        ServiceError::Api { code: 502, .. } => "Incorrect account or password.".into(),
-        ServiceError::Api { code, message } => format!("Sign-in failed ({code}): {message}"),
-        ServiceError::Request(message) => format!("Sign-in failed: {message}"),
+        ServiceError::AuthRequired(_) => t!("auth.session_expired").to_string(),
+        ServiceError::Api { code: 502, .. } => t!("auth.bad_credentials").to_string(),
+        ServiceError::Api { code, message } => {
+            t!("auth.failed_with_code", code = code, message = message).to_string()
+        }
+        ServiceError::Request(message) => t!("auth.failed", message = message).to_string(),
         ServiceError::Redirect { code, message } => {
-            format!("Sign-in failed ({code}): {message}")
+            t!("auth.failed_with_code", code = code, message = message).to_string()
         }
         ServiceError::MalformedResponse(message) => {
-            format!("Sign-in response could not be read: {message}")
+            t!("auth.bad_response", message = message).to_string()
         }
     }
 }

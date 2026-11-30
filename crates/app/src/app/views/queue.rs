@@ -1,0 +1,587 @@
+//! 播放队列页：展示当前播放的曲目与本次会话中接下来要播放的曲目。
+//!
+//! 队列数据由 `AppView::songs` 持有，当前曲目 ID 来自播放快照；
+//! 这一页只读取它们并把「播放某首」转换回控制器命令，不保存额外的队列副本。
+
+use rust_i18n::t;
+
+use gpui::assets::IconName;
+use gpui::base::{h_flex, Disableable as _, StyledExt as _};
+use gpui::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
+use gpui::component::{ActiveTheme, Icon};
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    div, img, point, AnyElement, BoxShadow, Context, ElementId, Entity, FontWeight, Hsla,
+    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
+};
+use reyalpcisum_core::library::model::Song;
+use reyalpcisum_core::player::controller::PlayerControllerCommand;
+
+use super::super::image_cache::BoundedImageCache;
+use super::super::metrics as m;
+use super::super::metrics::sp as px;
+use super::super::state::{format_duration, NavPage};
+use super::super::AppView;
+use super::common::{heading, note_text, page_hover, page_hover_t, section_heading, soft_button};
+use super::content_widgets::content_empty_state;
+
+const COVER_COLORS: [u32; 4] = [0x303035, 0x45454B, 0x5A5A61, 0x77777E];
+const COVER_SIZE: f32 = 40.0;
+
+fn cover_color(id: u64) -> Hsla {
+    m::color(COVER_COLORS[(id % COVER_COLORS.len() as u64) as usize])
+}
+
+fn cover_mark(title: &str) -> String {
+    title
+        .chars()
+        .find(|c| !c.is_whitespace())
+        .map(|c| c.to_ascii_uppercase())
+        .unwrap_or('♪')
+        .to_string()
+}
+
+/// 封面缩略图与首字占位共用一套主题色，不引入新的视觉语言。
+fn cover_thumb(
+    images: &Entity<BoundedImageCache>,
+    id: u64,
+    title: &str,
+    cover_url: Option<&str>,
+    size: f32,
+) -> AnyElement {
+    let color = cover_color(id);
+    let mark = cover_mark(title);
+    let fallback = {
+        let mark = mark.clone();
+        move || {
+            div()
+                .w(px(size))
+                .h(px(size))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(9.0))
+                .bg(color)
+                .text_size(m::text_px(size * 0.3))
+                .font_weight(FontWeight(700.0))
+                .text_color(m::cover_white())
+                .child(mark.clone())
+                .into_any_element()
+        }
+    };
+    match cover_url.filter(|url| !url.is_empty()) {
+        Some(url) => img(crate::app::image_url::row(url))
+            .image_cache(images)
+            .id(("queue-cover", id))
+            .w(px(size))
+            .h(px(size))
+            .flex_shrink_0()
+            .rounded(px(9.0))
+            .object_fit(ObjectFit::Cover)
+            .with_fallback(fallback)
+            .into_any_element(),
+        None => fallback(),
+    }
+}
+
+/// 当前曲目之后的部分才是「Up next」；当前曲目不在队列里时整队都算待播。
+fn upcoming_songs(songs: &[Song], current_id: Option<u64>) -> &[Song] {
+    let Some(ix) = current_id.and_then(|id| songs.iter().position(|song| song.id() == id)) else {
+        return songs;
+    };
+    &songs[(ix + 1).min(songs.len())..]
+}
+
+/// Up next 第 `index` 首上/下移动一位；`base` 是当前曲目之后的起始位置，
+/// 因此上移不会越过正在播放的曲目。
+fn reorder_indices(
+    len: usize,
+    base: usize,
+    index: usize,
+    direction: isize,
+) -> Option<(usize, usize)> {
+    let from = base.checked_add(index)?;
+    let to = from as isize + direction;
+    if to < base as isize || to >= len as isize {
+        return None;
+    }
+    Some((from, to as usize))
+}
+
+/// 在视图侧交换顺序，并把完整队列交给控制器；控制器不会重新加载当前曲目。
+fn move_queue_track(
+    this: &mut AppView,
+    current_id: Option<u64>,
+    upcoming_index: usize,
+    direction: isize,
+    cx: &mut Context<AppView>,
+) {
+    let base = current_id
+        .and_then(|id| this.songs.iter().position(|song| song.id() == id))
+        .map(|ix| ix + 1)
+        .unwrap_or(0);
+    let Some((from, to)) = reorder_indices(this.songs.len(), base, upcoming_index, direction)
+    else {
+        return;
+    };
+    this.songs.swap(from, to);
+    let song_ids = this.songs.iter().map(Song::id).collect();
+    this.send_command(PlayerControllerCommand::ReorderQueue { song_ids });
+    cx.notify();
+}
+
+impl AppView {
+    pub(super) fn render_queue_page(
+        &self,
+        layout: &m::Layout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let small = layout.small;
+        let player = self.shared.read(cx).player().clone();
+        let current_id = player.song_id();
+        let current_song = current_id.and_then(|id| self.songs.iter().find(|song| song.id() == id));
+        let upcoming = upcoming_songs(&self.songs, current_id);
+
+        let (title, subtitle, art_url) = match current_song {
+            Some(song) => {
+                let artist = if song.artist().is_empty() {
+                    t!("common.unknown_artist").to_string()
+                } else {
+                    song.artist().to_string()
+                };
+                let album = if song.album().is_empty() {
+                    artist
+                } else {
+                    t!("common.artist_album", artist = artist, album = song.album()).to_string()
+                };
+                (
+                    song.title().to_string(),
+                    album,
+                    song.cover_url().map(str::to_string),
+                )
+            }
+            None => match player.track() {
+                Some(track) => (
+                    track.title().to_string(),
+                    if track.artist().is_empty() {
+                        t!("common.unknown_artist").to_string()
+                    } else {
+                        track.artist().to_string()
+                    },
+                    track.art_url().map(str::to_string),
+                ),
+                None => (
+                    t!("player.nothing_playing").to_string(),
+                    t!("player.start_hint").to_string(),
+                    None,
+                ),
+            },
+        };
+
+        let cover = cover_thumb(
+            &self.images,
+            current_id.unwrap_or(0),
+            &title,
+            art_url.as_deref(),
+            if small { 64.0 } else { 76.0 },
+        );
+        let current_panel = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(if small { 13.0 } else { 18.0 }))
+            .when(small, |el| el.items_start())
+            .p(px(if small { 14.0 } else { 20.0 }))
+            .rounded(px(16.0))
+            .bg(m::surface_group())
+            .shadow(vec![BoxShadow {
+                color: m::alpha(0x0000000A),
+                offset: point(px(0.0), px(4.0)),
+                blur_radius: px(12.0),
+                spread_radius: px(0.0),
+                inset: false,
+            }])
+            .child(cover)
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .mt(px(7.0))
+                            .truncate()
+                            .text_size(m::text_px(if small { 17.0 } else { 20.0 }))
+                            .font_weight(FontWeight(700.0))
+                            .text_color(cx.theme().foreground)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .mt(px(3.0))
+                            .truncate()
+                            .text_size(m::text_px(11.0))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(subtitle),
+                    ),
+            )
+            .when(!small, |el| el.child(note_text(cx, &t!("queue.current_track"))));
+
+        let count = t!("common.count_tracks", count = upcoming.len()).to_string();
+        let browse = soft_button(cx, window, "queue-browse-songs", &t!("queue.browse_songs"))
+            .on_click(
+            cx.listener(|this, _, _, cx| {
+                this.go_to_view(NavPage::Songs, None, cx);
+            }),
+        );
+        let empty = content_empty_state(
+            cx,
+            "≡",
+            &t!("queue.empty"),
+            &t!("queue.empty_hint"),
+            Some(browse.into_any_element()),
+        );
+
+        let rows = upcoming
+            .iter()
+            .enumerate()
+            .map(|(index, song)| {
+                queue_row(
+                    cx,
+                    window,
+                    &self.images,
+                    song,
+                    index + 1,
+                    upcoming.len(),
+                    current_id,
+                    small,
+                )
+            })
+            .collect::<Vec<AnyElement>>();
+
+        let list = if rows.is_empty() {
+            empty
+        } else {
+            div()
+                .w_full()
+                .child(queue_head(small))
+                .child(div().v_flex().w_full().gap(px(2.0)).children(rows))
+                .into_any_element()
+        };
+
+        div()
+            .v_flex()
+            .w_full()
+            .child(heading(cx, layout, None, &t!("player.queue"), None, None))
+            .child(current_panel)
+            .child(
+                div()
+                    .mt(px(30.0))
+                    .child(section_heading(
+                        &t!("queue.up_next"),
+                        Some(note_text(cx, &count).into_any_element()),
+                    ))
+                    .child(note_text(
+                        cx,
+                        &t!("queue.hint"),
+                    ))
+                    .child(div().mt(px(14.0)).child(list)),
+            )
+    }
+}
+
+fn queue_head(small: bool) -> impl IntoElement {
+    let mut head = h_flex()
+        .w_full()
+        .items_center()
+        .gap(px(13.0))
+        .px(px(11.0))
+        .pb(px(9.0))
+        .text_size(m::text_px(10.0))
+        .text_color(m::muted())
+        .child(div().w(px(if small { 22.0 } else { 30.0 })).child("#"))
+        .child(div().min_w_0().flex_1().child(t!("table.track")));
+    if !small {
+        head = head.child(
+            div()
+                .w(px(140.0))
+                .min_w(px(115.0))
+                .child(t!("table.album")),
+        );
+    }
+    head.child(
+        div()
+            .w(px(if small { 45.0 } else { 54.0 }))
+            .flex_shrink_0()
+            .text_right()
+            .child(t!("table.time")),
+    )
+    .child(
+        div()
+            .w(px(90.0))
+            .flex_shrink_0()
+            .text_right()
+            .child(t!("table.order")),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn queue_row(
+    cx: &mut Context<AppView>,
+    window: &mut Window,
+    images: &Entity<BoundedImageCache>,
+    song: &Song,
+    index: usize,
+    total: usize,
+    current_id: Option<u64>,
+    small: bool,
+) -> AnyElement {
+    let song_id = song.id();
+    let key = format!("queue-track-{song_id}");
+    let t = page_hover_t(&key, window, cx, 240);
+    let row_bg = m::mix(cx.theme().transparent, m::hover_black(), t);
+    let variant = ButtonCustomVariant::new(cx)
+        .color(cx.theme().transparent)
+        .hover(cx.theme().transparent)
+        .foreground(cx.theme().foreground)
+        .active(m::active_black())
+        .shadow(false);
+    let title = if song.title().is_empty() {
+        t!("common.unknown_title").to_string()
+    } else {
+        song.title().to_string()
+    };
+    let artist = if song.artist().is_empty() {
+        t!("common.unknown_artist").to_string()
+    } else {
+        song.artist().to_string()
+    };
+    let album = if song.album().is_empty() {
+        "—".to_string()
+    } else {
+        song.album().to_string()
+    };
+    let accessible_label = t!("common.play_artist_title", artist = artist, title = title).to_string();
+    let title_clone = title.clone();
+
+    let mut content = h_flex()
+        .w_full()
+        .items_center()
+        .gap(px(13.0))
+        .child(
+            div()
+                .w(px(if small { 22.0 } else { 30.0 }))
+                .flex_shrink_0()
+                .text_size(m::text_px(10.0))
+                .text_color(cx.theme().muted_foreground)
+                .child(format!("{index:02}")),
+        )
+        .child(
+            h_flex()
+                .min_w(px(if small { 0.0 } else { 220.0 }))
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap(px(11.0))
+                .child(cover_thumb(
+                    images,
+                    song_id,
+                    &title,
+                    song.cover_url(),
+                    COVER_SIZE,
+                ))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(m::text_px(11.0))
+                                .font_weight(FontWeight(650.0))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .mt(px(4.0))
+                                .truncate()
+                                .text_size(m::text_px(10.0))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(artist.clone()),
+                        ),
+                ),
+        );
+    if !small {
+        content = content.child(
+            div()
+                .w(px(140.0))
+                .min_w(px(115.0))
+                .truncate()
+                .text_size(m::text_px(10.0))
+                .text_color(cx.theme().muted_foreground)
+                .child(album),
+        );
+    }
+    content = content.child(
+        div()
+            .w(px(if small { 45.0 } else { 54.0 }))
+            .flex_shrink_0()
+            .text_right()
+            .text_size(m::text_px(10.0))
+            .text_color(cx.theme().muted_foreground)
+            .child(format_duration(song.duration())),
+    );
+
+    let select = Button::new(ElementId::NamedInteger("queue-track".into(), song_id))
+        .custom(variant)
+        .accessibility_label(accessible_label)
+        .min_w_0()
+        .flex_1()
+        .min_h(px(if small { 52.0 } else { 62.0 }))
+        .p(px(0.0))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.play_song_id(song_id);
+            this.show_preview_toast(t!("queue.playing_selected").to_string(), cx);
+            cx.notify();
+        }))
+        .child(content);
+
+    let up_key = format!("queue-move-up-{song_id}");
+    let down_key = format!("queue-move-down-{song_id}");
+    let up_t = page_hover_t(&up_key, window, cx, 220);
+    let down_t = page_hover_t(&down_key, window, cx, 220);
+    let up_label = t!("queue.move_up", title = title_clone).to_string();
+    let down_label = t!("queue.move_down", title = title_clone).to_string();
+    let up_variant = ButtonCustomVariant::new(cx)
+        .color(cx.theme().transparent)
+        .hover(cx.theme().transparent)
+        .foreground(m::mix(
+            m::muted(),
+            cx.theme().foreground,
+            if index == 0 { 0.0 } else { up_t },
+        ))
+        .active(m::active_black())
+        .shadow(false);
+    let down_variant = ButtonCustomVariant::new(cx)
+        .color(cx.theme().transparent)
+        .hover(cx.theme().transparent)
+        .foreground(m::mix(
+            m::muted(),
+            cx.theme().foreground,
+            if index + 1 == total { 0.0 } else { down_t },
+        ))
+        .active(m::active_black())
+        .shadow(false);
+
+    let move_up = div()
+        .id(ElementId::Name(format!("queue-up-hover-{song_id}").into()))
+        .on_hover(page_hover(&up_key))
+        .child(
+            Button::new(ElementId::NamedInteger("queue-move-up".into(), song_id))
+                .custom(up_variant)
+                .icon(Icon::new(IconName::ChevronUp).w(px(14.0)).h(px(14.0)))
+                .tooltip(up_label.clone())
+                .accessibility_label(up_label)
+                .w(px(26.0))
+                .h(px(26.0))
+                .p(px(0.0))
+                .rounded(px(8.0))
+                .disabled(index == 0)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    move_queue_track(this, current_id, index.saturating_sub(1), -1, cx);
+                })),
+        );
+    let move_down = div()
+        .id(ElementId::Name(
+            format!("queue-down-hover-{song_id}").into(),
+        ))
+        .on_hover(page_hover(&down_key))
+        .child(
+            Button::new(ElementId::NamedInteger("queue-move-down".into(), song_id))
+                .custom(down_variant)
+                .icon(Icon::new(IconName::ChevronDown).w(px(14.0)).h(px(14.0)))
+                .tooltip(down_label.clone())
+                .accessibility_label(down_label)
+                .w(px(26.0))
+                .h(px(26.0))
+                .p(px(0.0))
+                .rounded(px(8.0))
+                .disabled(index + 1 == total)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    move_queue_track(this, current_id, index.saturating_sub(1), 1, cx);
+                })),
+        );
+
+    div()
+        .id(ElementId::Name(format!("queue-row-{song_id}").into()))
+        .w_full()
+        .min_h(px(if small { 52.0 } else { 62.0 }))
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(11.0))
+        .py(px(6.0))
+        .rounded(px(10.0))
+        .bg(row_bg)
+        .on_hover(page_hover(&key))
+        .child(select)
+        .child(
+            h_flex()
+                .w(px(90.0))
+                .flex_shrink_0()
+                .justify_end()
+                .gap(px(1.0))
+                .child(move_up)
+                .child(move_down),
+        )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn song(id: u64) -> Song {
+        Song::new(
+            id,
+            t!("queue.track_number", id = id).to_string(),
+            "Artist",
+            Duration::from_secs(180),
+        )
+    }
+
+    #[test]
+    fn upcoming_excludes_current_and_keeps_order() {
+        let songs = vec![song(1), song(2), song(3)];
+        let upcoming = upcoming_songs(&songs, Some(2));
+        assert_eq!(upcoming.iter().map(Song::id).collect::<Vec<_>>(), vec![3]);
+    }
+
+    #[test]
+    fn upcoming_is_empty_after_the_last_track() {
+        let songs = vec![song(1), song(2)];
+        assert!(upcoming_songs(&songs, Some(2)).is_empty());
+    }
+
+    #[test]
+    fn all_songs_are_upcoming_before_playback_starts() {
+        let songs = vec![song(1), song(2)];
+        assert_eq!(upcoming_songs(&songs, None).len(), 2);
+    }
+
+    #[test]
+    fn moving_up_twice_does_not_cross_the_current_track() {
+        assert_eq!(reorder_indices(4, 1, 0, -1), None);
+        assert_eq!(reorder_indices(4, 1, 1, -1), Some((2, 1)));
+        assert_eq!(reorder_indices(4, 1, 2, 1), None);
+    }
+
+    #[test]
+    fn reorder_respects_the_queue_bounds() {
+        assert_eq!(reorder_indices(3, 0, 2, 1), None);
+        assert_eq!(reorder_indices(3, 0, 0, 1), Some((0, 1)));
+    }
+}

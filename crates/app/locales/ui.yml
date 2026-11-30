@@ -1,0 +1,908 @@
+_version: 2
+settings.language:
+  en: Language
+  zh-CN: 语言
+settings.language.hint:
+  en: Choose the language used across the app.
+  zh-CN: 选择应用界面使用的语言。
+language.en:
+  en: English
+  zh-CN: 英语
+language.zh_cn:
+  en: 简体中文
+  zh-CN: 简体中文
+theme.light:
+  en: Light
+  zh-CN: 浅色
+theme.dark:
+  en: Dark
+  zh-CN: 深色
+theme.system:
+  en: Follow system
+  zh-CN: 跟随系统
+close.ask:
+  en: Ask every time
+  zh-CN: 每次询问
+close.quit:
+  en: Quit app
+  zh-CN: 退出应用
+close.tray:
+  en: Minimize to tray
+  zh-CN: 最小化到托盘
+load_more.scroll:
+  en: On scroll
+  zh-CN: 滚动时
+load_more.button:
+  en: Button
+  zh-CN: 按钮
+device.system_default:
+  en: System default
+  zh-CN: 系统默认
+
+# Settings page
+auth.sign_in:
+  en: Sign in
+  zh-CN: 登录
+auth.sign_out:
+  en: Sign out
+  zh-CN: 退出登录
+account.music_user:
+  en: Music User
+  zh-CN: 音乐用户
+account.not_signed_in:
+  en: Not signed in
+  zh-CN: 未登录
+common.open:
+  en: Open
+  zh-CN: 打开
+settings.title:
+  en: Settings
+  zh-CN: 设置
+settings.appearance:
+  en: Appearance
+  zh-CN: 外观
+settings.system:
+  en: System
+  zh-CN: 系统
+settings.desktop_lyrics:
+  en: Desktop lyrics
+  zh-CN: 桌面歌词
+settings.about:
+  en: About
+  zh-CN: 关于
+settings.sign_in_hint:
+  en: Sign in to see your profile and sync your library.
+  zh-CN: 登录后查看个人资料并同步音乐库。
+settings.theme:
+  en: Theme
+  zh-CN: 主题
+settings.tray_theme:
+  en: Tray theme
+  zh-CN: 托盘主题
+settings.theme_modes:
+  en: Light / Dark / Follow system
+  zh-CN: 浅色 / 深色 / 跟随系统
+settings.compact_list:
+  en: Compact list
+  zh-CN: 紧凑列表
+settings.compact_list.hint:
+  en: Show more tracks in the song list.
+  zh-CN: 在歌曲列表中显示更多曲目。
+settings.compact_sidebar:
+  en: Compact sidebar
+  zh-CN: 紧凑侧栏
+settings.compact_sidebar.hint:
+  en: Collapse the sidebar to icons only.
+  zh-CN: 将侧栏折叠为仅显示图标。
+settings.smooth_scroll:
+  en: Smooth scrolling
+  zh-CN: 平滑滚动
+settings.smooth_scroll.hint:
+  en: Ease wheel scrolling through lists and lyrics.
+  zh-CN: 让列表和歌词的滚轮滚动更柔和。
+settings.load_more:
+  en: Load more
+  zh-CN: 加载更多
+settings.load_more.hint:
+  en: Auto-load on scroll, or use the button below the list.
+  zh-CN: 滚动时自动加载，或使用列表下方的按钮。
+settings.on_window_close:
+  en: On window close
+  zh-CN: 关闭窗口时
+settings.on_window_close.hint:
+  en: Quit the app or minimize to the tray.
+  zh-CN: 退出应用或最小化到托盘。
+settings.output_device:
+  en: Default output device
+  zh-CN: 默认输出设备
+settings.output_device.hint:
+  en: Audio device used for playback.
+  zh-CN: 播放使用的音频设备。
+settings.version:
+  en: Version
+  zh-CN: 版本
+settings.logs_folder:
+  en: Logs folder
+  zh-CN: 日志目录
+settings.check_updates:
+  en: Check for updates
+  zh-CN: 检查更新
+settings.up_to_date:
+  en: You are up to date
+  zh-CN: 已是最新版本
+settings.logs_folder_toast:
+  en: Open the logs folder in your file manager
+  zh-CN: 在文件管理器中打开日志目录
+common.decrease:
+  en: Decrease
+  zh-CN: 减小
+common.increase:
+  en: Increase
+  zh-CN: 增大
+
+# Desktop lyrics settings
+lyrics.theme.auto:
+  en: Auto
+  zh-CN: 自动
+lyrics.background_theme:
+  en: Background theme
+  zh-CN: 背景主题
+lyrics.background_theme.hint:
+  en: Dark, light, or follow the system appearance.
+  zh-CN: 深色、浅色或跟随系统外观。
+lyrics.mode.two_line:
+  en: Two-line
+  zh-CN: 双行
+lyrics.mode.single:
+  en: Single
+  zh-CN: 单行
+lyrics.mode.karaoke:
+  en: Karaoke
+  zh-CN: 逐字
+lyrics.mode.three_line:
+  en: Three-line
+  zh-CN: 三行
+lyrics.align.center:
+  en: Center
+  zh-CN: 居中
+lyrics.align.left:
+  en: Left
+  zh-CN: 左对齐
+lyrics.align.right:
+  en: Right
+  zh-CN: 右对齐
+lyrics.display_mode:
+  en: Display mode
+  zh-CN: 显示模式
+lyrics.display_mode.hint:
+  en: How lyric lines advance while playing.
+  zh-CN: 播放时歌词的推进方式。
+lyrics.font_size:
+  en: Font size
+  zh-CN: 字号
+lyrics.font_size.hint:
+  en: Lyric text size, 16–48 px.
+  zh-CN: 歌词文字大小，16–48 像素。
+lyrics.background_transparency:
+  en: Background transparency
+  zh-CN: 背景透明度
+lyrics.background_transparency.hint:
+  en: Lyrics background transparency, 0–100%.
+  zh-CN: 歌词背景的透明度，0–100%。
+lyrics.text_alignment:
+  en: Text alignment
+  zh-CN: 文本对齐
+lyrics.text_alignment.hint:
+  en: Alignment inside the lyric window.
+  zh-CN: 歌词窗口内的对齐方式。
+lyrics.active_color:
+  en: Active lyric color
+  zh-CN: 当前歌词颜色
+lyrics.active_color.hint:
+  en: Color of the current lyric line.
+  zh-CN: 正在播放的歌词行颜色。
+lyrics.transparent_background:
+  en: Transparent background
+  zh-CN: 透明背景
+lyrics.transparent_background.hint:
+  en: Hide the lyric window background completely.
+  zh-CN: 完全隐藏歌词窗口背景。
+
+# Title bar and navigation
+search.placeholder:
+  en: Search music
+  zh-CN: 搜索音乐
+nav.back:
+  en: Back
+  zh-CN: 返回
+nav.forward:
+  en: Forward
+  zh-CN: 前进
+window.minimize:
+  en: Minimize
+  zh-CN: 最小化
+window.restore:
+  en: Restore
+  zh-CN: 还原
+window.maximize:
+  en: Maximize
+  zh-CN: 最大化
+window.close:
+  en: Close
+  zh-CN: 关闭
+nav.library:
+  en: Library
+  zh-CN: 音乐库
+nav.home:
+  en: Home
+  zh-CN: 首页
+nav.songs:
+  en: Songs
+  zh-CN: 歌曲
+nav.recent:
+  en: Recently played
+  zh-CN: 最近播放
+nav.albums:
+  en: Albums
+  zh-CN: 专辑
+nav.favorites:
+  en: My Likes
+  zh-CN: 我喜欢的音乐
+nav.explore:
+  en: Explore
+  zh-CN: 发现
+nav.discover:
+  en: Discover
+  zh-CN: 探索
+nav.playlists:
+  en: Playlists
+  zh-CN: 歌单
+playlist.new:
+  en: New Playlist
+  zh-CN: 新建歌单
+
+# Player
+player.nothing_playing:
+  en: Nothing playing
+  zh-CN: 未播放
+player.start_hint:
+  en: Pick a song to start listening
+  zh-CN: 选择一首歌曲开始播放
+player.repeat_all:
+  en: Turn on repeat all
+  zh-CN: 开启列表循环
+player.repeat_one:
+  en: Turn on repeat one
+  zh-CN: 开启单曲循环
+player.repeat_off:
+  en: Turn off repeat
+  zh-CN: 关闭循环
+player.repeat:
+  en: Repeat
+  zh-CN: 循环
+player.no_track_to_like:
+  en: No track to like
+  zh-CN: 没有可收藏的歌曲
+player.remove_liked:
+  en: Remove from Liked
+  zh-CN: 从喜欢的音乐中移除
+player.add_liked:
+  en: Add to Liked
+  zh-CN: 添加到喜欢的音乐
+player.previous:
+  en: Previous
+  zh-CN: 上一首
+player.pause:
+  en: Pause
+  zh-CN: 暂停
+player.play:
+  en: Play
+  zh-CN: 播放
+player.next:
+  en: Next
+  zh-CN: 下一首
+player.shuffle:
+  en: Shuffle
+  zh-CN: 随机播放
+player.shuffle_on:
+  en: Turn on shuffle
+  zh-CN: 开启随机播放
+player.shuffle_off:
+  en: Turn off shuffle
+  zh-CN: 关闭随机播放
+player.lyrics_on:
+  en: Turn on desktop lyrics
+  zh-CN: 开启桌面歌词
+player.lyrics_off:
+  en: Turn off desktop lyrics
+  zh-CN: 关闭桌面歌词
+player.queue:
+  en: Playing queue
+  zh-CN: 播放队列
+player.expand:
+  en: Expand player
+  zh-CN: 展开播放器
+
+# Dialogs and immersive page
+common.cancel:
+  en: Cancel
+  zh-CN: 取消
+common.confirm:
+  en: Confirm
+  zh-CN: 确认
+close.remember:
+  en: Remember my choice
+  zh-CN: 记住我的选择
+close.prompt:
+  en: "After clicking the close button:"
+  zh-CN: 点击关闭按钮后：
+immersive.no_lyrics:
+  en: No lyrics available
+  zh-CN: 暂无歌词
+immersive.no_lyrics_hint:
+  en: Lyrics for this song aren't available yet.
+  zh-CN: 这首歌曲的歌词尚未提供。
+immersive.no_song:
+  en: No song is playing
+  zh-CN: 当前没有播放歌曲
+immersive.added_to_queue:
+  en: Added to queue
+  zh-CN: 已加入播放队列
+immersive.choose_song:
+  en: Choose a song from your library to start listening.
+  zh-CN: 从音乐库中选择一首歌曲开始播放。
+
+# Albums
+albums.sign_in_hint:
+  en: Sign in to see albums
+  zh-CN: 登录后查看专辑
+albums.empty_saved:
+  en: No saved albums
+  zh-CN: 暂无收藏专辑
+album.play:
+  en: Play album
+  zh-CN: 播放专辑
+album.in_library:
+  en: In your library
+  zh-CN: 已在音乐库
+album.add_library:
+  en: Add to library
+  zh-CN: 添加到音乐库
+album.view_description:
+  en: View description
+  zh-CN: 查看简介
+album.no_tracks:
+  en: No tracks
+  zh-CN: 暂无曲目
+album.sign_in_tracks:
+  en: Sign in to see tracks
+  zh-CN: 登录后查看曲目
+album.tracks:
+  en: Tracks
+  zh-CN: 曲目
+album.related:
+  en: You may also like
+  zh-CN: 你可能也喜欢
+
+# Tables and common states
+table.title:
+  en: Title
+  zh-CN: 标题
+table.track:
+  en: Track
+  zh-CN: 曲目
+table.album:
+  en: Album
+  zh-CN: 专辑
+table.artist:
+  en: Artist
+  zh-CN: 艺术家
+table.date_added:
+  en: Date added
+  zh-CN: 添加日期
+table.time:
+  en: Time
+  zh-CN: 时长
+table.order:
+  en: Order
+  zh-CN: 顺序
+common.unknown_title:
+  en: Unknown title
+  zh-CN: 未知标题
+common.unknown_artist:
+  en: Unknown artist
+  zh-CN: 未知艺术家
+common.retry:
+  en: Retry
+  zh-CN: 重试
+common.see_all:
+  en: See all
+  zh-CN: 查看全部
+common.loading_songs:
+  en: Loading songs...
+  zh-CN: 正在加载歌曲…
+common.loading_liked_songs:
+  en: Loading liked songs...
+  zh-CN: 正在加载喜欢的歌曲…
+common.loading_recent:
+  en: Loading recently played songs...
+  zh-CN: 正在加载最近播放…
+common.loading_recommendations:
+  en: Loading recommendations...
+  zh-CN: 正在加载推荐…
+common.loading_releases:
+  en: Loading new releases...
+  zh-CN: 正在加载新发行…
+common.loading_categories:
+  en: Loading categories...
+  zh-CN: 正在加载分类…
+
+# Discover
+discover.browse_hint:
+  en: Browse playlists in this category
+  zh-CN: 浏览此分类的歌单
+discover.no_playlists:
+  en: No playlists to show
+  zh-CN: 暂无歌单
+discover.no_playlists_hint:
+  en: Try signing in or check back later.
+  zh-CN: 请登录或稍后再来查看。
+discover.no_releases:
+  en: No new releases
+  zh-CN: 暂无新发行
+discover.no_releases_hint:
+  en: Check back soon for fresh albums.
+  zh-CN: 稍后再来查看新专辑。
+discover.no_categories:
+  en: No categories available
+  zh-CN: 暂无分类
+discover.no_categories_hint:
+  en: The catalog did not return any categories.
+  zh-CN: 曲库未返回任何分类。
+discover.explore_mood:
+  en: Explore by mood
+  zh-CN: 按心情探索
+discover.for_you:
+  en: For you
+  zh-CN: 为你推荐
+discover.new_releases:
+  en: New releases
+  zh-CN: 新发行
+discover.essentials:
+  en: Essentials
+  zh-CN: 经典精选
+
+# Favorites
+favorites.nothing_to_play:
+  en: No liked songs to play
+  zh-CN: 没有可播放的喜欢歌曲
+favorites.empty:
+  en: No liked songs yet
+  zh-CN: 暂无喜欢的歌曲
+favorites.sign_in_hint:
+  en: Sign in to see the songs you like.
+  zh-CN: 登录后查看你喜欢的歌曲。
+favorites.empty_hint:
+  en: Tap the heart while a song is playing to add it here.
+  zh-CN: 播放歌曲时点击爱心即可添加。
+favorites.playlist_label:
+  en: PLAYLIST
+  zh-CN: 歌单
+favorites.liked_songs:
+  en: Liked Songs
+  zh-CN: 喜欢的歌曲
+favorites.liked_tracks:
+  en: Liked tracks
+  zh-CN: 喜欢的曲目
+
+# Home
+home.explore_music:
+  en: Explore music
+  zh-CN: 探索音乐
+home.starts_here:
+  en: Your music starts here
+  zh-CN: 你的音乐从这里开始
+home.verifying:
+  en: Checking your saved sign-in. You can still explore music while we verify.
+  zh-CN: 正在检查已保存的登录状态，你仍可探索音乐。
+home.sign_in_hint:
+  en: Sign in to see recently played songs and the albums in your library.
+  zh-CN: 登录后查看最近播放和音乐库中的专辑。
+home.guest_hint:
+  en: You can still explore music without signing in.
+  zh-CN: 无需登录也可探索音乐。
+home.view_albums:
+  en: View albums
+  zh-CN: 查看专辑
+home.welcome_back:
+  en: Welcome back
+  zh-CN: 欢迎回来
+home.personalize_hint:
+  en: Sign in to personalize this space.
+  zh-CN: 登录后自定义此页面。
+home.pick_up_hint:
+  en: Pick up where you left off, or find something new to listen to.
+  zh-CN: 继续上次的播放，或发现新内容。
+home.no_recent:
+  en: No recent plays yet
+  zh-CN: 暂无最近播放
+home.no_recent_hint:
+  en: Play a song to see it here.
+  zh-CN: 播放歌曲后会显示在这里。
+home.no_albums:
+  en: No saved albums yet
+  zh-CN: 暂无收藏专辑
+home.no_albums_hint:
+  en: Albums you save will show up here.
+  zh-CN: 收藏的专辑会显示在这里。
+home.library_albums:
+  en: Albums in your library
+  zh-CN: 音乐库中的专辑
+
+# Login
+login.subtitle:
+  en: Scan to sign in, or use your account.
+  zh-CN: 扫码登录，或使用账号登录。
+login.email:
+  en: Email
+  zh-CN: 邮箱
+login.phone:
+  en: Phone
+  zh-CN: 手机号
+login.qr_code:
+  en: QR code
+  zh-CN: 二维码
+login.choose_method:
+  en: Choose a sign-in method
+  zh-CN: 选择登录方式
+login.scan_hint:
+  en: Open the Netease Cloud Music app to scan this code
+  zh-CN: 打开网易云音乐 App 扫码登录
+login.code_expired:
+  en: This code expired. Refresh to get another one.
+  zh-CN: 二维码已过期，请刷新获取新二维码。
+login.waiting:
+  en: Waiting for confirmation
+  zh-CN: 等待确认
+login.refresh_code:
+  en: Refresh code
+  zh-CN: 刷新二维码
+login.loading_code:
+  en: Loading code
+  zh-CN: 正在加载二维码
+login.code_unavailable:
+  en: Code unavailable
+  zh-CN: 暂不可用
+login.email_address:
+  en: Email address
+  zh-CN: 邮箱地址
+login.phone_number:
+  en: Phone number
+  zh-CN: 手机号码
+login.password:
+  en: Password
+  zh-CN: 密码
+login.verification_code:
+  en: Verification code
+  zh-CN: 验证码
+login.code_sent:
+  en: Code sent
+  zh-CN: 验证码已发送
+login.send_code:
+  en: Send code
+  zh-CN: 发送验证码
+
+# Playlist
+playlist.nothing_to_play:
+  en: No songs to play in this playlist
+  zh-CN: 歌单中没有可播放的歌曲
+playlist.save:
+  en: Save playlist
+  zh-CN: 保存歌单
+playlist.sign_in_save:
+  en: Sign in to save playlists
+  zh-CN: 登录后保存歌单
+playlist.save_unavailable:
+  en: Playlist saving is not available yet
+  zh-CN: 歌单保存功能尚未开放
+playlist.sign_in_view:
+  en: Sign in to view songs
+  zh-CN: 登录后查看歌曲
+playlist.sign_in_view_hint:
+  en: Sign in to see the songs in this playlist.
+  zh-CN: 登录后查看此歌单中的歌曲。
+playlist.empty:
+  en: This playlist is empty
+  zh-CN: 这个歌单是空的
+playlist.empty_hint:
+  en: Add songs to this playlist to see them here.
+  zh-CN: 向歌单添加歌曲后会显示在这里。
+
+# Queue
+queue.current_track:
+  en: CURRENT TRACK
+  zh-CN: 当前曲目
+queue.browse_songs:
+  en: Browse songs
+  zh-CN: 浏览歌曲
+queue.empty:
+  en: Nothing queued
+  zh-CN: 队列为空
+queue.empty_hint:
+  en: There are no upcoming tracks. Pick a song from your library to keep listening.
+  zh-CN: 暂无待播曲目，从音乐库中选择歌曲继续播放。
+queue.up_next:
+  en: Up next
+  zh-CN: 接下来播放
+queue.hint:
+  en: Select a track to play it now, or use the arrows to change its position.
+  zh-CN: 选择曲目立即播放，或使用箭头调整顺序。
+queue.playing_selected:
+  en: Playing selected track
+  zh-CN: 正在播放所选曲目
+
+# Recent
+recent.sign_in:
+  en: Sign in to see your history
+  zh-CN: 登录后查看播放历史
+recent.sign_in_hint:
+  en: Recently played songs appear here once you sign in.
+  zh-CN: 登录后最近播放的歌曲会显示在这里。
+recent.empty:
+  en: No recently played songs yet
+  zh-CN: 暂无最近播放的歌曲
+recent.pick_up:
+  en: Pick up where you left off
+  zh-CN: 继续上次的播放
+
+# Search
+search.title:
+  en: Search
+  zh-CN: 搜索
+search.results:
+  en: Results
+  zh-CN: 搜索结果
+search.no_results:
+  en: No results
+  zh-CN: 暂无结果
+search.hint:
+  en: Type a title or artist, then press Enter to search.
+  zh-CN: 输入歌曲名或艺术家，然后按回车搜索。
+
+# Songs
+songs.empty:
+  en: No songs found
+  zh-CN: 未找到歌曲
+songs.empty_hint:
+  en: Your recently played songs and liked tracks will appear here.
+  zh-CN: 最近播放和喜欢的曲目会显示在这里。
+songs.sign_in:
+  en: Sign in to sync your songs
+  zh-CN: 登录后同步歌曲
+songs.sign_in_hint:
+  en: Sign in to see your recently played songs and liked tracks.
+  zh-CN: 登录后查看最近播放和喜欢的曲目。
+songs.all:
+  en: All songs
+  zh-CN: 全部歌曲
+songs.recently_added:
+  en: Recently added
+  zh-CN: 最近添加
+songs.liked:
+  en: Liked
+  zh-CN: 喜欢
+
+# Auth, toasts, placeholders, dynamic copy
+auth.refresh_cancelled:
+  en: Session refresh was cancelled
+  zh-CN: 会话刷新已取消
+auth.code_request_cancelled:
+  en: Code request was cancelled
+  zh-CN: 验证码请求已取消
+auth.no_session:
+  en: Sign-in succeeded but no session was returned
+  zh-CN: 登录成功但未返回会话
+auth.code_refresh_failed:
+  en: Could not get a fresh code. Refresh manually.
+  zh-CN: 无法获取新二维码，请手动刷新。
+auth.code_refresh_cancelled:
+  en: Code refresh was cancelled
+  zh-CN: 二维码刷新已取消
+auth.enter_phone_code:
+  en: Enter your phone number and verification code
+  zh-CN: 请输入手机号和验证码
+auth.enter_account:
+  en: Enter your account and password
+  zh-CN: 请输入账号和密码
+auth.qr_no_form:
+  en: QR sign-in does not use the account form
+  zh-CN: 扫码登录不使用账号表单
+auth.request_cancelled:
+  en: Sign-in request was cancelled
+  zh-CN: 登录请求已取消
+auth.enter_phone_first:
+  en: Enter your phone number first
+  zh-CN: 请先输入手机号
+auth.signed_out:
+  en: Signed out
+  zh-CN: 已退出登录
+auth.signed_in:
+  en: Signed in
+  zh-CN: 已登录
+auth.session_expired:
+  en: Your session has expired. Please sign in again.
+  zh-CN: 登录已过期，请重新登录。
+auth.bad_credentials:
+  en: Incorrect account or password.
+  zh-CN: 账号或密码错误。
+auth.save_failed:
+  en: "Could not save sign-in: %{error}"
+  zh-CN: "保存登录状态失败：%{error}"
+auth.failed_with_code:
+  en: "Sign-in failed (%{code}): %{message}"
+  zh-CN: "登录失败（%{code}）：%{message}"
+auth.failed:
+  en: "Sign-in failed: %{message}"
+  zh-CN: "登录失败：%{message}"
+auth.bad_response:
+  en: "Sign-in response could not be read: %{message}"
+  zh-CN: "无法读取登录响应：%{message}"
+auth.login_status_cancelled:
+  en: Login status request was cancelled
+  zh-CN: 登录状态请求已取消
+auth.recent_cancelled:
+  en: Recent plays request was cancelled
+  zh-CN: 最近播放请求已取消
+auth.albums_cancelled:
+  en: Saved albums request was cancelled
+  zh-CN: 收藏专辑请求已取消
+auth.sign_in_first:
+  en: Sign in to Netease Cloud Music first
+  zh-CN: 请先登录网易云音乐
+common.timeout:
+  en: The request timed out
+  zh-CN: 请求超时
+common.play_title:
+  en: "Play %{title}"
+  zh-CN: "播放 %{title}"
+common.play_artist_title:
+  en: "Play %{artist} · %{title}"
+  zh-CN: "播放 %{artist} · %{title}"
+common.artist_album:
+  en: "%{artist} · %{album}"
+  zh-CN: "%{artist} · %{album}"
+common.count_albums:
+  en: "%{count} albums"
+  zh-CN: "%{count} 张专辑"
+common.count_tracks:
+  en: "%{count} tracks"
+  zh-CN: "%{count} 首曲目"
+common.count_songs:
+  en: "%{count} songs"
+  zh-CN: "%{count} 首歌曲"
+common.minutes:
+  en: "%{count} min"
+  zh-CN: "%{count} 分钟"
+album.more_by:
+  en: "More by %{artist}"
+  zh-CN: "更多来自 %{artist}"
+album.added:
+  en: Added to your library
+  zh-CN: 已添加到音乐库
+album.removed:
+  en: Removed from your library
+  zh-CN: 已从音乐库移除
+album.update_failed:
+  en: Could not update your library
+  zh-CN: 无法更新音乐库
+album.sign_in_save:
+  en: Sign in to save albums
+  zh-CN: 登录后收藏专辑
+player.liked_update_failed:
+  en: "Could not update Liked: %{error}"
+  zh-CN: "无法更新喜欢的音乐：%{error}"
+player.volume:
+  en: "Volume %{volume}%"
+  zh-CN: "音量 %{volume}%"
+playlist.name_placeholder:
+  en: Playlist name
+  zh-CN: 歌单名称
+playlist.new_default:
+  en: New playlist
+  zh-CN: 新建歌单
+playlist.created:
+  en: "Created playlist · %{name}"
+  zh-CN: "已创建歌单 · %{name}"
+playlist.create_failed:
+  en: "Could not create playlist: %{error}"
+  zh-CN: "创建歌单失败：%{error}"
+playlist.sign_in_create:
+  en: Sign in to create playlists
+  zh-CN: 登录后创建歌单
+queue.move_up:
+  en: "Move %{title} up"
+  zh-CN: "将 %{title} 上移"
+queue.move_down:
+  en: "Move %{title} down"
+  zh-CN: "将 %{title} 下移"
+queue.track_number:
+  en: "Track %{id}"
+  zh-CN: "第 %{id} 首"
+discover.browsing_soon:
+  en: "Browsing %{category} coming soon"
+  zh-CN: "即将支持浏览 %{category}"
+discover.browse_category:
+  en: "Browse %{category}"
+  zh-CN: "浏览 %{category}"
+discover.sign_in_hint:
+  en: Sign in for personalized recommendations.
+  zh-CN: 登录后获取个性化推荐。
+favorites.count_curated:
+  en: "%{count} songs · Curated by you"
+  zh-CN: "%{count} 首歌曲 · 由你精选"
+home.restoring:
+  en: Restoring your session…
+  zh-CN: 正在恢复会话…
+home.loading_albums:
+  en: Loading saved albums…
+  zh-CN: 正在加载收藏专辑…
+home.welcome_back_name:
+  en: "Welcome back, %{name}"
+  zh-CN: "欢迎回来，%{name}"
+login.account_placeholder:
+  en: Email or phone number
+  zh-CN: 邮箱或手机号
+login.preparing:
+  en: Preparing the sign-in code…
+  zh-CN: 正在准备登录二维码…
+login.refreshing:
+  en: This code expired. Getting a new one…
+  zh-CN: 二维码已过期，正在获取新二维码…
+login.on_phone:
+  en: on your phone
+  zh-CN: 在你的手机上
+login.signing_in:
+  en: Signing in…
+  zh-CN: 正在登录…
+logout.title:
+  en: Sign out?
+  zh-CN: 要退出登录吗？
+logout.message:
+  en: This will sign out of the current account and clear your saved session.
+  zh-CN: 这将退出当前账号并清除已保存的会话。
+search.input_placeholder:
+  en: Search songs, albums, artists...
+  zh-CN: 搜索歌曲、专辑、艺术家…
+search.cancelled:
+  en: Search request was cancelled
+  zh-CN: 搜索请求已取消
+tray.show_window:
+  en: Show Main Window
+  zh-CN: 显示主窗口
+tray.add_favorite:
+  en: Add to Favorites
+  zh-CN: 添加到收藏
+tray.repeat:
+  en: "Repeat: %{label}"
+  zh-CN: "循环：%{label}"
+tray.repeat_off:
+  en: Off
+  zh-CN: 关闭
+tray.repeat_all:
+  en: All
+  zh-CN: 列表
+tray.repeat_one:
+  en: One
+  zh-CN: 单曲
+tray.quit:
+  en: Quit
+  zh-CN: 退出
+search.filter_all:
+  en: All
+  zh-CN: 全部
+search.searching:
+  en: Searching…
+  zh-CN: 正在搜索…
+common.load_failed:
+  en: Couldn’t load this section
+  zh-CN: 无法加载此部分内容

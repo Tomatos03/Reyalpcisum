@@ -1,13 +1,18 @@
 //! 账户与设置页视图。
 
+use rust_i18n::t;
+
 use gpui::assets::IconName;
 use gpui::base::{h_flex, StyledExt as _};
 use gpui::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui::component::select::Select;
+use gpui::component::tooltip::Tooltip;
 use gpui::component::{ActiveTheme, Icon};
+use gpui::prelude::FluentBuilder as _;
 
 use gpui::{
-    div, AnyElement, Context, FontWeight, IntoElement, ParentElement as _, Styled as _, Window,
+    div, img, AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ObjectFit,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
 };
 
 // 参考稿像素在渲染时按窗口大小等比缩放。
@@ -16,6 +21,7 @@ use super::super::metrics::sp as px;
 use super::super::AppView;
 
 use super::common::*;
+use super::desktop_lyrics_settings::appearance_rows;
 
 impl AppView {
     pub(super) fn render_profile_page(
@@ -28,8 +34,25 @@ impl AppView {
             cx,
             window,
             "settings-compact",
-            "Compact list",
+            &t!("settings.compact_list"),
             self.setting_enabled("settings-compact"),
+        )
+        .into_any_element();
+        let sidebar_collapsed = toggle(
+            cx,
+            window,
+            "settings-sidebar-collapsed",
+            &t!("settings.compact_sidebar"),
+            self.setting_enabled("settings-sidebar-collapsed"),
+        )
+        .into_any_element();
+
+        let smooth_scroll = toggle(
+            cx,
+            window,
+            "settings-smooth-scroll",
+            &t!("settings.smooth_scroll"),
+            self.setting_enabled("settings-smooth-scroll"),
         )
         .into_any_element();
 
@@ -45,26 +68,56 @@ impl AppView {
             .id("settings-close-action-select")
             .w(px(170.0))
             .into_any_element();
-
-        let output_device_select = Select::new(&self.output_device_select)
-            .id("settings-output-device-select")
+        let language_select = Select::new(&self.locale_select)
+            .id("settings-language-select")
             .w(px(170.0))
             .into_any_element();
 
-        let check_update = soft_button(cx, window, "settings-check-update", "Check for updates")
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.show_preview_toast("You are up to date", cx);
-            }))
+        let device_tooltip = self
+            .audio_devices
+            .iter()
+            .find(|device| device.id == self.output_device)
+            .map(|device| device.description.clone())
+            .unwrap_or_else(|| t!("device.system_default").to_string());
+        let tooltip_text = device_tooltip.clone();
+        let output_device_select = div()
+            .id("settings-output-device-select-tooltip")
+            .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+            .child(
+                Select::new(&self.output_device_select)
+                    .id("settings-output-device-select")
+                    .w(px(240.0))
+                    .menu_width(px(320.0))
+                    .accessibility_label(device_tooltip),
+            )
             .into_any_element();
-        let open_logs = soft_button(cx, window, "settings-open-logs", "Open")
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.show_preview_toast("Open the logs folder in your file manager", cx);
-            }))
+
+        let load_more = Select::new(&self.load_more_select)
+            .id("settings-load-more-select")
+            .w(px(150.0))
+            .into_any_element();
+
+        let check_update = soft_button(
+            cx,
+            window,
+            "settings-check-update",
+            &t!("settings.check_updates"),
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.show_preview_toast(t!("settings.up_to_date").to_string(), cx);
+        }))
+        .into_any_element();
+        let open_logs =
+            soft_button(cx, window, "settings-open-logs", &t!("common.open")).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.show_preview_toast(t!("settings.logs_folder_toast").to_string(), cx);
+                }),
+            )
             .into_any_element();
 
         let t = page_hover_t("profile-logout", window, cx, 300);
         let logout_bg = m::mix(m::soft_black(), m::destructive_soft(), t);
-        let view = cx.entity();
+        let _view = cx.entity();
         let logout_variant = ButtonCustomVariant::new(cx)
             .color(logout_bg)
             .foreground(m::secondary())
@@ -77,17 +130,29 @@ impl AppView {
                 .as_ref()
                 .filter(|profile| !profile.nickname.is_empty())
                 .map(|profile| profile.nickname.clone())
-                .unwrap_or_else(|| "Music User".to_string())
+                .unwrap_or_else(|| t!("account.music_user").to_string())
         } else {
-            "Not signed in".to_string()
+            t!("account.not_signed_in").to_string()
         };
-        let user_detail = if signed_in {
-            "Manage your account and playback."
-        } else {
-            "Sign in to see your profile and sync your library."
-        };
+
         let user_avatar: AnyElement = if signed_in {
-            avatar_square().into_any_element()
+            match self
+                .home_user
+                .as_ref()
+                .filter(|profile| !profile.avatar_url.is_empty())
+            {
+                Some(profile) => img(crate::app::image_url::avatar(&profile.avatar_url))
+                    .image_cache(&self.images)
+                    .id(("settings-avatar", profile.uid))
+                    .w(px(46.0))
+                    .h(px(46.0))
+                    .flex_shrink_0()
+                    .rounded(px(15.0))
+                    .object_fit(ObjectFit::Cover)
+                    .with_fallback(|| avatar_square().into_any_element())
+                    .into_any_element(),
+                None => avatar_square().into_any_element(),
+            }
         } else {
             div()
                 .w(px(46.0))
@@ -113,16 +178,16 @@ impl AppView {
                 .rounded(px(9.0))
                 .text_size(m::text_px(11.0))
                 .font_weight(FontWeight(550.0))
-                .accessibility_label("Sign out")
+                .accessibility_label(t!("auth.sign_out"))
                 .icon(Icon::new(IconName::LogOut).w(px(13.0)).h(px(13.0)))
-                .label("Sign out".to_string())
-                .on_hover(page_hover(&view, "profile-logout"))
+                .label(t!("auth.sign_out"))
+                .on_hover(page_hover("profile-logout"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.open_logout_confirm(cx);
                 }))
                 .into_any_element()
         } else {
-            soft_button(cx, window, "profile-sign-in", "Sign in")
+            soft_button(cx, window, "profile-sign-in", &t!("auth.sign_in"))
                 .ml_auto()
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.open_sign_in(cx);
@@ -130,43 +195,70 @@ impl AppView {
                 .into_any_element()
         };
 
-        let appearance_rows: Vec<AnyElement> = vec![
-            setting_row(cx, "Theme", "Light / Dark / Follow system", theme_select),
+        let appearance_settings_rows: Vec<AnyElement> = vec![
             setting_row(
                 cx,
-                "Tray theme",
-                "Light / Dark / Follow system",
+                &t!("settings.language"),
+                &t!("settings.language.hint"),
+                language_select,
+            ),
+            setting_row(
+                cx,
+                &t!("settings.theme"),
+                &t!("settings.theme_modes"),
+                theme_select,
+            ),
+            setting_row(
+                cx,
+                &t!("settings.tray_theme"),
+                &t!("settings.theme_modes"),
                 tray_theme_select,
             ),
             setting_row(
                 cx,
-                "Compact list",
-                "Show more tracks in the song list.",
+                &t!("settings.compact_list"),
+                &t!("settings.compact_list.hint"),
                 compact,
+            ),
+            setting_row(
+                cx,
+                &t!("settings.compact_sidebar"),
+                &t!("settings.compact_sidebar.hint"),
+                sidebar_collapsed,
+            ),
+            setting_row(
+                cx,
+                &t!("settings.smooth_scroll"),
+                &t!("settings.smooth_scroll.hint"),
+                smooth_scroll,
+            ),
+            setting_row(
+                cx,
+                &t!("settings.load_more"),
+                &t!("settings.load_more.hint"),
+                load_more,
             ),
         ];
 
-        let tray_status = self.host.tray_status();
         let system_rows: Vec<AnyElement> = vec![
-            setting_row(cx, "System tray", &tray_status, div().into_any_element()),
             setting_row(
                 cx,
-                "On window close",
-                "Quit the app or minimize to the tray.",
+                &t!("settings.on_window_close"),
+                &t!("settings.on_window_close.hint"),
                 close_action_select,
             ),
             setting_row(
                 cx,
-                "Default output device",
-                "Audio device used for playback.",
+                &t!("settings.output_device"),
+                &t!("settings.output_device.hint"),
                 output_device_select,
             ),
         ];
         let about_rows: Vec<AnyElement> = vec![
-            setting_row(cx, "Version", "v0.1.0", check_update),
+            setting_row(cx, &t!("settings.version"), "v0.1.0", check_update),
             setting_row(
                 cx,
-                "Logs folder",
+                &t!("settings.logs_folder"),
                 "~/.local/share/reyalpcisum/logs",
                 open_logs,
             ),
@@ -178,7 +270,7 @@ impl AppView {
             // 设置页保持紧凑的阅读宽度，避免控件被拉到超长行尾。
             .max_w(px(760.0))
             .mx_auto()
-            .child(heading(cx, layout, None, "Settings", None, None))
+            .child(heading(cx, layout, None, &t!("settings.title"), None, None))
             .child(
                 h_flex()
                     .gap(px(17.0))
@@ -189,24 +281,33 @@ impl AppView {
                     .bg(m::surface_group())
                     .child(user_avatar)
                     .child(
-                        div().min_w_0().child(
-                            div()
-                                .text_size(m::text_px(21.0))
-                                .font_weight(FontWeight(680.0))
-                                .child(user_name),
-                        ).child(
-                            div()
-                                .mt(px(5.0))
-                                .text_size(m::text_px(11.0))
-                                .line_height(m::line_px(16.0))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(user_detail),
-                        ),
+                        div()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(m::text_px(21.0))
+                                    .font_weight(FontWeight(680.0))
+                                    .child(user_name),
+                            )
+                            .when(!signed_in, |el| {
+                                el.child(
+                                    div()
+                                        .mt(px(5.0))
+                                        .text_size(m::text_px(11.0))
+                                        .line_height(m::line_px(16.0))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(t!("settings.sign_in_hint")),
+                                )
+                            }),
                     )
                     .child(account_action),
             )
-            .child(settings_group("Appearance", appearance_rows))
-            .child(settings_group("System", system_rows))
-            .child(settings_group("About", about_rows))
+            .child(settings_group(&t!("settings.appearance"), appearance_settings_rows))
+            .child(settings_group(&t!("settings.system"), system_rows))
+            .child(settings_group(
+                &t!("settings.desktop_lyrics"),
+                appearance_rows(cx, window, &self.transparency_slider),
+            ))
+            .child(settings_group(&t!("settings.about"), about_rows))
     }
 }

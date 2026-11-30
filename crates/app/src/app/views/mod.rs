@@ -2,13 +2,17 @@
 
 mod albums;
 mod common;
+mod content_widgets;
+mod desktop_lyrics_settings;
 mod discover;
 mod favorites;
 mod home;
 mod login;
 mod playlist;
 mod profile;
-mod search;
+mod queue;
+mod recent;
+pub(super) mod search;
 mod songs;
 
 use gpui::base::StyledExt as _;
@@ -18,7 +22,7 @@ use gpui::{div, AnyElement, Context, IntoElement, ParentElement as _, Styled as 
 // 参考稿像素在渲染时按窗口大小等比缩放。
 use super::metrics as m;
 use super::metrics::sp as px;
-use super::state::NavPage;
+use super::state::{CollectionKind, NavPage};
 use super::AppView;
 
 impl AppView {
@@ -38,6 +42,12 @@ impl AppView {
             NavPage::Songs => self
                 .render_songs_page(&layout, window, cx)
                 .into_any_element(),
+            NavPage::Queue => self
+                .render_queue_page(&layout, window, cx)
+                .into_any_element(),
+            NavPage::RecentlyPlayed => self
+                .render_recent_page(&layout, window, cx)
+                .into_any_element(),
             NavPage::Albums => self
                 .render_albums_page(&layout, window, cx)
                 .into_any_element(),
@@ -53,9 +63,15 @@ impl AppView {
             NavPage::Profile => self
                 .render_profile_page(&layout, window, cx)
                 .into_any_element(),
-            NavPage::Playlist => self
-                .render_playlist_page(&layout, window, cx)
-                .into_any_element(),
+            NavPage::Playlist => {
+                if self.playlist_kind == CollectionKind::Album {
+                    self.render_album_detail_page(&layout, window, cx)
+                        .into_any_element()
+                } else {
+                    self.render_playlist_page(&layout, window, cx)
+                        .into_any_element()
+                }
+            }
             NavPage::Login => self
                 .render_login_page(&layout, window, cx)
                 .into_any_element(),

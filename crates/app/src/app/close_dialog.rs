@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
+use rust_i18n::t;
+
 use gpui::base::{transition, Easing, Switch, Transition};
 use gpui::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui::prelude::FluentBuilder as _;
@@ -39,7 +41,7 @@ impl CloseDialogView {
         &self,
         cx: &mut Context<Self>,
         id: &'static str,
-        label: &'static str,
+        label: impl Into<gpui::SharedString>,
         action: CloseAction,
     ) -> impl IntoElement {
         let selected = self.action == action;
@@ -82,7 +84,7 @@ impl CloseDialogView {
                 div()
                     .text_size(m::text_px(13.0))
                     .text_color(m::text())
-                    .child(label),
+                    .child(label.into()),
             )
     }
 
@@ -118,7 +120,7 @@ impl CloseDialogView {
                     .bg(m::surface_raised()),
             )
             .active(|style| style.opacity(0.92))
-            .accessibility_label("Remember my choice".to_string())
+            .accessibility_label(t!("close.remember").to_string())
             .on_change(move |next: bool, _, _, cx| {
                 if let Some(view) = view.upgrade() {
                     view.update(cx, |this, cx| {
@@ -140,7 +142,7 @@ impl Render for CloseDialogView {
             .shadow(false);
         let cancel = Button::new("close-dialog-cancel")
             .custom(cancel_variant)
-            .label("Cancel")
+            .label(t!("common.cancel"))
             .h(px(40.0))
             .min_w(px(96.0))
             .px(px(20.0))
@@ -159,7 +161,7 @@ impl Render for CloseDialogView {
         let confirm_commands = self.commands.clone();
         let confirm = Button::new("close-dialog-confirm")
             .custom(confirm_variant)
-            .label("Confirm")
+            .label(t!("common.confirm"))
             .h(px(40.0))
             .min_w(px(96.0))
             .px(px(20.0))
@@ -199,7 +201,7 @@ impl Render for CloseDialogView {
                             .text_size(m::text_px(16.0))
                             .font_weight(FontWeight(650.0))
                             .text_color(m::text())
-                            .child("After clicking the close button:"),
+                            .child(t!("close.prompt")),
                     ),
             )
             .child(
@@ -208,10 +210,15 @@ impl Render for CloseDialogView {
                     .child(self.choice_row(
                         cx,
                         "close-dialog-tray",
-                        "Minimize to system tray",
+                        t!("close.tray").to_string(),
                         CloseAction::Minimize,
                     ))
-                    .child(self.choice_row(cx, "close-dialog-quit", "Quit app", CloseAction::Quit)),
+                    .child(self.choice_row(
+                        cx,
+                        "close-dialog-quit",
+                        t!("close.quit").to_string(),
+                        CloseAction::Quit,
+                    )),
             )
             .child(
                 gpui::base::h_flex()
@@ -222,7 +229,7 @@ impl Render for CloseDialogView {
                         div()
                             .text_size(m::text_px(12.0))
                             .text_color(m::secondary())
-                            .child("Remember my choice"),
+                            .child(t!("close.remember")),
                     )
                     .child(
                         div()

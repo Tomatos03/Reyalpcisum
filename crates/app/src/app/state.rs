@@ -1,14 +1,73 @@
 //! 主窗口与 OSD 歌词窗口共享的展示状态。
 //!
-//! `SharedState` 是唯一的播放状态副本：播放事件写入它，两个窗口只读它，
-//! 通过 `Entity` 的订阅通知刷新，避免跨窗口再建一条事件通道。
+//! `SharedState` 保存低频播放状态，两个窗口只读它；
+//! 高频进度单独放在 `ProgressState`，避免每帧失效整个窗口。
 
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use reyalpcisum_core::library::model::{Lyric, LyricLine};
+use reyalpcisum_core::library::model::Lyric;
 use reyalpcisum_core::library::queue::RepeatMode;
 use reyalpcisum_core::player::controller::PlayerControllerEvent;
 use reyalpcisum_core::player::model::{PlaybackState, TrackInfo};
+use reyalpcisum_desktop_lyrics::{project, OsdFrame, OsdLine, TimelineLine};
+
+/// 高频播放进度：播放中每秒变化约 20 次。
+///
+/// 单独放在一个 Entity 里，让进度只失效真正显示进度的视图，
+/// 避免 `SharedState` 的变更连带整棵 AppView 每帧重建。
+#[derive(Clone, Copy, Debug)]
+pub struct ProgressState {
+    position: Duration,
+    duration: Duration,
+    /// 最近一次进度事件到达的时刻，用于帧间插值。
+    updated_at: Instant,
+}
+
+impl Default for ProgressState {
+    fn default() -> Self {
+        Self {
+            position: Duration::ZERO,
+            duration: Duration::ZERO,
+            updated_at: Instant::now(),
+        }
+    }
+}
+
+impl ProgressState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn position(&self) -> Duration {
+        self.position
+    }
+
+    /// 在两次 50ms 轮询之间用本地时钟估计当前位置，避免展示跳变。
+    pub fn estimated_position(&self) -> Duration {
+        self.position.saturating_add(self.updated_at.elapsed())
+    }
+
+    pub fn duration(&self) -> Duration {
+        self.duration
+    }
+
+    /// 返回本次事件是否真的改变了进度；调用方据此决定是否 notify。
+    pub fn apply(&mut self, event: &PlayerControllerEvent) -> bool {
+        match event {
+            PlayerControllerEvent::PositionChanged { position } if self.position != *position => {
+                self.position = *position;
+                self.updated_at = Instant::now();
+                true
+            }
+            PlayerControllerEvent::DurationChanged { duration } if self.duration != *duration => {
+                self.duration = *duration;
+                true
+            }
+            _ => false,
+        }
+    }
+}
 
 /// 设置页的的主题偏好。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -29,6 +88,8 @@ pub enum SearchFilter {
 
 pub const SEARCH_PAGE_SONGS: usize = 8;
 pub const SEARCH_PAGE_ALBUMS: usize = 10;
+/// 歌单曲目一次只展开一页，避免长歌单一次性生成上千行。
+pub const PLAYLIST_PAGE_SONGS: usize = 20;
 
 /// 登录页的三种方式，布局参考 YesPlayMusic 的账号/二维码页面。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -73,6 +134,8 @@ pub enum QrStatus {
 pub enum NavPage {
     Home,
     Songs,
+    Queue,
+    RecentlyPlayed,
     Albums,
     Favorites,
     Discover,
@@ -82,11 +145,47 @@ pub enum NavPage {
     Login,
 }
 
+/// 详情页的数据源：歌单与专辑共用同一套曲目视图，只是取详情的接口不同。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CollectionKind {
+    Playlist,
+    Album,
+}
+
+/// 历史记录里保存的歌单/专辑身份，用 ID 而不是名字定位。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CollectionRef {
+    pub id: u64,
+    pub name: String,
+    pub cover_url: String,
+    pub kind: CollectionKind,
+}
+
+impl CollectionRef {
+    pub fn playlist(id: u64, name: impl Into<String>, cover_url: impl Into<String>) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            cover_url: cover_url.into(),
+            kind: CollectionKind::Playlist,
+        }
+    }
+
+    pub fn album(id: u64, name: impl Into<String>, cover_url: impl Into<String>) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            cover_url: cover_url.into(),
+            kind: CollectionKind::Album,
+        }
+    }
+}
+
 /// One browser-like history entry for the main window's views.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ViewState {
     pub(super) nav: NavPage,
-    pub(super) playlist: Option<String>,
+    pub(super) playlist: Option<CollectionRef>,
     pub(super) query: String,
     pub(super) filter: SearchFilter,
 }
@@ -96,15 +195,35 @@ impl NavPage {
         match self {
             Self::Home => "Home",
             Self::Songs => "Songs",
+            Self::Queue => "Playing Queue",
+            Self::RecentlyPlayed => "Recently Played",
             Self::Albums => "Albums",
             Self::Favorites => "My Likes",
             Self::Discover => "Discover",
             Self::Search => "Search",
             Self::Profile => "Account",
-            Self::Playlist => "Playlist",
-            Self::Login => "Sign in",
+            Self::Playlist => "Playlists",
+            Self::Login => "Login",
         }
     }
+}
+
+/// 曲目页筛选：All / Recent / Liked 三档都来自真实接口数据。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LibraryFilter {
+    #[default]
+    All,
+    Recent,
+    Liked,
+}
+
+/// 发现页当前选中的栏目。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DiscoverTab {
+    #[default]
+    ForYou,
+    NewReleases,
+    Essentials,
 }
 
 #[derive(Clone, Debug)]
@@ -112,12 +231,11 @@ pub struct PlayerSnapshot {
     state: PlaybackState,
     song_id: Option<u64>,
     track: Option<TrackInfo>,
-    position: Duration,
-    duration: Duration,
     volume: u32,
     repeat: RepeatMode,
     shuffle: bool,
-    lyric: Lyric,
+    /// 歌词用 Arc 持有，视图克隆快照时不复制整份歌词表。
+    lyric: Arc<Lyric>,
     error: Option<String>,
 }
 
@@ -127,12 +245,10 @@ impl PlayerSnapshot {
             state: PlaybackState::Idle,
             song_id: None,
             track: None,
-            position: Duration::ZERO,
-            duration: Duration::ZERO,
             volume: 100,
             repeat: RepeatMode::All,
             shuffle: false,
-            lyric: Lyric::default(),
+            lyric: Arc::new(Lyric::default()),
             error: None,
         }
     }
@@ -147,14 +263,6 @@ impl PlayerSnapshot {
 
     pub fn track(&self) -> Option<&TrackInfo> {
         self.track.as_ref()
-    }
-
-    pub fn position(&self) -> Duration {
-        self.position
-    }
-
-    pub fn duration(&self) -> Duration {
-        self.duration
     }
 
     pub fn volume(&self) -> u32 {
@@ -173,6 +281,11 @@ impl PlayerSnapshot {
         &self.lyric
     }
 
+    /// 给渲染子实体一份廉价句柄，避免持有整个 SharedState 的借用跨越动画。
+    pub fn lyric_arc(&self) -> Arc<Lyric> {
+        self.lyric.clone()
+    }
+
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
     }
@@ -185,9 +298,10 @@ impl PlayerSnapshot {
                 self.song_id = song_id;
             }
             PlayerControllerEvent::TrackInfoChanged { track } => self.track = track,
-            PlayerControllerEvent::LyricChanged { lyric } => self.lyric = lyric,
-            PlayerControllerEvent::PositionChanged { position } => self.position = position,
-            PlayerControllerEvent::DurationChanged { duration } => self.duration = duration,
+            PlayerControllerEvent::LyricChanged { lyric } => self.lyric = Arc::new(lyric),
+            // 高频进度由 ProgressState 承载，不写入低频快照。
+            PlayerControllerEvent::PositionChanged { .. }
+            | PlayerControllerEvent::DurationChanged { .. } => {}
             PlayerControllerEvent::VolumeChanged { volume } => self.volume = volume,
             PlayerControllerEvent::RepeatModeChanged { mode } => self.repeat = mode,
             PlayerControllerEvent::ShuffleChanged { enabled } => self.shuffle = enabled,
@@ -218,7 +332,7 @@ impl SharedState {
             player: PlayerSnapshot::new(),
             show_lyrics: false,
             osd_enabled: false,
-            favorite: true,
+            favorite: false,
             volume_expanded: false,
             display_volume: 72,
             volume_dragging: false,
@@ -248,9 +362,47 @@ impl SharedState {
         self.osd_enabled
     }
 
+    pub fn set_osd_enabled(&mut self, value: bool) {
+        self.osd_enabled = value;
+    }
+
     pub fn toggle_osd(&mut self) -> bool {
         self.osd_enabled = !self.osd_enabled;
         self.osd_enabled
+    }
+
+    /// 低频播放事件的写入口；返回是否需要让展示层刷新。
+    /// 高频进度不在这里 notify，`publish` 会单独处理 ProgressState。
+    pub fn apply_playback_event(&mut self, event: &PlayerControllerEvent) -> bool {
+        let mut changed = false;
+        if matches!(event, PlayerControllerEvent::CurrentSongChanged { .. })
+            && self.scrub_preview().is_some()
+        {
+            // 换曲时旧的拖动预览已经无意义。
+            self.set_scrub_preview(None);
+            self.set_scrub_dragging(false);
+            changed = true;
+        }
+        if let PlayerControllerEvent::VolumeChanged { volume } = event {
+            // 内核回传的音量不覆盖拖拽中的乐观值。
+            if !self.volume_dragging() && self.display_volume() != *volume {
+                self.set_display_volume(*volume);
+                changed = true;
+            }
+        }
+        if let PlayerControllerEvent::PositionChanged { position } = event {
+            // 松手后等播放位置落到目标附近再清预览，避免进度条回跳。
+            if let Some((_, target)) = self.scrub_preview() {
+                if !self.scrub_dragging()
+                    && position.abs_diff(target) <= Duration::from_millis(2000)
+                {
+                    self.set_scrub_preview(None);
+                    changed = true;
+                }
+            }
+        }
+        self.player.apply(event.clone());
+        changed
     }
 
     pub fn volume_expanded(&self) -> bool {
@@ -311,6 +463,10 @@ impl SharedState {
         self.favorite
     }
 
+    pub fn set_favorite(&mut self, value: bool) {
+        self.favorite = value;
+    }
+
     pub fn toggle_favorite(&mut self) -> bool {
         self.favorite = !self.favorite;
         self.favorite
@@ -324,18 +480,18 @@ impl SharedState {
 pub struct LyricSegment {
     pub current: String,
     pub pending: String,
-    pub upcoming: Option<String>,
-    pub line: Option<LyricLine>,
 }
 
-pub fn lyric_segments(player: &PlayerSnapshot, reduce_motion: bool) -> LyricSegment {
+pub fn lyric_segments(
+    player: &PlayerSnapshot,
+    position: Duration,
+    reduce_motion: bool,
+) -> LyricSegment {
     let lines = player.lyric().lines();
-    let Some(index) = player.lyric().line_index_at(player.position()) else {
+    let Some(index) = player.lyric().line_index_at(position) else {
         return LyricSegment {
             current: String::new(),
             pending: String::new(),
-            upcoming: None,
-            line: None,
         };
     };
     let line = &lines[index];
@@ -348,7 +504,7 @@ pub fn lyric_segments(player: &PlayerSnapshot, reduce_motion: bool) -> LyricSegm
     let filled = if reduce_motion || span.is_zero() {
         chars.len()
     } else {
-        let elapsed = player.position().saturating_sub(line.time());
+        let elapsed = position.saturating_sub(line.time());
         ((elapsed.as_secs_f64() / span.as_secs_f64()) * chars.len() as f64) as usize
     }
     .min(chars.len());
@@ -356,8 +512,51 @@ pub fn lyric_segments(player: &PlayerSnapshot, reduce_motion: bool) -> LyricSegm
     LyricSegment {
         current: chars[..filled].iter().collect(),
         pending: chars[filled..].iter().collect(),
-        upcoming: lines.get(index + 1).map(|line| line.text().to_string()),
-        line: Some(line.clone()),
+    }
+}
+
+/// 把共享状态投影成 OSD 的初始快照；与 OSD 线程共用同一份投影函数。
+pub fn osd_frame(shared: &SharedState, progress: &ProgressState) -> OsdFrame {
+    let position = shared
+        .scrub_preview()
+        .map(|(_, target)| target)
+        .unwrap_or_else(|| {
+            if shared.player().state().is_playing() {
+                progress.estimated_position()
+            } else {
+                progress.position()
+            }
+        });
+    let player = shared.player();
+    let placeholder = |text: &str| OsdFrame {
+        first: OsdLine {
+            current: text.to_string(),
+            pending: String::new(),
+        },
+        second: None,
+        playing: false,
+    };
+
+    if matches!(player.state(), PlaybackState::Loading) {
+        return placeholder("正在加载歌曲");
+    }
+    let timeline: Vec<TimelineLine> = player
+        .lyric()
+        .lines()
+        .iter()
+        .map(|line| TimelineLine {
+            time: line.time(),
+            text: line.text().to_string(),
+        })
+        .collect();
+    let projection = project(&timeline, position);
+    if projection.first.current.is_empty() && projection.first.pending.is_empty() {
+        return placeholder("等待播放歌曲");
+    }
+    OsdFrame {
+        first: projection.first,
+        second: projection.second,
+        playing: player.state().is_playing(),
     }
 }
 
