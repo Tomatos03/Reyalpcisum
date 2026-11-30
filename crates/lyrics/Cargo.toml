@@ -1,0 +1,11 @@
+[package]
+name = "reyalpcisum-desktop-lyrics"
+version.workspace = true
+edition.workspace = true
+description = "Reyalpcisum 的 X11/XWayland 自绘桌面歌词 OSD"
+
+[dependencies]
+anyhow = "1.0"
+cosmic-text = "0.19"
+resvg = "0.45"
+x11rb = { version = "0.13", features = ["shape", "cursor", "resource_manager", "render"] }
