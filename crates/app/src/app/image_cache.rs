@@ -1,0 +1,207 @@
+//! 有界图片缓存：按 LRU 淘汰解码后的封面，避免长时间浏览时内存单调增长。
+//!
+//! 淘汰以「距最后一次渲染的时间」判断视口活跃度：当前仍在显示的图片每帧都会被
+//! `load` touch，因此不会被淘汰。失败的图片保留并在退避后重试，避免长列表滚动时
+//! 反复创建请求导致更多失败。
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::{
+    hash, App, AppContext as _, Entity, ImageCache, ImageCacheError, ImageCacheItem, RenderImage,
+    Resource, Window,
+};
+
+/// 条目数上限。超过时只淘汰已经离开视口足够久的条目。
+const MAX_ENTRIES: usize = 256;
+/// 解码后 BGRA 图片的字节预算（128 MiB），按第 0 帧字节数估算。
+const MAX_BYTES: usize = 128 * 1024 * 1024;
+/// 超过这个时间没有再被渲染，才认为已经离开视口、可以淘汰。
+const STALE_AFTER: Duration = Duration::from_secs(2);
+/// 图片加载失败后的初次重试等待；按失败次数指数退避直到上限。
+const RETRY_BASE: Duration = Duration::from_secs(2);
+const RETRY_MAX: Duration = Duration::from_secs(60);
+
+fn retry_delay(failures: u32) -> Duration {
+    RETRY_BASE
+        .saturating_mul(1u32 << failures.min(5))
+        .min(RETRY_MAX)
+}
+
+struct Entry {
+    item: ImageCacheItem,
+    /// 第 0 帧的字节数；图片尚未加载完成时为 0。
+    bytes: usize,
+    /// 最后一次被渲染的时间。
+    last_used: Instant,
+    /// 加载失败时记录失败时间与该 URL 的连续失败次数。
+    failed: Option<(Instant, u32)>,
+}
+
+impl Entry {
+    fn in_backoff(&self, now: Instant) -> bool {
+        self.failed
+            .is_some_and(|(at, count)| now.duration_since(at) < retry_delay(count))
+    }
+
+    fn stale(&self, now: Instant) -> bool {
+        now.duration_since(self.last_used) >= STALE_AFTER
+    }
+}
+
+/// 有界 LRU 图片缓存，可作为 `img().image_cache(&entity)` 的后端。
+pub(crate) struct BoundedImageCache {
+    entries: HashMap<u64, Entry>,
+    /// 队头是最久未使用，队尾是最近使用。
+    lru: VecDeque<u64>,
+    total_bytes: usize,
+}
+
+impl BoundedImageCache {
+    pub(crate) fn new(cx: &mut App) -> Entity<Self> {
+        let cache = cx.new(|_| Self {
+            entries: HashMap::new(),
+            lru: VecDeque::new(),
+            total_bytes: 0,
+        });
+        // Entity 释放时（例如窗口重建）清掉所有 GPU 纹理，避免残留。
+        cx.observe_release(&cache, |cache, cx| {
+            for (_, entry) in std::mem::take(&mut cache.entries) {
+                if let Some(Ok(image)) = entry.item.get() {
+                    cx.drop_image(image, None);
+                }
+            }
+        })
+        .detach();
+        cache
+    }
+
+    fn touch(&mut self, key: u64, now: Instant) {
+        if let Some(pos) = self.lru.iter().position(|&k| k == key) {
+            self.lru.remove(pos);
+        }
+        self.lru.push_back(key);
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.last_used = now;
+        }
+    }
+
+    /// 淘汰条目时必须卸载窗口纹理，否则 sprite atlas 会随看过的封面单调增长。
+    /// GPUI 的 ImageCache 契约要求实现者负责 `drop_image`。
+    fn remove(&mut self, key: u64, window: &mut Window, cx: &mut App) {
+        if let Some(entry) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+            if let Some(Ok(image)) = entry.item.get() {
+                cx.drop_image(image, Some(window));
+            }
+        }
+        if let Some(pos) = self.lru.iter().position(|&k| k == key) {
+            self.lru.remove(pos);
+        }
+    }
+
+    /// 超限时淘汰「已完成、已离开视口、且不在失败退避中」的最旧条目。
+    fn evict(&mut self, now: Instant, window: &mut Window, cx: &mut App) {
+        while self.entries.len() > MAX_ENTRIES
+            || (self.total_bytes > MAX_BYTES && self.entries.len() > 1)
+        {
+            let Some(index) = self.lru.iter().position(|&key| {
+                self.entries.get(&key).is_some_and(|entry| {
+                    entry.item.get().is_some() && entry.stale(now) && !entry.in_backoff(now)
+                })
+            }) else {
+                // 没有符合条件的条目：暂时超限也不能闪或打断重试。
+                break;
+            };
+            let key = self.lru[index];
+            self.remove(key, window, cx);
+        }
+    }
+}
+
+impl ImageCache for BoundedImageCache {
+    fn load(
+        &mut self,
+        resource: &Resource,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+        let now = Instant::now();
+        let key = hash(resource);
+
+        // 退避结束后重建条目，真正重试一次网络请求。
+        if self.entries.get(&key).is_some_and(|entry| {
+            entry
+                .failed
+                .is_some_and(|(at, count)| now.duration_since(at) >= retry_delay(count))
+                && entry.item.get().is_some()
+        }) {
+            self.remove(key, window, cx);
+        }
+
+        if self.entries.contains_key(&key) {
+            // 先结束对 entries 的借用，再 touch/evict，避免借用冲突。
+            let (result, added) = {
+                let entry = self.entries.get_mut(&key).expect("entry 已确认存在");
+                let result = entry.item.use_image(window);
+                let bytes = match &result {
+                    Some(Ok(image)) => image_bytes(image),
+                    _ => entry.bytes,
+                };
+                let added = bytes.saturating_sub(entry.bytes);
+                entry.bytes = bytes;
+                // 失败结果继续返回给 img 显示 fallback，但不再新建网络请求。
+                if matches!(&result, Some(Err(_))) && entry.failed.is_none() {
+                    entry.failed = Some((now, 1));
+                }
+                (result, added)
+            };
+            self.total_bytes += added;
+            self.touch(key, now);
+            self.evict(now, window, cx);
+            return result;
+        }
+
+        let item = ImageCacheItem::new(resource, cx);
+        self.entries.insert(
+            key,
+            Entry {
+                item,
+                bytes: 0,
+                last_used: now,
+                failed: None,
+            },
+        );
+        self.lru.push_back(key);
+        self.evict(now, window, cx);
+
+        let result = self
+            .entries
+            .get(&key)
+            .and_then(|entry| entry.item.use_image(window));
+        if matches!(&result, Some(Err(_))) {
+            if let Some(entry) = self.entries.get_mut(&key) {
+                entry.failed = Some((now, 1));
+            }
+        }
+        result
+    }
+}
+
+/// 用第 0 帧的解码字节数估算图片内存占用（BGRA，4 字节/像素）。
+fn image_bytes(image: &RenderImage) -> usize {
+    image.as_bytes(0).map_or(0, |bytes| bytes.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_delay_grows_and_caps() {
+        assert_eq!(retry_delay(0), RETRY_BASE);
+        assert_eq!(retry_delay(1), RETRY_BASE * 2);
+        assert_eq!(retry_delay(20), RETRY_MAX);
+    }
+}

@@ -44,6 +44,13 @@ impl Layout {
         )
     }
 
+    /// 满列网格中单张卡片的宽度；条目不足一行时不会被拉伸成大图。
+    pub fn card_width(&self) -> f32 {
+        let columns = self.album_columns.max(1) as f32;
+        let content = (self.width - self.sidebar_width - 2.0 * self.content_padding_x).max(0.0);
+        ((content - 19.0 * (columns - 1.0)) / columns).max(120.0)
+    }
+
     /// 按窗口尺寸计算版式。抽成纯函数方便验证参考稿的各个断点。
     pub fn from_size(viewport_width: f32, viewport_height: f32, fullscreen: bool) -> Self {
         let framed = !fullscreen && viewport_width > 900.0;
@@ -203,6 +210,35 @@ pub fn blue_hover() -> Hsla {
 
 pub fn blue_active() -> Hsla {
     themed(color(0x005FBC), color(0x5E98E8))
+}
+
+/// 专辑详情按钮组：与参考稿一一对应的按钮底色、描边与按下色。
+pub fn album_primary_button() -> Hsla {
+    themed(color(0x0071E3), color(0x3B85EA))
+}
+
+pub fn album_primary_button_hover() -> Hsla {
+    themed(color(0x0066CE), color(0x5093F0))
+}
+
+pub fn album_primary_button_active() -> Hsla {
+    themed(color(0x005FBC), color(0x2F6FC8))
+}
+
+pub fn album_secondary_button() -> Hsla {
+    themed(color(0xF1F1F4), color(0x2E3037))
+}
+
+pub fn album_secondary_button_hover() -> Hsla {
+    themed(color(0xE4E4E8), color(0x383A43))
+}
+
+pub fn album_secondary_button_active() -> Hsla {
+    themed(color(0xD8D8DC), color(0x24262D))
+}
+
+pub fn album_secondary_border() -> Hsla {
+    themed(color(0xD8D8DC), color(0x3E4048))
 }
 
 pub fn blue_soft_hover() -> Hsla {
@@ -457,6 +493,8 @@ mod tests {
         assert_eq!(wide.quick_columns, 3);
         assert!((wide.width - 1480.0).abs() < 0.01);
         assert!(!wide.small);
+        // 满列时约 217 宽，少量专辑也应保持这个尺寸。
+        assert!((wide.card_width() - 216.8).abs() < 1.0);
 
         let medium = layout(1000.0, 800.0);
         assert_eq!(medium.sidebar_width, 200.0);

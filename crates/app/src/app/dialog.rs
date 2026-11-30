@@ -112,28 +112,28 @@ impl RenderOnce for DialogButton {
             .text_size(m::text_px(13.0))
             .font_weight(FontWeight(600.0));
 
-        let view = self.view.clone();
+        let _view = self.view.clone();
         let hover_key = key.clone();
-        button = button
-            .on_hover(move |hovered, _, cx| set_hovered(&view, cx, hover_key.as_str(), *hovered));
-        let view = self.view.clone();
+        button =
+            button.on_hover(move |hovered, _, cx| set_hovered(cx, hover_key.as_str(), *hovered));
+        let _view = self.view.clone();
         let press_key_down = press_key.clone();
         button = button.on_mouse_down(MouseButton::Left, move |_, _, cx| {
-            set_hovered(&view, cx, press_key_down.as_str(), true);
+            set_hovered(cx, press_key_down.as_str(), true);
         });
-        let view = self.view.clone();
+        let _view = self.view.clone();
         let press_key_up = press_key.clone();
         let hover_key_up = key.clone();
         button = button.on_mouse_up(MouseButton::Left, move |_, _, cx| {
-            set_hovered(&view, cx, press_key_up.as_str(), false);
+            set_hovered(cx, press_key_up.as_str(), false);
             // 在按钮内松手时 hover 仍然成立，否则高亮会在按下期间提前回落。
-            set_hovered(&view, cx, hover_key_up.as_str(), true);
+            set_hovered(cx, hover_key_up.as_str(), true);
         });
-        let view = self.view.clone();
+        let _view = self.view.clone();
         let hover_key_out = key.clone();
         button = button.on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
-            set_hovered(&view, cx, press_key.as_str(), false);
-            set_hovered(&view, cx, hover_key_out.as_str(), false);
+            set_hovered(cx, press_key.as_str(), false);
+            set_hovered(cx, hover_key_out.as_str(), false);
         });
 
         match self.click {

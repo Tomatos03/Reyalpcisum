@@ -7,9 +7,7 @@ use std::cell::RefCell;
 use std::time::Duration;
 
 use gpui::base::{Easing, Transition};
-use gpui::{App, Entity};
-
-use super::AppView;
+use gpui::App;
 
 thread_local! {
     /// 渲染期可直接读取的悬停快照：渲染 `AppView` 时不能再 `read` 它自身。
@@ -36,23 +34,13 @@ pub fn motion(milliseconds: u64) -> Transition {
     Transition::new(Duration::from_millis(milliseconds)).easing(ease())
 }
 
-/// 页面/播放条控件的悬停状态统一存于 `AppView`，同一时刻只有一个控件在悬停。
-pub fn set_hovered(view: &Entity<AppView>, cx: &mut App, key: &str, hovered: bool) {
+/// 悬停状态只写局部快照，不再 `AppView::notify()` 触发整棵树重建。
+/// GPUI 自身的 hover 命中会请求重绘，过渡由 keyed state 自行插值。
+pub fn set_hovered(_cx: &mut App, key: &str, hovered: bool) {
     HOVERED_PAGE.with(|slot| {
         let next = if hovered { Some(key.to_string()) } else { None };
         if *slot.borrow() != next {
             *slot.borrow_mut() = next;
-        }
-    });
-    view.update(cx, |this, cx| {
-        if hovered {
-            if this.hovered_page.as_deref() != Some(key) {
-                this.hovered_page = Some(key.to_string());
-                cx.notify();
-            }
-        } else if this.hovered_page.as_deref() == Some(key) {
-            this.hovered_page = None;
-            cx.notify();
         }
     });
 }

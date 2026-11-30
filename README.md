@@ -58,7 +58,7 @@ Linux 专用、GPUI 自绘、低内存的网易云音乐客户端骨架。目标
 
 歌词展示为主窗口内的沉浸式页面（`app/immersive.rs`），覆盖标题栏、内容区和播放条；结构与参考 HTML 的 `.now-playing-overlay` 一致，包含封面、曲目信息、进度/走带控制和右侧歌词栏。点击播放条最右的展开按钮进入。
 
-Apple 灰背景 + 黑/灰文字 + Apple 蓝强调；去掉主色渐变和频谱动画；封面保留 24 条有界 LRU 缓存，逐字歌词按播放进度点亮，减少动态效果时整行显示。配色只在 `crates/app/src/theme.rs` 声明，视图层只读 `cx.theme()`。
+Apple 灰背景 + 黑/灰文字 + Apple 蓝强调；去掉主色渐变和频谱动画；封面使用 96 条 / 128 MiB 的有界 LRU 缓存（`app/image_cache.rs`），淘汰时释放 GPU 纹理，逐字歌词按播放进度点亮，减少动态效果时整行显示。配色只在 `crates/app/src/theme.rs` 声明，视图层只读 `cx.theme()`。
 
 ### 7. Linux 系统集成（完成）
 
@@ -70,4 +70,4 @@ Apple 灰背景 + 黑/灰文字 + Apple 蓝强调；去掉主色渐变和频谱�
 
 ## 下一步从这里开始
 
-剩余：GPUI 按钮组件提供 active 按压状态，但当前框架没有通用的 `active:scale` 样式 API；封面仍按源尺寸解码。下一步进入第 7 步：接入 `xdg-desktop-portal` 与托盘、设置页与快捷键、补 `.desktop` 文件。
+剩余：GPUI 按钮组件提供 active 按压状态，但当前框架没有通用的 `active:scale` 样式 API。封面已按显示尺寸通过 CDN `?param=` 取缩略图（`app/image_url.rs`）。下一步进入第 7 步：接入 `xdg-desktop-portal` 与托盘、设置页与快捷键、补 `.desktop` 文件。
