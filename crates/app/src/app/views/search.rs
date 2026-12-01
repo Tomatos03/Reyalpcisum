@@ -225,6 +225,36 @@ impl AppView {
         }
 
         if matches!(self.search_filter, SearchFilter::All | SearchFilter::Albums) {
+            // 只转换当前游标截断后的专辑；缓存键含 revision/展示数量/已加载数量。
+            let album_loaded = self.search_albums.len();
+            let album_visible_count = self.search_album_cursor.min(album_loaded);
+            let album_views = {
+                let mut cache = self.search_album_views.borrow_mut();
+                match cached_search_album_views(
+                    &*cache,
+                    self.search_revision,
+                    album_visible_count,
+                    album_loaded,
+                ) {
+                    Some(views) => views,
+                    None => {
+                        let views = Rc::new(
+                            self.search_albums
+                                .iter()
+                                .take(album_visible_count)
+                                .map(search_album_view)
+                                .collect::<Vec<_>>(),
+                        );
+                        *cache = Some((
+                            self.search_revision,
+                            album_visible_count,
+                            album_loaded,
+                            views.clone(),
+                        ));
+                        views
+                    }
+                }
+            };
             let show_album_end = self.search_album_end_notice && !self.search_albums.is_empty();
             let album_section = div()
                 .mb(px(28.0))
@@ -236,9 +266,8 @@ impl AppView {
                     window,
                     layout.album_columns,
                     layout.card_width(),
-                    self.search_album_cursor,
+                    album_views,
                     self.search_album_scroll.clone(),
-                    self.search_albums.len(),
                 ))
                 .when(show_album_end, |el| {
                     el.child(load_more_end_row(&t!("load_more.end")))
@@ -280,7 +309,7 @@ pub(crate) struct SearchSong {
     color: Hsla,
 }
 
-struct SearchAlbum {
+pub(crate) struct SearchAlbum {
     id: u64,
     title: String,
     artist: String,
@@ -349,6 +378,8 @@ fn search_song_view(song: &CoreSong) -> SearchSong {
     }
 }
 
+type SearchAlbumViews = Rc<Vec<SearchAlbum>>;
+
 fn search_album_view(album: &CoreSearchAlbum) -> SearchAlbum {
     let title = album.name.clone();
     SearchAlbum {
@@ -358,6 +389,25 @@ fn search_album_view(album: &CoreSearchAlbum) -> SearchAlbum {
         title,
         artist: album.artist.name.clone(),
         cover_url: album.cover_url.clone(),
+    }
+}
+
+/// 缓存键只由 revision、当前展示数量与已加载数量组成；任一变化都必须重建。
+fn cached_search_album_views(
+    cache: &Option<(u64, usize, usize, SearchAlbumViews)>,
+    revision: u64,
+    count: usize,
+    loaded: usize,
+) -> Option<SearchAlbumViews> {
+    match cache {
+        Some((cached_revision, cached_count, cached_loaded, views))
+            if *cached_revision == revision
+                && *cached_count == count
+                && *cached_loaded == loaded =>
+        {
+            Some(views.clone())
+        }
+        _ => None,
     }
 }
 
@@ -638,19 +688,18 @@ fn search_album_card(
         .into_any_element()
 }
 
+/// 专辑网格只接收已按游标截断的视图模型；渲染时按可见行直接切片，不再全量映射。
 fn virtual_search_album_grid(
     cx: &mut Context<AppView>,
     smooth: &Entity<SmoothScroll>,
     window: &mut Window,
     columns: usize,
     max_width: f32,
-    limit: usize,
+    views: SearchAlbumViews,
     scroll: VirtualListScrollHandle,
-    album_count: usize,
 ) -> impl IntoElement {
     let columns = columns.max(1);
-    let count = limit.min(album_count);
-    let rows = (count + columns - 1) / columns;
+    let rows = (views.len() + columns - 1) / columns;
     let row_height = px(max_width + 46.0 + 19.0);
     virtual_rows(
         cx,
@@ -666,17 +715,15 @@ fn virtual_search_album_grid(
         move |this, visible_range: Range<usize>, window, cx| {
             let foreground = m::text();
             let muted = m::secondary();
-            let albums: Vec<SearchAlbum> = this
-                .search_albums
-                .iter()
-                .take(limit)
-                .map(search_album_view)
-                .collect();
-            albums
+            // 可见行起点必然是 columns 的整数倍，直接按行切片即可。
+            let start = (visible_range.start * columns).min(views.len());
+            let end = (visible_range.end * columns).min(views.len());
+            if start >= end {
+                return Vec::new();
+            }
+            views[start..end]
                 .chunks(columns)
-                .enumerate()
-                .filter(|(index, _)| visible_range.contains(index))
-                .map(|(_, chunk)| {
+                .map(|chunk| {
                     h_flex()
                         .w_full()
                         .gap(px(19.0))
@@ -696,4 +743,39 @@ fn virtual_search_album_grid(
                 .collect()
         },
     )
+}
+
+#[cfg(test)]
+mod search_album_cache_tests {
+    use super::*;
+
+    fn album(id: u64) -> SearchAlbum {
+        SearchAlbum {
+            id,
+            title: format!("专辑 {id}"),
+            artist: "艺人".to_string(),
+            cover_url: None,
+            mark: cover_mark("专辑", '♫', "."),
+            color: cover_color(id),
+        }
+    }
+
+    #[test]
+    fn cache_hit_requires_same_revision_count_and_loaded_len() {
+        let views: SearchAlbumViews = Rc::new(vec![album(1), album(2)]);
+        let cache = Some((7, 2, 5, views));
+        assert!(cached_search_album_views(&cache, 7, 2, 5).is_some());
+        // 新搜索：revision 变化。
+        assert!(cached_search_album_views(&cache, 8, 2, 5).is_none());
+        // 游标推进：展示数量变化。
+        assert!(cached_search_album_views(&cache, 7, 3, 5).is_none());
+        // 防御性失效：已加载数量变化。
+        assert!(cached_search_album_views(&cache, 7, 2, 6).is_none());
+    }
+
+    #[test]
+    fn empty_cache_never_hits() {
+        let cache: Option<(u64, usize, usize, SearchAlbumViews)> = None;
+        assert!(cached_search_album_views(&cache, 0, 0, 0).is_none());
+    }
 }

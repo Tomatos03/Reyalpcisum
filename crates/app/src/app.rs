@@ -70,7 +70,7 @@ use reyalpcisum_core::service::profile::{CachedSession, ProfileStore};
 use rust_i18n::t;
 
 use self::image_cache::BoundedImageCache;
-use self::views::search::SearchSong;
+use self::views::search::{SearchAlbum as SearchAlbumView, SearchSong};
 // 所有参考稿像素都经过窗口缩放，窗口全屏/缩小时整体等比变化。
 use self::metrics::sp as px;
 
@@ -359,6 +359,9 @@ pub struct AppView {
     search_revision: u64,
     /// 搜索歌曲的视图模型缓存：按 revision + 已加载数量失效，避免每次 render 全量转换。
     search_song_views: RefCell<Option<(u64, usize, Rc<Vec<SearchSong>>)>>,
+    /// 搜索专辑的视图模型缓存：按 revision + 展示数量 + 已加载数量失效，
+    /// 只保存当前游标截断后的卡片数据。
+    search_album_views: RefCell<Option<(u64, usize, usize, Rc<Vec<SearchAlbumView>>)>>,
     selected_song_id: Option<u64>,
     nav: NavPage,
     playlist_name: String,
@@ -934,6 +937,7 @@ impl AppView {
             last_search_scroll_load: None,
             search_revision: 0,
             search_song_views: RefCell::new(None),
+            search_album_views: RefCell::new(None),
             selected_song_id: None,
             nav: NavPage::Home,
             playlist_name: t!("nav.recent").to_string(),
