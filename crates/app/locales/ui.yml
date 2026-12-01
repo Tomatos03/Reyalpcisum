@@ -35,6 +35,15 @@ load_more.scroll:
 load_more.button:
   en: Button
   zh-CN: 按钮
+load_more.loading:
+  en: Loading…
+  zh-CN: 加载中…
+load_more.end:
+  en: No more content
+  zh-CN: 没有更多内容了
+load_more.end_hint:
+  en: You've reached the end.
+  zh-CN: 已经到底啦。
 device.system_default:
   en: System default
   zh-CN: 系统默认
@@ -104,8 +113,8 @@ settings.load_more:
   en: Load more
   zh-CN: 加载更多
 settings.load_more.hint:
-  en: Auto-load on scroll, or use the button below the list.
-  zh-CN: 滚动时自动加载，或使用列表下方的按钮。
+  en: Auto-load on scroll, or use the button below the list. Pages with multiple sections always use the button.
+  zh-CN: 滚动时自动加载，或使用列表下方的按钮。多区块页面始终使用按钮加载。
 settings.on_window_close:
   en: On window close
   zh-CN: 关闭窗口时
@@ -141,36 +150,32 @@ common.increase:
   zh-CN: 增大
 
 # Desktop lyrics settings
-lyrics.theme.auto:
-  en: Auto
-  zh-CN: 自动
 lyrics.background_theme:
-  en: Background theme
-  zh-CN: 背景主题
+  en: Theme
+  zh-CN: 主题
 lyrics.background_theme.hint:
-  en: Dark, light, or follow the system appearance.
-  zh-CN: 深色、浅色或跟随系统外观。
+  en: Controls the lyrics card background and toolbar. Lyric text colors are set separately.
+  zh-CN: 控制歌词卡片背景与工具栏；歌词文字颜色单独设置。
 lyrics.mode.two_line:
   en: Two-line
   zh-CN: 双行
 lyrics.mode.single:
   en: Single
   zh-CN: 单行
-lyrics.mode.karaoke:
-  en: Karaoke
-  zh-CN: 逐字
-lyrics.mode.three_line:
-  en: Three-line
-  zh-CN: 三行
-lyrics.align.center:
-  en: Center
-  zh-CN: 居中
-lyrics.align.left:
-  en: Left
-  zh-CN: 左对齐
-lyrics.align.right:
-  en: Right
-  zh-CN: 右对齐
+
+lyrics.two_line_style:
+  en: Two-line style
+  zh-CN: 双行样式
+lyrics.two_line_style.hint:
+  en: "Scroll: current and next line stack and scroll smoothly. Alternate: they alternate between top-left and bottom-right."
+  zh-CN: "滚动：当前行与下一行上下排列，换行时平滑滚动。交错：两行交替显示在左上和右下。"
+lyrics.two_line_style.scroll:
+  en: Scroll
+  zh-CN: 滚动
+lyrics.two_line_style.alternate:
+  en: Alternate
+  zh-CN: 交错
+
 lyrics.display_mode:
   en: Display mode
   zh-CN: 显示模式
@@ -187,26 +192,56 @@ lyrics.background_transparency:
   en: Background transparency
   zh-CN: 背景透明度
 lyrics.background_transparency.hint:
-  en: Lyrics background transparency, 0–100%.
-  zh-CN: 歌词背景的透明度，0–100%。
-lyrics.text_alignment:
-  en: Text alignment
-  zh-CN: 文本对齐
-lyrics.text_alignment.hint:
-  en: Alignment inside the lyric window.
-  zh-CN: 歌词窗口内的对齐方式。
+  en: Lyrics background transparency, 0–100%. 100% is fully transparent.
+  zh-CN: 歌词背景的透明度，0–100%。100% 表示完全透明。
+
+lyrics.base_color:
+  en: Base lyric color
+  zh-CN: 歌词底色
+lyrics.base_color.hint:
+  en: Color of lyrics that have not been sung yet, including the next line. Supports transparency; keep enough contrast with the card background.
+  zh-CN: 尚未演唱的歌词文字颜色，包括下一行。支持透明度；请与卡片背景保持足够对比度。
 lyrics.active_color:
   en: Active lyric color
   zh-CN: 当前歌词颜色
 lyrics.active_color.hint:
-  en: Color of the current lyric line.
-  zh-CN: 正在播放的歌词行颜色。
-lyrics.transparent_background:
-  en: Transparent background
-  zh-CN: 透明背景
-lyrics.transparent_background.hint:
-  en: Hide the lyric window background completely.
-  zh-CN: 完全隐藏歌词窗口背景。
+  en: Color of the sung part of the current line. Supports transparency and is independent of the lyrics theme.
+  zh-CN: 当前行已演唱部分的颜色。支持透明度，不受歌词主题影响。
+lyrics.transparent_guide:
+  en: Show outline when transparent
+  zh-CN: 透明时显示虚线边框
+lyrics.transparent_guide.hint:
+  en: Draw a dashed outline around the lyrics window when the background is fully transparent, so you can still find it.
+  zh-CN: 背景完全透明时，在歌词窗口边缘绘制虚线边框，便于识别歌词区域。
+lyrics.transparent_guide.color:
+  en: Outline color
+  zh-CN: 虚线颜色
+lyrics.transparent_guide.color.hint:
+  en: Color of the dashed outline, independent of the lyrics theme.
+  zh-CN: 虚线辅助边框的颜色，不受歌词主题影响。
+lyrics.transparent_guide.color.gray_black:
+  en: Gray black
+  zh-CN: 灰黑
+lyrics.transparent_guide.color.white:
+  en: White
+  zh-CN: 白色
+
+# Desktop lyrics placeholders
+lyrics.song_loading:
+  en: Loading song…
+  zh-CN: 正在加载歌曲…
+lyrics.lyrics_loading:
+  en: Loading lyrics…
+  zh-CN: 正在加载歌词…
+lyrics.idle:
+  en: Waiting for playback
+  zh-CN: 等待播放歌曲
+lyrics.no_lyrics:
+  en: No lyrics
+  zh-CN: 暂无歌词
+lyrics.playback_failed:
+  en: Playback failed
+  zh-CN: 播放失败
 
 # Title bar and navigation
 search.placeholder:

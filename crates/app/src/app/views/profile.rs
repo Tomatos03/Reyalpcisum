@@ -107,12 +107,10 @@ impl AppView {
             this.show_preview_toast(t!("settings.up_to_date").to_string(), cx);
         }))
         .into_any_element();
-        let open_logs =
-            soft_button(cx, window, "settings-open-logs", &t!("common.open")).on_click(
-                cx.listener(|this, _, _, cx| {
-                    this.show_preview_toast(t!("settings.logs_folder_toast").to_string(), cx);
-                }),
-            )
+        let open_logs = soft_button(cx, window, "settings-open-logs", &t!("common.open"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.show_preview_toast(t!("settings.logs_folder_toast").to_string(), cx);
+            }))
             .into_any_element();
 
         let t = page_hover_t("profile-logout", window, cx, 300);
@@ -302,11 +300,21 @@ impl AppView {
                     )
                     .child(account_action),
             )
-            .child(settings_group(&t!("settings.appearance"), appearance_settings_rows))
+            .child(settings_group(
+                &t!("settings.appearance"),
+                appearance_settings_rows,
+            ))
             .child(settings_group(&t!("settings.system"), system_rows))
             .child(settings_group(
                 &t!("settings.desktop_lyrics"),
-                appearance_rows(cx, window, &self.transparency_slider),
+                appearance_rows(
+                    cx,
+                    window,
+                    &self.transparency_slider,
+                    &self.lyrics_theme_select,
+                    &self.base_color_picker,
+                    &self.active_color_picker,
+                ),
             ))
             .child(settings_group(&t!("settings.about"), about_rows))
     }

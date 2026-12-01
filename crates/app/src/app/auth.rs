@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{Context, Image, ImageFormat, Task};
-use rust_i18n::t;
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageBuffer, ImageEncoder, Rgba};
 use qrcode::{Color, QrCode};
@@ -15,6 +14,7 @@ use reyalpcisum_core::service::dto::{
     QrCheckRequest, QrCreateRequest, QrKeyRequest, QrLoginStatus,
 };
 use reyalpcisum_core::service::music::{MusicService, ServiceError};
+use rust_i18n::t;
 
 use super::runtime;
 use super::state::{AuthState, LoginTab, NavPage, QrStatus};
@@ -299,9 +299,8 @@ impl AppView {
                             let _ = this.update(cx, |view, cx| {
                                 if view.login_revision == revision {
                                     view.qr_status = QrStatus::Expired;
-                                    view.login_error = Some(
-                                        t!("auth.code_refresh_failed").to_string(),
-                                    );
+                                    view.login_error =
+                                        Some(t!("auth.code_refresh_failed").to_string());
                                     cx.notify();
                                 }
                             });
@@ -498,10 +497,7 @@ impl AppView {
                         if view.captcha_revision == revision {
                             view.captcha_sending = false;
                             view.captcha_sent = true;
-                            view.show_preview_toast(
-                                t!("login.code_sent").to_string(),
-                                cx,
-                            );
+                            view.show_preview_toast(t!("login.code_sent").to_string(), cx);
                             cx.notify();
                         }
                     });
@@ -559,8 +555,7 @@ impl AppView {
     fn finish_login(&mut self, cookie: Option<String>, refreshable: bool, cx: &mut Context<Self>) {
         if let Some(cookie) = cookie {
             if let Err(error) = self.service.apply_cookie(cookie) {
-                self.login_error =
-                    Some(t!("auth.save_failed", error = error).to_string());
+                self.login_error = Some(t!("auth.save_failed", error = error).to_string());
                 cx.notify();
                 return;
             }

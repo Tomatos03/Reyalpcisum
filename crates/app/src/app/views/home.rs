@@ -145,14 +145,7 @@ fn recent_song_tile(
         .rounded(px(12.0))
         .on_hover(page_hover(&key))
         .on_click(cx.listener(move |this, _, _, cx| {
-            let song = this
-                .home_recent
-                .iter()
-                .find(|song| song.id() == song_id)
-                .cloned();
-            if let Some(song) = song {
-                this.play_queue(vec![song], song_id, cx);
-            }
+            this.play_home_recent_song(song_id, cx);
         }))
         .child(
             h_flex()
@@ -299,11 +292,9 @@ impl AppView {
     ) -> impl IntoElement {
         let restoring = self.auth_state == AuthState::Restoring;
         let explore = soft_button(cx, window, "home-guest-explore", &t!("home.explore_music"))
-            .on_click(
-            cx.listener(|this, _, _, cx| {
+            .on_click(cx.listener(|this, _, _, cx| {
                 this.go_to_view(NavPage::Discover, None, cx);
-            }),
-        );
+            }));
         let sign_in = primary_button(cx, window, "home-guest-sign-in", &t!("auth.sign_in"))
             .w_full()
             .h(px(40.0))
@@ -388,23 +379,22 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let explore = soft_button(cx, window, "home-explore", &t!("home.explore_music"))
-            .on_click(
+        let explore = soft_button(cx, window, "home-explore", &t!("home.explore_music")).on_click(
             cx.listener(|this, _, _, cx| {
                 this.go_to_view(NavPage::Discover, None, cx);
             }),
         );
         let actions = h_flex().items_center().child(explore.into_any_element());
-        let see_all =
-            link_button(cx, "home-see-all", &t!("common.see_all")).on_click(cx.listener(|this, _, _, cx| {
-                this.go_to_view(NavPage::RecentlyPlayed, None, cx);
-            }));
-        let view_albums = link_button(cx, "home-view-albums", &t!("home.view_albums"))
-            .on_click(cx.listener(
+        let see_all = link_button(cx, "home-see-all", &t!("common.see_all")).on_click(cx.listener(
             |this, _, _, cx| {
-                this.go_to_view(NavPage::Albums, None, cx);
+                this.go_to_view(NavPage::RecentlyPlayed, None, cx);
             },
         ));
+        let view_albums = link_button(cx, "home-view-albums", &t!("home.view_albums")).on_click(
+            cx.listener(|this, _, _, cx| {
+                this.go_to_view(NavPage::Albums, None, cx);
+            }),
+        );
 
         let welcome_title = match (&self.home_user, &self.home_user_state) {
             (Some(profile), HomeLoadState::Ready | HomeLoadState::Loading) => {
@@ -447,6 +437,7 @@ impl AppView {
                 id: "home-recent-grid",
                 scroll: recent_scroll,
                 row_height: recent_row_height,
+                columns: recent_columns,
                 rows: recent_rows,
                 height: virtual_grid_height(window, recent_rows, recent_row_height),
             },
@@ -500,6 +491,7 @@ impl AppView {
                 id: "home-album-grid",
                 scroll: album_scroll,
                 row_height: album_row_height,
+                columns: album_columns,
                 rows: album_rows,
                 height: virtual_grid_height(window, album_rows, album_row_height),
             },

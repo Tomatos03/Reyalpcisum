@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 use reyalpcisum_core::library::model::Lyric;
 use reyalpcisum_core::library::queue::RepeatMode;
 use reyalpcisum_core::player::controller::PlayerControllerEvent;
-use reyalpcisum_core::player::model::{PlaybackState, TrackInfo};
-use reyalpcisum_desktop_lyrics::{project, OsdFrame, OsdLine, TimelineLine};
+use reyalpcisum_core::player::model::{LyricState, PlaybackState, TrackInfo};
+use reyalpcisum_desktop_lyrics::{project, OsdFrame, OsdMode, TimelineLine};
+use rust_i18n::t;
 
 /// 高频播放进度：播放中每秒变化约 20 次。
 ///
@@ -234,8 +235,12 @@ pub struct PlayerSnapshot {
     volume: u32,
     repeat: RepeatMode,
     shuffle: bool,
+    /// 控制器的唯一队列顺序（随机播放时为实际播放顺序）。
+    queue_ids: Arc<Vec<u64>>,
     /// 歌词用 Arc 持有，视图克隆快照时不复制整份歌词表。
     lyric: Arc<Lyric>,
+    /// 歌词生命周期；`lyric` 是它在 `Ready` 时的快照。
+    lyric_state: LyricState,
     error: Option<String>,
 }
 
@@ -248,7 +253,9 @@ impl PlayerSnapshot {
             volume: 100,
             repeat: RepeatMode::All,
             shuffle: false,
+            queue_ids: Arc::new(Vec::new()),
             lyric: Arc::new(Lyric::default()),
+            lyric_state: LyricState::Empty,
             error: None,
         }
     }
@@ -265,10 +272,6 @@ impl PlayerSnapshot {
         self.track.as_ref()
     }
 
-    pub fn volume(&self) -> u32 {
-        self.volume
-    }
-
     pub fn repeat(&self) -> RepeatMode {
         self.repeat
     }
@@ -277,17 +280,21 @@ impl PlayerSnapshot {
         self.shuffle
     }
 
+    pub fn queue_ids(&self) -> &[u64] {
+        &self.queue_ids
+    }
+
     pub fn lyric(&self) -> &Lyric {
         &self.lyric
+    }
+
+    pub fn lyric_state(&self) -> &LyricState {
+        &self.lyric_state
     }
 
     /// 给渲染子实体一份廉价句柄，避免持有整个 SharedState 的借用跨越动画。
     pub fn lyric_arc(&self) -> Arc<Lyric> {
         self.lyric.clone()
-    }
-
-    pub fn error(&self) -> Option<&str> {
-        self.error.as_deref()
     }
 
     /// 播放控制器的唯一事件入口。
@@ -296,15 +303,28 @@ impl PlayerSnapshot {
             PlayerControllerEvent::StateChanged { state } => self.state = state,
             PlayerControllerEvent::CurrentSongChanged { song_id } => {
                 self.song_id = song_id;
+                if song_id.is_none() {
+                    self.lyric = Arc::new(Lyric::default());
+                    self.lyric_state = LyricState::Empty;
+                }
             }
             PlayerControllerEvent::TrackInfoChanged { track } => self.track = track,
-            PlayerControllerEvent::LyricChanged { lyric } => self.lyric = Arc::new(lyric),
+            PlayerControllerEvent::LyricChanged { state } => {
+                self.lyric = match &state {
+                    LyricState::Ready(lyric) => lyric.clone(),
+                    LyricState::Loading | LyricState::Empty | LyricState::Failed(_) => {
+                        Arc::new(Lyric::default())
+                    }
+                };
+                self.lyric_state = state;
+            }
             // 高频进度由 ProgressState 承载，不写入低频快照。
             PlayerControllerEvent::PositionChanged { .. }
             | PlayerControllerEvent::DurationChanged { .. } => {}
             PlayerControllerEvent::VolumeChanged { volume } => self.volume = volume,
             PlayerControllerEvent::RepeatModeChanged { mode } => self.repeat = mode,
             PlayerControllerEvent::ShuffleChanged { enabled } => self.shuffle = enabled,
+            PlayerControllerEvent::QueueChanged { song_ids } => self.queue_ids = song_ids,
             PlayerControllerEvent::EndOfQueue => {}
             PlayerControllerEvent::Failed { message } => self.error = Some(message),
         }
@@ -346,10 +366,6 @@ impl SharedState {
         &self.player
     }
 
-    pub fn player_mut(&mut self) -> &mut PlayerSnapshot {
-        &mut self.player
-    }
-
     pub fn show_lyrics(&self) -> bool {
         self.show_lyrics
     }
@@ -364,11 +380,6 @@ impl SharedState {
 
     pub fn set_osd_enabled(&mut self, value: bool) {
         self.osd_enabled = value;
-    }
-
-    pub fn toggle_osd(&mut self) -> bool {
-        self.osd_enabled = !self.osd_enabled;
-        self.osd_enabled
     }
 
     /// 低频播放事件的写入口；返回是否需要让展示层刷新。
@@ -411,11 +422,6 @@ impl SharedState {
 
     pub fn set_volume_expanded(&mut self, value: bool) {
         self.volume_expanded = value;
-    }
-
-    pub fn toggle_volume_expanded(&mut self) -> bool {
-        self.volume_expanded = !self.volume_expanded;
-        self.volume_expanded
     }
 
     pub fn volume_dragging(&self) -> bool {
@@ -466,11 +472,6 @@ impl SharedState {
     pub fn set_favorite(&mut self, value: bool) {
         self.favorite = value;
     }
-
-    pub fn toggle_favorite(&mut self) -> bool {
-        self.favorite = !self.favorite;
-        self.favorite
-    }
 }
 
 /// 按进度把当前歌词行拆成「已点亮」与「未点亮」两段。
@@ -515,6 +516,26 @@ pub fn lyric_segments(
     }
 }
 
+/// 播放快照到 OSD 模式的唯一映射。
+///
+/// `osd_frame` 与播放循环的 `sync_osd` 共用这份计算，避免两处分叉。
+pub(super) fn osd_mode(player: &PlayerSnapshot) -> OsdMode {
+    // 没有歌曲或已停止：Idle。注意这里不再用「歌词为空」推断。
+    if player.song_id().is_none() || matches!(player.state(), PlaybackState::Idle) {
+        return OsdMode::Idle;
+    }
+    match player.state() {
+        PlaybackState::Loading => OsdMode::Loading,
+        PlaybackState::Failed(_) => OsdMode::Error,
+        _ => match player.lyric_state() {
+            LyricState::Loading => OsdMode::LyricsLoading,
+            LyricState::Empty | LyricState::Failed(_) => OsdMode::NoLyrics,
+            LyricState::Ready(lyric) if !lyric.lines().is_empty() => OsdMode::Lyrics,
+            LyricState::Ready(_) => OsdMode::NoLyrics,
+        },
+    }
+}
+
 /// 把共享状态投影成 OSD 的初始快照；与 OSD 线程共用同一份投影函数。
 pub fn osd_frame(shared: &SharedState, progress: &ProgressState) -> OsdFrame {
     let position = shared
@@ -528,35 +549,37 @@ pub fn osd_frame(shared: &SharedState, progress: &ProgressState) -> OsdFrame {
             }
         });
     let player = shared.player();
-    let placeholder = |text: &str| OsdFrame {
-        first: OsdLine {
-            current: text.to_string(),
-            pending: String::new(),
-        },
-        second: None,
-        playing: false,
-    };
+    let placeholder = |text: String| OsdFrame::placeholder(text);
 
-    if matches!(player.state(), PlaybackState::Loading) {
-        return placeholder("正在加载歌曲");
-    }
-    let timeline: Vec<TimelineLine> = player
-        .lyric()
-        .lines()
-        .iter()
-        .map(|line| TimelineLine {
-            time: line.time(),
-            text: line.text().to_string(),
-        })
-        .collect();
-    let projection = project(&timeline, position);
-    if projection.first.current.is_empty() && projection.first.pending.is_empty() {
-        return placeholder("等待播放歌曲");
-    }
-    OsdFrame {
-        first: projection.first,
-        second: projection.second,
-        playing: player.state().is_playing(),
+    match osd_mode(player) {
+        OsdMode::Idle => placeholder(t!("lyrics.idle").to_string()),
+        OsdMode::Loading => placeholder(t!("lyrics.song_loading").to_string()),
+        OsdMode::LyricsLoading => placeholder(t!("lyrics.lyrics_loading").to_string()),
+        OsdMode::NoLyrics => placeholder(t!("lyrics.no_lyrics").to_string()),
+        OsdMode::Error => placeholder(t!("lyrics.playback_failed").to_string()),
+        OsdMode::Lyrics => {
+            let timeline: Vec<TimelineLine> = player
+                .lyric()
+                .lines()
+                .iter()
+                .map(|line| TimelineLine {
+                    time: line.time(),
+                    text: line.text().to_string(),
+                })
+                .collect();
+            let projection = project(&timeline, position);
+            if projection.is_empty() {
+                return placeholder(t!("lyrics.no_lyrics").to_string());
+            }
+            OsdFrame {
+                first: projection.first,
+                second: projection.second,
+                active_slot: projection.active_slot,
+                playing: player.state().is_playing(),
+                centered_hint: false,
+                scroll_two_line: projection.scroll_two_line,
+            }
+        }
     }
 }
 
@@ -568,11 +591,111 @@ pub fn format_duration(duration: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reyalpcisum_core::library::model::LyricLine;
 
     #[test]
     fn restoring_session_is_not_reported_as_signed_in() {
         assert!(!AuthState::Restoring.is_signed_in());
         assert!(!AuthState::SignedOut.is_signed_in());
         assert!(AuthState::SignedIn.is_signed_in());
+    }
+
+    fn lyric_arc(text: &str) -> Arc<Lyric> {
+        Arc::new(Lyric::new(vec![LyricLine::new(Duration::ZERO, text)]))
+    }
+
+    fn playing_with_lyric() -> PlayerSnapshot {
+        let mut player = PlayerSnapshot::new();
+        player.apply(PlayerControllerEvent::CurrentSongChanged { song_id: Some(1) });
+        player.apply(PlayerControllerEvent::StateChanged {
+            state: PlaybackState::Playing,
+        });
+        player
+    }
+
+    #[test]
+    fn osd_mode_follows_the_fixed_priority() {
+        // 无歌曲 -> Idle
+        assert_eq!(osd_mode(&PlayerSnapshot::new()), OsdMode::Idle);
+
+        // Loading -> Loading（即使歌词已就绪也优先加载态）
+        let mut player = playing_with_lyric();
+        player.apply(PlayerControllerEvent::LyricChanged {
+            state: LyricState::Ready(lyric_arc("歌词")),
+        });
+        player.apply(PlayerControllerEvent::StateChanged {
+            state: PlaybackState::Loading,
+        });
+        assert_eq!(osd_mode(&player), OsdMode::Loading);
+
+        // Failed -> Error
+        player.apply(PlayerControllerEvent::StateChanged {
+            state: PlaybackState::Failed("boom".to_string()),
+        });
+        assert_eq!(osd_mode(&player), OsdMode::Error);
+
+        // 歌词加载中 -> LyricsLoading
+        let mut player = playing_with_lyric();
+        player.apply(PlayerControllerEvent::LyricChanged {
+            state: LyricState::Loading,
+        });
+        assert_eq!(osd_mode(&player), OsdMode::LyricsLoading);
+
+        // Empty / Failed -> NoLyrics
+        player.apply(PlayerControllerEvent::LyricChanged {
+            state: LyricState::Empty,
+        });
+        assert_eq!(osd_mode(&player), OsdMode::NoLyrics);
+        player.apply(PlayerControllerEvent::LyricChanged {
+            state: LyricState::Failed("lyric".to_string()),
+        });
+        assert_eq!(osd_mode(&player), OsdMode::NoLyrics);
+
+        // Ready 且非空 -> Lyrics
+        player.apply(PlayerControllerEvent::LyricChanged {
+            state: LyricState::Ready(lyric_arc("歌词")),
+        });
+        assert_eq!(osd_mode(&player), OsdMode::Lyrics);
+    }
+
+    #[test]
+    fn non_ready_lyric_states_expose_empty_lyrics() {
+        let mut player = playing_with_lyric();
+        for state in [
+            LyricState::Loading,
+            LyricState::Empty,
+            LyricState::Failed("x".to_string()),
+        ] {
+            player.apply(PlayerControllerEvent::LyricChanged { state });
+            assert!(player.lyric().lines().is_empty());
+        }
+
+        player.apply(PlayerControllerEvent::LyricChanged {
+            state: LyricState::Ready(lyric_arc("歌词")),
+        });
+        assert_eq!(player.lyric().lines().len(), 1);
+    }
+
+    #[test]
+    fn queue_changed_updates_queue_ids_in_order() {
+        let mut player = PlayerSnapshot::new();
+        player.apply(PlayerControllerEvent::QueueChanged {
+            song_ids: Arc::new(vec![4, 2, 9]),
+        });
+        assert_eq!(player.queue_ids(), &[4, 2, 9]);
+    }
+
+    #[test]
+    fn current_song_none_clears_lyrics_and_state() {
+        let mut player = playing_with_lyric();
+        player.apply(PlayerControllerEvent::LyricChanged {
+            state: LyricState::Ready(lyric_arc("歌词")),
+        });
+        assert!(!player.lyric().lines().is_empty());
+
+        player.apply(PlayerControllerEvent::CurrentSongChanged { song_id: None });
+        assert!(player.lyric().lines().is_empty());
+        assert_eq!(player.lyric_state(), &LyricState::Empty);
+        assert_eq!(osd_mode(&player), OsdMode::Idle);
     }
 }

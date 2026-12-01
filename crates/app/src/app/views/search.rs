@@ -47,13 +47,18 @@ impl AppView {
         let mut cache = self.search_song_views.borrow_mut();
         let songs = match cache.as_ref() {
             Some((revision, len, data))
-                if *revision == self.search_revision && *len == self.songs.len() =>
+                if *revision == self.search_revision && *len == self.search_songs.len() =>
             {
                 data.clone()
             }
             _ => {
-                let data = Rc::new(self.songs.iter().map(search_song_view).collect::<Vec<_>>());
-                *cache = Some((self.search_revision, self.songs.len(), data.clone()));
+                let data = Rc::new(
+                    self.search_songs
+                        .iter()
+                        .map(search_song_view)
+                        .collect::<Vec<_>>(),
+                );
+                *cache = Some((self.search_revision, self.search_songs.len(), data.clone()));
                 data
             }
         };
@@ -70,7 +75,13 @@ impl AppView {
                 .px(px(12.0))
                 .text_size(m::text_px(11.0))
                 .on_click(cx.listener(move |this, _, _window, cx| {
+                    if this.search_filter == filter {
+                        return;
+                    }
                     this.search_filter = filter;
+                    // 切换结果区后旧的“已到底”提示不再适用。
+                    this.search_song_end_notice = false;
+                    this.search_album_end_notice = false;
                     if let Some(view) = this.view_history.get_mut(this.history_index) {
                         if view.nav == NavPage::Search {
                             view.filter = filter;
@@ -163,7 +174,9 @@ impl AppView {
                     id: "search-songs-virtual",
                     scroll,
                     row_height: px(song_row_height(small)),
+                    columns: 1,
                     rows: limit,
+                    // 这里是参考稿单位的总高，仍需经过 m::sp 换算成实际像素。
                     height: px(song_row_height(small) * limit.max(1) as f32),
                 },
                 move |this, visible_range: Range<usize>, window, cx| {
@@ -180,21 +193,27 @@ impl AppView {
                         .collect()
                 },
             );
+            let show_song_end = self.search_song_end_notice && !songs.is_empty();
             let song_section = div()
                 .mb(px(28.0))
                 .v_flex()
                 .child(search_result_heading(cx, &t!("nav.songs"), song_total))
                 .child(song_head(small))
                 .child(rows)
+                .when(show_song_end, |el| {
+                    el.child(load_more_end_row(&t!("load_more.end")))
+                })
                 .when(
-                    !self.load_more_on_scroll && self.search_can_advance(Some(SearchFilter::Songs)),
+                    !show_song_end
+                        && self.use_button_load()
+                        && self.search_can_advance(Some(SearchFilter::Songs)),
                     |el| {
                         el.child(load_more_row(
                             load_more_button(
                                 cx,
                                 window,
                                 "search-songs-load-more",
-                                self.search_more_loading,
+                                self.search_song_more_loading,
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.load_more_search(SearchFilter::Songs, cx)
@@ -206,6 +225,7 @@ impl AppView {
         }
 
         if matches!(self.search_filter, SearchFilter::All | SearchFilter::Albums) {
+            let show_album_end = self.search_album_end_notice && !self.search_albums.is_empty();
             let album_section = div()
                 .mb(px(28.0))
                 .v_flex()
@@ -220,8 +240,12 @@ impl AppView {
                     self.search_album_scroll.clone(),
                     self.search_albums.len(),
                 ))
+                .when(show_album_end, |el| {
+                    el.child(load_more_end_row(&t!("load_more.end")))
+                })
                 .when(
-                    !self.load_more_on_scroll
+                    !show_album_end
+                        && self.use_button_load()
                         && self.search_can_advance(Some(SearchFilter::Albums)),
                     |el| {
                         el.child(load_more_row(
@@ -229,7 +253,7 @@ impl AppView {
                                 cx,
                                 window,
                                 "search-albums-load-more",
-                                self.search_more_loading,
+                                self.search_album_more_loading,
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.load_more_search(SearchFilter::Albums, cx)
@@ -485,11 +509,8 @@ fn search_song_row(
         .rounded(px(11.0))
         .on_hover(page_hover(&key))
         .on_click(cx.listener(move |this, _, _, cx| {
-            if this.songs.iter().any(|song| song.id() == song_id) {
-                this.sync_favorite(song_id, cx);
-                this.play_song_id(song_id);
-                cx.notify();
-            }
+            this.play_search_song(song_id, cx);
+            cx.notify();
         }))
         .child(row)
 }
@@ -638,6 +659,7 @@ fn virtual_search_album_grid(
             id: "search-albums-virtual",
             scroll,
             row_height,
+            columns,
             rows,
             height: virtual_grid_height(window, rows, row_height),
         },

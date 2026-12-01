@@ -252,7 +252,11 @@ fn drag_spacer(id: &'static str, height: f32) -> impl IntoElement {
 }
 
 /// 分组标题：元素 ID 用稳定的英文 key，文案按当前语言解析。
-fn section_label(key: &'static str, label: impl Into<gpui::SharedString>, opacity: f32) -> impl IntoElement {
+fn section_label(
+    key: &'static str,
+    label: impl Into<gpui::SharedString>,
+    opacity: f32,
+) -> impl IntoElement {
     div()
         .id(format!("sidebar-label-{}", key))
         .opacity(opacity)

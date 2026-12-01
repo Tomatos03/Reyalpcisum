@@ -6,6 +6,7 @@
 
 use gpui::component::searchable_list::SearchableListItem;
 use gpui::SharedString;
+use reyalpcisum_desktop_lyrics::OsdHints;
 use rust_i18n::t;
 
 /// 下拉框选项：内部值是稳定的标识，显示文案在 `title()` 时按当前 locale 查词库。
@@ -62,18 +63,8 @@ pub(crate) enum LocaleChoice {
 }
 
 impl LocaleChoice {
-    pub(crate) const LABELS: [&'static str; 2] = ["English", "简体中文"];
-
     pub(crate) fn from_code(code: &str) -> Self {
         if code.starts_with("zh") {
-            Self::ZhCn
-        } else {
-            Self::En
-        }
-    }
-
-    pub(crate) fn from_label(label: &str) -> Self {
-        if label == Self::LABELS[1] {
             Self::ZhCn
         } else {
             Self::En
@@ -84,13 +75,6 @@ impl LocaleChoice {
         match self {
             Self::En => "en",
             Self::ZhCn => "zh-CN",
-        }
-    }
-
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::En => Self::LABELS[0],
-            Self::ZhCn => Self::LABELS[1],
         }
     }
 
@@ -111,6 +95,21 @@ pub(crate) fn apply(choice: LocaleChoice) {
 pub(crate) fn switch(choice: LocaleChoice, cx: &mut gpui::App) {
     apply(choice);
     cx.refresh_windows();
+    // 已开启的桌面歌词也要换成当前语言的占位文案。
+    if reyalpcisum_desktop_lyrics::enabled() {
+        reyalpcisum_desktop_lyrics::publish_hints(osd_hints());
+    }
+}
+
+/// 桌面歌词占位文案的本地化快照。
+pub(crate) fn osd_hints() -> OsdHints {
+    OsdHints {
+        song_loading: t!("lyrics.song_loading").to_string(),
+        lyrics_loading: t!("lyrics.lyrics_loading").to_string(),
+        idle: t!("lyrics.idle").to_string(),
+        no_lyrics: t!("lyrics.no_lyrics").to_string(),
+        playback_failed: t!("lyrics.playback_failed").to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -131,7 +130,6 @@ mod tests {
     fn stored_locale_round_trips() {
         for choice in [LocaleChoice::En, LocaleChoice::ZhCn] {
             assert_eq!(LocaleChoice::from_code(choice.code()), choice);
-            assert_eq!(LocaleChoice::from_label(choice.label()), choice);
         }
     }
 }

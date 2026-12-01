@@ -343,17 +343,17 @@ impl AppView {
                     true,
                     cx,
                 )
-                    .into_any_element()
+                .into_any_element()
             })
             .child(
                 primary_button(cx, window, "login-submit", &submit_label)
-                .w_full()
-                .h(px(43.0))
-                .mt(px(8.0))
-                .rounded(px(10.0))
-                .text_size(m::text_px(13.0))
-                .disabled(self.login_busy || self.captcha_sending)
-                .on_click(cx.listener(|this, _, _, cx| this.submit_login(cx))),
+                    .w_full()
+                    .h(px(43.0))
+                    .mt(px(8.0))
+                    .rounded(px(10.0))
+                    .text_size(m::text_px(13.0))
+                    .disabled(self.login_busy || self.captcha_sending)
+                    .on_click(cx.listener(|this, _, _, cx| this.submit_login(cx))),
             )
     }
 

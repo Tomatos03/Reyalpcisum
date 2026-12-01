@@ -5,50 +5,62 @@ use rust_i18n::t;
 use gpui::assets::IconName;
 use gpui::base::h_flex;
 use gpui::component::button::ButtonVariants as _;
+use gpui::component::color_picker::{ColorPickerState, ColorSelect};
+use gpui::component::select::{SearchableVec, Select, SelectState};
 use gpui::component::slider::{Slider, SliderState};
 use gpui::component::ActiveTheme as _;
 use gpui::component::Icon;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, AnyElement, Context, ElementId, Entity, InteractiveElement as _, IntoElement,
+    div, AnyElement, Context, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window,
 };
 
 use super::super::metrics as m;
 use super::super::metrics::sp as px;
-use super::super::AppView;
+use super::super::{i18n, state::ThemeChoice, AppView};
 use super::common::{page_hover_t, setting_row, soft_button, toggle_with};
 use reyalpcisum_desktop_lyrics as lyrics;
 
-const MODES: [(u8, &str); 4] = [
-    (0, "lyrics.mode.two_line"),
-    (1, "lyrics.mode.single"),
-    (2, "lyrics.mode.karaoke"),
-    (3, "lyrics.mode.three_line"),
+const MODES: [(u8, &str); 2] = [(0, "lyrics.mode.two_line"), (1, "lyrics.mode.single")];
+/// 两个文字颜色选择器共用的快捷色：白、Apple 灰、浅灰、深灰、Apple 蓝、浅蓝。
+const FEATURED_RGB: [u32; 6] = [0xFFFFFF, 0xF5F5F7, 0xC7C7CC, 0x1D1D1F, 0x0071E3, 0x75ADFF];
+/// 双行样式选项：滚动在前，交错在后（默认交错）。
+const TWO_LINE_STYLES: [(u8, &str); 2] = [
+    (1, "lyrics.two_line_style.scroll"),
+    (0, "lyrics.two_line_style.alternate"),
 ];
-const ALIGNMENTS: [(u8, &str); 3] = [
-    (0, "lyrics.align.center"),
-    (1, "lyrics.align.left"),
-    (2, "lyrics.align.right"),
-];
-/// 0 = auto（跟随系统），1 = light，2 = dark。
-const THEMES: [(u8, &str); 3] = [
-    (0, "lyrics.theme.auto"),
-    (1, "theme.light"),
-    (2, "theme.dark"),
+/// 虚线辅助边框颜色选项：顺序固定为灰黑、白色。
+const GUIDE_COLORS: [(u8, (u8, u8, u8), &str, &str); 2] = [
+    (
+        lyrics::GUIDE_COLOR_GRAY_BLACK,
+        lyrics::GUIDE_RGB_GRAY_BLACK,
+        "gray-black",
+        "lyrics.transparent_guide.color.gray_black",
+    ),
+    (
+        lyrics::GUIDE_COLOR_WHITE,
+        lyrics::GUIDE_RGB_WHITE,
+        "white",
+        "lyrics.transparent_guide.color.white",
+    ),
 ];
 
 pub(super) fn appearance_rows(
     cx: &mut Context<AppView>,
     window: &mut Window,
     transparency_slider: &Entity<SliderState>,
+    lyrics_theme_select: &Entity<SelectState<SearchableVec<i18n::ChoiceItem<ThemeChoice>>>>,
+    base_color_picker: &Entity<ColorPickerState>,
+    active_color_picker: &Entity<ColorPickerState>,
 ) -> Vec<AnyElement> {
+    let display_mode = lyrics::display_mode();
     let mode = choices(
         cx,
         window,
         "mode",
         &MODES,
-        lyrics::display_mode(),
+        display_mode,
         lyrics::set_display_mode,
     );
     let font_size = stepper(
@@ -81,35 +93,33 @@ pub(super) fn appearance_rows(
                 .accessibility_label(t!("lyrics.background_transparency")),
         )
         .into_any_element();
-    let alignment = choices(
+    let transparent_guide = toggle_with(
         cx,
         window,
-        "alignment",
-        &ALIGNMENTS,
-        lyrics::alignment(),
-        lyrics::set_alignment,
-    );
-    let color = colors(cx);
-    let transparent = toggle_with(
-        cx,
-        window,
-        "lyrics-no-background",
-        &t!("lyrics.transparent_background"),
-        lyrics::no_background(),
-        lyrics::set_no_background,
+        "lyrics-transparent-guide",
+        &t!("lyrics.transparent_guide"),
+        lyrics::transparent_guide(),
+        lyrics::set_transparent_guide,
     )
     .into_any_element();
 
-    let theme = choices(
-        cx,
-        window,
-        "theme",
-        &THEMES,
-        lyrics::theme(),
-        lyrics::set_theme,
-    );
+    let theme = Select::new(lyrics_theme_select)
+        .id("settings-lyrics-theme-select")
+        .w(px(150.0))
+        .into_any_element();
 
-    vec![
+    let base_color = ColorSelect::new(base_color_picker)
+        .w(px(150.0))
+        .accessibility_label(t!("lyrics.base_color"))
+        .featured_colors(featured_colors())
+        .into_any_element();
+    let active_color = ColorSelect::new(active_color_picker)
+        .w(px(150.0))
+        .accessibility_label(t!("lyrics.active_color"))
+        .featured_colors(featured_colors())
+        .into_any_element();
+
+    let mut rows = vec![
         setting_row(
             cx,
             &t!("lyrics.background_theme"),
@@ -130,29 +140,64 @@ pub(super) fn appearance_rows(
         ),
         setting_row(
             cx,
+            &t!("lyrics.base_color"),
+            &t!("lyrics.base_color.hint"),
+            base_color,
+        ),
+        setting_row(
+            cx,
+            &t!("lyrics.active_color"),
+            &t!("lyrics.active_color.hint"),
+            active_color,
+        ),
+        setting_row(
+            cx,
             &t!("lyrics.background_transparency"),
             &t!("lyrics.background_transparency.hint"),
             transparency,
         ),
         setting_row(
             cx,
-            &t!("lyrics.text_alignment"),
-            &t!("lyrics.text_alignment.hint"),
-            alignment,
+            &t!("lyrics.transparent_guide"),
+            &t!("lyrics.transparent_guide.hint"),
+            transparent_guide,
         ),
-        setting_row(
+    ];
+
+    // 仅在双行模式下显示「双行样式」行；切到单行立即隐藏且不占位，
+    // 已选样式值仍保留在配置中，切回双行时恢复选中状态。
+    if display_mode == 0 {
+        let style = choices(
             cx,
-            &t!("lyrics.active_color"),
-            &t!("lyrics.active_color.hint"),
-            color,
-        ),
-        setting_row(
+            window,
+            "two-line-style",
+            &TWO_LINE_STYLES,
+            lyrics::two_line_style(),
+            lyrics::set_two_line_style,
+        );
+        rows.insert(
+            2,
+            setting_row(
+                cx,
+                &t!("lyrics.two_line_style"),
+                &t!("lyrics.two_line_style.hint"),
+                style,
+            ),
+        );
+    }
+
+    // 仅在虚线辅助开启时显示颜色行；关闭后立即消失且不占位，
+    // 已选颜色仍保留在配置中，重新开启时恢复选中状态。
+    if lyrics::transparent_guide() {
+        let guide_color = guide_colors(cx);
+        rows.push(setting_row(
             cx,
-            &t!("lyrics.transparent_background"),
-            &t!("lyrics.transparent_background.hint"),
-            transparent,
-        ),
-    ]
+            &t!("lyrics.transparent_guide.color"),
+            &t!("lyrics.transparent_guide.color.hint"),
+            guide_color,
+        ));
+    }
+    rows
 }
 
 fn choices(
@@ -167,15 +212,20 @@ fn choices(
     for item in items {
         let (value, label_key) = *item;
         row = row.child(
-            soft_button(cx, window, format!("lyrics-{prefix}-{value}"), &t!(label_key))
-                .h(px(28.0))
-                .px(px(10.0))
-                .rounded(px(8.0))
-                .when(selected == value, |button| button.primary())
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    apply(value);
-                    cx.notify();
-                })),
+            soft_button(
+                cx,
+                window,
+                format!("lyrics-{prefix}-{value}"),
+                &t!(label_key),
+            )
+            .h(px(28.0))
+            .px(px(10.0))
+            .rounded(px(8.0))
+            .when(selected == value, |button| button.primary())
+            .on_click(cx.listener(move |_, _, _, cx| {
+                apply(value);
+                cx.notify();
+            })),
         );
     }
     row.into_any_element()
@@ -257,31 +307,73 @@ fn icon_button(
         .accessibility_label(label)
 }
 
-fn colors(cx: &mut Context<AppView>) -> AnyElement {
-    const COLORS: [(u8, u8, u8, &'static str); 4] = [
-        (0xFF, 0xFF, 0xFF, "white"),
-        (0xD7, 0xE5, 0xFF, "ice"),
-        (0x9B, 0xC3, 0xFF, "blue"),
-        (0xE8, 0xD7, 0xB8, "warm"),
-    ];
-    let current = lyrics::color();
+/// 两个文字颜色选择器的快捷色。
+fn featured_colors() -> Vec<Hsla> {
+    FEATURED_RGB
+        .into_iter()
+        .map(|rgb| Hsla::from(gpui::rgb(rgb)))
+        .collect()
+}
+
+/// 构建「双环 + 间隙」色块：外层高对比环 + 透明间隙 + 内层原色块。
+///
+/// 尺寸：26 = 18(色块) + 2×2(间隙) + 2×2(环)。GPUI 的 flex 盒模型按 border-box
+/// 计算，`size(26)` 减去左右/上下各 2px 的边框与内边距后，内容区正好是 18×18，
+/// 内层色块无需额外补偿。选中与未选中环厚一致，切换时总尺寸不变。
+///
+/// 外层有意不设置背景：间隙保持透明，露出 `settings_group` 的真实卡片背景，
+/// 因而选中环（`m::text()`）只相对卡片背景维持高对比，不受色块自身颜色影响。
+/// 仅用于虚线辅助边框颜色；调用方负责补充 aria label 与点击回调。
+fn swatch(
+    id: ElementId,
+    selected: bool,
+    (r, g, b): (u8, u8, u8),
+    label: Option<gpui::SharedString>,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let inner = div()
+        .rounded(px(5.0))
+        .size(px(18.0))
+        .flex_shrink_0()
+        .bg(gpui::rgb(((r as u32) << 16) | ((g as u32) << 8) | b as u32));
+
+    div()
+        .rounded(px(8.0))
+        .id(id)
+        .size(px(26.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .border(px(2.0))
+        .border_color(if selected {
+            m::text()
+        } else {
+            m::border_black()
+        })
+        .p(px(2.0))
+        .active(|style| style.opacity(0.9))
+        .when_some(label, |el, label| el.aria_label(label))
+        .on_click(on_click)
+        .child(inner)
+}
+
+/// 虚线辅助边框颜色：两个微圆角矩形色块，顺序为灰黑、白色。
+fn guide_colors(cx: &mut Context<AppView>) -> AnyElement {
+    let current = lyrics::transparent_guide_color();
     let mut row = h_flex().gap(px(10.0));
-    for (r, g, b, name) in COLORS {
-        let selected = current == (r, g, b);
-        row = row.child(
-            div()
-                .id(ElementId::Name(format!("lyrics-color-{name}").into()))
-                .size(px(18.0))
-                .rounded_full()
-                .bg(gpui::rgb(((r as u32) << 16) | ((g as u32) << 8) | b as u32))
-                .border(if selected { px(2.0) } else { px(0.0) })
-                .border_color(m::text())
-                .active(|style| style.opacity(0.9))
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    lyrics::set_color(r, g, b);
-                    cx.notify();
-                })),
-        );
+    for (value, (r, g, b), name, label_key) in GUIDE_COLORS {
+        let selected = current == value;
+        row = row.child(swatch(
+            ElementId::Name(format!("lyrics-guide-color-{name}").into()),
+            selected,
+            (r, g, b),
+            Some(t!(label_key).to_string().into()),
+            cx.listener(move |_, _, _, cx| {
+                lyrics::set_transparent_guide_color(value);
+                cx.notify();
+            }),
+        ));
     }
     row.into_any_element()
 }

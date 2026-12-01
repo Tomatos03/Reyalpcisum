@@ -17,12 +17,10 @@ thread_local! {
 
 pub struct Layout {
     pub fullscreen: bool,
-    pub framed: bool,
     /// 实际窗口宽度（用于参考稿的响应式断点）。
     pub viewport_width: f32,
-    /// 参考稿单位下的宽度/高度（已除掉缩放系数，用于居中定位）。
+    /// 参考稿单位下的宽度（已除掉缩放系数）。
     pub width: f32,
-    pub height: f32,
     pub sidebar_width: f32,
     pub titlebar_height: f32,
     pub content_padding_x: f32,
@@ -37,11 +35,7 @@ pub struct Layout {
 impl Layout {
     pub fn from_window(window: &Window) -> Self {
         let viewport = window.viewport_size();
-        Self::from_size(
-            viewport.width.as_f32(),
-            viewport.height.as_f32(),
-            window.is_fullscreen(),
-        )
+        Self::from_size(viewport.width.as_f32(), window.is_fullscreen())
     }
 
     /// 满列网格中单张卡片的宽度；条目不足一行时不会被拉伸成大图。
@@ -52,20 +46,17 @@ impl Layout {
     }
 
     /// 按窗口尺寸计算版式。抽成纯函数方便验证参考稿的各个断点。
-    pub fn from_size(viewport_width: f32, viewport_height: f32, fullscreen: bool) -> Self {
-        let framed = !fullscreen && viewport_width > 900.0;
+    pub fn from_size(viewport_width: f32, fullscreen: bool) -> Self {
         let compact_sidebar = viewport_width <= 900.0;
         let small_window = viewport_width <= 650.0;
         let scale = scale_for_width(viewport_width);
 
         Self {
             fullscreen,
-            framed,
             viewport_width,
             // 版式尺寸使用「参考稿单位」：窗口越大，缩放系数越大，
             // 于是这里的 1480 宽仍然填满窗口，标题栏/播放条也按比例定位。
             width: viewport_width / scale,
-            height: viewport_height / scale,
             sidebar_width: if compact_sidebar {
                 76.0
             } else if viewport_width <= 1120.0 {
@@ -129,10 +120,6 @@ fn themed(light: Hsla, dark: Hsla) -> Hsla {
     } else {
         light
     }
-}
-
-pub fn desktop() -> Hsla {
-    themed(color(0xDEDEE1), color(0x101115))
 }
 
 pub fn surface() -> Hsla {
@@ -239,10 +226,6 @@ pub fn album_secondary_button_active() -> Hsla {
 
 pub fn album_secondary_border() -> Hsla {
     themed(color(0xD8D8DC), color(0x3E4048))
-}
-
-pub fn blue_soft_hover() -> Hsla {
-    themed(alpha(0x0071E329), alpha(0x75ADFF38))
 }
 
 pub fn blue_soft_active() -> Hsla {
@@ -400,10 +383,6 @@ pub fn immersive_background() -> Hsla {
     themed(color(0x27272A), color(0x101115))
 }
 
-pub fn immersive_artwork() -> Hsla {
-    themed(color(0x36363B), color(0x454752))
-}
-
 pub fn immersive_text() -> Hsla {
     themed(color(0xF5EEEE), color(0xFFFFFF))
 }
@@ -481,13 +460,13 @@ pub fn scaled(value: f32) -> f32 {
 mod tests {
     use super::*;
 
-    fn layout(width: f32, height: f32) -> Layout {
-        Layout::from_size(width, height, false)
+    fn layout(width: f32) -> Layout {
+        Layout::from_size(width, false)
     }
 
     #[test]
     fn layout_breakpoints_match_the_reference() {
-        let wide = layout(1480.0, 940.0);
+        let wide = layout(1480.0);
         assert_eq!(wide.sidebar_width, 224.0);
         assert_eq!(wide.album_columns, 5);
         assert_eq!(wide.quick_columns, 3);
@@ -496,17 +475,17 @@ mod tests {
         // 满列时约 217 宽，少量专辑也应保持这个尺寸。
         assert!((wide.card_width() - 216.8).abs() < 1.0);
 
-        let medium = layout(1000.0, 800.0);
+        let medium = layout(1000.0);
         assert_eq!(medium.sidebar_width, 200.0);
         assert_eq!(medium.album_columns, 4);
         assert_eq!(medium.content_padding_x, 34.0);
 
-        let compact = layout(900.0, 700.0);
+        let compact = layout(900.0);
         assert_eq!(compact.sidebar_width, 76.0);
         assert_eq!(compact.album_columns, 3);
         assert_eq!(compact.content_padding_x, 25.0);
 
-        let small = layout(640.0, 520.0);
+        let small = layout(640.0);
         assert_eq!(small.sidebar_width, 76.0);
         assert_eq!(small.album_columns, 2);
         assert_eq!(small.quick_columns, 2);
@@ -526,7 +505,6 @@ mod tests {
     #[test]
     fn dark_palette_matches_reference() {
         set_dark(true);
-        assert_eq!(desktop(), color(0x101115));
         assert_eq!(surface(), color(0x1B1C21));
         assert_eq!(sidebar(), color(0x17181D));
         assert_eq!(text(), color(0xF1F2F4));

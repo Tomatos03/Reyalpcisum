@@ -1,9 +1,11 @@
 //! 播放队列页：展示当前播放的曲目与本次会话中接下来要播放的曲目。
 //!
-//! 队列数据由 `AppView::songs` 持有，当前曲目 ID 来自播放快照；
+//! 队列 ID 由控制器通过 `QueueChanged` 发布到共享快照，当前曲目 ID 来自播放快照；
 //! 这一页只读取它们并把「播放某首」转换回控制器命令，不保存额外的队列副本。
 
 use rust_i18n::t;
+
+use std::ops::Range;
 
 use gpui::assets::IconName;
 use gpui::base::{h_flex, Disableable as _, StyledExt as _};
@@ -24,10 +26,24 @@ use super::super::metrics::sp as px;
 use super::super::state::{format_duration, NavPage};
 use super::super::AppView;
 use super::common::{heading, note_text, page_hover, page_hover_t, section_heading, soft_button};
-use super::content_widgets::content_empty_state;
+use super::content_widgets::{
+    content_empty_state, windowed_range, windowed_rows, WindowedListSpec,
+};
 
 const COVER_COLORS: [u32; 4] = [0x303035, 0x45454B, 0x5A5A61, 0x77777E];
 const COVER_SIZE: f32 = 40.0;
+/// 列表按固定行高窗口化。
+/// 行高 = 内容高度（紧凑 52 / 常规 62）+ 上下 7px 留白 + 2px 行间距离。
+const QUEUE_ROW_HEIGHT: f32 = 76.0;
+const COMPACT_QUEUE_ROW_HEIGHT: f32 = 66.0;
+
+fn queue_row_height(small: bool) -> f32 {
+    if small {
+        COMPACT_QUEUE_ROW_HEIGHT
+    } else {
+        QUEUE_ROW_HEIGHT
+    }
+}
 
 fn cover_color(id: u64) -> Hsla {
     m::color(COVER_COLORS[(id % COVER_COLORS.len() as u64) as usize])
@@ -87,11 +103,54 @@ fn cover_thumb(
 }
 
 /// 当前曲目之后的部分才是「Up next」；当前曲目不在队列里时整队都算待播。
-fn upcoming_songs(songs: &[Song], current_id: Option<u64>) -> &[Song] {
-    let Some(ix) = current_id.and_then(|id| songs.iter().position(|song| song.id() == id)) else {
-        return songs;
+fn upcoming_ids(queue_ids: &[u64], current_id: Option<u64>) -> &[u64] {
+    let Some(ix) = current_id.and_then(|id| queue_ids.iter().position(|&song_id| song_id == id))
+    else {
+        return queue_ids;
     };
-    &songs[(ix + 1).min(songs.len())..]
+    &queue_ids[(ix + 1).min(queue_ids.len())..]
+}
+
+/// 队列页使用与窗口化列表相同的锚点算法估算可见区间，只用于按需补详情。
+fn queue_visible_range(
+    view: &AppView,
+    cx: &Context<AppView>,
+    window: &Window,
+    row_height: f32,
+    rows: usize,
+) -> Range<usize> {
+    if rows == 0 {
+        return 0..0;
+    }
+    let page = &view.content_scroll;
+    let viewport = page.bounds();
+    let has_viewport = viewport.size.height.as_f32() > 1.0;
+    let viewport_top = if has_viewport {
+        viewport.top().as_f32()
+    } else {
+        0.0
+    };
+    let viewport_height = if has_viewport {
+        viewport.size.height.as_f32()
+    } else {
+        window.viewport_size().height.as_f32() - m::scaled(160.0)
+    };
+    let anchor = view.queue_song_scroll.base_handle().bounds();
+    let previous_scroll = view.smooth_scroll.read(cx).previous_page_scroll_y.as_f32();
+    let current_scroll = page.offset().y.as_f32();
+    let (anchor_top, scroll_delta) = if anchor.size.height.as_f32() > 0.0 {
+        (anchor.top().as_f32(), current_scroll - previous_scroll)
+    } else {
+        (viewport_top, 0.0)
+    };
+    windowed_range(
+        viewport_top,
+        viewport_height,
+        anchor_top,
+        scroll_delta,
+        row_height,
+        rows,
+    )
 }
 
 /// Up next 第 `index` 首上/下移动一位；`base` 是当前曲目之后的起始位置，
@@ -118,23 +177,22 @@ fn move_queue_track(
     direction: isize,
     cx: &mut Context<AppView>,
 ) {
+    let mut song_ids = this.shared.read(cx).player().queue_ids().to_vec();
     let base = current_id
-        .and_then(|id| this.songs.iter().position(|song| song.id() == id))
+        .and_then(|id| song_ids.iter().position(|&song_id| song_id == id))
         .map(|ix| ix + 1)
         .unwrap_or(0);
-    let Some((from, to)) = reorder_indices(this.songs.len(), base, upcoming_index, direction)
-    else {
+    let Some((from, to)) = reorder_indices(song_ids.len(), base, upcoming_index, direction) else {
         return;
     };
-    this.songs.swap(from, to);
-    let song_ids = this.songs.iter().map(Song::id).collect();
+    song_ids.swap(from, to);
     this.send_command(PlayerControllerCommand::ReorderQueue { song_ids });
     cx.notify();
 }
 
 impl AppView {
     pub(super) fn render_queue_page(
-        &self,
+        &mut self,
         layout: &m::Layout,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -142,8 +200,8 @@ impl AppView {
         let small = layout.small;
         let player = self.shared.read(cx).player().clone();
         let current_id = player.song_id();
-        let current_song = current_id.and_then(|id| self.songs.iter().find(|song| song.id() == id));
-        let upcoming = upcoming_songs(&self.songs, current_id);
+        let queue_ids = player.queue_ids().to_vec();
+        let current_song = current_id.and_then(|id| self.queue_songs.get(&id));
 
         let (title, subtitle, art_url) = match current_song {
             Some(song) => {
@@ -173,6 +231,12 @@ impl AppView {
                     },
                     track.art_url().map(str::to_string),
                 ),
+                // 曲目已确定但详情还没到：显示加载占位，不误报“无歌曲”。
+                None if current_id.is_some() => (
+                    t!("lyrics.song_loading").to_string(),
+                    t!("load_more.loading").to_string(),
+                    None,
+                ),
                 None => (
                     t!("player.nothing_playing").to_string(),
                     t!("player.start_hint").to_string(),
@@ -180,6 +244,15 @@ impl AppView {
                 ),
             },
         };
+
+        let upcoming = upcoming_ids(&queue_ids, current_id);
+        let total = upcoming.len();
+        // 队列可能包含整张歌单或全部搜索结果：只为当前可见窗口补详情。
+        let row_height = queue_row_height(small);
+        let visible = queue_visible_range(self, cx, window, row_height, total);
+        let visible_start = visible.start.min(total);
+        let visible_end = visible.end.min(total);
+        self.ensure_queue_song_details(&upcoming[visible_start..visible_end], cx);
 
         let cover = cover_thumb(
             &self.images,
@@ -227,15 +300,15 @@ impl AppView {
                             .child(subtitle),
                     ),
             )
-            .when(!small, |el| el.child(note_text(cx, &t!("queue.current_track"))));
+            .when(!small, |el| {
+                el.child(note_text(cx, &t!("queue.current_track")))
+            });
 
-        let count = t!("common.count_tracks", count = upcoming.len()).to_string();
+        let count = t!("common.count_tracks", count = total).to_string();
         let browse = soft_button(cx, window, "queue-browse-songs", &t!("queue.browse_songs"))
-            .on_click(
-            cx.listener(|this, _, _, cx| {
+            .on_click(cx.listener(|this, _, _, cx| {
                 this.go_to_view(NavPage::Songs, None, cx);
-            }),
-        );
+            }));
         let empty = content_empty_state(
             cx,
             "≡",
@@ -244,30 +317,43 @@ impl AppView {
             Some(browse.into_any_element()),
         );
 
-        let rows = upcoming
-            .iter()
-            .enumerate()
-            .map(|(index, song)| {
-                queue_row(
-                    cx,
-                    window,
-                    &self.images,
-                    song,
-                    index + 1,
-                    upcoming.len(),
-                    current_id,
-                    small,
-                )
-            })
-            .collect::<Vec<AnyElement>>();
-
-        let list = if rows.is_empty() {
+        // 与曲目/专辑页一致，按页面视口只构建可见区间，容器仍保留完整高度。
+        let list = if total == 0 {
             empty
         } else {
             div()
                 .w_full()
                 .child(queue_head(small))
-                .child(div().v_flex().w_full().gap(px(2.0)).children(rows))
+                .child(windowed_rows(
+                    self,
+                    cx,
+                    &self.smooth_scroll,
+                    window,
+                    WindowedListSpec {
+                        id: "queue-upcoming-windowed",
+                        scroll: self.queue_song_scroll.clone(),
+                        row_height: px(row_height),
+                        rows: total,
+                    },
+                    move |this, range, window, cx| {
+                        range
+                            .filter_map(|offset| {
+                                let song_id = *upcoming.get(offset)?;
+                                Some(queue_row(
+                                    cx,
+                                    window,
+                                    &this.images,
+                                    song_id,
+                                    this.queue_songs.get(&song_id),
+                                    offset + 1,
+                                    total,
+                                    current_id,
+                                    small,
+                                ))
+                            })
+                            .collect()
+                    },
+                ))
                 .into_any_element()
         };
 
@@ -283,10 +369,7 @@ impl AppView {
                         &t!("queue.up_next"),
                         Some(note_text(cx, &count).into_any_element()),
                     ))
-                    .child(note_text(
-                        cx,
-                        &t!("queue.hint"),
-                    ))
+                    .child(note_text(cx, &t!("queue.hint")))
                     .child(div().mt(px(14.0)).child(list)),
             )
     }
@@ -304,12 +387,7 @@ fn queue_head(small: bool) -> impl IntoElement {
         .child(div().w(px(if small { 22.0 } else { 30.0 })).child("#"))
         .child(div().min_w_0().flex_1().child(t!("table.track")));
     if !small {
-        head = head.child(
-            div()
-                .w(px(140.0))
-                .min_w(px(115.0))
-                .child(t!("table.album")),
-        );
+        head = head.child(div().w(px(140.0)).min_w(px(115.0)).child(t!("table.album")));
     }
     head.child(
         div()
@@ -332,13 +410,13 @@ fn queue_row(
     cx: &mut Context<AppView>,
     window: &mut Window,
     images: &Entity<BoundedImageCache>,
-    song: &Song,
+    song_id: u64,
+    song: Option<&Song>,
     index: usize,
     total: usize,
     current_id: Option<u64>,
     small: bool,
 ) -> AnyElement {
-    let song_id = song.id();
     let key = format!("queue-track-{song_id}");
     let t = page_hover_t(&key, window, cx, 240);
     let row_bg = m::mix(cx.theme().transparent, m::hover_black(), t);
@@ -348,22 +426,27 @@ fn queue_row(
         .foreground(cx.theme().foreground)
         .active(m::active_black())
         .shadow(false);
-    let title = if song.title().is_empty() {
-        t!("common.unknown_title").to_string()
-    } else {
-        song.title().to_string()
+    let title = match song {
+        Some(song) if song.title().is_empty() => t!("common.unknown_title").to_string(),
+        Some(song) => song.title().to_string(),
+        None => t!("load_more.loading").to_string(),
     };
-    let artist = if song.artist().is_empty() {
-        t!("common.unknown_artist").to_string()
-    } else {
-        song.artist().to_string()
+    let artist = match song {
+        Some(song) if song.artist().is_empty() => t!("common.unknown_artist").to_string(),
+        Some(song) => song.artist().to_string(),
+        None => "—".to_string(),
     };
-    let album = if song.album().is_empty() {
-        "—".to_string()
-    } else {
-        song.album().to_string()
+    let album = match song {
+        Some(song) if !song.album().is_empty() => song.album().to_string(),
+        _ => "—".to_string(),
     };
-    let accessible_label = t!("common.play_artist_title", artist = artist, title = title).to_string();
+    let duration = song
+        .map(|song| format_duration(song.duration()))
+        .unwrap_or_else(|| "--:--".to_string());
+    let cover_url = song.and_then(Song::cover_url);
+    let start_url = song.and_then(|song| song.audio_url().map(str::to_string));
+    let accessible_label =
+        t!("common.play_artist_title", artist = artist, title = title).to_string();
     let title_clone = title.clone();
 
     let mut content = h_flex()
@@ -385,13 +468,7 @@ fn queue_row(
                 .min_w_0()
                 .items_center()
                 .gap(px(11.0))
-                .child(cover_thumb(
-                    images,
-                    song_id,
-                    &title,
-                    song.cover_url(),
-                    COVER_SIZE,
-                ))
+                .child(cover_thumb(images, song_id, &title, cover_url, COVER_SIZE))
                 .child(
                     div()
                         .min_w_0()
@@ -431,7 +508,7 @@ fn queue_row(
             .text_right()
             .text_size(m::text_px(10.0))
             .text_color(cx.theme().muted_foreground)
-            .child(format_duration(song.duration())),
+            .child(duration),
     );
 
     let select = Button::new(ElementId::NamedInteger("queue-track".into(), song_id))
@@ -442,7 +519,10 @@ fn queue_row(
         .min_h(px(if small { 52.0 } else { 62.0 }))
         .p(px(0.0))
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.play_song_id(song_id);
+            this.send_command(PlayerControllerCommand::JumpTo {
+                song_id,
+                start_url: start_url.clone(),
+            });
             this.show_preview_toast(t!("queue.playing_selected").to_string(), cx);
             cx.notify();
         }))
@@ -517,12 +597,12 @@ fn queue_row(
     div()
         .id(ElementId::Name(format!("queue-row-{song_id}").into()))
         .w_full()
-        .min_h(px(if small { 52.0 } else { 62.0 }))
+        .h(px(queue_row_height(small)))
         .flex()
         .items_center()
         .gap(px(8.0))
         .px(px(11.0))
-        .py(px(6.0))
+        .py(px(7.0))
         .rounded(px(10.0))
         .bg(row_bg)
         .on_hover(page_hover(&key))
@@ -542,34 +622,29 @@ fn queue_row(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
-
-    fn song(id: u64) -> Song {
-        Song::new(
-            id,
-            t!("queue.track_number", id = id).to_string(),
-            "Artist",
-            Duration::from_secs(180),
-        )
-    }
 
     #[test]
     fn upcoming_excludes_current_and_keeps_order() {
-        let songs = vec![song(1), song(2), song(3)];
-        let upcoming = upcoming_songs(&songs, Some(2));
-        assert_eq!(upcoming.iter().map(Song::id).collect::<Vec<_>>(), vec![3]);
+        let ids = vec![1, 2, 3];
+        assert_eq!(upcoming_ids(&ids, Some(2)), &[3]);
     }
 
     #[test]
     fn upcoming_is_empty_after_the_last_track() {
-        let songs = vec![song(1), song(2)];
-        assert!(upcoming_songs(&songs, Some(2)).is_empty());
+        let ids = vec![1, 2];
+        assert!(upcoming_ids(&ids, Some(2)).is_empty());
     }
 
     #[test]
     fn all_songs_are_upcoming_before_playback_starts() {
-        let songs = vec![song(1), song(2)];
-        assert_eq!(upcoming_songs(&songs, None).len(), 2);
+        let ids = vec![1, 2];
+        assert_eq!(upcoming_ids(&ids, None), &[1, 2]);
+    }
+
+    #[test]
+    fn current_missing_from_queue_keeps_whole_queue_upcoming() {
+        let ids = vec![1, 2, 3];
+        assert_eq!(upcoming_ids(&ids, Some(9)), &[1, 2, 3]);
     }
 
     #[test]

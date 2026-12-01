@@ -707,9 +707,9 @@ impl super::AppView {
                             .h(px(control_height))
                             .min_w(px(transport_play_width))
                             .p(px(0.0))
-                            .on_click(cx.listener(move |this, _, _, _| {
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                 if has_track {
-                                    this.toggle_playback();
+                                    this.toggle_playback(cx);
                                 }
                             })),
                     )

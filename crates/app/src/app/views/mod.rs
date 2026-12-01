@@ -26,7 +26,11 @@ use super::state::{CollectionKind, NavPage};
 use super::AppView;
 
 impl AppView {
-    pub(super) fn render_page(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_page(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let layout = m::Layout::from_window(window);
 
         let body: AnyElement = match self.nav {

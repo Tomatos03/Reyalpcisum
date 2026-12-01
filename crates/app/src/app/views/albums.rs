@@ -201,7 +201,14 @@ impl AppView {
         div()
             .v_flex()
             .w_full()
-            .child(heading(cx, layout, None, &t!("nav.albums"), None, Some(note)))
+            .child(heading(
+                cx,
+                layout,
+                None,
+                &t!("nav.albums"),
+                None,
+                Some(note),
+            ))
             .child(list)
     }
 
@@ -246,7 +253,11 @@ impl AppView {
                 .into_any_element()
         };
 
-        let first_id = self.playlist_songs.first().map(|song| song.id());
+        let first_id = self
+            .playlist_song_ids
+            .first()
+            .copied()
+            .or_else(|| self.playlist_songs.first().map(|song| song.id()));
         let play = album_action_button(cx, "album-play", &t!("album.play"), true)
             .icon(Icon::new(IconName::Play).w(px(11.0)).h(px(11.0)))
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -277,16 +288,16 @@ impl AppView {
             t!("album.add_library")
         };
         let library = album_action_button(cx, "album-library", &library_label, false)
-        .icon(
-            Icon::new(if saved {
-                IconName::Check
-            } else {
-                IconName::Plus
-            })
-            .w(px(13.0))
-            .h(px(13.0)),
-        )
-        .on_click(cx.listener(|this, _, _, cx| this.toggle_album_favorite(cx)));
+            .icon(
+                Icon::new(if saved {
+                    IconName::Check
+                } else {
+                    IconName::Plus
+                })
+                .w(px(13.0))
+                .h(px(13.0)),
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_album_favorite(cx)));
 
         // 只展示接口能证明的元数据；缺少的段落直接省略而不是补演示文案。
         let mut meta_parts = Vec::new();
@@ -378,8 +389,13 @@ impl AppView {
         if description_truncated {
             // 只有简介被截断时才需要全文入口，放在操作按钮之后避免干扰简介阅读。
             actions = actions.child(
-                album_action_button(cx, "album-description-more", &t!("album.view_description"), false)
-                    .on_click(cx.listener(|this, _, _, cx| this.open_album_description(cx))),
+                album_action_button(
+                    cx,
+                    "album-description-more",
+                    &t!("album.view_description"),
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.open_album_description(cx))),
             );
         }
         hero_copy = hero_copy.child(actions);
@@ -409,10 +425,17 @@ impl AppView {
                 self.playlist_songs.len().min(self.playlist_visible),
             ))
             .when(
-                !self.load_more_on_scroll && self.playlist_visible < self.playlist_songs.len(),
+                self.playlist_end_notice && !self.playlist_songs.is_empty(),
+                |el| el.child(load_more_end_row(&t!("load_more.end"))),
+            )
+            .when(
+                !self.playlist_end_notice
+                    && self.use_button_load()
+                    && (self.playlist_visible < self.playlist_songs.len()
+                        || self.playlist_song_cursor < self.playlist_song_ids.len()),
                 |el| {
                     el.child(load_more_row(
-                        load_more_button(cx, window, "album-load-more", false)
+                        load_more_button(cx, window, "album-load-more", self.playlist_more_loading)
                             .on_click(cx.listener(|this, _, _, cx| this.load_more_current(cx))),
                     ))
                 },

@@ -12,7 +12,7 @@ use gpui::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui::component::ActiveTheme;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, img, size, AnyElement, Context, ElementId, Entity, FontWeight, Hsla,
+    div, img, point, size, AnyElement, Context, ElementId, Entity, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Pixels,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
 };
@@ -71,6 +71,8 @@ pub(super) struct VirtualListSpec {
     pub id: &'static str,
     pub scroll: VirtualListScrollHandle,
     pub row_height: Pixels,
+    /// 每行条目数；非网格列表填 1。窗口缩放改变列数时靠它换算顶部条目。
+    pub columns: usize,
     pub rows: usize,
     pub height: Pixels,
 }
@@ -85,6 +87,27 @@ pub(super) fn virtual_rows(
         + 'static,
 ) -> AnyElement {
     let view = cx.entity();
+    let handle = spec.scroll.base_handle().clone();
+    let row_height = spec.row_height.as_f32().max(1.0);
+    let columns = spec.columns.max(1);
+    // 新内容高度下的最大偏移：行高/列数变化后先用它夹取旧位置。
+    let max_offset = (row_height * spec.rows as f32 - spec.height.as_f32()).max(0.0);
+    smooth.update(cx, |this, _| {
+        if let Some(previous) = this.update_row_metrics(spec.id, row_height, columns) {
+            // 尺寸变化才重锚定：用户正常滚动不会进入这里。
+            let offset = handle.offset();
+            let y = smooth_scroll::reanchor_offset(
+                offset.y.as_f32(),
+                previous.row_height,
+                row_height,
+                previous.columns,
+                columns,
+                max_offset,
+            );
+            handle.set_offset(point(offset.x, gpui::px(y)));
+            this.cancel_animation(spec.id);
+        }
+    });
     let sizes = Rc::new(vec![size(px(0.0), spec.row_height); spec.rows]);
     smooth_scroll::smooth_virtual_list(
         cx,
@@ -101,9 +124,11 @@ pub(super) fn virtual_rows(
 
 /// 网格行高固定时按行虚拟化：数据超过一屏也只构建可见行。
 pub(super) fn virtual_grid_height(window: &Window, rows: usize, row_height: Pixels) -> Pixels {
-    let available = window.viewport_size().height.as_f32() - 260.0;
+    // 260 是参考稿里标题/筛选占据的高度，必须和行高一样换算成实际像素；
+    // 行高本身已经过 m::sp，这里不能再走一次缩放，否则大窗口会多显示行。
+    let available = window.viewport_size().height.as_f32() - m::scaled(260.0);
     let max_rows = (available / row_height.as_f32()).floor().clamp(2.0, 6.0) as usize;
-    px(row_height.as_f32() * rows.min(max_rows).max(1) as f32)
+    gpui::px(row_height.as_f32() * rows.min(max_rows).max(1) as f32)
 }
 
 /// 页面滚动驱动的窗口化列表规格。列表元素仍是完整高度（撑开页面滚动区），
@@ -122,7 +147,8 @@ const WINDOW_OVERSCAN: usize = 6;
 
 /// 由页面视口与上一帧锚点推算当前可见行区间。
 /// `scroll_delta` 为本帧页面滚动偏移减去上一帧偏移（向下滚动为负）。
-fn windowed_range(
+/// 区间始终满足 `start <= end <= rows`；空列表或无效尺寸返回空区间。
+pub(super) fn windowed_range(
     viewport_top: f32,
     viewport_height: f32,
     anchor_top: f32,
@@ -130,12 +156,23 @@ fn windowed_range(
     row_height: f32,
     rows: usize,
 ) -> Range<usize> {
+    if rows == 0
+        || !row_height.is_finite()
+        || row_height <= 0.0
+        || !viewport_height.is_finite()
+        || viewport_height <= 0.0
+    {
+        return 0..0;
+    }
     let list_top = anchor_top + scroll_delta;
-    let first = ((viewport_top - list_top) / row_height).floor().max(0.0) as usize;
+    let first = (((viewport_top - list_top) / row_height).floor().max(0.0) as usize).min(rows);
     let visible = (viewport_height / row_height).ceil().max(1.0) as usize;
     let start = first.saturating_sub(WINDOW_OVERSCAN).min(rows);
-    let end = (first + visible + WINDOW_OVERSCAN).min(rows);
-    start..end
+    let end = first
+        .saturating_add(visible)
+        .saturating_add(WINDOW_OVERSCAN)
+        .min(rows);
+    start..end.max(start)
 }
 
 pub(super) fn windowed_rows(
@@ -158,21 +195,51 @@ pub(super) fn windowed_rows(
     let viewport_height = if has_viewport {
         viewport.size.height.as_f32()
     } else {
-        window.viewport_size().height.as_f32() - 160.0
+        window.viewport_size().height.as_f32() - m::scaled(160.0)
     };
 
     // 锚点 bounds 来自上一帧；补上这一帧页面滚动的位移得到当前列表顶部。
     let anchor = spec.scroll.base_handle().bounds();
     let previous_scroll = smooth.read(cx).previous_page_scroll_y.as_f32();
     let current_scroll = page.offset().y.as_f32();
-    let (anchor_top, scroll_delta) = if anchor.size.height.as_f32() > 0.0 {
+    let (anchor_top, mut scroll_delta) = if anchor.size.height.as_f32() > 0.0 {
         (anchor.top().as_f32(), current_scroll - previous_scroll)
     } else {
         // 首帧还没有锚点：列表顶部按视口顶部处理。
         (viewport_top, 0.0)
     };
 
-    let range = windowed_range(
+    // 窗口缩放会在同一帧里改变行高与视口尺寸：本帧偏移差来自布局，
+    // 不能当成用户滚动。行高变化时把差值补偿到页面偏移上，
+    // 让表格首个可见行保持在原位；其余情况偏移差按 0 处理。
+    let resized = smooth.update(cx, |this, _| {
+        this.update_windowed_metrics(spec.id, row_height, viewport_height)
+    });
+    if let Some((old_row_height, _)) = resized {
+        let compensation = smooth_scroll::windowed_scroll_compensation(
+            viewport_top,
+            anchor_top,
+            old_row_height,
+            row_height,
+        );
+        scroll_delta = 0.0;
+        if compensation.abs() > 0.01 {
+            let max = page.max_offset().y.as_f32().max(0.0);
+            let next = (current_scroll - compensation).clamp(-max, 0.0);
+            if (next - current_scroll).abs() > 0.01 {
+                page.set_offset(point(page.offset().x, gpui::px(next)));
+                // 补偿造成的页面偏移变化不是用户滚动：同步增量基准、
+                // 并停掉页面滚动动画，避免弹簧把位置拉回旧目标。
+                smooth.update(cx, |this, _| {
+                    this.anchor_page_scroll(gpui::px(next));
+                    this.cancel_animation("app-content");
+                });
+                scroll_delta = next - current_scroll;
+            }
+        }
+    }
+
+    let mut range = windowed_range(
         viewport_top,
         viewport_height,
         anchor_top,
@@ -180,25 +247,34 @@ pub(super) fn windowed_rows(
         row_height,
         spec.rows,
     );
+    if resized.is_some() && !range.is_empty() {
+        // 尺寸变化的那一帧，锚点与最终布局可能还差一段（页面偏移会被重新
+        // 夹取）：上下各多留一段缓冲，避免顶部出现未构建的空白行。
+        let start = range.start.saturating_sub(WINDOW_OVERSCAN);
+        let end = range.end.saturating_add(WINDOW_OVERSCAN).min(spec.rows);
+        range = start..end.max(start);
+    }
     let children = if !range.is_empty() {
         render(view, range.clone(), window, cx)
     } else {
         Vec::new()
     };
 
+    // 容器高度、绝对定位子项与每行实际高度必须使用同一套实际像素，
+    // 不能再经过一次 m::sp，否则缩放后会出现空白行或行重叠。
     div()
         .id(spec.id)
         .relative()
         .w_full()
-        .h(px(row_height * spec.rows.max(1) as f32))
+        .h(gpui::px(row_height * spec.rows as f32))
         .track_scroll(spec.scroll.base_handle())
         .when(!children.is_empty(), |el| {
             el.child(
                 div()
                     .absolute()
-                    .top(px(range.start as f32 * row_height))
-                    .left(px(0.0))
-                    .right(px(0.0))
+                    .top(gpui::px(range.start as f32 * row_height))
+                    .left(gpui::px(0.0))
+                    .right(gpui::px(0.0))
                     .children(children),
             )
         })
@@ -663,6 +739,7 @@ pub(super) fn virtual_album_grid(
             id,
             scroll,
             row_height,
+            columns,
             rows,
             height: virtual_grid_height(window, rows, row_height),
         },
@@ -716,6 +793,7 @@ pub(super) fn virtual_discover_playlist_grid(
             id: "discover-playlists-virtual",
             scroll,
             row_height,
+            columns,
             rows,
             height: virtual_grid_height(window, rows, row_height),
         },
@@ -984,5 +1062,35 @@ mod tests {
 
         let tail = windowed_range(0.0, 600.0, -5800.0, 0.0, 60.0, 100);
         assert_eq!(tail.end, 100);
+    }
+
+    #[test]
+    fn windowed_range_is_empty_for_empty_list_or_degenerate_viewport() {
+        assert_eq!(windowed_range(0.0, 600.0, 0.0, 0.0, 60.0, 0), 0..0);
+        assert_eq!(windowed_range(0.0, 0.0, 0.0, 0.0, 60.0, 100), 0..0);
+        assert_eq!(windowed_range(0.0, 600.0, 0.0, 0.0, 0.0, 100), 0..0);
+    }
+
+    #[test]
+    fn windowed_range_clamps_both_ends_to_rows() {
+        // 列表完全滚出视口上方：start 与 end 都必须夹到 rows。
+        let range = windowed_range(0.0, 600.0, -9000.0, 0.0, 60.0, 100);
+        assert!(range.start <= range.end);
+        assert_eq!(range.end, 100);
+        assert!(range.end <= 100);
+
+        // 列表还在视口下方：从 0 开始，不出现反向区间。
+        let range = windowed_range(0.0, 600.0, 400.0, 0.0, 60.0, 30);
+        assert_eq!(range.start, 0);
+        assert!(range.end <= 30);
+    }
+
+    #[test]
+    fn windowed_range_uses_current_row_height() {
+        // 同一滚动位置下，行高变大后可见行数变少，首行也随行高换算。
+        let tall = windowed_range(0.0, 600.0, -3000.0, 0.0, 60.0, 100);
+        let taller = windowed_range(0.0, 600.0, -3000.0, 0.0, 90.0, 100);
+        assert!(taller.end - taller.start < tall.end - tall.start);
+        assert_eq!(taller.start, 33 - WINDOW_OVERSCAN);
     }
 }

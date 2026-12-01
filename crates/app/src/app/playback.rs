@@ -4,6 +4,7 @@
 //! 而是由单个长寿命任务持有；视图只通过通道发送命令、接收事件。
 
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::{AsyncApp, Entity};
@@ -18,13 +19,15 @@ use reyalpcisum_core::service::music::MusicService;
 
 use super::host::ActiveView;
 use super::runtime as tokio_scope;
-use super::state::{ProgressState, SharedState};
+use super::state::{osd_mode, ProgressState, SharedState};
+use super::tray;
 use reyalpcisum_desktop_lyrics::{OsdMode, TimelineLine};
 
 struct PlaybackRuntime {
     view: ActiveView,
     shared: Entity<SharedState>,
     progress: Entity<ProgressState>,
+    tray: Arc<Mutex<tray::AppTray>>,
     commands: UnboundedReceiver<PlayerControllerCommand>,
     events: Receiver<PlayerControllerEvent>,
 }
@@ -34,6 +37,7 @@ pub(super) async fn run(
     view: ActiveView,
     shared: Entity<SharedState>,
     progress: Entity<ProgressState>,
+    tray: Arc<Mutex<tray::AppTray>>,
     commands: UnboundedReceiver<PlayerControllerCommand>,
     cx: &mut AsyncApp,
 ) {
@@ -44,6 +48,7 @@ pub(super) async fn run(
                 &shared,
                 &progress,
                 &view,
+                &tray,
                 PlayerControllerEvent::Failed {
                     message: error.to_string(),
                 },
@@ -72,6 +77,7 @@ pub(super) async fn run(
         view,
         shared,
         progress,
+        tray,
         commands,
         events,
     };
@@ -83,17 +89,25 @@ pub(super) async fn run(
     let mut last_poll = Instant::now();
     let mut osd_sync = OsdSyncState::new();
     loop {
+        let mut handled_command = false;
         while let Ok(command) = runtime.commands.try_recv() {
+            handled_command = true;
             if let Err(error) = tokio_scope::scope(controller.handle(command)).await {
                 runtime.report_error(error.to_string(), cx);
             }
         }
         if let Some(receiver) = mpris_rx.as_mut() {
             while let Ok(command) = receiver.try_recv() {
+                handled_command = true;
                 if let Err(error) = tokio_scope::scope(controller.handle(command)).await {
                     runtime.report_error(error.to_string(), cx);
                 }
             }
+        }
+        // 控制器在命令成功时就广播了目标状态；立即转发，UI / OSD / 托盘
+        // 不必等下一次 48ms 的 bus 轮询。
+        if handled_command {
+            runtime.drain_events(mpris.as_ref(), cx).await;
         }
         // MPRIS 的本地服务任务是非 Send 的 future；由播放循环在同一线程轮询，
         // 每次只 poll 一次，不阻塞主循环。
@@ -115,6 +129,13 @@ pub(super) async fn run(
             runtime.drain_events(mpris.as_ref(), cx).await;
             last_poll = Instant::now();
         }
+
+        // 后台加载结果（URL / 详情 / 歌词）在每帧应用一次；
+        // 网络请求期间播放循环不再被阻塞。
+        if let Err(error) = controller.poll_load() {
+            runtime.report_error(error.to_string(), cx);
+        }
+        runtime.drain_events(mpris.as_ref(), cx).await;
 
         sync_osd(&runtime.shared, &runtime.progress, &mut osd_sync, cx);
 
@@ -149,6 +170,7 @@ impl PlaybackRuntime {
             &self.shared,
             &self.progress,
             &self.view,
+            &self.tray,
             PlayerControllerEvent::StateChanged {
                 state: PlaybackState::Idle,
             },
@@ -158,6 +180,7 @@ impl PlaybackRuntime {
             &self.shared,
             &self.progress,
             &self.view,
+            &self.tray,
             PlayerControllerEvent::CurrentSongChanged { song_id: None },
             cx,
         );
@@ -165,6 +188,7 @@ impl PlaybackRuntime {
             &self.shared,
             &self.progress,
             &self.view,
+            &self.tray,
             PlayerControllerEvent::VolumeChanged {
                 volume: controller.volume(),
             },
@@ -174,6 +198,7 @@ impl PlaybackRuntime {
             &self.shared,
             &self.progress,
             &self.view,
+            &self.tray,
             PlayerControllerEvent::RepeatModeChanged {
                 mode: controller.queue().repeat(),
             },
@@ -183,7 +208,18 @@ impl PlaybackRuntime {
             &self.shared,
             &self.progress,
             &self.view,
+            &self.tray,
             PlayerControllerEvent::ShuffleChanged { enabled: false },
+            cx,
+        );
+        publish(
+            &self.shared,
+            &self.progress,
+            &self.view,
+            &self.tray,
+            PlayerControllerEvent::QueueChanged {
+                song_ids: Arc::new(controller.queue().play_order().to_vec()),
+            },
             cx,
         );
     }
@@ -195,7 +231,14 @@ impl PlaybackRuntime {
                     eprintln!("Publishing MPRIS event failed: {error}");
                 }
             }
-            publish(&self.shared, &self.progress, &self.view, event, cx);
+            publish(
+                &self.shared,
+                &self.progress,
+                &self.view,
+                &self.tray,
+                event,
+                cx,
+            );
         }
     }
 
@@ -204,23 +247,64 @@ impl PlaybackRuntime {
             &self.shared,
             &self.progress,
             &self.view,
+            &self.tray,
             PlayerControllerEvent::Failed { message },
             cx,
         );
     }
 }
 
+fn trace_enabled() -> bool {
+    static TRACE: OnceLock<bool> = OnceLock::new();
+    *TRACE.get_or_init(|| {
+        std::env::var("REYALPCISUM_TRACE_PLAYER")
+            .map(|value| value != "0")
+            .unwrap_or(false)
+    })
+}
+
+/// 托盘可能在没有主窗口时仍需同步，因此不依赖 `AppView::apply_playback_event`。
+fn sync_tray(
+    tray: &Arc<Mutex<tray::AppTray>>,
+    shared: &Entity<SharedState>,
+    event: &PlayerControllerEvent,
+    cx: &mut AsyncApp,
+) {
+    if !matches!(
+        event,
+        PlayerControllerEvent::StateChanged { .. }
+            | PlayerControllerEvent::TrackInfoChanged { .. }
+            | PlayerControllerEvent::RepeatModeChanged { .. }
+    ) {
+        return;
+    }
+    let _ = cx.update(|cx| {
+        let player = shared.read(cx).player();
+        let title = player
+            .track()
+            .map(|track| track.title().to_string())
+            .unwrap_or_else(|| "Reyalpcisum".to_string());
+        if let Ok(tray) = tray.lock() {
+            tray.sync(player.state().is_playing(), &title, player.repeat());
+        }
+    });
+}
+
 fn publish(
     shared: &Entity<SharedState>,
     progress: &Entity<ProgressState>,
     view: &ActiveView,
+    tray: &Arc<Mutex<tray::AppTray>>,
     event: PlayerControllerEvent,
     cx: &mut AsyncApp,
 ) {
+    let trace = trace_enabled();
+    let event_desc = trace.then(|| format!("{event:?}"));
     // 低频快照先写入；高频进度走独立实体，避免带着整棵 AppView 重绘。
     // SharedState 只在拖动预览被进度清理等情况下真正变化。
     let shared_changed =
         cx.update(|cx| shared.update(cx, |shared, _| shared.apply_playback_event(&event)));
+    let shared_applied = true;
 
     let is_progress = matches!(
         &event,
@@ -240,15 +324,29 @@ fn publish(
             // 拖动预览被清掉时，只需让读取预览的进度视图刷新。
             let _ = cx.update(|cx| shared.update(cx, |_, cx| cx.notify()));
         }
+        if let Some(event) = event_desc {
+            eprintln!(
+                "[player-trace] publish event={event} shared_applied={shared_applied} shared_changed={shared_changed} progress_only=true"
+            );
+        }
         return;
     }
 
     let _ = cx.update(|cx| shared.update(cx, |_, cx| cx.notify()));
+    sync_tray(tray, shared, &event, cx);
     let current = view.lock().ok().and_then(|guard| guard.clone());
-    if let Some(current) = current {
-        let _ = current.update(cx, |view, cx| view.apply_playback_event(event, cx));
+    let view_updated = if let Some(current) = current {
+        current
+            .update(cx, |view, cx| view.apply_playback_event(event, cx))
+            .is_ok()
+    } else {
+        false
+    };
+    if let Some(event) = event_desc {
+        eprintln!(
+            "[player-trace] publish event={event} shared_applied={shared_applied} shared_changed={shared_changed} view_updated={view_updated}"
+        );
     }
-    let _ = shared_changed;
 }
 
 /// 记录上一帧已推送给 OSD 的歌词时间轴与时钟状态。
@@ -295,13 +393,7 @@ fn sync_osd(
         let progress = progress.read(cx);
         let player = shared.player();
         let state = player.state();
-        let mode = if matches!(state, PlaybackState::Loading) {
-            OsdMode::Loading
-        } else if player.lyric().lines().is_empty() {
-            OsdMode::Idle
-        } else {
-            OsdMode::Lyrics
-        };
+        let mode = osd_mode(player);
         let timeline = player
             .lyric()
             .lines()

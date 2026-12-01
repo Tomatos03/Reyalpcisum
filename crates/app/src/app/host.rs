@@ -11,12 +11,13 @@ use std::time::Duration;
 use gpui::{App, Entity, Task, WeakEntity, WindowHandle, WindowId};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
+use reyalpcisum_core::library::queue::RepeatMode;
 use reyalpcisum_core::player::controller::PlayerControllerCommand;
 use reyalpcisum_core::service::music::MusicService;
 
 use super::close_action::CloseAction;
 use super::close_dialog::{self, CloseDialogRequest};
-use super::state::{osd_frame, ProgressState, SharedState};
+use super::state::{osd_frame, NavPage, ProgressState, SharedState};
 use super::{open_main_window, playback, runtime, tray, AppView};
 
 /// 所有任务共用的当前窗口引用；新窗口创建时替换，旧窗口失效后由 GPUI 拒绝更新。
@@ -65,6 +66,7 @@ impl AppHost {
             active_view,
             host.shared.clone(),
             host.progress.clone(),
+            Arc::clone(&host.tray),
             command_rx,
             cx,
         );
@@ -88,17 +90,6 @@ impl AppHost {
     pub fn tray_set_theme(&self, dark: bool) {
         if let Ok(mut tray) = self.tray.lock() {
             tray.set_theme(dark);
-        }
-    }
-
-    pub fn tray_sync(
-        &self,
-        playing: bool,
-        title: &str,
-        repeat: reyalpcisum_core::library::queue::RepeatMode,
-    ) {
-        if let Ok(tray) = self.tray.lock() {
-            tray.sync(playing, title, repeat);
         }
     }
 
@@ -165,7 +156,7 @@ impl AppHost {
             return;
         }
         let frame = osd_frame(self.shared.read(cx), self.progress.read(cx));
-        if let Err(error) = reyalpcisum_desktop_lyrics::enable(frame) {
+        if let Err(error) = reyalpcisum_desktop_lyrics::enable(frame, super::i18n::osd_hints()) {
             eprintln!("Open desktop lyrics failed: {error}");
             self.set_osd_enabled(cx, false);
             return;
@@ -201,6 +192,47 @@ impl AppHost {
     }
 }
 
+/// 显示并聚焦主窗口；窗口已被最小化到托盘时重建。
+///
+/// `nav` 为 `Some` 时，无论窗口是已有还是新建，都切换到对应页面。
+/// 托盘恢复与 OSD 设置入口共用这一份窗口生命周期逻辑。
+fn show_main_window(
+    host: &AppHost,
+    token: Option<String>,
+    nav: Option<NavPage>,
+    cx: &mut App,
+) -> anyhow::Result<()> {
+    let view = host.active_view.lock().ok().and_then(|guard| guard.clone());
+    if let Some(view) = view {
+        let token = token.clone();
+        let updated = view.update_in(cx, |view, window, cx| {
+            if let Some(token) = token {
+                window.set_activation_token(token);
+            }
+            // 最小化的窗口由 compositor 在激活请求中恢复并聚焦。
+            window.activate_window();
+            view.focus_handle.focus(window, cx);
+            if let Some(nav) = nav {
+                view.go_to_view(nav, None, cx);
+            }
+        });
+        if updated.is_ok() {
+            return Ok(());
+        }
+    }
+
+    // 没有窗口，或 active_view 已失效：走与托盘一致的创建流程。
+    let handle = open_main_window(cx, host.clone(), token)?;
+    if let Some(nav) = nav {
+        handle.update(cx, |view, window, cx| {
+            window.activate_window();
+            view.focus_handle.focus(window, cx);
+            view.go_to_view(nav, None, cx);
+        })?;
+    }
+    Ok(())
+}
+
 /// 任务需要活到进程结束；只启动一次，故意泄漏句柄。
 fn keep_alive(task: Task<()>) {
     std::mem::forget(task);
@@ -211,11 +243,12 @@ fn spawn_playback(
     view: ActiveView,
     shared: Entity<SharedState>,
     progress: Entity<ProgressState>,
+    tray: Arc<Mutex<tray::AppTray>>,
     commands: UnboundedReceiver<PlayerControllerCommand>,
     cx: &mut App,
 ) {
     let task = cx.spawn(async move |cx| {
-        playback::run(service, view, shared, progress, commands, cx).await;
+        playback::run(service, view, shared, progress, tray, commands, cx).await;
     });
     keep_alive(task);
 }
@@ -225,28 +258,38 @@ fn spawn_tray(host: AppHost, mut commands: UnboundedReceiver<tray::TrayCommand>,
         while let Some(command) = runtime::scope(commands.recv()).await {
             match command {
                 tray::TrayCommand::ShowMainWindow { token } => {
-                    let view = host.active_view.lock().ok().and_then(|guard| guard.clone());
-                    if let Some(view) = view {
-                        let _ = view.update_in(cx, |view, window, cx| {
-                            if let Some(token) = token {
-                                window.set_activation_token(token);
-                            }
-                            window.activate_window();
-                            view.focus_handle.focus(window, cx);
-                        });
-                    } else if let Err(error) =
-                        cx.update(|cx| open_main_window(cx, host.clone(), token))
-                    {
+                    if let Err(error) = cx.update(|cx| show_main_window(&host, token, None, cx)) {
                         eprintln!("Restore main window failed: {error}");
                     }
                 }
                 tray::TrayCommand::Quit => cx.update(|cx| host.open_close_dialog(cx)),
-                other => {
+                // 播放命令不依赖主窗口：托盘常驻时也要立即下发。
+                tray::TrayCommand::TogglePlayback => {
+                    let has_track = cx.update(|cx| host.shared.read(cx).player().track().is_some());
+                    if has_track {
+                        let _ = host.commands.send(PlayerControllerCommand::TogglePlayPause);
+                    }
+                }
+                tray::TrayCommand::Previous => {
+                    let _ = host.commands.send(PlayerControllerCommand::Previous);
+                }
+                tray::TrayCommand::Next => {
+                    let _ = host.commands.send(PlayerControllerCommand::Next);
+                }
+                tray::TrayCommand::ToggleRepeat => {
+                    let mode = cx.update(|cx| match host.shared.read(cx).player().repeat() {
+                        RepeatMode::None => RepeatMode::All,
+                        RepeatMode::All => RepeatMode::One,
+                        RepeatMode::One => RepeatMode::None,
+                    });
+                    let _ = host
+                        .commands
+                        .send(PlayerControllerCommand::SetRepeat { mode });
+                }
+                tray::TrayCommand::AddFavorite => {
                     let view = host.active_view.lock().ok().and_then(|guard| guard.clone());
                     if let Some(view) = view {
-                        let _ = view.update_in(cx, |view, window, cx| {
-                            view.handle_tray_command(other, window, cx);
-                        });
+                        let _ = view.update_in(cx, |view, _window, cx| view.add_favorite(cx));
                     }
                 }
             }
@@ -285,12 +328,10 @@ fn spawn_osd_events(
                         }
                     }
                     OsdEvent::OpenSettings => {
-                        if let Some(view) =
-                            host.active_view.lock().ok().and_then(|guard| guard.clone())
+                        if let Err(error) =
+                            show_main_window(&host, None, Some(super::state::NavPage::Profile), cx)
                         {
-                            let _ = view.update(cx, |view, cx| {
-                                view.go_to_view(super::state::NavPage::Profile, None, cx);
-                            });
+                            eprintln!("Open desktop lyrics settings failed: {error}");
                         }
                     }
                     OsdEvent::Close => {

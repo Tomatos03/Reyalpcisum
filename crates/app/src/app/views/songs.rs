@@ -97,6 +97,12 @@ impl AppView {
             filter == LibraryFilter::All && self.library_visible < self.library_songs.len()
         };
         let busy = filter == LibraryFilter::Liked && self.liked_more_loading;
+        let end_notice = if filter == LibraryFilter::Liked {
+            self.liked_end_notice
+        } else {
+            self.library_end_notice
+        };
+        let show_end = end_notice && !songs.is_empty();
 
         let content = div()
             .v_flex()
@@ -118,7 +124,10 @@ impl AppView {
                     rows: songs.len(),
                 },
             ))
-            .when(!self.load_more_on_scroll && has_more, |el| {
+            .when(show_end, |el| {
+                el.child(load_more_end_row(&t!("load_more.end")))
+            })
+            .when(!show_end && self.use_button_load() && has_more, |el| {
                 el.child(load_more_row(
                     load_more_button(cx, window, "songs-load-more", busy)
                         .on_click(cx.listener(|this, _, _, cx| this.load_more_current(cx))),
@@ -127,8 +136,7 @@ impl AppView {
             .into_any_element();
 
         // 未登录时状态一直是 Idle，此时给出登录入口而不是假装还在加载。
-        let sign_in_action =
-            primary_button(cx, window, "songs-sign-in", &t!("auth.sign_in"))
+        let sign_in_action = primary_button(cx, window, "songs-sign-in", &t!("auth.sign_in"))
             .on_click(cx.listener(|this, _, _, cx| this.open_sign_in(cx)))
             .into_any_element();
         let sign_in = content_empty_state(
@@ -180,6 +188,10 @@ impl AppView {
                                 )
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
+                                        if this.library_filter != LibraryFilter::All {
+                                            this.library_end_notice = false;
+                                            this.liked_end_notice = false;
+                                        }
                                         this.library_filter = LibraryFilter::All;
                                         cx.notify();
                                     },
@@ -195,6 +207,10 @@ impl AppView {
                                 )
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
+                                        if this.library_filter != LibraryFilter::Recent {
+                                            this.library_end_notice = false;
+                                            this.liked_end_notice = false;
+                                        }
                                         this.library_filter = LibraryFilter::Recent;
                                         cx.notify();
                                     },
@@ -210,6 +226,10 @@ impl AppView {
                                 )
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
+                                        if this.library_filter != LibraryFilter::Liked {
+                                            this.library_end_notice = false;
+                                            this.liked_end_notice = false;
+                                        }
                                         this.library_filter = LibraryFilter::Liked;
                                         cx.notify();
                                     },

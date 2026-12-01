@@ -999,9 +999,9 @@ impl super::AppView {
                         52.0 * s,
                         m::immersive_text(),
                         !has_song,
-                        move |this, _, _| {
+                        move |this, _, cx| {
                             if has_song {
-                                this.toggle_playback();
+                                this.toggle_playback(cx);
                             }
                         },
                         window,

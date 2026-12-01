@@ -31,18 +31,24 @@ impl AppView {
     ) -> impl IntoElement {
         let small = layout.small;
         let count = self.liked_song_ids.len();
-        let first_id = self.liked_songs.first().map(|song| song.id());
+        let first_id = self
+            .liked_song_ids
+            .first()
+            .copied()
+            .or_else(|| self.liked_songs.first().map(|song| song.id()));
         // 点播放把整份喜欢列表设为队列，并从第一首开始。
-        let play = primary_button(cx, window, "favorites-play", &t!("player.play")).on_click(cx.listener(
-            move |this, _, _, cx| {
+        let play = primary_button(cx, window, "favorites-play", &t!("player.play")).on_click(
+            cx.listener(move |this, _, _, cx| {
                 if let Some(song_id) = first_id {
                     this.play_liked_song(song_id, cx);
                     cx.notify();
                 } else {
                     this.show_preview_toast(t!("favorites.nothing_to_play").to_string(), cx);
                 }
-            },
-        ));
+            }),
+        );
+
+        let show_end = self.liked_end_notice && !self.liked_songs.is_empty();
 
         let content = div()
             .v_flex()
@@ -64,8 +70,12 @@ impl AppView {
                     rows: self.liked_songs.len(),
                 },
             ))
+            .when(show_end, |el| {
+                el.child(load_more_end_row(&t!("load_more.end")))
+            })
             .when(
-                !self.load_more_on_scroll
+                !show_end
+                    && self.use_button_load()
                     && (self.liked_visible < self.liked_songs.len()
                         || self.liked_song_cursor < self.liked_song_ids.len()),
                 |el| {

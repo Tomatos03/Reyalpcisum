@@ -14,24 +14,6 @@ pub(super) enum CloseAction {
 }
 
 impl CloseAction {
-    pub(super) const LABELS: [&'static str; 3] = ["Ask every time", "Quit app", "Minimize to tray"];
-
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::Ask => Self::LABELS[0],
-            Self::Quit => Self::LABELS[1],
-            Self::Minimize => Self::LABELS[2],
-        }
-    }
-
-    pub(super) fn from_label(label: &str) -> Self {
-        match label {
-            "Quit app" => Self::Quit,
-            "Minimize to tray" => Self::Minimize,
-            _ => Self::Ask,
-        }
-    }
-
     pub(super) fn index(self) -> usize {
         match self {
             Self::Ask => 0,
@@ -72,18 +54,4 @@ fn config_file() -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
         .map(|base| base.join("reyalpcisum").join("close-action"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn labels_round_trip() {
-        for action in [CloseAction::Ask, CloseAction::Quit, CloseAction::Minimize] {
-            assert_eq!(CloseAction::from_label(action.label()), action);
-            assert_eq!(CloseAction::LABELS[action.index()], action.label());
-        }
-        assert_eq!(CloseAction::from_label("unknown"), CloseAction::Ask);
-    }
 }

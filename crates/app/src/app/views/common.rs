@@ -7,12 +7,13 @@ use std::time::Duration;
 use gpui::base::Switch;
 use gpui::base::{h_flex, transition, Disableable as _, Easing, StyledExt as _, Transition};
 use gpui::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
+use gpui::component::tooltip::Tooltip;
 use gpui::component::ActiveTheme;
 use gpui::prelude::FluentBuilder as _;
 
 use gpui::{
-    div, AnyElement, App, Context, ElementId, FontWeight, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window,
+    div, AnyElement, App, Context, ElementId, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window,
 };
 
 // 参考稿像素在渲染时按窗口大小等比缩放。
@@ -169,7 +170,7 @@ pub(super) fn load_more_button(
     busy: bool,
 ) -> Button {
     let label: gpui::SharedString = if busy {
-        "Loading…".into()
+        t!("load_more.loading").into()
     } else {
         t!("settings.load_more").into()
     };
@@ -188,6 +189,19 @@ pub(super) fn load_more_row(button: Button) -> AnyElement {
         .justify_center()
         .py(px(18.0))
         .child(button)
+        .into_any_element()
+}
+
+/// 没有下一页时的轻量提示，与加载按钮保持同样的上下留白。
+pub(super) fn load_more_end_row(text: &str) -> AnyElement {
+    div()
+        .w_full()
+        .flex()
+        .justify_center()
+        .py(px(18.0))
+        .text_size(m::text_px(10.0))
+        .text_color(m::muted())
+        .child(text.to_string())
         .into_any_element()
 }
 
@@ -452,6 +466,8 @@ pub(super) fn setting_row(
     description: &str,
     control: AnyElement,
 ) -> AnyElement {
+    // 极端布局下仍可通过 tooltip 查看完整描述；内容在构造时取为 owned String。
+    let tooltip = description.to_string();
     h_flex()
         .w_full()
         .min_h(px(60.0))
@@ -459,11 +475,14 @@ pub(super) fn setting_row(
         .gap(px(14.0))
         .child(
             div()
+                .id(format!("setting-row-{name}"))
                 .min_w_0()
                 .flex_1()
+                .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
                 .child(
                     div()
-                        .truncate()
+                        .w_full()
+                        .whitespace_normal()
                         .text_size(m::text_px(11.0))
                         .font_weight(FontWeight(620.0))
                         .text_color(cx.theme().foreground)
@@ -472,7 +491,8 @@ pub(super) fn setting_row(
                 .child(
                     div()
                         .mt(px(4.0))
-                        .truncate()
+                        .w_full()
+                        .whitespace_normal()
                         .text_size(m::text_px(10.0))
                         .line_height(m::line_px(10.0))
                         .text_color(cx.theme().muted_foreground)

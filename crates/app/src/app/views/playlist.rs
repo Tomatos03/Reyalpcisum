@@ -77,8 +77,12 @@ impl AppView {
                 .into_any_element()
         };
 
-        // 播放整份歌单：把第一首设为入口，播放队列仍由 play_playlist_song 用真实曲目填充。
-        let first_id = self.playlist_songs.first().map(|song| song.id());
+        // 播放整份歌单：从完整 ID 列表的第一首开始，队列包含全部曲目。
+        let first_id = self
+            .playlist_song_ids
+            .first()
+            .copied()
+            .or_else(|| self.playlist_songs.first().map(|song| song.id()));
         let play = primary_button(cx, window, "playlist-play", "▶ Play").on_click(cx.listener(
             move |this, _, _, cx| {
                 if let Some(song_id) = first_id {
@@ -97,8 +101,10 @@ impl AppView {
                     // 收藏歌单接口暂未接入此按钮，不给出成功假象。
                     this.show_preview_toast(t!("playlist.save_unavailable").to_string(), cx);
                 }
-            },
-        ));
+            }),
+        );
+
+        let show_end = self.playlist_end_notice && !self.playlist_songs.is_empty();
 
         let content = div()
             .v_flex()
@@ -120,8 +126,12 @@ impl AppView {
                     rows: self.playlist_songs.len(),
                 },
             ))
+            .when(show_end, |el| {
+                el.child(load_more_end_row(&t!("load_more.end")))
+            })
             .when(
-                !self.load_more_on_scroll
+                !show_end
+                    && self.use_button_load()
                     && (self.playlist_visible < self.playlist_songs.len()
                         || self.playlist_song_cursor < self.playlist_song_ids.len()),
                 |el| {
@@ -140,9 +150,8 @@ impl AppView {
 
         // 未登录时歌单详情接口不会请求，展示登录引导而不是一直停在加载中。
         let list = if !signed_in {
-            let sign_in =
-                primary_button(cx, window, "playlist-sign-in", &t!("auth.sign_in"))
-                    .on_click(cx.listener(|this, _, _, cx| this.open_sign_in(cx)));
+            let sign_in = primary_button(cx, window, "playlist-sign-in", &t!("auth.sign_in"))
+                .on_click(cx.listener(|this, _, _, cx| this.open_sign_in(cx)));
             content_empty_state(
                 cx,
                 "♫",

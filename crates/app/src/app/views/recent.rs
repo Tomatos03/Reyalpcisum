@@ -52,8 +52,7 @@ impl AppView {
             div().into_any_element()
         };
 
-        let sign_in_action =
-            primary_button(cx, window, "recent-sign-in", &t!("auth.sign_in"))
+        let sign_in_action = primary_button(cx, window, "recent-sign-in", &t!("auth.sign_in"))
             .on_click(cx.listener(|this, _, _, cx| this.open_sign_in(cx)))
             .into_any_element();
         let sign_in = content_empty_state(
@@ -62,6 +61,13 @@ impl AppView {
             &t!("recent.sign_in"),
             &t!("recent.sign_in_hint"),
             Some(sign_in_action),
+        );
+
+        let has_more = self.library_visible < self.library_songs.len();
+        let show_end = self.library_end_notice && !self.library_songs.is_empty();
+        let busy = matches!(
+            self.library_songs_state,
+            super::super::HomeLoadState::Loading
         );
 
         let content = div()
@@ -84,15 +90,15 @@ impl AppView {
                     rows: self.library_songs.len(),
                 },
             ))
-            .when(
-                !self.load_more_on_scroll && self.library_visible < self.library_songs.len(),
-                |el| {
-                    el.child(load_more_row(
-                        load_more_button(cx, window, "recent-load-more", false)
-                            .on_click(cx.listener(|this, _, _, cx| this.load_more_current(cx))),
-                    ))
-                },
-            )
+            .when(show_end, |el| {
+                el.child(load_more_end_row(&t!("load_more.end")))
+            })
+            .when(!show_end && self.use_button_load() && has_more, |el| {
+                el.child(load_more_row(
+                    load_more_button(cx, window, "recent-load-more", busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.load_more_current(cx))),
+                ))
+            })
             .into_any_element();
 
         let list = if signed_in {

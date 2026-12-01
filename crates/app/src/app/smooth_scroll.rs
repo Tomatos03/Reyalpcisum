@@ -106,6 +106,14 @@ impl WheelAnimation {
         }
 
         let max = self.handle.max_offset();
+        // 窗口缩放可能让最大偏移变小：位置与目标必须当帧一起夹取，
+        // 否则弹簧会朝已经越界的目标回拉，表现为一帧回弹。
+        let max_x = max.x.as_f32().max(0.0);
+        let max_y = max.y.as_f32().max(0.0);
+        self.x.position = self.x.position.clamp(-max_x, 0.0);
+        self.x.target = self.x.target.clamp(-max_x, 0.0);
+        self.y.position = self.y.position.clamp(-max_y, 0.0);
+        self.y.target = self.y.target.clamp(-max_y, 0.0);
         let dt = now
             .duration_since(self.last_frame)
             .as_secs_f32()
@@ -120,11 +128,32 @@ impl WheelAnimation {
     }
 }
 
+/// 虚拟列表上一帧的行几何：窗口缩放会同时改变行高与每行列数。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RowMetrics {
+    pub(super) row_height: f32,
+    pub(super) columns: usize,
+}
+
+impl RowMetrics {
+    /// 行高变化超过半像素、或列数变化才算尺寸变化：避免亚像素噪声
+    /// 每帧触发重锚定，同时也不会让缓慢累积的变化永远漏掉。
+    fn differs(self, row_height: f32, columns: usize) -> bool {
+        self.columns != columns || (self.row_height - row_height).abs() >= 0.5
+    }
+}
+
 /// 按区域 id 保存动画与当前可滚动区域。
 pub(super) struct SmoothScroll {
     enabled: bool,
     animations: HashMap<&'static str, WheelAnimation>,
     areas: HashMap<&'static str, ScrollHandle>,
+    /// 动画帧里回查分页状态；由 `AppView::sync_smooth_scroll` 每帧登记。
+    view: Option<WeakEntity<AppView>>,
+    /// 虚拟列表（行虚拟化网格）上一帧的行高与列数。
+    row_metrics: HashMap<&'static str, RowMetrics>,
+    /// 页面滚动窗口化列表上一帧的行高与视口高度。
+    windowed_metrics: HashMap<&'static str, (f32, f32)>,
     ticker_running: bool,
     /// 最近两帧页面滚动偏移，供窗口化列表根据上一帧锚点推算当前可见区间。
     pub(super) last_page_scroll_y: Pixels,
@@ -137,6 +166,9 @@ impl SmoothScroll {
             enabled,
             animations: HashMap::new(),
             areas: HashMap::new(),
+            view: None,
+            row_metrics: HashMap::new(),
+            windowed_metrics: HashMap::new(),
             ticker_running: false,
             last_page_scroll_y: px(0.0),
             previous_page_scroll_y: px(0.0),
@@ -161,6 +193,72 @@ impl SmoothScroll {
         self.enabled = enabled;
     }
 
+    /// 记录本帧的行高/列数；只在确实发生变化时返回上一帧的值。
+    /// 首帧返回 `None`，避免把初次布局当成尺寸变化去重锚定；
+    /// 未达到阈值的小变化不覆盖缓存，多次累积后仍会触发。
+    pub(super) fn update_row_metrics(
+        &mut self,
+        key: &'static str,
+        row_height: f32,
+        columns: usize,
+    ) -> Option<RowMetrics> {
+        let next = RowMetrics {
+            row_height,
+            columns,
+        };
+        match self.row_metrics.entry(key) {
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                vacant.insert(next);
+                None
+            }
+            std::collections::hash_map::Entry::Occupied(mut occupied) => {
+                if !occupied.get().differs(row_height, columns) {
+                    return None;
+                }
+                let previous = *occupied.get();
+                occupied.insert(next);
+                Some(previous)
+            }
+        }
+    }
+
+    /// 记录本帧窗口化列表的行高/视口高度；只在变化时返回上一帧的值。
+    /// 未达到阈值的小变化同样不覆盖缓存。
+    pub(super) fn update_windowed_metrics(
+        &mut self,
+        key: &'static str,
+        row_height: f32,
+        viewport_height: f32,
+    ) -> Option<(f32, f32)> {
+        match self.windowed_metrics.entry(key) {
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                vacant.insert((row_height, viewport_height));
+                None
+            }
+            std::collections::hash_map::Entry::Occupied(mut occupied) => {
+                let previous = *occupied.get();
+                let changed = (previous.0 - row_height).abs() >= 0.5
+                    || (previous.1 - viewport_height).abs() >= 1.0;
+                if !changed {
+                    return None;
+                }
+                occupied.insert((row_height, viewport_height));
+                Some(previous)
+            }
+        }
+    }
+
+    /// 丢掉该区域的弹簧动画：重锚定之后不能让动画把位置拉回旧目标。
+    pub(super) fn cancel_animation(&mut self, key: &'static str) {
+        self.animations.remove(&key);
+    }
+
+    /// 布局偏移（窗口缩放补偿）后同步增量基准，避免下一帧把它当成用户滚动。
+    pub(super) fn anchor_page_scroll(&mut self, offset: Pixels) {
+        self.last_page_scroll_y = offset;
+        self.previous_page_scroll_y = offset;
+    }
+
     pub(super) fn clear_areas(&mut self) {
         self.areas.clear();
     }
@@ -169,20 +267,41 @@ impl SmoothScroll {
         self.areas.insert(key, handle);
     }
 
-    /// 捕获阶段选中最小可滚动区域并接管滚轮。返回 true 表示需要停止冒泡。
+    /// 登记主视图，供动画帧在弹簧到边界后再次检查是否该补页。
+    pub(super) fn set_view(&mut self, view: WeakEntity<AppView>) {
+        self.view = Some(view);
+    }
+
+    /// 捕获阶段选中最小可滚动区域并接管滚轮。
+    /// 即使没有可滚动目标也要报告事件是否落在内容区，分页检查不能依赖 claim 成功。
     fn on_capture(
         &mut self,
         event: &ScrollEvent,
         window: &mut Window,
         reduced_motion: bool,
         cx: &mut Context<Self>,
-    ) -> Option<&'static str> {
-        if !self.enabled || reduced_motion || event.source != ScrollSource::Pointer {
-            return None;
+    ) -> CaptureOutcome {
+        let in_content = self
+            .areas
+            .get("app-content")
+            .is_some_and(|handle| handle.bounds().contains(&event.position));
+        let idle = CaptureOutcome {
+            claimed: None,
+            in_content: false,
+        };
+        if event.source != ScrollSource::Pointer {
+            return idle;
         }
         let delta = event.delta.pixel_delta(window.line_height());
         if delta.x.is_zero() && delta.y.is_zero() {
-            return None;
+            return idle;
+        }
+        let outcome = CaptureOutcome {
+            claimed: None,
+            in_content,
+        };
+        if !self.enabled || reduced_motion {
+            return outcome;
         }
 
         let mut candidates: Vec<_> = self
@@ -227,9 +346,12 @@ impl SmoothScroll {
                 self.ticker_running = true;
                 schedule_tick(window, cx.weak_entity());
             }
-            return Some(key);
+            return CaptureOutcome {
+                claimed: Some(key),
+                in_content,
+            };
         }
-        None
+        outcome
     }
 
     /// 推进弹簧一帧；返回是否还有动画在进行。
@@ -252,23 +374,97 @@ impl SmoothScroll {
 }
 
 /// 每帧只改 ScrollHandle 并刷新窗口，不通知任何视图重新 render。
+/// 偏移推进后再检查一次分页：一次大滚轮可能让弹簧在事件结束之后才到达底部。
 fn schedule_tick(window: &mut Window, smooth: WeakEntity<SmoothScroll>) {
     window.on_next_frame(move |window, cx| {
         let Some(entity) = smooth.upgrade() else {
             return;
         };
         let mut animating = false;
+        let mut view = None;
         entity.update(cx, |this, _| {
             animating = this.step();
             if !animating {
                 this.ticker_running = false;
             }
+            view = this.view.clone();
         });
+        if let Some(view) = view.and_then(|view| view.upgrade()) {
+            view.update(cx, |this, cx| this.maybe_load_more_on_scroll(cx));
+        }
         if animating {
             window.refresh();
             schedule_tick(window, smooth.clone());
         }
     });
+}
+
+/// 行高或列数变化后，把滚动偏移换算到「同一行、同一行内比例」的新位置。
+///
+/// `offset_y` 为当前滚动偏移（向下为负）。旧首行取 `floor(-offset_y / 旧行高)`，
+/// 行内比例取小数部分；网格按旧列数把首行换算成顶部条目，再按新列数落回新首行，
+/// 最后夹取到 `[-max_offset, 0]`，保证新内容高度下不越界。
+///
+/// 只在尺寸变化时调用，用户正常滚动不会经过这里。
+pub(super) fn reanchor_offset(
+    offset_y: f32,
+    old_row_height: f32,
+    new_row_height: f32,
+    old_columns: usize,
+    new_columns: usize,
+    max_offset: f32,
+) -> f32 {
+    let old_height = if old_row_height.is_finite() && old_row_height > 0.0 {
+        old_row_height
+    } else {
+        1.0
+    };
+    let new_height = if new_row_height.is_finite() && new_row_height > 0.0 {
+        new_row_height
+    } else {
+        1.0
+    };
+    let old_columns = old_columns.max(1);
+    let new_columns = new_columns.max(1);
+
+    let scrolled = (-offset_y).max(0.0);
+    let scrolled_rows = scrolled / old_height;
+    let first = scrolled_rows.floor();
+    let frac = scrolled_rows - first;
+    let top_item = (first as usize).saturating_mul(old_columns);
+    let new_first = top_item / new_columns;
+    let next = -((new_first as f32 + frac) * new_height);
+    if !next.is_finite() {
+        return 0.0;
+    }
+    next.clamp(-max_offset.max(0.0), 0.0)
+}
+
+/// 行高变化后页面滚动需要补偿的距离（正数表示往下滚）。
+///
+/// 视口顶部相对列表顶部连续行数不变时，首个可见行会停在屏幕原位；
+/// 其余元素（标题、筛选）的少量位移可接受。
+pub(super) fn windowed_scroll_compensation(
+    viewport_top: f32,
+    list_top: f32,
+    old_row_height: f32,
+    new_row_height: f32,
+) -> f32 {
+    if !old_row_height.is_finite()
+        || old_row_height <= 0.0
+        || (old_row_height - new_row_height).abs() < 0.01
+    {
+        return 0.0;
+    }
+    let rows = ((viewport_top - list_top) / old_row_height).max(0.0);
+    rows * (new_row_height - old_row_height)
+}
+
+/// 捕获阶段的结果：是否接管了某个区域，以及事件是否落在内容区。
+#[derive(Clone, Copy)]
+struct CaptureOutcome {
+    claimed: Option<&'static str>,
+    in_content: bool,
 }
 
 /// 覆盖窗口的透明 canvas：在捕获阶段接管滚轮，再让事件按 GPUI 原生路径流转。
@@ -288,18 +484,33 @@ pub(super) fn capture_layer(
                     return;
                 }
                 let reduced = cx.reduce_motion();
-                let claimed = smooth.update(cx, |this, smooth_cx| {
+                let outcome = smooth.update(cx, |this, smooth_cx| {
                     this.on_capture(event, window, reduced, smooth_cx)
                 });
-                let Some(key) = claimed else {
-                    return;
-                };
                 let Some(view) = view.upgrade() else {
                     return;
                 };
-                if key == "app-content" {
+                // 内部虚拟列表/网格、内容区边界都不再 claim，但分页检查必须照常执行。
+                let page_event = outcome.in_content
+                    && !matches!(
+                        outcome.claimed,
+                        Some("immersive-lyrics-lines" | "immersive-overlay" | "album-description")
+                    );
+                if page_event {
                     view.update(cx, |this, cx| this.maybe_load_more_on_scroll(cx));
-                } else if key == "immersive-lyrics-lines" {
+                    // 关闭平滑滚动时事件会继续冒泡到原生滚动容器，偏移要到下一帧
+                    // 才生效；补一次帧末检查，保证大滚轮也能触发加载。
+                    let deferred = view.downgrade();
+                    window.on_next_frame(move |_, cx| {
+                        if let Some(view) = deferred.upgrade() {
+                            view.update(cx, |this, cx| this.maybe_load_more_on_scroll(cx));
+                        }
+                    });
+                }
+                let Some(key) = outcome.claimed else {
+                    return;
+                };
+                if key == "immersive-lyrics-lines" {
                     let lyrics = view.read(cx).immersive_lyrics.clone();
                     lyrics.update(cx, |lyrics, _| lyrics.interrupt_follow());
                 }
@@ -328,6 +539,51 @@ pub(super) fn smooth_virtual_list(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reanchor_keeps_row_and_fraction_when_row_height_changes() {
+        // 旧行高 100，滚过 2.5 行；新行高 120 时仍停在 2.5 行。
+        let y = reanchor_offset(-250.0, 100.0, 120.0, 1, 1, 10_000.0);
+        assert_eq!(y, -300.0);
+
+        // 向上滚动到 0.25 行。
+        let y = reanchor_offset(-25.0, 100.0, 60.0, 1, 1, 10_000.0);
+        assert_eq!(y, -15.0);
+    }
+
+    #[test]
+    fn reanchor_maps_grid_top_item_across_column_changes() {
+        // 旧网格 5 列、行高 100，滚过 2.5 行：首行 2，顶部条目 10。
+        // 新网格 3 列时条目 10 落在第 3 行（10 / 3），行内比例保留。
+        let y = reanchor_offset(-250.0, 100.0, 100.0, 5, 3, 10_000.0);
+        assert_eq!(y, -350.0);
+
+        // 列数变多：条目 10 在新网格（7 列）里落在第 1 行。
+        let y = reanchor_offset(-250.0, 100.0, 100.0, 5, 7, 10_000.0);
+        assert_eq!(y, -150.0);
+    }
+
+    #[test]
+    fn reanchor_clamps_to_new_content_height() {
+        // 新内容只允许滚到 180，旧位置的换算结果 -600 必须被夹住。
+        let y = reanchor_offset(-250.0, 100.0, 200.0, 1, 1, 180.0);
+        assert_eq!(y, -180.0);
+
+        // 顶部附近不允许出现正偏移。
+        let y = reanchor_offset(12.0, 100.0, 80.0, 1, 1, 500.0);
+        assert_eq!(y, 0.0);
+    }
+
+    #[test]
+    fn windowed_compensation_matches_row_height_delta() {
+        // 视口顶部停在列表 3.5 行处，行高 100 -> 120 需要多滚 70px。
+        let compensation = windowed_scroll_compensation(0.0, -350.0, 100.0, 120.0);
+        assert_eq!(compensation, 70.0);
+
+        // 行高没变或列表在视口下方时不补偿。
+        assert_eq!(windowed_scroll_compensation(0.0, -350.0, 100.0, 100.0), 0.0);
+        assert_eq!(windowed_scroll_compensation(0.0, 350.0, 100.0, 120.0), 0.0);
+    }
 
     #[test]
     fn begin_frame_resets_scroll_delta_when_idle() {
