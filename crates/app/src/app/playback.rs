@@ -2,13 +2,20 @@
 //!
 //! GStreamer 命令要求同一线程调用，因此控制器不放在视图里，
 //! 而是由单个长寿命任务持有；视图只通过通道发送命令、接收事件。
+//!
+//! 循环由命令、MPRIS、加载结果、bus 事件与 OSD 状态变化唤醒。只有播放中
+//! 才按 48ms 刷新进度；暂停 / Idle 且 OSD 关闭时不保留任何固定周期任务。
 
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::{AsyncApp, Entity};
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::Notify;
 
 use reyalpcisum_core::player::controller::{
     PlayerController, PlayerControllerCommand, PlayerControllerEvent,
@@ -23,6 +30,14 @@ use super::state::{osd_mode, ProgressState, SharedState};
 use super::tray;
 use reyalpcisum_desktop_lyrics::{OsdMode, TimelineLine};
 
+/// 播放中的进度刷新间隔（约 20Hz）。
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(48);
+/// 暂停 / Idle 且 OSD 开启时的安全兜底；只用于时钟重推与状态校验。
+const IDLE_FALLBACK_INTERVAL: Duration = Duration::from_secs(1);
+/// 命令之后补一次进度查询：seek 等命令不会改变播放状态，
+/// 也不一定立即产生 bus 事件，需要短延迟后再校准一次。
+const COMMAND_RESYNC_DELAY: Duration = Duration::from_millis(50);
+
 struct PlaybackRuntime {
     view: ActiveView,
     shared: Entity<SharedState>,
@@ -30,6 +45,20 @@ struct PlaybackRuntime {
     tray: Arc<Mutex<tray::AppTray>>,
     commands: UnboundedReceiver<PlayerControllerCommand>,
     events: Receiver<PlayerControllerEvent>,
+    /// OSD 开关代际；变化时强制重推时间轴、模式与时钟。
+    osd_epoch: Arc<AtomicU64>,
+}
+
+/// 播放循环的唤醒源。命令、MPRIS、加载结果与 bus 事件都是即时唤醒；
+/// `Tick` 只负责播放进度或 OSD 时钟的周期刷新。
+enum Wake {
+    Command(Option<PlayerControllerCommand>),
+    Mpris(Option<PlayerControllerCommand>),
+    Osd,
+    Load,
+    Bus,
+    MprisDone,
+    Tick,
 }
 
 pub(super) async fn run(
@@ -39,6 +68,8 @@ pub(super) async fn run(
     progress: Entity<ProgressState>,
     tray: Arc<Mutex<tray::AppTray>>,
     commands: UnboundedReceiver<PlayerControllerCommand>,
+    osd_wakeup: Arc<Notify>,
+    osd_epoch: Arc<AtomicU64>,
     cx: &mut AsyncApp,
 ) {
     let (mut controller, events) = match PlayerController::new(service) {
@@ -60,18 +91,21 @@ pub(super) async fn run(
 
     // MPRIS 是可选能力：D-Bus 获取失败（例如已有同名实例）时只记录，
     // 不影响主播放器。
-    let (mpris, mut mpris_rx, mut mpris_run) =
-        match tokio_scope::scope(MprisBridge::new("Reyalpcisum", "reyalpcisum")).await {
-            Ok((bridge, receiver)) => {
-                // LocalServerRunTask 可能 !Unpin；装箱后才能用 as_mut() 轮询。
-                let run = Box::pin(bridge.run());
-                (Some(bridge), Some(receiver), Some(run))
-            }
-            Err(error) => {
-                eprintln!("MPRIS bridge unavailable: {error}");
-                (None, None, None)
-            }
-        };
+    let (mpris, mut mpris_rx, mut mpris_run): (
+        Option<MprisBridge>,
+        Option<UnboundedReceiver<PlayerControllerCommand>>,
+        Option<Pin<Box<dyn Future<Output = ()>>>>,
+    ) = match tokio_scope::scope(MprisBridge::new("Reyalpcisum", "reyalpcisum")).await {
+        Ok((bridge, receiver)) => {
+            // LocalServerRunTask 可能 !Unpin 且 !Send；装箱后留在当前前台任务里轮询。
+            let run: Pin<Box<dyn Future<Output = ()>>> = Box::pin(bridge.run());
+            (Some(bridge), Some(receiver), Some(run))
+        }
+        Err(error) => {
+            eprintln!("MPRIS bridge unavailable: {error}");
+            (None, None, None)
+        }
+    };
 
     let mut runtime = PlaybackRuntime {
         view,
@@ -80,72 +114,191 @@ pub(super) async fn run(
         tray,
         commands,
         events,
+        osd_epoch,
     };
     runtime
         .publish_snapshot(&controller, mpris.as_ref(), cx)
         .await;
 
-    // 播放器仍按 50ms 轮询；桌面歌词只在时间轴 / 时钟状态变化时推送。
-    let mut last_poll = Instant::now();
+    // 所有唤醒源都是事件驱动；暂停 / Idle 且 OSD 关闭时不设置定时器。
+    let load_wakeup = controller.load_wakeup();
+    let bus_wakeup = controller.event_wakeup();
+    let mut last_tick = Instant::now();
+    let mut resync_at: Option<Instant> = None;
     let mut osd_sync = OsdSyncState::new();
+    runtime
+        .settle(&mut controller, mpris.as_ref(), &mut osd_sync, cx)
+        .await;
+
     loop {
+        let interval = tick_interval(controller.state());
+        let now = Instant::now();
+        let periodic_due =
+            interval.is_some_and(|interval| now.saturating_duration_since(last_tick) >= interval);
+        let resync_due = resync_at.is_some_and(|at| now >= at);
+        if periodic_due || resync_due {
+            if periodic_due {
+                last_tick = now;
+            }
+            if resync_due {
+                resync_at = None;
+            }
+            runtime
+                .settle(&mut controller, mpris.as_ref(), &mut osd_sync, cx)
+                .await;
+            continue;
+        }
+
+        let periodic_delay = interval
+            .map(|interval| interval.saturating_sub(now.saturating_duration_since(last_tick)));
+        let resync_delay = resync_at.map(|at| at.saturating_duration_since(now));
+        let delay = match (periodic_delay, resync_delay) {
+            (Some(periodic), Some(resync)) => Some(periodic.min(resync)),
+            (periodic, resync) => periodic.or(resync),
+        };
+        let timer = delay.map(|delay| cx.background_executor().timer(delay));
+        let wake = tokio_scope::scope(async {
+            tokio::select! {
+                command = runtime.commands.recv() => Wake::Command(command),
+                command = recv_mpris(&mut mpris_rx) => Wake::Mpris(command),
+                _ = wait_notify(Some(osd_wakeup.as_ref())) => Wake::Osd,
+                _ = wait_notify(Some(load_wakeup.as_ref())) => Wake::Load,
+                _ = wait_notify(bus_wakeup.as_deref()) => Wake::Bus,
+                _ = wait_mpris(&mut mpris_run) => Wake::MprisDone,
+                _ = async move {
+                    match timer {
+                        Some(timer) => timer.await,
+                        None => std::future::pending().await,
+                    }
+                } => Wake::Tick,
+            }
+        })
+        .await;
+
+        let ticked = matches!(wake, Wake::Tick);
         let mut handled_command = false;
+        let mut pending_mpris = None;
+        match wake {
+            Wake::Command(None) => break,
+            Wake::Command(Some(command)) => {
+                handled_command = true;
+                runtime.handle_command(&mut controller, command, cx).await;
+            }
+            Wake::Mpris(command) => {
+                // UI / 托盘命令始终先于 MPRIS 命令处理，保持原有顺序。
+                pending_mpris = command;
+                if pending_mpris.is_none() {
+                    mpris_rx = None;
+                }
+            }
+            Wake::MprisDone => mpris_run = None,
+            Wake::Osd | Wake::Load | Wake::Bus | Wake::Tick => {}
+        }
+
         while let Ok(command) = runtime.commands.try_recv() {
             handled_command = true;
-            if let Err(error) = tokio_scope::scope(controller.handle(command)).await {
-                runtime.report_error(error.to_string(), cx);
-            }
+            runtime.handle_command(&mut controller, command, cx).await;
+        }
+        if let Some(command) = pending_mpris {
+            handled_command = true;
+            runtime.handle_command(&mut controller, command, cx).await;
         }
         if let Some(receiver) = mpris_rx.as_mut() {
             while let Ok(command) = receiver.try_recv() {
                 handled_command = true;
-                if let Err(error) = tokio_scope::scope(controller.handle(command)).await {
-                    runtime.report_error(error.to_string(), cx);
-                }
+                runtime.handle_command(&mut controller, command, cx).await;
             }
         }
-        // 控制器在命令成功时就广播了目标状态；立即转发，UI / OSD / 托盘
-        // 不必等下一次 48ms 的 bus 轮询。
+
+        if ticked {
+            let now = Instant::now();
+            if interval.is_some_and(|interval| now.saturating_duration_since(last_tick) >= interval)
+            {
+                last_tick = now;
+            }
+            if resync_at.is_some_and(|at| now >= at) {
+                resync_at = None;
+            }
+        }
         if handled_command {
-            runtime.drain_events(mpris.as_ref(), cx).await;
+            resync_at = Some(Instant::now() + COMMAND_RESYNC_DELAY);
         }
-        // MPRIS 的本地服务任务是非 Send 的 future；由播放循环在同一线程轮询，
-        // 每次只 poll 一次，不阻塞主循环。
-        let mut mpris_done = false;
-        if let Some(task) = mpris_run.as_mut() {
-            mpris_done = tokio_scope::scope(async {
-                matches!(futures::poll!(task.as_mut()), std::task::Poll::Ready(()))
-            })
-            .await;
-        }
-        if mpris_done {
-            mpris_run = None;
-        }
-
-        if last_poll.elapsed() >= Duration::from_millis(48) {
-            if let Err(error) = tokio_scope::scope(controller.poll_events()).await {
-                runtime.report_error(error.to_string(), cx);
-            }
-            runtime.drain_events(mpris.as_ref(), cx).await;
-            last_poll = Instant::now();
-        }
-
-        // 后台加载结果（URL / 详情 / 歌词）在每帧应用一次；
-        // 网络请求期间播放循环不再被阻塞。
-        if let Err(error) = controller.poll_load() {
-            runtime.report_error(error.to_string(), cx);
-        }
-        runtime.drain_events(mpris.as_ref(), cx).await;
-
-        sync_osd(&runtime.shared, &runtime.progress, &mut osd_sync, cx);
-
-        cx.background_executor()
-            .timer(Duration::from_millis(16))
+        runtime
+            .settle(&mut controller, mpris.as_ref(), &mut osd_sync, cx)
             .await;
     }
 }
 
+/// 播放中固定 48ms 刷新进度；暂停 / Idle 仅在 OSD 开启时保留 1s 兜底，
+/// 其余情况完全依赖命令、MPRIS、加载结果与 bus 事件唤醒。
+fn tick_interval(state: &PlaybackState) -> Option<Duration> {
+    if state.is_playing() {
+        Some(PROGRESS_INTERVAL)
+    } else if reyalpcisum_desktop_lyrics::enabled() {
+        Some(IDLE_FALLBACK_INTERVAL)
+    } else {
+        None
+    }
+}
+
+async fn recv_mpris(
+    receiver: &mut Option<UnboundedReceiver<PlayerControllerCommand>>,
+) -> Option<PlayerControllerCommand> {
+    let Some(rx) = receiver.as_mut() else {
+        return std::future::pending().await;
+    };
+    let command = rx.recv().await;
+    if command.is_none() {
+        *receiver = None;
+    }
+    command
+}
+
+async fn wait_notify(notify: Option<&Notify>) {
+    match notify {
+        Some(notify) => notify.notified().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn wait_mpris(run: &mut Option<Pin<Box<dyn Future<Output = ()>>>>) {
+    match run {
+        Some(run) => run.as_mut().await,
+        None => std::future::pending().await,
+    }
+}
+
 impl PlaybackRuntime {
+    async fn handle_command(
+        &self,
+        controller: &mut PlayerController,
+        command: PlayerControllerCommand,
+        cx: &mut AsyncApp,
+    ) {
+        if let Err(error) = tokio_scope::scope(controller.handle(command)).await {
+            self.report_error(error.to_string(), cx);
+        }
+    }
+
+    /// 一次唤醒后的统一收敛：bus / 加载结果、UI / MPRIS 事件、OSD 状态。
+    /// 命令之后也会调用，确保 seek 等无状态变化的命令立即校准进度。
+    async fn settle(
+        &self,
+        controller: &mut PlayerController,
+        mpris: Option<&MprisBridge>,
+        osd_sync: &mut OsdSyncState,
+        cx: &mut AsyncApp,
+    ) {
+        if let Err(error) = tokio_scope::scope(controller.poll_events()).await {
+            self.report_error(error.to_string(), cx);
+        }
+        if let Err(error) = controller.poll_load() {
+            self.report_error(error.to_string(), cx);
+        }
+        self.drain_events(mpris, cx).await;
+        sync_osd(&self.shared, &self.progress, &self.osd_epoch, osd_sync, cx);
+    }
+
     async fn publish_snapshot(
         &self,
         controller: &PlayerController,
@@ -358,6 +511,8 @@ struct OsdSyncState {
     last_position: Duration,
     last_preview: Option<Duration>,
     was_enabled: bool,
+    /// 上一次同步时的 OSD 开关代际。
+    last_epoch: u64,
 }
 
 impl OsdSyncState {
@@ -370,6 +525,7 @@ impl OsdSyncState {
             last_position: Duration::ZERO,
             last_preview: None,
             was_enabled: false,
+            last_epoch: 0,
         }
     }
 }
@@ -378,16 +534,21 @@ impl OsdSyncState {
 fn sync_osd(
     shared: &Entity<SharedState>,
     progress: &Entity<ProgressState>,
+    osd_epoch: &AtomicU64,
     sync: &mut OsdSyncState,
     cx: &mut AsyncApp,
 ) {
+    let epoch = osd_epoch.load(Ordering::Acquire);
     if !reyalpcisum_desktop_lyrics::enabled() {
         sync.was_enabled = false;
+        sync.last_epoch = epoch;
         return;
     }
     // OSD 实例可能刚重建：即使缓存未变也要完整重推一次。
-    let resend = !sync.was_enabled;
+    // 用代际而不是只看 enabled，避免“关闭后立刻重开”被合并成一次唤醒时漏推。
+    let resend = !sync.was_enabled || sync.last_epoch != epoch;
     sync.was_enabled = true;
+    sync.last_epoch = epoch;
     let (playing, mode, timeline, position, preview) = cx.update(|cx| {
         let shared = shared.read(cx);
         let progress = progress.read(cx);

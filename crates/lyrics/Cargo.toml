@@ -9,4 +9,5 @@ anyhow = "1.0"
 cosmic-text = "0.19"
 resvg = "0.45"
 rustix = { version = "1", features = ["event"] }
+tokio = { version = "1.54.1", default-features = false, features = ["sync"] }
 x11rb = { version = "0.13", features = ["shape", "cursor", "resource_manager", "render"] }

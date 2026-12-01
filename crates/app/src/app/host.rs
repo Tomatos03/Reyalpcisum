@@ -3,13 +3,12 @@
 //! Wayland 上从托盘恢复窗口需要“新建窗口时消费 SNI 给出的 activation token”，
 //! 因此托盘点击会关闭旧窗口并重建；播放和托盘任务必须留在窗口之外。
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver as StdReceiver, TryRecvError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use gpui::{App, Entity, Task, WeakEntity, WindowHandle, WindowId};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::Notify;
 
 use reyalpcisum_core::library::queue::RepeatMode;
 use reyalpcisum_core::player::controller::PlayerControllerCommand;
@@ -35,6 +34,10 @@ pub struct AppHost {
     close_dialog_open: Arc<AtomicBool>,
     dialog_window: Arc<Mutex<Option<WindowId>>>,
     tray: Arc<Mutex<tray::AppTray>>,
+    /// OSD 开关或拖动预览变化时唤醒播放循环；`Notify` 自动合并连续唤醒。
+    osd_wakeup: Arc<Notify>,
+    /// 每次 OSD 开关自增；播放循环据此判断需要完整重推时间轴。
+    osd_epoch: Arc<AtomicU64>,
 }
 
 impl AppHost {
@@ -48,6 +51,8 @@ impl AppHost {
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (tray_commands, tray_rx) = mpsc::unbounded_channel();
         let (close_dialog_commands, close_dialog_rx) = mpsc::unbounded_channel();
+        let osd_wakeup = Arc::new(Notify::new());
+        let osd_epoch = Arc::new(AtomicU64::new(0));
         let tray = Arc::new(Mutex::new(tray::AppTray::start(tray_commands.clone())));
         let host = Self {
             active_view: active_view.clone(),
@@ -59,6 +64,8 @@ impl AppHost {
             close_dialog_open: Arc::new(AtomicBool::new(false)),
             dialog_window: Arc::new(Mutex::new(None)),
             tray,
+            osd_wakeup: Arc::clone(&osd_wakeup),
+            osd_epoch: Arc::clone(&osd_epoch),
         };
 
         spawn_playback(
@@ -68,6 +75,8 @@ impl AppHost {
             host.progress.clone(),
             Arc::clone(&host.tray),
             command_rx,
+            osd_wakeup,
+            osd_epoch,
             cx,
         );
         spawn_tray(host.clone(), tray_rx, cx);
@@ -169,6 +178,13 @@ impl AppHost {
             shared.set_osd_enabled(enabled);
             cx.notify();
         });
+        self.osd_epoch.fetch_add(1, Ordering::AcqRel);
+        self.osd_wakeup.notify_one();
+    }
+
+    /// 拖动进度预览时让 OSD 时钟立即跟随，不必等兜底 tick。
+    pub fn wake_osd(&self) {
+        self.osd_wakeup.notify_one();
     }
 
     /// 退出：先停托盘和 OSD，再结束进程。
@@ -247,10 +263,15 @@ fn spawn_playback(
     progress: Entity<ProgressState>,
     tray: Arc<Mutex<tray::AppTray>>,
     commands: UnboundedReceiver<PlayerControllerCommand>,
+    osd_wakeup: Arc<Notify>,
+    osd_epoch: Arc<AtomicU64>,
     cx: &mut App,
 ) {
     let task = cx.spawn(async move |cx| {
-        playback::run(service, view, shared, progress, tray, commands, cx).await;
+        playback::run(
+            service, view, shared, progress, tray, commands, osd_wakeup, osd_epoch, cx,
+        )
+        .await;
     });
     keep_alive(task);
 }
@@ -301,79 +322,58 @@ fn spawn_tray(host: AppHost, mut commands: UnboundedReceiver<tray::TrayCommand>,
 }
 
 /// OSD 右上角叉按钮点击后，主程序停止 OSD 线程并同步开关状态。
-/// 注意：不能用阻塞的 `recv()`，否则会卡住 GPUI 前台 executor，窗口无法绘制。
+/// 接收器是异步通道：OSD 未开启时任务挂起，不产生 50ms 轮询。
 fn spawn_osd_events(
     host: AppHost,
-    rx: StdReceiver<reyalpcisum_desktop_lyrics::OsdEvent>,
+    mut rx: UnboundedReceiver<reyalpcisum_desktop_lyrics::OsdEvent>,
     cx: &mut App,
 ) {
     use reyalpcisum_desktop_lyrics::OsdEvent;
 
-    let task = cx.spawn(async move |cx| loop {
-        match rx.try_recv() {
-            Ok(event) => {
-                let _ = cx.update(|cx| match event {
-                    OsdEvent::Prev => {
-                        let _ = host.commands.send(PlayerControllerCommand::Previous);
+    let task = cx.spawn(async move |cx| {
+        while let Some(event) = runtime::scope(rx.recv()).await {
+            let _ = cx.update(|cx| match event {
+                OsdEvent::Prev => {
+                    let _ = host.commands.send(PlayerControllerCommand::Previous);
+                }
+                OsdEvent::Next => {
+                    let _ = host.commands.send(PlayerControllerCommand::Next);
+                }
+                OsdEvent::PlayPause => {
+                    let _ = host.commands.send(PlayerControllerCommand::TogglePlayPause);
+                }
+                OsdEvent::ToggleLike => {
+                    if let Some(view) = host.active_view.lock().ok().and_then(|guard| guard.clone())
+                    {
+                        let _ = view.update(cx, |view, cx| view.toggle_like(cx));
                     }
-                    OsdEvent::Next => {
-                        let _ = host.commands.send(PlayerControllerCommand::Next);
+                }
+                OsdEvent::OpenSettings => {
+                    if let Err(error) =
+                        show_main_window(&host, None, Some(super::state::NavPage::Profile), cx)
+                    {
+                        eprintln!("Open desktop lyrics settings failed: {error}");
                     }
-                    OsdEvent::PlayPause => {
-                        let _ = host.commands.send(PlayerControllerCommand::TogglePlayPause);
-                    }
-                    OsdEvent::ToggleLike => {
-                        if let Some(view) =
-                            host.active_view.lock().ok().and_then(|guard| guard.clone())
-                        {
-                            let _ = view.update(cx, |view, cx| view.toggle_like(cx));
-                        }
-                    }
-                    OsdEvent::OpenSettings => {
-                        if let Err(error) =
-                            show_main_window(&host, None, Some(super::state::NavPage::Profile), cx)
-                        {
-                            eprintln!("Open desktop lyrics settings failed: {error}");
-                        }
-                    }
-                    OsdEvent::Close => {
-                        reyalpcisum_desktop_lyrics::disable();
-                        host.shared.update(cx, |shared, cx| {
-                            shared.set_osd_enabled(false);
-                            cx.notify();
-                        });
-                    }
-                    OsdEvent::ToggleLock | OsdEvent::TogglePassthrough => {}
-                });
-            }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => break,
+                }
+                OsdEvent::Close => {
+                    reyalpcisum_desktop_lyrics::disable();
+                    host.set_osd_enabled(cx, false);
+                }
+                OsdEvent::ToggleLock | OsdEvent::TogglePassthrough => {}
+            });
         }
-        cx.background_executor()
-            .timer(Duration::from_millis(50))
-            .await;
     });
     keep_alive(task);
 }
 
-fn spawn_osd_close(host: AppHost, rx: StdReceiver<()>, cx: &mut App) {
-    let task = cx.spawn(async move |cx| loop {
-        match rx.try_recv() {
-            Ok(()) => {
-                let _ = cx.update(|cx| {
-                    reyalpcisum_desktop_lyrics::disable();
-                    host.shared.update(cx, |shared, cx| {
-                        shared.set_osd_enabled(false);
-                        cx.notify();
-                    });
-                });
-            }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => break,
+fn spawn_osd_close(host: AppHost, mut rx: UnboundedReceiver<()>, cx: &mut App) {
+    let task = cx.spawn(async move |cx| {
+        while runtime::scope(rx.recv()).await.is_some() {
+            let _ = cx.update(|cx| {
+                reyalpcisum_desktop_lyrics::disable();
+                host.set_osd_enabled(cx, false);
+            });
         }
-        cx.background_executor()
-            .timer(Duration::from_millis(50))
-            .await;
     });
     keep_alive(task);
 }

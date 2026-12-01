@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use crate::library::model::Lyric;
@@ -179,6 +180,8 @@ pub struct PlayerController<E: PlayerEngine = GstreamerPlayer> {
     load_generation: u64,
     load_tx: UnboundedSender<LoadProgress>,
     load_rx: UnboundedReceiver<LoadProgress>,
+    /// 后台加载结果到达时唤醒播放循环，避免固定频率轮询 `poll_load`。
+    load_notify: Arc<Notify>,
     load_tasks: Vec<JoinHandle<()>>,
     /// 播放引擎是否已拿到可播放的 URL。`Loading` 且为 false 时 Resume 是 no-op。
     url_ready: bool,
@@ -202,6 +205,7 @@ impl<E: PlayerEngine> PlayerController<E> {
     ) -> (Self, Receiver<PlayerControllerEvent>) {
         let (events, receiver) = mpsc::channel();
         let (load_tx, load_rx) = tokio::sync::mpsc::unbounded_channel();
+        let load_notify = Arc::new(Notify::new());
         (
             Self {
                 queue: PlaybackQueue::new(Vec::new()),
@@ -218,6 +222,7 @@ impl<E: PlayerEngine> PlayerController<E> {
                 load_generation: 0,
                 load_tx,
                 load_rx,
+                load_notify,
                 load_tasks: Vec::new(),
                 url_ready: false,
             },
@@ -252,6 +257,16 @@ impl<E: PlayerEngine> PlayerController<E> {
 
     pub fn is_shuffled(&self) -> bool {
         self.queue.is_shuffled()
+    }
+
+    /// 后台加载结果到达时触发；播放循环用它替代 `poll_load` 的定时轮询。
+    pub fn load_wakeup(&self) -> Arc<Notify> {
+        Arc::clone(&self.load_notify)
+    }
+
+    /// bus 事件到达时触发；引擎不支持时返回 `None`，播放循环退回定时轮询。
+    pub fn event_wakeup(&self) -> Option<Arc<Notify>> {
+        self.player.event_wakeup()
     }
 
     /// 处理一个控制器命令。涉及播放地址解析时会异步等待网络结果。
@@ -511,27 +526,33 @@ impl<E: PlayerEngine> PlayerController<E> {
         } else {
             let service = self.service.clone();
             let tx = self.load_tx.clone();
+            let notify = Arc::clone(&self.load_notify);
             self.load_tasks.push(tokio::spawn(async move {
                 let result = service
                     .song_url(&SongUrlRequest::new(song_id))
                     .await
                     .map_err(ControllerError::from);
                 let _ = tx.send(LoadProgress::Url { generation, result });
+                notify.notify_one();
             }));
         }
 
         let service = self.service.clone();
         let tx = self.load_tx.clone();
+        let notify = Arc::clone(&self.load_notify);
         self.load_tasks.push(tokio::spawn(async move {
             let result = service.song_detail(&SongDetailRequest::new(song_id)).await;
             let _ = tx.send(LoadProgress::Detail { generation, result });
+            notify.notify_one();
         }));
 
         let service = self.service.clone();
         let tx = self.load_tx.clone();
+        let notify = Arc::clone(&self.load_notify);
         self.load_tasks.push(tokio::spawn(async move {
             let result = service.lyric(&LyricRequest::new(song_id)).await;
             let _ = tx.send(LoadProgress::Lyric { generation, result });
+            notify.notify_one();
         }));
 
         Ok(())

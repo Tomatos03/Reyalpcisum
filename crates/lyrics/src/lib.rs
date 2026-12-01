@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+
 pub use config::*;
 pub use projection::{project, Projection, ScrollTwoLineView, TimelineLine};
 
@@ -366,14 +368,14 @@ pub fn set_theme(value: u8) {
 
 /// 右上角叉按钮点击后，OSD 线程只发通知，不直接操作 GPUI 实体。
 struct CloseSignal {
-    tx: Sender<()>,
-    rx: Mutex<Option<Receiver<()>>>,
+    tx: UnboundedSender<()>,
+    rx: Mutex<Option<UnboundedReceiver<()>>>,
 }
 
 fn close_signal() -> &'static CloseSignal {
     static SIGNAL: OnceLock<CloseSignal> = OnceLock::new();
     SIGNAL.get_or_init(|| {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         CloseSignal {
             tx,
             rx: Mutex::new(Some(rx)),
@@ -381,19 +383,20 @@ fn close_signal() -> &'static CloseSignal {
     })
 }
 
-pub fn take_close_receiver() -> Option<Receiver<()>> {
+/// 异步接收 OSD 关闭信号；主程序空闲 await，不再定时 `try_recv`。
+pub fn take_close_receiver() -> Option<UnboundedReceiver<()>> {
     close_signal().rx.lock().ok()?.take()
 }
 
 struct EventSignal {
-    tx: Sender<OsdEvent>,
-    rx: Mutex<Option<Receiver<OsdEvent>>>,
+    tx: UnboundedSender<OsdEvent>,
+    rx: Mutex<Option<UnboundedReceiver<OsdEvent>>>,
 }
 
 fn event_signal() -> &'static EventSignal {
     static SIGNAL: OnceLock<EventSignal> = OnceLock::new();
     SIGNAL.get_or_init(|| {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         EventSignal {
             tx,
             rx: Mutex::new(Some(rx)),
@@ -401,7 +404,8 @@ fn event_signal() -> &'static EventSignal {
     })
 }
 
-pub fn take_event_receiver() -> Option<Receiver<OsdEvent>> {
+/// 异步接收 OSD 工具栏事件；OSD 未开启时任务只是挂起在通道上。
+pub fn take_event_receiver() -> Option<UnboundedReceiver<OsdEvent>> {
     event_signal().rx.lock().ok()?.take()
 }
 

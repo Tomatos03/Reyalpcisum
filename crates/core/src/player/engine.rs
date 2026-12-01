@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use gst::prelude::*;
 use gstreamer as gst;
+use tokio::sync::Notify;
 
 use crate::player::model::{AudioDevice, PlaybackState, PlayerCommand, PlayerError, PlayerEvent};
 use crate::player::trace_enabled;
@@ -22,12 +23,19 @@ pub trait PlayerEngine {
     fn handle(&self, command: &PlayerCommand) -> Result<(), PlayerError>;
     fn position(&self) -> Option<Duration>;
     fn duration(&self) -> Option<Duration>;
+
+    /// 新 bus 事件到达时唤醒播放循环；不支持异步唤醒的引擎返回 `None`。
+    fn event_wakeup(&self) -> Option<Arc<Notify>> {
+        None
+    }
 }
 
 /// GStreamer 播放引擎。持有 playbin、事件通道和 bus watch 守卫。
 pub struct GstreamerPlayer {
     pipeline: gst::Element,
+    bus: gst::Bus,
     events: Sender<PlayerEvent>,
+    events_notify: Arc<Notify>,
     /// playbin 在进入 Paused/Playing 后会把 `uri` 属性读回 null；
     /// 自己记录加载过的地址，避免 Play 被误判为“尚未加载”。
     loaded_uri: Mutex<Option<String>>,
@@ -48,20 +56,24 @@ impl GstreamerPlayer {
             .ok_or_else(|| PlayerError::Create("playbin 没有 bus".into()))?;
 
         let (events, receiver) = mpsc::channel();
+        let events_notify = Arc::new(Notify::new());
         let stop = Arc::new(AtomicBool::new(false));
         let suppress_state_events = Arc::new(AtomicBool::new(false));
         let worker = spawn_bus_worker(
             pipeline.clone(),
-            bus,
+            bus.clone(),
             events.clone(),
             Arc::clone(&stop),
             Arc::clone(&suppress_state_events),
+            Arc::clone(&events_notify),
         );
 
         Ok((
             Self {
                 pipeline,
+                bus,
                 events,
+                events_notify,
                 loaded_uri: Mutex::new(None),
                 suppress_state_events,
                 stop,
@@ -255,11 +267,18 @@ impl PlayerEngine for GstreamerPlayer {
     fn duration(&self) -> Option<Duration> {
         GstreamerPlayer::duration(self)
     }
+
+    fn event_wakeup(&self) -> Option<Arc<Notify>> {
+        Some(Arc::clone(&self.events_notify))
+    }
 }
 
 impl Drop for GstreamerPlayer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // bus worker 阻塞在 pop_filtered 上；flush 让 pop 立即返回 None，
+        // 否则 join 会一直等到下一条 bus 消息。
+        self.bus.set_flushing(true);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -273,10 +292,10 @@ fn spawn_bus_worker(
     events: Sender<PlayerEvent>,
     stop: Arc<AtomicBool>,
     suppress_state_events: Arc<AtomicBool>,
+    events_notify: Arc<Notify>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         let mut last_state: Option<PlaybackState> = None;
-        let timeout = gst::ClockTime::from_mseconds(100);
         let watched = &[
             gst::MessageType::Eos,
             gst::MessageType::Error,
@@ -285,8 +304,9 @@ fn spawn_bus_worker(
         let pipeline_object: gst::Object = pipeline.clone().upcast();
 
         while !stop.load(Ordering::Relaxed) {
-            let Some(message) = bus.timed_pop_filtered(timeout, watched) else {
-                continue;
+            // 阻塞等待，Drop 时由 set_flushing(true) 解除。
+            let Some(message) = bus.pop_filtered(watched) else {
+                break;
             };
 
             let keep_going = match message.view() {
@@ -352,6 +372,7 @@ fn spawn_bus_worker(
             if !keep_going || stop.load(Ordering::Relaxed) {
                 break;
             }
+            events_notify.notify_one();
         }
     })
 }

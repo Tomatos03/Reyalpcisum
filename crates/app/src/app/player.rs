@@ -233,6 +233,9 @@ impl super::AppView {
             shared.set_scrub_dragging(true);
             cx.notify();
         });
+        if reyalpcisum_desktop_lyrics::enabled() {
+            self.host.wake_osd();
+        }
     }
 
     /// 松手：只在这里真正 seek，拖动过程不发命令。
