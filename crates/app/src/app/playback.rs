@@ -587,6 +587,29 @@ fn sync_tray(
     });
 }
 
+/// 高频进度事件只刷新 ProgressState 相关子视图，不进入根视图通知路径。
+fn is_progress_event(event: &PlayerControllerEvent) -> bool {
+    matches!(
+        event,
+        PlayerControllerEvent::PositionChanged { .. }
+            | PlayerControllerEvent::DurationChanged { .. }
+    )
+}
+
+/// 低频事件是否必须让当前 AppView 重绘。
+///
+/// 播放条与沉浸页的播放按钮在 `AppView::render` 中直接读取 SharedState；
+/// vendored GPUI 对普通 Entity 的 notify 不会失效已缓存的根视图，
+/// 所以共享快照变化时必须显式 notify 根视图。视图本地状态变化同理。
+/// 高频进度由 ProgressState 单独刷新，不触发整棵 AppView 重建。
+fn view_refresh_needed(
+    event: &PlayerControllerEvent,
+    shared_changed: bool,
+    view_changed: bool,
+) -> bool {
+    !is_progress_event(event) && (shared_changed || view_changed)
+}
+
 fn publish(
     shared: &Entity<SharedState>,
     progress: &Entity<ProgressState>,
@@ -623,11 +646,7 @@ fn publish(
         cx.update(|cx| shared.update(cx, |shared, _| shared.apply_playback_event(&event)));
     let shared_applied = true;
 
-    let is_progress = matches!(
-        &event,
-        PlayerControllerEvent::PositionChanged { .. }
-            | PlayerControllerEvent::DurationChanged { .. }
-    );
+    let is_progress = is_progress_event(&event);
 
     if is_progress {
         let _ = cx.update(|cx| {
@@ -654,22 +673,24 @@ fn publish(
     }
     sync_tray(tray, shared, &event, cx);
     let current = view.lock().ok().and_then(|guard| guard.clone());
-    let view_updated = if let Some(current) = current {
+    let (view_changed, view_notified) = if let Some(current) = current {
         current
             .update(cx, |view, cx| {
-                let changed = view.apply_playback_event(event, cx);
-                if changed {
+                let changed = view.apply_playback_event(&event, cx);
+                // 共享快照变化也要重绘根视图：播放条与沉浸页直接读取它。
+                let notify = view_refresh_needed(&event, shared_changed, changed);
+                if notify {
                     cx.notify();
                 }
-                changed
+                (changed, notify)
             })
-            .unwrap_or(false)
+            .unwrap_or((false, false))
     } else {
-        false
+        (false, false)
     };
     if let Some(event) = event_desc {
         eprintln!(
-            "[player-trace] publish event={event} shared_applied={shared_applied} shared_changed={shared_changed} view_updated={view_updated}"
+            "[player-trace] publish event={event} shared_applied={shared_applied} shared_changed={shared_changed} view_changed={view_changed} view_notified={view_notified}"
         );
     }
 }
@@ -798,6 +819,7 @@ fn timeline_from_lyric(lyric: &Lyric) -> Vec<TimelineLine> {
 mod tests {
     use super::*;
     use reyalpcisum_core::library::model::LyricLine;
+    use reyalpcisum_core::player::model::TrackInfo;
 
     #[test]
     fn timeline_follows_lyric_order_and_text() {
@@ -903,6 +925,49 @@ mod tests {
             Some(start),
             start + MPRIS_VOLUME_INTERVAL
         ));
+    }
+
+    #[test]
+    fn low_frequency_events_refresh_the_app_view() {
+        let events = [
+            PlayerControllerEvent::StateChanged {
+                state: PlaybackState::Playing,
+            },
+            PlayerControllerEvent::TrackInfoChanged {
+                track: Some(TrackInfo::new(
+                    7,
+                    "标题",
+                    "艺术家",
+                    Duration::from_secs(3),
+                    None,
+                )),
+            },
+        ];
+        let mut shared = SharedState::new();
+        for event in &events {
+            let shared_changed = shared.apply_playback_event(event);
+            assert!(shared_changed, "{event:?} 应改变共享快照");
+            assert!(!is_progress_event(event));
+            assert!(view_refresh_needed(event, shared_changed, false));
+            assert!(view_refresh_needed(event, false, true));
+            assert!(!view_refresh_needed(event, false, false));
+        }
+    }
+
+    #[test]
+    fn progress_events_never_refresh_the_whole_app_view() {
+        let events = [
+            PlayerControllerEvent::PositionChanged {
+                position: Duration::from_secs(5),
+            },
+            PlayerControllerEvent::DurationChanged {
+                duration: Duration::from_secs(180),
+            },
+        ];
+        for event in &events {
+            assert!(is_progress_event(event));
+            assert!(!view_refresh_needed(event, true, true));
+        }
     }
 
     #[test]

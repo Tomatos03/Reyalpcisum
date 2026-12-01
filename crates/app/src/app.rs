@@ -2525,16 +2525,17 @@ impl AppView {
     }
 
     /// 共享快照已由播放任务写入；这里只同步当前主窗口自己的选择状态。
-    /// 返回当前视图是否真的有状态变化；未变化时调用方不得 notify。
+    /// 返回本地状态是否变化；调用方还需在 SharedState 变化时重绘根视图，
+    /// 因为播放条/沉浸页在 render 中直接读取共享快照。
     pub(super) fn apply_playback_event(
         &mut self,
-        event: PlayerControllerEvent,
+        event: &PlayerControllerEvent,
         cx: &mut Context<Self>,
     ) -> bool {
         let mut changed = false;
         if let PlayerControllerEvent::CurrentSongChanged {
             song_id: Some(song_id),
-        } = &event
+        } = event
         {
             if self.selected_song_id != Some(*song_id) {
                 self.selected_song_id = Some(*song_id);
