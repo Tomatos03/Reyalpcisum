@@ -5636,6 +5636,7 @@ dependencies = [
  "anyhow",
  "cosmic-text",
  "resvg 0.45.1",
+ "rustix",
  "x11rb",
 ]
 

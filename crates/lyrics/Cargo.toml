@@ -8,4 +8,5 @@ description = "Reyalpcisum 的 X11/XWayland 自绘桌面歌词 OSD"
 anyhow = "1.0"
 cosmic-text = "0.19"
 resvg = "0.45"
+rustix = { version = "1", features = ["event"] }
 x11rb = { version = "0.13", features = ["shape", "cursor", "resource_manager", "render"] }

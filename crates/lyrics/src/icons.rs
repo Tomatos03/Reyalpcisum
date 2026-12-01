@@ -23,6 +23,8 @@ fn svg(name: &str, color: &str) -> Option<String> {
         "play" => format!("<path d=\"m8 5 11 7-11 7Z\" {filled}/>"),
         "pause" => format!("<path d=\"M8 5v14M16 5v14\" {stroke}/>"),
         "next" => format!("<path d=\"M4 5 11 12 4 19V5Zm9 0 7 7-7 7V5Z\" {filled}/>"),
+        "earlier" => format!("<path d=\"M11 5 4 12l7 7M20 5l-7 7 7 7\" {stroke}/>"),
+        "later" => format!("<path d=\"M4 5l7 7-7 7M13 5l7 7-7 7\" {stroke}/>"),
         "like" => format!("<path d=\"M20.8 8.8c0 5.1-8.8 11-8.8 11s-8.8-5.9-8.8-11A4.8 4.8 0 0 1 12 6.4a4.8 4.8 0 0 1 8.8 2.4Z\" {stroke}/>"),
         "liked" => format!("<path d=\"M20.8 8.8c0 5.1-8.8 11-8.8 11s-8.8-5.9-8.8-11A4.8 4.8 0 0 1 12 6.4a4.8 4.8 0 0 1 8.8 2.4Z\" {filled}/>"),
         "lock" => format!("<rect x=\"5\" y=\"10\" width=\"14\" height=\"11\" rx=\"2\" {stroke}/><path d=\"M8 10V7a4 4 0 1 1 8 0v3\" {stroke}/>"),

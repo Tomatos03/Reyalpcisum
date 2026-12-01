@@ -10,7 +10,9 @@ use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, Sw
 
 use crate::{
     config, icons,
-    render::{blend, fill_rounded_rect_aa, PixelRect, ToolbarButton, ToolbarHit, CARD_Y},
+    render::{
+        blend, fill_rounded_rect_aa, PixelRect, ToolbarButton, ToolbarHit, ToolbarState, CARD_Y,
+    },
     OsdFrame,
 };
 
@@ -24,50 +26,68 @@ const ACTION: i32 = 36;
 const GAP: i32 = 12;
 /// 胶囊底边与歌词卡片顶边的距离。
 const GAP_ABOVE: i32 = 14;
+/// 工具栏位于卡片下方时，胶囊顶边与卡片底边的距离。
+const GAP_BELOW: i32 = 14;
+/// 胶囊与屏幕边缘之间保留的安全边距。
+const SCREEN_MARGIN: i32 = 8;
+/// 当前位于下方时，上方胶囊顶部需恢复到该位置才切回上方（滞回阈值）。
+const RESTORE_MARGIN: i32 = 24;
 const ICON: u32 = 18;
-/// 窗口顶部预留给 tooltip 的空间：提示框位于按钮正上方。
+/// 胶囊在工具栏窗口内的顶部偏移。窗口上方这段空间保持透明，胶囊的屏幕
+/// 位置由它决定；它不再用于在按钮上方预留 tooltip。
 const TOOLTIP_TOP: i32 = 38;
+/// tooltip 与胶囊下沿的间距。
+const TOOLTIP_GAP: i32 = 6;
+/// tooltip 容器高度。
+const TOOLTIP_HEIGHT: i32 = 30;
+/// tooltip 容器圆角：微圆角矩形，而非胶囊形。
+const TOOLTIP_RADIUS: i32 = 6;
+/// tooltip 左右内边距。
+const TOOLTIP_PAD_X: i32 = 10;
+/// tooltip 左右边缘距窗口边缘的最小留白。
+const TOOLTIP_MARGIN: i32 = 4;
 /// 胶囊下方预留的柔和阴影空间。
 const SHADOW_PAD: i32 = 10;
+/// 入场起点相对目标位置上移的距离：窗口自上方 10px 滑入。
+const REVEAL_OFFSET: i32 = 10;
+/// 穿透模式悬停带在阴影之下额外延伸的高度：覆盖歌词卡片上沿内侧，
+/// 并保证窗口隐藏（整体上移 10px）时视觉把手仍落在输入区内。
+const BAND_PAD: i32 = 30;
 
 const REVEAL_MS: u64 = 320;
 const HIDE_MS: u64 = 220;
 /// 鼠标移出后的宽限时间：期间重新进入任一窗口都会取消隐藏。
 pub const LEAVE_GRACE: Duration = Duration::from_millis(200);
 
-/// 单色配色：激活态用主题前景色 + 实心图标，未激活用灰色描边图标。
-/// 背景与歌词卡片共用 tint，跟随明暗主题，保持克制的单色视觉。
-const INK_DARK: &str = "#f5f5f7";
-const INK_LIGHT: &str = "#1d1d1f";
-const MUTED_DARK: &str = "#98989e";
-const MUTED_LIGHT: &str = "#6e6e73";
+/// 工具栏背景（胶囊与 tooltip）的固定不透明度（百分比）。
+/// 设置页的透明度只作用于歌词卡片，不改变工具栏观感。
+pub const TOOLBAR_BG_OPACITY: u8 = 92;
 
+/// 主图标色：来自 `config` 的统一调色板，不在本模块维护亮暗常量。
 fn ink() -> &'static str {
-    if config::resolved_dark() {
-        INK_DARK
-    } else {
-        INK_LIGHT
-    }
+    config::ink_hex()
 }
+/// 弱化图标色：来自 `config` 的统一调色板。
 fn muted() -> &'static str {
-    if config::resolved_dark() {
-        MUTED_DARK
-    } else {
-        MUTED_LIGHT
-    }
-}
-fn outline_color(alpha: u8) -> Color {
-    if config::resolved_dark() {
-        Color::rgba(0xFF, 0xFF, 0xFF, alpha)
-    } else {
-        Color::rgba(0x1D, 0x1D, 0x1F, alpha)
-    }
+    config::muted_hex()
 }
 
-const BUTTONS: [ToolbarButton; 8] = [
+/// 工具栏背景不透明度（百分比），供窗口内容键复用。
+pub fn background_opacity() -> u8 {
+    TOOLBAR_BG_OPACITY
+}
+/// 分隔线与 hover / 按压圆底：使用调色板的 outline 颜色。
+fn outline_color(alpha: u8) -> Color {
+    let (r, g, b) = config::theme_palette().outline;
+    Color::rgba(r, g, b, alpha)
+}
+
+const BUTTONS: [ToolbarButton; 10] = [
+    ToolbarButton::SyncEarlier,
     ToolbarButton::Prev,
     ToolbarButton::PlayPause,
     ToolbarButton::Next,
+    ToolbarButton::SyncLater,
     ToolbarButton::Like,
     ToolbarButton::Lock,
     ToolbarButton::Through,
@@ -81,12 +101,98 @@ pub fn width() -> u16 {
     (2 * PAD_X + n * ACTION + (n - 1) * GAP) as u16
 }
 
+/// 分隔线中心：落在相邻两个按钮之间的空隙正中。
+///
+/// 若按「按钮中心 → 下一按钮左边」取中点，落点会偏进左侧按钮矩形，
+/// 而 hover / 按压圆底绘制在静态图层之上，会把这根线盖住。取间隙正中
+/// 可保证分隔线永远不被按钮悬停背景遮挡。
+fn separator_x() -> i16 {
+    let hits = hits();
+    let sep = BUTTONS
+        .iter()
+        .position(|button| *button == ToolbarButton::SyncLater)
+        .expect("分隔线需要 SyncLater 按钮");
+    let left = hits[sep].x + hits[sep].width as i16;
+    let right = hits[sep + 1].x;
+    (left + right) / 2
+}
+
 pub fn capsule_height() -> u16 {
     (ACTION + 2 * PAD_Y) as u16
 }
 
 pub fn window_height() -> u16 {
-    (TOOLTIP_TOP + ACTION + 2 * PAD_Y + SHADOW_PAD) as u16
+    (TOOLTIP_TOP + ACTION + 2 * PAD_Y + SHADOW_PAD + BAND_PAD) as u16
+}
+
+/// 工具栏相对歌词卡片的展示侧。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ToolbarPlacement {
+    #[default]
+    Above,
+    Below,
+}
+
+/// 穿透模式悬停带的基础几何（相对窗口，展开态）。
+///
+/// 它是穿透模式下的事件 / 拖拽输入带，不再直接代表“歌词 UI 上沿”的唤出
+/// 触发；是否唤出工具栏由歌词窗口侧的把手命中区（`render::grip_hit_rect`）决定。
+/// 它仍与胶囊同属一个窗口且与胶囊输入区无缝衔接，因此鼠标在「悬停带 → 胶囊」
+/// 之间移动不会产生跨窗口 Enter/Leave，避免宽限期误判。
+///
+/// - `Above`：从胶囊底边延伸到窗口底部，屏幕位置上覆盖胶囊下方的间隙与
+///   歌词卡片上沿；
+/// - `Below`：窗口顶部透明区（胶囊上方），屏幕位置上覆盖卡片底边附近。
+///
+/// 实际输入区请用 [`hover_band_input`] 做动画位移补偿。
+pub fn hover_band(placement: ToolbarPlacement) -> PixelRect {
+    match placement {
+        ToolbarPlacement::Above => PixelRect {
+            x: 0,
+            y: (TOOLTIP_TOP + ACTION + 2 * PAD_Y) as i16,
+            width: width(),
+            height: (SHADOW_PAD + BAND_PAD) as u16,
+        },
+        ToolbarPlacement::Below => PixelRect {
+            x: 0,
+            y: 0,
+            width: width(),
+            height: TOOLTIP_TOP as u16,
+        },
+    }
+}
+
+/// 穿透模式实际使用的输入区：把悬停带**面向胶囊的那条边**固定在展开态位置。
+///
+/// 动画期间窗口整体位移 `offset`（`Above` 隐藏时 -10px，`Below` 隐藏时 +10px）。
+/// 若输入区跟着窗口走，光标停在该边缘附近会被移出输入区，触发 Leave → 收起
+/// → 再 Enter 的循环。这里用 `-offset` 抵消位移，使锚定边在屏幕上保持不动；
+/// 另一侧随窗口收缩，收缩只会让可悬停范围变小，不会把光标「扫进」输入区。
+///
+/// `offset` = 当前窗口 Y − 目标 Y（0 表示已展开）。
+pub fn hover_band_input(offset: i32, placement: ToolbarPlacement) -> PixelRect {
+    let base = hover_band(placement);
+    match placement {
+        ToolbarPlacement::Above => {
+            let y = base.y as i32 - offset;
+            PixelRect {
+                x: base.x,
+                y: y as i16,
+                width: base.width,
+                height: (window_height() as i32 - y) as u16,
+            }
+        }
+        ToolbarPlacement::Below => {
+            // 悬停带位于窗口顶部：屏幕下沿固定，窗口隐藏（+10px）时只从顶部收缩。
+            let height = (base.height as i32 - offset).max(0);
+            PixelRect {
+                x: base.x,
+                y: 0,
+                width: base.width,
+                height: height as u16,
+            }
+        }
+    }
 }
 
 /// 按钮命中区，坐标相对于工具栏窗口左上角。
@@ -115,20 +221,117 @@ pub fn capsule_rect() -> PixelRect {
     }
 }
 
-/// 水平居中、垂直置于卡片正上方。窗口顶部含 tooltip 空间，因此整体上移，
-/// 使胶囊屏幕位置与「窗口顶部即胶囊顶部」时完全一致。
+/// 胶囊的输入区：屏幕范围锚定在「隐藏态胶囊顶部 → 展开态胶囊底部」。
+///
+/// 与悬停带同理，入场/退场时窗口整体位移不能让输入区从指针下方滑走。
+/// `Above` 时上沿比展开态高 `REVEAL_OFFSET`，下沿与悬停带衔接；`Below` 时
+/// 锚定边换到胶囊顶部（与顶部悬停带衔接），下沿向窗口底部扩展。因此光标
+/// 停在正在移动的胶囊边缘也不会掉出输入区。`offset` = 当前窗口 Y − 目标 Y。
+pub fn capsule_input(offset: i32, placement: ToolbarPlacement) -> PixelRect {
+    let base = capsule_rect();
+    let grow = REVEAL_OFFSET;
+    match placement {
+        ToolbarPlacement::Above => PixelRect {
+            x: base.x,
+            y: (base.y as i32 - grow - offset) as i16,
+            width: base.width,
+            height: (base.height as i32 + grow) as u16,
+        },
+        ToolbarPlacement::Below => PixelRect {
+            x: base.x,
+            y: (base.y as i32 - offset) as i16,
+            width: base.width,
+            height: (base.height as i32 + grow) as u16,
+        },
+    }
+}
+
+/// 依据歌词窗口与屏幕高度选择工具栏展示侧。
+///
+/// 判断对象是胶囊本体（真正可点击的区域），不是工具栏窗口顶部的透明内边距。
+/// 上方胶囊进入屏幕顶部 `SCREEN_MARGIN` 就切到下方；当前在下方时，只有上方
+/// 胶囊顶部恢复到 `RESTORE_MARGIN` 才切回上方，形成滞回，避免拖动时反复翻转。
+/// 两侧都不满足时保持 `current`，由 [`geometry`] 做屏幕内夹取。
+pub fn choose_placement(
+    lyrics_y: i32,
+    card_height: i32,
+    screen_height: i32,
+    current: ToolbarPlacement,
+) -> ToolbarPlacement {
+    let capsule = capsule_height() as i32;
+    let card_top = lyrics_y + CARD_Y;
+    let above_top = card_top - GAP_ABOVE - capsule;
+    let above_bottom = above_top + capsule;
+    let below_top = card_top + card_height + GAP_BELOW;
+    let below_bottom = below_top + capsule;
+    let limit = screen_height - SCREEN_MARGIN;
+
+    let above_ok = above_top >= SCREEN_MARGIN && above_bottom <= limit;
+    let below_ok = below_top >= SCREEN_MARGIN && below_bottom <= limit;
+
+    match current {
+        ToolbarPlacement::Above => {
+            if above_top < SCREEN_MARGIN && below_ok {
+                ToolbarPlacement::Below
+            } else if !above_ok && below_ok {
+                ToolbarPlacement::Below
+            } else {
+                ToolbarPlacement::Above
+            }
+        }
+        ToolbarPlacement::Below => {
+            if above_top >= RESTORE_MARGIN && above_ok {
+                ToolbarPlacement::Above
+            } else if !below_ok && above_ok {
+                ToolbarPlacement::Above
+            } else {
+                ToolbarPlacement::Below
+            }
+        }
+    }
+}
+
+/// 水平居中；垂直按 `placement` 置于卡片上方或下方。窗口顶部含 tooltip 空间，
+/// 因此两侧都整体上移 `TOOLTIP_TOP`，使胶囊屏幕位置与「窗口顶部即胶囊顶部」
+/// 时完全一致。最后做兜底夹取，保证屏幕过矮时胶囊至少可见可操作。
 /// X = X_lyrics + (W_lyrics - W_toolbar)/2
-pub fn geometry(lyrics_x: i32, lyrics_y: i32, lyrics_width: u16) -> (i32, i32) {
+pub fn geometry(
+    lyrics_x: i32,
+    lyrics_y: i32,
+    lyrics_width: u16,
+    card_height: i32,
+    screen_height: i32,
+    placement: ToolbarPlacement,
+) -> (i32, i32) {
     let x = lyrics_x + (lyrics_width as i32 - width() as i32) / 2;
     let card_top = lyrics_y + CARD_Y;
-    let y = card_top - GAP_ABOVE - capsule_height() as i32 - TOOLTIP_TOP;
+    let capsule = capsule_height() as i32;
+    let mut y = match placement {
+        ToolbarPlacement::Above => card_top - GAP_ABOVE - capsule - TOOLTIP_TOP,
+        // 胶囊顶边位于卡片底边下方 GAP_BELOW；窗口顶部透明区仍在胶囊上方。
+        ToolbarPlacement::Below => card_top + card_height + GAP_BELOW - TOOLTIP_TOP,
+    };
+
+    let mut capsule_top = y + TOOLTIP_TOP;
+    if capsule_top < SCREEN_MARGIN {
+        y += SCREEN_MARGIN - capsule_top;
+        capsule_top = y + TOOLTIP_TOP;
+    }
+    let capsule_bottom = capsule_top + capsule;
+    let limit = screen_height - SCREEN_MARGIN;
+    if capsule_bottom > limit {
+        y -= capsule_bottom - limit;
+    }
     (x, y)
 }
 
-/// 入场起点：就在目标位置上方 10px，随后轻微下滑淡入。
-/// 不再从歌词卡片内部弹出，避免「崩出来」的突兀感。
-pub fn hidden_y(lyrics_y: i32) -> i32 {
-    lyrics_y + CARD_Y - GAP_ABOVE - capsule_height() as i32 - TOOLTIP_TOP - 10
+/// 入场起点：在目标位置、面向歌词卡片的一侧外移 10px，随后滑入淡入。
+/// `Above` 从上方、`Below` 从下方进入，避免「崩出来」的突兀感。
+pub fn hidden_y(target_y: i32, placement: ToolbarPlacement) -> i32 {
+    match placement {
+        ToolbarPlacement::Above => target_y - REVEAL_OFFSET,
+        ToolbarPlacement::Below => target_y + REVEAL_OFFSET,
+    }
 }
 
 /// 柔和的减速曲线 cubic-bezier(0.25, 1, 0.5, 1)，无超调、无回弹，
@@ -193,6 +396,11 @@ impl Reveal {
         self.value
     }
 
+    /// 进度尚未到达目标：主循环需要按 60Hz 继续 tick。
+    pub fn is_animating(&self) -> bool {
+        self.value != self.to
+    }
+
     pub fn set_target(&mut self, target: f32) {
         let target = target.clamp(0.0, 1.0);
         if (self.to - target).abs() < 0.001 {
@@ -228,12 +436,12 @@ pub struct ToolbarRenderer {
     font_system: FontSystem,
     cache: SwashCache,
     buffer: Buffer,
-    /// 静态图层：阴影 + 与歌词卡片同配色的胶囊 + 分隔线。
+    /// 静态图层：固定不透明度的胶囊底色与分隔线，始终绘制。
     base: Vec<u8>,
     /// 复用的输出缓冲：动画期间零分配。
     scratch: Vec<u8>,
-    /// (background opacity, transparent mode) 变化时重建静态图层。
-    base_key: (u8, bool, bool),
+    /// (background opacity, dark) 变化时重建静态图层；与歌词透明配置无关。
+    base_key: (u8, bool),
 }
 
 impl ToolbarRenderer {
@@ -247,17 +455,17 @@ impl ToolbarRenderer {
             buffer,
             base: vec![0u8; size],
             scratch: vec![0u8; size],
-            base_key: (u8::MAX, false, false),
+            base_key: (u8::MAX, false),
         };
         renderer.rebuild_base();
         renderer
     }
 
-    /// 背景完全复用歌词卡片的配色规则：同一 tint、同一 opacity、同一透明模式。
+    /// 胶囊底色与分隔线始终按固定工具栏不透明度绘制，与歌词卡片的透明度、
+    /// 完全透明状态和虚线辅助边框完全解耦；颜色只随明暗主题变化。
     fn rebuild_base(&mut self) {
-        let no_bg = config::no_background();
-        let opacity = if no_bg { 0 } else { config::opacity() };
-        let dark = config::resolved_dark();
+        let opacity = background_opacity();
+        let palette = config::theme_palette();
         let width = width();
         let height = window_height();
         let capsule = capsule_height() as i32;
@@ -265,82 +473,24 @@ impl ToolbarRenderer {
         let base = &mut self.base;
         base.fill(0);
 
-        if !no_bg {
-            // 单层 tint 底色，与歌词卡片共用同一主题配色。
-            let (r, g, b) = config::background_tint();
-            let alpha = ((opacity as u32 * 255) / 100).min(255) as u8;
-            fill_rounded_rect_aa(
-                base,
-                width,
-                height,
-                0,
-                TOOLTIP_TOP,
-                width as i32,
-                capsule,
-                radius,
-                Color::rgba(r, g, b, alpha),
-            );
-        } else {
-            // 透明模式：极淡底色 + 细轮廓标出热区（与卡片 hover 一致）。
-            fill_rounded_rect_aa(
-                base,
-                width,
-                height,
-                0,
-                TOOLTIP_TOP,
-                width as i32,
-                capsule,
-                radius,
-                outline_color(10),
-            );
-            fill_rounded_rect_aa(
-                base,
-                width,
-                height,
-                0,
-                TOOLTIP_TOP,
-                width as i32,
-                1,
-                0,
-                outline_color(30),
-            );
-            fill_rounded_rect_aa(
-                base,
-                width,
-                height,
-                0,
-                TOOLTIP_TOP + capsule - 1,
-                width as i32,
-                1,
-                0,
-                outline_color(30),
-            );
-            fill_rounded_rect_aa(
-                base,
-                width,
-                height,
-                0,
-                TOOLTIP_TOP,
-                1,
-                capsule,
-                0,
-                outline_color(30),
-            );
-            fill_rounded_rect_aa(
-                base,
-                width,
-                height,
-                width as i32 - 1,
-                TOOLTIP_TOP,
-                1,
-                capsule,
-                0,
-                outline_color(30),
-            );
-        }
+        // 单层 tint 底色，与歌词卡片共用同一主题调色板。
+        let (r, g, b) = palette.background;
+        let alpha = ((opacity as u32 * 255) / 100).min(255) as u8;
+        fill_rounded_rect_aa(
+            base,
+            width,
+            height,
+            0,
+            TOOLTIP_TOP,
+            width as i32,
+            capsule,
+            radius,
+            Color::rgba(r, g, b, alpha),
+        );
 
-        let hits = hits();
-        let mid = (hits[2].x + hits[2].width as i16 / 2 + hits[3].x) / 2;
+        // 分隔线属于胶囊本身，任何歌词状态下都保留。
+        // 放在「歌词延后」与「收藏」之间，将播放控制与状态控制分组。
+        let mid = separator_x();
         fill_rounded_rect_aa(
             base,
             width,
@@ -353,7 +503,7 @@ impl ToolbarRenderer {
             outline_color(40),
         );
 
-        self.base_key = (opacity, no_bg, dark);
+        self.base_key = (opacity, palette.dark);
     }
 
     /// 生成满不透明度的 ARGB 帧缓冲。整体淡入淡出交给 XRender 遮罩完成，
@@ -364,16 +514,23 @@ impl ToolbarRenderer {
         hovered: Option<ToolbarButton>,
         pressed: Option<ToolbarButton>,
     ) -> &[u8] {
-        let no_bg = config::no_background();
-        let theme_opacity = if no_bg { 0 } else { config::opacity() };
-        let dark = config::resolved_dark();
-        if self.base_key != (theme_opacity, no_bg, dark) {
+        let bg_opacity = background_opacity();
+        let palette = config::theme_palette();
+        if self.base_key != (bg_opacity, palette.dark) {
             self.rebuild_base();
         }
         let ink = ink();
         let muted = muted();
         let width = width();
         let height = window_height();
+        // 一帧只用一份状态快照：图标选择与 tooltip 文案都从这里读取，
+        // 保证点击后同一帧内两者同步切换。
+        let state = ToolbarState {
+            playing: frame.playing,
+            liked: config::liked(),
+            locked: config::locked(),
+            passthrough: config::passthrough(),
+        };
         self.scratch.copy_from_slice(&self.base);
         let alpha = 1.0f32;
 
@@ -381,29 +538,31 @@ impl ToolbarRenderer {
             let (name, color) = match hit.button {
                 ToolbarButton::Prev => ("prev", ink),
                 ToolbarButton::PlayPause => {
-                    if frame.playing {
+                    if state.playing {
                         ("pause", ink)
                     } else {
                         ("play", ink)
                     }
                 }
                 ToolbarButton::Next => ("next", ink),
+                ToolbarButton::SyncEarlier => ("earlier", ink),
+                ToolbarButton::SyncLater => ("later", ink),
                 ToolbarButton::Like => {
-                    if config::liked() {
+                    if state.liked {
                         ("liked", ink)
                     } else {
                         ("like", muted)
                     }
                 }
                 ToolbarButton::Lock => {
-                    if config::locked() {
+                    if state.locked {
                         ("lock", ink)
                     } else {
                         ("unlock", muted)
                     }
                 }
                 ToolbarButton::Through => {
-                    if config::passthrough() {
+                    if state.passthrough {
                         ("through", ink)
                     } else {
                         ("through", muted)
@@ -444,42 +603,35 @@ impl ToolbarRenderer {
             );
         }
 
-        // 标准 tooltip：位于按钮正上方、与胶囊留 6px 间距。它完全落在窗口
-        // 顶部的预留区内，既不会压到歌词卡片，也不会与胶囊形状粘连。
+        // 标准 tooltip：位于按钮下方 / 胶囊下沿下方 6px，水平对准按钮中心。
+        // 容器为微圆角矩形，靠近窗口左右边缘时自动向内收敛，不溢出窗口。
         if let Some(button) = hovered {
-            let label = button.tooltip(frame.playing);
+            let label = button.tooltip(state);
             let label_width = measure_label(&mut self.font_system, &mut self.buffer, label) as i32;
-            let box_width = label_width + 20;
-            let box_height = 30;
-            let center = hit_center(button);
-            let x = (center - box_width / 2).clamp(4, width as i32 - box_width - 4);
-            let y = TOOLTIP_TOP - box_height;
+            let box_width = label_width + 2 * TOOLTIP_PAD_X;
+            let rect = tooltip_rect(hit_center(button), box_width);
 
-            let (r, g, b) = config::background_tint();
-            let fill_alpha = if config::no_background() {
-                210
-            } else {
-                ((config::opacity() as u32 * 255) / 100).min(255) as u8
-            };
+            let (r, g, b) = palette.background;
+            // tooltip 与胶囊使用同一固定不透明度，不随歌词透明配置变化。
+            let fill_alpha = ((bg_opacity as u32 * 255) / 100).min(255) as u8;
             fill_rounded_rect_aa(
                 &mut self.scratch,
                 width,
                 height,
-                x,
-                y,
-                box_width,
-                box_height,
-                8,
+                rect.x as i32,
+                rect.y as i32,
+                rect.width as i32,
+                rect.height as i32,
+                TOOLTIP_RADIUS,
                 Color::rgba(r, g, b, fill_alpha),
             );
-            draw_label(
+            draw_label_centered(
                 &mut self.font_system,
                 &mut self.cache,
                 &mut self.buffer,
                 &mut self.scratch,
                 label,
-                x + 10,
-                y + 10,
+                rect,
                 alpha,
             );
         }
@@ -554,25 +706,75 @@ fn measure_label(font_system: &mut FontSystem, buffer: &mut Buffer, text: &str) 
         .sum()
 }
 
-fn draw_label(
+/// tooltip 容器矩形：位于胶囊下沿下方 `TOOLTIP_GAP` 处，水平以按钮中心
+/// 对齐，并在窗口左右各留 `TOOLTIP_MARGIN` 内收敛，保证不溢出窗口。
+fn tooltip_rect(center_x: i32, box_width: i32) -> PixelRect {
+    let window_width = width() as i32;
+    let max_x = (window_width - TOOLTIP_MARGIN - box_width).max(TOOLTIP_MARGIN);
+    let x = (center_x - box_width / 2).clamp(TOOLTIP_MARGIN, max_x);
+    let y = TOOLTIP_TOP + capsule_height() as i32 + TOOLTIP_GAP;
+    PixelRect {
+        x: x as i16,
+        y: y as i16,
+        width: box_width as u16,
+        height: TOOLTIP_HEIGHT as u16,
+    }
+}
+
+/// 使文本行盒在容器内垂直居中所需的基线 y。
+///
+/// cosmic-text 的 `LayoutGlyph::physical` 原点 y 是**基线**（其内部
+/// `glyph.y` 为行内相对 0），不是行顶；因此要把`行内基线偏移`
+/// （`line_y - line_top`）加回去，不能直接减 `line_top`。
+fn centered_baseline(
+    box_y: i32,
+    box_height: i32,
+    line_height: f32,
+    line_top: f32,
+    line_y: f32,
+) -> f32 {
+    box_y as f32 + (box_height as f32 - line_height) / 2.0 + (line_y - line_top)
+}
+
+/// 在容器内水平、垂直居中绘制文本。
+fn draw_label_centered(
     font_system: &mut FontSystem,
     cache: &mut SwashCache,
     buffer: &mut Buffer,
     pixels: &mut [u8],
     text: &str,
-    x: i32,
-    y: i32,
+    rect: PixelRect,
     alpha: f32,
 ) {
     prepare(font_system, buffer, text);
-    let (tr, tg, tb) = config::text_ink();
+    let label_width: f32 = buffer
+        .layout_runs()
+        .flat_map(|run| run.glyphs.iter())
+        .map(|glyph| glyph.w)
+        .sum();
+    let (line_height, line_top, line_y) = buffer
+        .layout_runs()
+        .next()
+        .map(|run| (run.line_height, run.line_top, run.line_y))
+        .unwrap_or_else(|| {
+            // 无排版结果时的合理回退：不会 panic，基线取行高的 0.8 倍。
+            let metrics = Metrics::new(11.0, 15.0);
+            (metrics.line_height, 0.0, metrics.line_height * 0.8)
+        });
+
+    let box_width = rect.width as i32;
+    let box_height = rect.height as i32;
+    let text_x = rect.x as i32 + (box_width - label_width.round() as i32) / 2;
+    let text_y = centered_baseline(rect.y as i32, box_height, line_height, line_top, line_y);
+
+    let (tr, tg, tb) = config::theme_palette().text;
     let ink = Color::rgba(tr, tg, tb, 0xFF);
     for run in buffer.layout_runs() {
         for glyph in run.glyphs.iter() {
-            let physical = glyph.physical((0.0, 0.0), 1.0);
+            let physical = glyph.physical((text_x as f32, text_y), 1.0);
             cache.with_pixels(font_system, physical.cache_key, ink, |gx, gy, pixel| {
-                let px = x + physical.x as i32 + gx as i32;
-                let py = y + physical.y as i32 + gy as i32;
+                let px = physical.x as i32 + gx as i32;
+                let py = physical.y as i32 + gy as i32;
                 if px < 0 || py < 0 || px >= width() as i32 || py >= window_height() as i32 {
                     return;
                 }
@@ -603,17 +805,121 @@ fn hit_center(button: ToolbarButton) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::CARD_HEIGHT;
+
+    #[test]
+    fn background_opacity_is_fixed() {
+        // 工具栏背景与设置页歌词透明度解耦，固定 92%。
+        assert_eq!(background_opacity(), TOOLBAR_BG_OPACITY);
+        assert_eq!(TOOLBAR_BG_OPACITY, 92);
+    }
+
+    #[test]
+    fn toolbar_background_ignores_lyrics_transparency() {
+        // 本测试临时改写全局透明度 / 虚线开关；渲染测试同样读取这些全局状态，
+        // 并行执行时会看到中间值，因此共用同一个测试锁串行化。
+        let _lock = crate::config::display_mode_test_lock();
+        let original_opacity = config::opacity();
+        let original_guide = config::transparent_guide();
+        config::set_opacity(0);
+
+        // 胶囊内部的稳定采样点：避开圆角与中部分隔线。
+        let x = width() as usize / 4;
+        let y = TOOLTIP_TOP as usize + capsule_height() as usize / 2;
+        let expected = ((TOOLBAR_BG_OPACITY as u32 * 255) / 100) as i32;
+
+        for guide in [true, false] {
+            config::set_transparent_guide(guide);
+            let renderer = ToolbarRenderer::new();
+            let alpha = renderer.base[(y * width() as usize + x) * 4 + 3] as i32;
+
+            assert!(
+                alpha > 0,
+                "歌词完全透明（虚线开关 = {guide}）时工具栏仍应有底色"
+            );
+            assert!(
+                (alpha - expected).abs() <= 2,
+                "工具栏底色应固定为 92% 不透明度，实际 alpha = {alpha}"
+            );
+        }
+
+        config::set_opacity(original_opacity);
+        config::set_transparent_guide(original_guide);
+    }
 
     #[test]
     fn width_follows_button_count_formula() {
-        let expected = 2 * PAD_X + 8 * ACTION + 7 * GAP;
+        let n = BUTTONS.len() as i32;
+        let expected = 2 * PAD_X + n * ACTION + (n - 1) * GAP;
         assert_eq!(width() as i32, expected);
+        // 10 个按钮时宽度从 408px 增至 504px。
+        assert_eq!(width(), 504);
+    }
+
+    #[test]
+    fn buttons_order_and_separator_placement() {
+        use ToolbarButton::*;
+        assert_eq!(
+            BUTTONS,
+            [
+                SyncEarlier,
+                Prev,
+                PlayPause,
+                Next,
+                SyncLater,
+                Like,
+                Lock,
+                Through,
+                Settings,
+                Close,
+            ]
+        );
+
+        // 两个校准按钮分居播放控制组两侧：左「提前」，右「延后」。
+        assert_eq!(BUTTONS[0], SyncEarlier, "提前应在上一首左侧");
+        assert_eq!(BUTTONS[1], Prev);
+        assert_eq!(BUTTONS[2], PlayPause);
+        assert_eq!(BUTTONS[3], Next);
+        assert_eq!(BUTTONS[4], SyncLater, "延后应在下一首右侧");
+
+        // 分隔线位于 SyncLater 与 Like 之间，且不依赖硬编码索引。
+        let sep = BUTTONS
+            .iter()
+            .position(|button| *button == SyncLater)
+            .expect("SyncLater 应存在");
+        assert_eq!(
+            BUTTONS[sep + 1],
+            Like,
+            "分隔线应位于 SyncLater 与 Like 之间"
+        );
+
+        // 分隔线落在两按钮间隙内，不落入任何按钮矩形，避免被 hover 圆底覆盖。
+        let hits = hits();
+        let x = separator_x();
+        assert!(
+            x >= hits[sep].x + hits[sep].width as i16,
+            "分隔线应在 SyncLater 右侧的空隙"
+        );
+        assert!(x <= hits[sep + 1].x, "分隔线应在 Like 左侧的空隙");
+        for hit in &hits {
+            assert!(
+                !(x >= hit.x && x < hit.x + hit.width as i16),
+                "分隔线不应落在按钮矩形内"
+            );
+        }
     }
 
     #[test]
     fn capsule_is_centered_above_lyrics() {
         let lyrics_width: i32 = 940;
-        let (x, _) = geometry(100, 200, lyrics_width as u16);
+        let (x, _) = geometry(
+            100,
+            200,
+            lyrics_width as u16,
+            CARD_HEIGHT,
+            1080,
+            ToolbarPlacement::Above,
+        );
         assert_eq!(x, 100 + (lyrics_width - width() as i32) / 2);
     }
 
@@ -633,9 +939,26 @@ mod tests {
     #[test]
     fn hidden_position_is_above_target() {
         let lyrics_y = 300;
-        let (_, target_y) = geometry(100, lyrics_y, 940);
-        let hidden = hidden_y(lyrics_y);
+        let (_, target_y) = geometry(
+            100,
+            lyrics_y,
+            940,
+            CARD_HEIGHT,
+            1080,
+            ToolbarPlacement::Above,
+        );
+        let hidden = hidden_y(target_y, ToolbarPlacement::Above);
         assert_eq!(hidden, target_y - 10, "入场起点应在目标上方 10px");
+    }
+
+    #[test]
+    fn hidden_position_is_below_target_for_below_placement() {
+        let (_, target_y) = geometry(100, 0, 940, CARD_HEIGHT, 1080, ToolbarPlacement::Below);
+        assert_eq!(
+            hidden_y(target_y, ToolbarPlacement::Below),
+            target_y + REVEAL_OFFSET,
+            "下方布局的入场起点应在目标下方 10px"
+        );
     }
 
     #[test]
@@ -646,5 +969,218 @@ mod tests {
             reveal.tick(Duration::from_millis(16));
         }
         assert_eq!(reveal.value(), 1.0);
+    }
+
+    #[test]
+    fn hover_band_is_pinned_on_screen_during_reveal() {
+        let base = hover_band(ToolbarPlacement::Above);
+        // offset 为「当前窗口 Y − 目标 Y」：隐藏时 -10，展开时 0。
+        for offset in [-10, -5, 0] {
+            let band = hover_band_input(offset, ToolbarPlacement::Above);
+            // 当前窗口整体偏移 offset，输入区需反向补偿，屏幕上沿才不动。
+            assert_eq!(band.y as i32 + offset, base.y as i32);
+            assert_eq!(
+                band.y as i32 + band.height as i32,
+                window_height() as i32,
+                "输入区应一直延伸到窗口底部"
+            );
+        }
+    }
+
+    #[test]
+    fn below_hover_band_keeps_screen_bottom_pinned() {
+        let base = hover_band(ToolbarPlacement::Below);
+        assert_eq!(base.y, 0, "下方布局的悬停带位于窗口顶部");
+        assert_eq!(base.height as i32, TOOLTIP_TOP);
+        // Below 隐藏时窗口下移 10px：offset = +10。
+        for offset in [0, 5, 10] {
+            let band = hover_band_input(offset, ToolbarPlacement::Below);
+            assert_eq!(band.y, 0, "窗口隐藏时只从顶部收缩");
+            assert_eq!(
+                band.y as i32 + band.height as i32 + offset,
+                base.height as i32,
+                "悬停带的屏幕下沿应固定在展开态位置"
+            );
+        }
+    }
+
+    #[test]
+    fn tooltip_sits_below_capsule_and_stays_inside_window() {
+        let expected_y = TOOLTIP_TOP + capsule_height() as i32 + TOOLTIP_GAP;
+        // 用最宽提示文本的容器宽度覆盖边界情况。
+        let box_width = 86;
+        for hit in hits() {
+            let center = hit.x as i32 + hit.width as i32 / 2;
+            let rect = tooltip_rect(center, box_width);
+            let left = rect.x as i32;
+            let right = left + rect.width as i32;
+            let bottom = rect.y as i32 + rect.height as i32;
+
+            assert_eq!(rect.y as i32, expected_y, "提示框应在胶囊下沿下方");
+            assert!(
+                rect.y as i32 >= TOOLTIP_TOP + capsule_height() as i32,
+                "提示框不得覆盖胶囊本体"
+            );
+            assert!(left >= TOOLTIP_MARGIN, "左侧溢出: {left}");
+            assert!(
+                right <= width() as i32 - TOOLTIP_MARGIN,
+                "右侧溢出: {right}"
+            );
+            assert!(bottom <= window_height() as i32, "底部溢出: {bottom}");
+        }
+    }
+
+    #[test]
+    fn tooltip_text_baseline_centers_the_line_box() {
+        // 行盒顶部应落在容器垂直居中的位置：(box_height - line_height) / 2。
+        for (box_y, line_top, line_y) in [(100, 0.0, 12.0), (100, 5.0, 17.0)] {
+            let baseline = centered_baseline(box_y, TOOLTIP_HEIGHT, 15.0, line_top, line_y);
+            let drawn_top = baseline - (line_y - line_top);
+            let expected = box_y as f32 + (TOOLTIP_HEIGHT as f32 - 15.0) / 2.0;
+            assert!(
+                (drawn_top - expected).abs() < 1e-6,
+                "行盒应垂直居中: drawn_top = {drawn_top}, expected = {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn tooltip_clamps_at_both_edges() {
+        let box_width = 86;
+        let left = tooltip_rect(0, box_width);
+        assert_eq!(left.x as i32, TOOLTIP_MARGIN, "左侧应向内收敛");
+
+        let right = tooltip_rect(width() as i32, box_width);
+        assert_eq!(
+            right.x as i32 + right.width as i32,
+            width() as i32 - TOOLTIP_MARGIN,
+            "右侧应向内收敛"
+        );
+    }
+
+    #[test]
+    fn capsule_input_is_pinned_and_meets_hover_band() {
+        let base = capsule_rect();
+        for offset in [-10, -5, 0] {
+            let capsule = capsule_input(offset, ToolbarPlacement::Above);
+            let band = hover_band_input(offset, ToolbarPlacement::Above);
+            // 屏幕上沿固定在隐藏态位置，下沿固定在展开态位置。
+            assert_eq!(capsule.y as i32 + offset, base.y as i32 - REVEAL_OFFSET);
+            assert_eq!(
+                capsule.y as i32 + capsule.height as i32 + offset,
+                (base.y + base.height as i16) as i32
+            );
+            // 胶囊与悬停带在窗口坐标里无缝衔接，避免跨区移动产生 Leave。
+            assert_eq!(capsule.y as i32 + capsule.height as i32, band.y as i32);
+        }
+    }
+
+    #[test]
+    fn below_capsule_input_is_pinned_and_meets_hover_band() {
+        let base = capsule_rect();
+        // Below 隐藏时 offset = +10。
+        for offset in [0, 5, 10] {
+            let capsule = capsule_input(offset, ToolbarPlacement::Below);
+            let band = hover_band_input(offset, ToolbarPlacement::Below);
+            // 胶囊顶部（面向悬停带一侧）锚定在屏幕固定位置。
+            assert_eq!(capsule.y as i32 + offset, base.y as i32);
+            assert_eq!(
+                capsule.y as i32 + capsule.height as i32 + offset,
+                (base.y + base.height as i16) as i32 + REVEAL_OFFSET
+            );
+            // 顶部悬停带与胶囊输入区在窗口坐标与屏幕坐标上都无缝衔接。
+            assert_eq!(band.y as i32 + band.height as i32, capsule.y as i32);
+            assert_eq!(
+                band.y as i32 + band.height as i32 + offset,
+                capsule.y as i32 + offset
+            );
+        }
+    }
+
+    #[test]
+    fn placement_prefers_above_when_there_is_room() {
+        // 歌词在屏幕中部，上方完全放得下。
+        let placement = choose_placement(300, CARD_HEIGHT, 1080, ToolbarPlacement::Above);
+        assert_eq!(placement, ToolbarPlacement::Above);
+    }
+
+    #[test]
+    fn placement_switches_below_when_above_overflows() {
+        // 歌词拖出顶部：上方胶囊顶部 = lyrics_y + 32px 落到 8px 安全边距内，
+        // 下方空间充足。
+        let placement = choose_placement(-30, CARD_HEIGHT, 1080, ToolbarPlacement::Above);
+        assert_eq!(placement, ToolbarPlacement::Below);
+    }
+
+    #[test]
+    fn placement_hysteresis_keeps_below_until_restore_margin() {
+        // 上方胶囊顶部 = lyrics_y + CARD_Y - GAP_ABOVE - capsule。
+        // lyrics_y = -20 时顶部为 12px：越过 8px 但未回到 24px，保持下方。
+        let keep = choose_placement(-20, CARD_HEIGHT, 1080, ToolbarPlacement::Below);
+        assert_eq!(keep, ToolbarPlacement::Below, "未达滞回阈值不得切回上方");
+
+        // lyrics_y = 0 时顶部为 32px（>= 24）：切回上方。
+        let back = choose_placement(0, CARD_HEIGHT, 1080, ToolbarPlacement::Below);
+        assert_eq!(back, ToolbarPlacement::Above);
+    }
+
+    #[test]
+    fn placement_keeps_current_side_when_screen_is_too_short() {
+        // 屏幕比「卡片 + 上下两侧胶囊」还矮，两侧都无法完整容纳。
+        let screen = 400;
+        for current in [ToolbarPlacement::Above, ToolbarPlacement::Below] {
+            let placement = choose_placement(320, CARD_HEIGHT, screen, current);
+            assert_eq!(placement, current, "两侧都放不下时保持当前侧");
+        }
+    }
+
+    #[test]
+    fn below_geometry_places_capsule_below_card() {
+        let lyrics_y = 0;
+        let card_height = CARD_HEIGHT;
+        let (_, y) = geometry(
+            100,
+            lyrics_y,
+            940,
+            card_height,
+            1080,
+            ToolbarPlacement::Below,
+        );
+        let capsule_top = y + TOOLTIP_TOP;
+        let card_bottom = lyrics_y + CARD_Y + card_height;
+        assert_eq!(capsule_top - card_bottom, GAP_BELOW);
+    }
+
+    #[test]
+    fn above_geometry_is_unchanged() {
+        let card_top = 300 + CARD_Y;
+        let (_, y) = geometry(100, 300, 940, CARD_HEIGHT, 1080, ToolbarPlacement::Above);
+        assert_eq!(
+            y,
+            card_top - GAP_ABOVE - capsule_height() as i32 - TOOLTIP_TOP
+        );
+    }
+
+    #[test]
+    fn geometry_clamps_capsule_into_screen() {
+        let screen = 500;
+        let capsule = capsule_height() as i32;
+        let cases = [
+            (0, ToolbarPlacement::Above),
+            (0, ToolbarPlacement::Below),
+            (-400, ToolbarPlacement::Below),
+            (400, ToolbarPlacement::Above),
+            (400, ToolbarPlacement::Below),
+        ];
+        for (lyrics_y, placement) in cases {
+            let (_, y) = geometry(0, lyrics_y, 940, CARD_HEIGHT, screen, placement);
+            let top = y + TOOLTIP_TOP;
+            assert!(top >= SCREEN_MARGIN, "胶囊顶部越出上边界: {top}");
+            assert!(
+                top + capsule <= screen - SCREEN_MARGIN,
+                "胶囊底部越出下边界: {}",
+                top + capsule
+            );
+        }
     }
 }
