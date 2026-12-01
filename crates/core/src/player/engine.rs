@@ -5,21 +5,32 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use gst::prelude::*;
 use gstreamer as gst;
 
-use crate::player::model::{
-    AudioDevice, PlaybackState, PlayerCommand, PlayerError, PlayerEvent,
-};
+use crate::player::model::{AudioDevice, PlaybackState, PlayerCommand, PlayerError, PlayerEvent};
+use crate::player::trace_enabled;
+
+/// 播放引擎的最小接口，控制器依赖它而不是具体的 GStreamer 实现。
+///
+/// 生产代码使用 [`GstreamerPlayer`]；测试可以注入一个只记录命令的假引擎。
+pub trait PlayerEngine {
+    fn handle(&self, command: &PlayerCommand) -> Result<(), PlayerError>;
+    fn position(&self) -> Option<Duration>;
+    fn duration(&self) -> Option<Duration>;
+}
 
 /// GStreamer 播放引擎。持有 playbin、事件通道和 bus watch 守卫。
 pub struct GstreamerPlayer {
     pipeline: gst::Element,
     events: Sender<PlayerEvent>,
+    /// playbin 在进入 Paused/Playing 后会把 `uri` 属性读回 null；
+    /// 自己记录加载过的地址，避免 Play 被误判为“尚未加载”。
+    loaded_uri: Mutex<Option<String>>,
     suppress_state_events: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -51,6 +62,7 @@ impl GstreamerPlayer {
             Self {
                 pipeline,
                 events,
+                loaded_uri: Mutex::new(None),
                 suppress_state_events,
                 stop,
                 worker: Some(worker),
@@ -68,11 +80,26 @@ impl GstreamerPlayer {
                     .set_state(gst::State::Null)
                     .map_err(state_error)?;
                 self.pipeline.set_property("uri", url.as_str());
+                *self
+                    .loaded_uri
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = Some(url.clone());
                 self.pipeline
                     .set_state(gst::State::Playing)
                     .map_err(state_error)?;
             }
             PlayerCommand::Play => {
+                // 管线还没加载 URI 时，set_state(Playing) 不会报错但也不会播放；
+                // 这里返回明确错误，避免 UI 以为“播放成功”。
+                let has_uri = self
+                    .loaded_uri
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .as_deref()
+                    .is_some_and(|uri| !uri.is_empty());
+                if !has_uri {
+                    return Err(PlayerError::State("尚未加载音频地址，无法播放".to_string()));
+                }
                 self.suppress_state_events.store(false, Ordering::Relaxed);
                 self.pipeline
                     .set_state(gst::State::Playing)
@@ -89,6 +116,13 @@ impl GstreamerPlayer {
                 if let Err(error) = self.pipeline.set_state(gst::State::Null) {
                     self.suppress_state_events.store(false, Ordering::Relaxed);
                     return Err(state_error(error));
+                }
+                *self
+                    .loaded_uri
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = None;
+                if trace_enabled() {
+                    eprintln!("[player-trace] engine command=Stop -> emit Idle (bus suppressed until Null)");
                 }
                 emit(
                     &self.events,
@@ -139,9 +173,9 @@ impl GstreamerPlayer {
             .into_iter()
             .find(|(device, _)| device.id == id)
             .ok_or_else(|| PlayerError::Create(format!("音频设备已不可用：{id}")))?;
-        let sink = device.create_element(None).map_err(|error| {
-            PlayerError::Create(format!("创建音频输出元素失败：{error}"))
-        })?;
+        let sink = device
+            .create_element(None)
+            .map_err(|error| PlayerError::Create(format!("创建音频输出元素失败：{error}")))?;
         Ok(Some(sink))
     }
 }
@@ -188,14 +222,11 @@ fn monitored_audio_devices() -> Vec<(AudioDevice, gst::Device)> {
             .find_map(|key| properties.get::<String>(*key).ok())
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| device.display_name().to_string());
-            let description = [
-                "node.description",
-                "device.description",
-            ]
-            .iter()
-            .find_map(|key| properties.get::<String>(*key).ok())
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| display_name.clone());
+            let description = ["node.description", "device.description"]
+                .iter()
+                .find_map(|key| properties.get::<String>(*key).ok())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| display_name.clone());
             Some((
                 AudioDevice {
                     id,
@@ -210,6 +241,20 @@ fn monitored_audio_devices() -> Vec<(AudioDevice, gst::Device)> {
     devices.dedup_by(|a, b| a.0.id == b.0.id);
     devices.sort_by(|a, b| a.0.display_name.cmp(&b.0.display_name));
     devices
+}
+
+impl PlayerEngine for GstreamerPlayer {
+    fn handle(&self, command: &PlayerCommand) -> Result<(), PlayerError> {
+        GstreamerPlayer::handle(self, command)
+    }
+
+    fn position(&self) -> Option<Duration> {
+        GstreamerPlayer::position(self)
+    }
+
+    fn duration(&self) -> Option<Duration> {
+        GstreamerPlayer::duration(self)
+    }
 }
 
 impl Drop for GstreamerPlayer {
@@ -237,6 +282,7 @@ fn spawn_bus_worker(
             gst::MessageType::Error,
             gst::MessageType::StateChanged,
         ];
+        let pipeline_object: gst::Object = pipeline.clone().upcast();
 
         while !stop.load(Ordering::Relaxed) {
             let Some(message) = bus.timed_pop_filtered(timeout, watched) else {
@@ -245,45 +291,58 @@ fn spawn_bus_worker(
 
             let keep_going = match message.view() {
                 gst::MessageView::Eos(..) => {
+                    // 只发 EndOfStream；控制器负责广播 Ended 并决定是否自动下一首。
+                    // 若这里再补一条 StateChanged(Ended)，它会晚于下一首的 Loading
+                    // 到达，把新状态覆盖回 Ended。
+                    last_state = Some(PlaybackState::Ended);
                     emit(&events, PlayerEvent::EndOfStream)
-                        && emit(
-                            &events,
-                            PlayerEvent::StateChanged {
-                                state: PlaybackState::Ended,
-                            },
-                        )
                 }
                 gst::MessageView::Error(error) => {
                     let message = error.error().to_string();
-                    emit(
-                        &events,
-                        PlayerEvent::Failed {
-                            message: message.clone(),
-                        },
-                    ) && emit(
-                        &events,
-                        PlayerEvent::StateChanged {
-                            state: PlaybackState::Failed(message),
-                        },
-                    )
+                    let state = PlaybackState::Failed(message.clone());
+                    last_state = Some(state.clone());
+                    emit(&events, PlayerEvent::Failed { message })
+                        && emit(&events, PlayerEvent::StateChanged { state })
                 }
                 gst::MessageView::StateChanged(changed) => {
-                    if suppress_state_events.load(Ordering::Relaxed) {
+                    let suppressed = suppress_state_events.load(Ordering::Relaxed);
+                    let src = message.src().cloned();
+                    // 只接受 playbin 自身的 StateChanged。内部 sink/bin 也会发
+                    // 状态变化，但它们是子集的瞬时状态，不能代表整条管线。
+                    let is_pipeline = src
+                        .as_ref()
+                        .is_some_and(|src| src.as_ptr() == pipeline_object.as_ptr());
+                    let mapped = from_gst_state(changed.current());
+
+                    if trace_enabled() {
+                        eprintln!(
+                            "[player-trace] bus StateChanged src={:?} pipeline_src={} old={:?} current={:?} pending={:?} suppress={} mapped={:?}",
+                            src.as_ref().map(|src| src.name().to_string()),
+                            is_pipeline,
+                            changed.old(),
+                            changed.current(),
+                            changed.pending(),
+                            suppressed,
+                            mapped,
+                        );
+                    }
+
+                    if suppressed {
+                        // Stop 的 Null 转换完成后立刻解除抑制，避免永久吞掉后续事件。
+                        if is_pipeline && mapped.as_ref() == Some(&PlaybackState::Idle) {
+                            suppress_state_events.store(false, Ordering::Relaxed);
+                            last_state = Some(PlaybackState::Idle);
+                        }
+                        true
+                    } else if !is_pipeline {
                         true
                     } else {
-                        let is_pipeline = message
-                            .src()
-                            .is_some_and(|src| src == pipeline.upcast_ref::<gst::Object>());
-                        if !is_pipeline {
-                            true
-                        } else {
-                            match from_gst_state(changed.current()) {
-                                Some(state) if last_state.as_ref() != Some(&state) => {
-                                    last_state = Some(state.clone());
-                                    emit(&events, PlayerEvent::StateChanged { state })
-                                }
-                                _ => true,
+                        match mapped {
+                            Some(state) if last_state.as_ref() != Some(&state) => {
+                                last_state = Some(state.clone());
+                                emit(&events, PlayerEvent::StateChanged { state })
                             }
+                            _ => true,
                         }
                     }
                 }
@@ -304,7 +363,6 @@ fn emit(sender: &Sender<PlayerEvent>, event: PlayerEvent) -> bool {
 fn state_error(error: gst::StateChangeError) -> PlayerError {
     PlayerError::State(error.to_string())
 }
-
 
 fn from_gst_state(state: gst::State) -> Option<PlaybackState> {
     match state {
