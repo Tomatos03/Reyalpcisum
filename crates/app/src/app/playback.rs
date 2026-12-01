@@ -29,6 +29,7 @@ use super::host::ActiveView;
 use super::runtime as tokio_scope;
 use super::state::{osd_mode, ProgressState, SharedState};
 use super::tray;
+use super::volume::VolumeState;
 use reyalpcisum_desktop_lyrics::{OsdMode, TimelineLine};
 
 /// 播放中的进度刷新间隔（约 20Hz）。
@@ -38,16 +39,22 @@ const IDLE_FALLBACK_INTERVAL: Duration = Duration::from_secs(1);
 /// 命令之后补一次进度查询：seek 等命令不会改变播放状态，
 /// 也不一定立即产生 bus 事件，需要短延迟后再校准一次。
 const COMMAND_RESYNC_DELAY: Duration = Duration::from_millis(50);
+/// MPRIS 音量属性发布的最小间隔；UI 不受这个防抖影响。
+const MPRIS_VOLUME_INTERVAL: Duration = Duration::from_millis(120);
 
 struct PlaybackRuntime {
     view: ActiveView,
     shared: Entity<SharedState>,
     progress: Entity<ProgressState>,
+    volume: Entity<VolumeState>,
     tray: Arc<Mutex<tray::AppTray>>,
     commands: UnboundedReceiver<PlayerControllerCommand>,
     events: Receiver<PlayerControllerEvent>,
     /// OSD 开关代际；变化时强制重推时间轴、模式与时钟。
     osd_epoch: Arc<AtomicU64>,
+    /// 待发布到 MPRIS 的 latest 音量；UI 立即刷新，D-Bus 端防抖。
+    mpris_volume: Option<u32>,
+    mpris_volume_at: Option<Instant>,
 }
 
 /// 播放循环的唤醒源。命令、MPRIS、加载结果与 bus 事件都是即时唤醒；
@@ -67,6 +74,7 @@ pub(super) async fn run(
     view: ActiveView,
     shared: Entity<SharedState>,
     progress: Entity<ProgressState>,
+    volume: Entity<VolumeState>,
     tray: Arc<Mutex<tray::AppTray>>,
     commands: UnboundedReceiver<PlayerControllerCommand>,
     osd_wakeup: Arc<Notify>,
@@ -79,6 +87,7 @@ pub(super) async fn run(
             publish(
                 &shared,
                 &progress,
+                &volume,
                 &view,
                 &tray,
                 PlayerControllerEvent::Failed {
@@ -112,10 +121,13 @@ pub(super) async fn run(
         view,
         shared,
         progress,
+        volume,
         tray,
         commands,
         events,
         osd_epoch,
+        mpris_volume: None,
+        mpris_volume_at: None,
     };
     runtime
         .publish_snapshot(&controller, mpris.as_ref(), cx)
@@ -127,9 +139,10 @@ pub(super) async fn run(
     let mut last_tick = Instant::now();
     let mut resync_at: Option<Instant> = None;
     let mut osd_sync = OsdSyncState::new();
-    runtime
+    let due = runtime
         .settle(&mut controller, mpris.as_ref(), &mut osd_sync, cx)
         .await;
+    merge_deadline(&mut resync_at, due);
 
     loop {
         let interval = tick_interval(controller.state());
@@ -144,9 +157,10 @@ pub(super) async fn run(
             if resync_due {
                 resync_at = None;
             }
-            runtime
+            let due = runtime
                 .settle(&mut controller, mpris.as_ref(), &mut osd_sync, cx)
                 .await;
+            merge_deadline(&mut resync_at, due);
             continue;
         }
 
@@ -177,14 +191,11 @@ pub(super) async fn run(
         .await;
 
         let ticked = matches!(wake, Wake::Tick);
-        let mut handled_command = false;
+        let mut batch: Vec<PlayerControllerCommand> = Vec::new();
         let mut pending_mpris = None;
         match wake {
             Wake::Command(None) => break,
-            Wake::Command(Some(command)) => {
-                handled_command = true;
-                runtime.handle_command(&mut controller, command, cx).await;
-            }
+            Wake::Command(Some(command)) => batch.push(command),
             Wake::Mpris(command) => {
                 // UI / 托盘命令始终先于 MPRIS 命令处理，保持原有顺序。
                 pending_mpris = command;
@@ -197,18 +208,21 @@ pub(super) async fn run(
         }
 
         while let Ok(command) = runtime.commands.try_recv() {
-            handled_command = true;
-            runtime.handle_command(&mut controller, command, cx).await;
+            batch.push(command);
         }
         if let Some(command) = pending_mpris {
-            handled_command = true;
-            runtime.handle_command(&mut controller, command, cx).await;
+            batch.push(command);
         }
         if let Some(receiver) = mpris_rx.as_mut() {
             while let Ok(command) = receiver.try_recv() {
-                handled_command = true;
-                runtime.handle_command(&mut controller, command, cx).await;
+                batch.push(command);
             }
+        }
+        let handled_command = !batch.is_empty();
+        if handled_command {
+            runtime
+                .handle_commands(&mut controller, batch, cx)
+                .await;
         }
 
         if ticked {
@@ -224,9 +238,17 @@ pub(super) async fn run(
         if handled_command {
             resync_at = Some(Instant::now() + COMMAND_RESYNC_DELAY);
         }
-        runtime
+        let due = runtime
             .settle(&mut controller, mpris.as_ref(), &mut osd_sync, cx)
             .await;
+        merge_deadline(&mut resync_at, due);
+    }
+}
+
+/// 把 MPRIS 音量防抖到期时间合入下一次唤醒时间；保留更早的那个。
+fn merge_deadline(resync_at: &mut Option<Instant>, deadline: Option<Instant>) {
+    if let Some(deadline) = deadline {
+        *resync_at = Some(resync_at.map_or(deadline, |at| at.min(deadline)));
     }
 }
 
@@ -281,15 +303,29 @@ impl PlaybackRuntime {
         }
     }
 
+    /// 一轮排空：`SetVolume` 按 latest-wins 合并成一条，其余命令保持原顺序。
+    /// 音量先于本轮其他命令 flush，保证播放 / 切歌 / seek 的顺序语义不变。
+    async fn handle_commands(
+        &self,
+        controller: &mut PlayerController,
+        commands: Vec<PlayerControllerCommand>,
+        cx: &mut AsyncApp,
+    ) {
+        for command in coalesce_volume_commands(commands) {
+            self.handle_command(controller, command, cx).await;
+        }
+    }
+
     /// 一次唤醒后的统一收敛：bus / 加载结果、UI / MPRIS 事件、OSD 状态。
     /// 命令之后也会调用，确保 seek 等无状态变化的命令立即校准进度。
+    /// 返回 MPRIS 音量防抖还未到期的唤醒时间（如果有）。
     async fn settle(
-        &self,
+        &mut self,
         controller: &mut PlayerController,
         mpris: Option<&MprisBridge>,
         osd_sync: &mut OsdSyncState,
         cx: &mut AsyncApp,
-    ) {
+    ) -> Option<Instant> {
         if let Err(error) = tokio_scope::scope(controller.poll_events()).await {
             self.report_error(error.to_string(), cx);
         }
@@ -297,7 +333,11 @@ impl PlaybackRuntime {
             self.report_error(error.to_string(), cx);
         }
         self.drain_events(mpris, cx).await;
+        if let Some(bridge) = mpris {
+            self.flush_mpris_volume(bridge).await;
+        }
         sync_osd(&self.shared, &self.progress, &self.osd_epoch, osd_sync, cx);
+        self.mpris_volume_deadline()
     }
 
     async fn publish_snapshot(
@@ -323,6 +363,7 @@ impl PlaybackRuntime {
         publish(
             &self.shared,
             &self.progress,
+            &self.volume,
             &self.view,
             &self.tray,
             PlayerControllerEvent::StateChanged {
@@ -333,6 +374,7 @@ impl PlaybackRuntime {
         publish(
             &self.shared,
             &self.progress,
+            &self.volume,
             &self.view,
             &self.tray,
             PlayerControllerEvent::CurrentSongChanged { song_id: None },
@@ -341,6 +383,7 @@ impl PlaybackRuntime {
         publish(
             &self.shared,
             &self.progress,
+            &self.volume,
             &self.view,
             &self.tray,
             PlayerControllerEvent::VolumeChanged {
@@ -351,6 +394,7 @@ impl PlaybackRuntime {
         publish(
             &self.shared,
             &self.progress,
+            &self.volume,
             &self.view,
             &self.tray,
             PlayerControllerEvent::RepeatModeChanged {
@@ -361,6 +405,7 @@ impl PlaybackRuntime {
         publish(
             &self.shared,
             &self.progress,
+            &self.volume,
             &self.view,
             &self.tray,
             PlayerControllerEvent::ShuffleChanged { enabled: false },
@@ -369,6 +414,7 @@ impl PlaybackRuntime {
         publish(
             &self.shared,
             &self.progress,
+            &self.volume,
             &self.view,
             &self.tray,
             PlayerControllerEvent::QueueChanged {
@@ -378,8 +424,30 @@ impl PlaybackRuntime {
         );
     }
 
-    async fn drain_events(&self, mpris: Option<&MprisBridge>, cx: &mut AsyncApp) {
+    async fn drain_events(&mut self, mpris: Option<&MprisBridge>, cx: &mut AsyncApp) {
+        let mut batch = Vec::new();
         while let Ok(event) = self.events.try_recv() {
+            batch.push(event);
+        }
+        for event in coalesce_volume_events(batch) {
+            if let PlayerControllerEvent::VolumeChanged { volume } = event {
+                // 先让 UI 拿到最新值，再做可能阻塞的 D-Bus 发布。
+                publish(
+                    &self.shared,
+                    &self.progress,
+                    &self.volume,
+                    &self.view,
+                    &self.tray,
+                    PlayerControllerEvent::VolumeChanged { volume },
+                    cx,
+                );
+                // D-Bus 端只保留 latest，按 120ms 防抖发布。
+                if let Some(bridge) = mpris {
+                    self.mpris_volume = Some(volume);
+                    self.flush_mpris_volume(bridge).await;
+                }
+                continue;
+            }
             if let Some(bridge) = mpris {
                 if let Err(error) = tokio_scope::scope(bridge.apply_event(&event)).await {
                     eprintln!("Publishing MPRIS event failed: {error}");
@@ -388,6 +456,7 @@ impl PlaybackRuntime {
             publish(
                 &self.shared,
                 &self.progress,
+                &self.volume,
                 &self.view,
                 &self.tray,
                 event,
@@ -396,16 +465,90 @@ impl PlaybackRuntime {
         }
     }
 
+    /// 在防抖窗口结束后把 latest 音量写到 MPRIS；没有待发值或还没到期时为空操作。
+    async fn flush_mpris_volume(&mut self, bridge: &MprisBridge) {
+        let Some(volume) = self.mpris_volume else {
+            return;
+        };
+        let now = Instant::now();
+        if !mpris_volume_due(self.mpris_volume_at, now) {
+            return;
+        }
+        self.mpris_volume = None;
+        self.mpris_volume_at = Some(now);
+        if trace_enabled() {
+            eprintln!("[player-trace] mpris_volume published={volume}");
+        }
+        let event = PlayerControllerEvent::VolumeChanged { volume };
+        if let Err(error) = tokio_scope::scope(bridge.apply_event(&event)).await {
+            eprintln!("Publishing MPRIS event failed: {error}");
+        }
+    }
+
+    /// 有待发布的音量时返回下次检查时间，供播放循环唤醒。
+    fn mpris_volume_deadline(&self) -> Option<Instant> {
+        self.mpris_volume?;
+        Some(
+            self.mpris_volume_at
+                .map_or_else(Instant::now, |last| last + MPRIS_VOLUME_INTERVAL),
+        )
+    }
+
     fn report_error(&self, message: String, cx: &mut AsyncApp) {
         publish(
             &self.shared,
             &self.progress,
+            &self.volume,
             &self.view,
             &self.tray,
             PlayerControllerEvent::Failed { message },
             cx,
         );
     }
+}
+
+/// `SetVolume` 只保留本轮最后一个值，其他命令按原顺序跟随。
+///
+/// 鼠标拖动可能在一轮里排空几十条命令；逐条调用 GStreamer 和 MPRIS
+/// 会让主线程工作量随事件数线性增长。
+fn coalesce_volume_commands(
+    commands: Vec<PlayerControllerCommand>,
+) -> Vec<PlayerControllerCommand> {
+    let mut latest_volume = None;
+    let mut rest = Vec::with_capacity(commands.len());
+    for command in commands {
+        match command {
+            PlayerControllerCommand::SetVolume { volume } => latest_volume = Some(volume),
+            other => rest.push(other),
+        }
+    }
+    let mut coalesced = Vec::with_capacity(rest.len() + usize::from(latest_volume.is_some()));
+    if let Some(volume) = latest_volume {
+        coalesced.push(PlayerControllerCommand::SetVolume { volume });
+    }
+    coalesced.extend(rest);
+    coalesced
+}
+
+/// 同一批 `VolumeChanged` 只保留最后一个，MPRIS 与 UI 每批最多收到一次。
+fn coalesce_volume_events(events: Vec<PlayerControllerEvent>) -> Vec<PlayerControllerEvent> {
+    let mut latest_volume = None;
+    let mut rest = Vec::with_capacity(events.len());
+    for event in events {
+        match event {
+            PlayerControllerEvent::VolumeChanged { volume } => latest_volume = Some(volume),
+            other => rest.push(other),
+        }
+    }
+    if let Some(volume) = latest_volume {
+        rest.push(PlayerControllerEvent::VolumeChanged { volume });
+    }
+    rest
+}
+
+/// MPRIS 音量属性的防抖窗口是否已过。
+fn mpris_volume_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|last| now.saturating_duration_since(last) >= MPRIS_VOLUME_INTERVAL)
 }
 
 fn trace_enabled() -> bool {
@@ -447,6 +590,7 @@ fn sync_tray(
 fn publish(
     shared: &Entity<SharedState>,
     progress: &Entity<ProgressState>,
+    volume: &Entity<VolumeState>,
     view: &ActiveView,
     tray: &Arc<Mutex<tray::AppTray>>,
     event: PlayerControllerEvent,
@@ -454,8 +598,27 @@ fn publish(
 ) {
     let trace = trace_enabled();
     let event_desc = trace.then(|| format!("{event:?}"));
+
+    // 音量走独立实体：拖动中的回传直接丢弃，不写 SharedState、
+    // 也不重建根视图；非拖动时的回传只刷新两个音量视图。
+    if let PlayerControllerEvent::VolumeChanged { volume: level } = event {
+        let accepted = cx.update(|cx| {
+            volume.update(cx, |state, cx| {
+                let before = state.ratio();
+                state.apply_returned(level, cx);
+                state.ratio() != before
+            })
+        });
+        if let Some(event) = event_desc {
+            eprintln!(
+                "[player-trace] publish event={event} volume_only=true accepted={accepted}"
+            );
+        }
+        return;
+    }
+
     // 低频快照先写入；高频进度走独立实体，避免带着整棵 AppView 重绘。
-    // SharedState 只在拖动预览被进度清理等情况下真正变化。
+    // SharedState 只在真正变化时 notify。
     let shared_changed =
         cx.update(|cx| shared.update(cx, |shared, _| shared.apply_playback_event(&event)));
     let shared_applied = true;
@@ -486,13 +649,21 @@ fn publish(
         return;
     }
 
-    let _ = cx.update(|cx| shared.update(cx, |_, cx| cx.notify()));
+    if shared_changed {
+        let _ = cx.update(|cx| shared.update(cx, |_, cx| cx.notify()));
+    }
     sync_tray(tray, shared, &event, cx);
     let current = view.lock().ok().and_then(|guard| guard.clone());
     let view_updated = if let Some(current) = current {
         current
-            .update(cx, |view, cx| view.apply_playback_event(event, cx))
-            .is_ok()
+            .update(cx, |view, cx| {
+                let changed = view.apply_playback_event(event, cx);
+                if changed {
+                    cx.notify();
+                }
+                changed
+            })
+            .unwrap_or(false)
     } else {
         false
     };
@@ -658,6 +829,80 @@ mod tests {
     #[test]
     fn empty_lyric_yields_empty_timeline() {
         assert!(timeline_from_lyric(&Lyric::default()).is_empty());
+    }
+
+    #[test]
+    fn volume_commands_collapse_to_the_last_value_without_reordering() {
+        let commands = vec![
+            PlayerControllerCommand::SetVolume { volume: 10 },
+            PlayerControllerCommand::Next,
+            PlayerControllerCommand::SetVolume { volume: 20 },
+            PlayerControllerCommand::SetVolume { volume: 30 },
+            PlayerControllerCommand::Seek {
+                position: Duration::from_secs(5),
+            },
+            PlayerControllerCommand::SetVolume { volume: 40 },
+        ];
+        assert_eq!(
+            coalesce_volume_commands(commands),
+            vec![
+                PlayerControllerCommand::SetVolume { volume: 40 },
+                PlayerControllerCommand::Next,
+                PlayerControllerCommand::Seek {
+                    position: Duration::from_secs(5),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn no_volume_command_leaves_other_order_intact() {
+        let commands = vec![
+            PlayerControllerCommand::Pause,
+            PlayerControllerCommand::Next,
+        ];
+        assert_eq!(coalesce_volume_commands(commands.clone()), commands);
+    }
+
+    #[test]
+    fn volume_events_publish_only_the_last_value_per_batch() {
+        let events = vec![
+            PlayerControllerEvent::VolumeChanged { volume: 10 },
+            PlayerControllerEvent::VolumeChanged { volume: 20 },
+            PlayerControllerEvent::StateChanged {
+                state: PlaybackState::Paused,
+            },
+            PlayerControllerEvent::VolumeChanged { volume: 30 },
+        ];
+        assert_eq!(
+            coalesce_volume_events(events),
+            vec![
+                PlayerControllerEvent::StateChanged {
+                    state: PlaybackState::Paused,
+                },
+                PlayerControllerEvent::VolumeChanged { volume: 30 },
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_batch_stays_empty() {
+        assert!(coalesce_volume_commands(Vec::new()).is_empty());
+        assert!(coalesce_volume_events(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn mpris_volume_is_throttled_to_the_interval() {
+        let start = Instant::now();
+        assert!(mpris_volume_due(None, start));
+        assert!(!mpris_volume_due(
+            Some(start),
+            start + MPRIS_VOLUME_INTERVAL - Duration::from_millis(1)
+        ));
+        assert!(mpris_volume_due(
+            Some(start),
+            start + MPRIS_VOLUME_INTERVAL
+        ));
     }
 
     #[test]

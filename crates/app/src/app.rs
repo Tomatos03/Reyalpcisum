@@ -33,6 +33,7 @@ pub mod theme;
 mod titlebar;
 mod tray;
 mod views;
+mod volume;
 pub(crate) mod window_rounding;
 
 use gpui::base::{transition, Easing, Transition, VirtualListScrollHandle};
@@ -410,6 +411,8 @@ pub struct AppView {
     progress: Entity<ProgressState>,
     /// 播放条里的进度条/时间由独立 Entity 渲染，隔离 20Hz 的失效范围。
     player_progress: Entity<player::PlayerProgressView>,
+    /// 音量交互与渲染也在独立 Entity 里：拖动时只重绘音量簇。
+    volume_control: Entity<player::VolumeControlView>,
     service: MusicService,
     /// 托盘“显示主面板”需要把焦点交回根视图。
     focus_handle: FocusHandle,
@@ -417,6 +420,8 @@ pub struct AppView {
     /// 沉浸页实时区（歌词列与进度条）独立渲染，避免 20Hz 进度重绘整棵树。
     immersive_lyrics: Entity<immersive::ImmersiveLyricsView>,
     immersive_progress: Entity<immersive::ImmersiveProgressView>,
+    /// 沉浸页音量浮层：音量变化只重绘这一小块。
+    immersive_volume: Entity<immersive::ImmersiveVolumeView>,
     /// 内容区滚动位置：搜索结果接近底部时自动加载下一页。
     content_scroll: ScrollHandle,
     album_description_scroll: ScrollHandle,
@@ -508,6 +513,12 @@ impl AppView {
         let smooth_scroll = cx.new(|_| smooth_scroll::SmoothScroll::new(true));
         let player_progress =
             cx.new(|_| player::PlayerProgressView::new(shared.clone(), progress.clone()));
+        let volume_control = cx.new(|cx| {
+            player::VolumeControlView::new(cx, shared.clone(), host.volume.clone())
+        });
+        let immersive_volume = cx.new(|cx| {
+            immersive::ImmersiveVolumeView::new(cx, shared.clone(), host.volume.clone())
+        });
         let immersive_lyrics = cx.new(|_| {
             immersive::ImmersiveLyricsView::new(
                 shared.clone(),
@@ -977,8 +988,10 @@ impl AppView {
             focus_handle,
             progress,
             player_progress,
+            volume_control,
             immersive_lyrics,
             immersive_progress,
+            immersive_volume,
             content_scroll: ScrollHandle::new(),
             album_description_scroll: ScrollHandle::new(),
             fullscreen_overlay_scroll: ScrollHandle::new(),
@@ -2496,38 +2509,51 @@ impl AppView {
     }
 
     /// 共享快照已由播放任务写入；这里只同步当前主窗口自己的选择状态。
+    /// 返回当前视图是否真的有状态变化；未变化时调用方不得 notify。
     pub(super) fn apply_playback_event(
         &mut self,
         event: PlayerControllerEvent,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
+        let mut changed = false;
         if let PlayerControllerEvent::CurrentSongChanged {
             song_id: Some(song_id),
         } = &event
         {
-            self.selected_song_id = Some(*song_id);
+            if self.selected_song_id != Some(*song_id) {
+                self.selected_song_id = Some(*song_id);
+                changed = true;
+            }
         }
         if matches!(
             event,
             PlayerControllerEvent::QueueChanged { .. }
                 | PlayerControllerEvent::CurrentSongChanged { .. }
         ) {
-            self.prune_queue_song_cache(cx);
+            changed |= self.prune_queue_song_cache(cx);
         }
-        cx.notify();
+        changed
     }
 
     /// 队列或当前曲变化后，丢弃不再属于队列、也不是当前曲的详情缓存。
-    fn prune_queue_song_cache(&mut self, cx: &mut Context<Self>) {
+    /// 返回是否真的丢弃了缓存项。
+    fn prune_queue_song_cache(&mut self, cx: &mut Context<Self>) -> bool {
         let (queue_ids, current) = {
             let player = self.shared.read(cx).player();
             (player.queue_ids().to_vec(), player.song_id())
         };
         let queue_set: HashSet<u64> = queue_ids.into_iter().collect();
         let keep = |id: &u64| queue_set.contains(id) || Some(*id) == current;
+        let before = self.queue_songs.len()
+            + self.queue_song_pending.len()
+            + self.queue_song_attempted.len();
         self.queue_songs.retain(|id, _| keep(id));
         self.queue_song_pending.retain(|id| keep(id));
         self.queue_song_attempted.retain(|id| keep(id));
+        before
+            != self.queue_songs.len()
+                + self.queue_song_pending.len()
+                + self.queue_song_attempted.len()
     }
 
     /// 为队列页可见但缺少详情的 ID 按批请求；失败/缺项只记录，不重复请求。

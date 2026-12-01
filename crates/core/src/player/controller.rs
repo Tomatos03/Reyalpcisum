@@ -386,11 +386,15 @@ impl<E: PlayerEngine> PlayerController<E> {
                 self.player.handle(&PlayerCommand::Seek { position })?;
             }
             PlayerControllerCommand::SetVolume { volume } => {
+                let volume = volume.clamp(0, 100);
+                // 拖动节流后仍可能收到重复值；相同音量不再回传，
+                // 避免 MPRIS / UI 为没有变化的音量做一次多余刷新。
+                if volume == self.volume {
+                    return Ok(());
+                }
                 self.player.handle(&PlayerCommand::SetVolume { volume })?;
-                self.volume = volume.clamp(0, 100);
-                self.emit(PlayerControllerEvent::VolumeChanged {
-                    volume: self.volume,
-                })?;
+                self.volume = volume;
+                self.emit(PlayerControllerEvent::VolumeChanged { volume })?;
             }
             PlayerControllerCommand::SetOutputDevice { device } => {
                 self.player

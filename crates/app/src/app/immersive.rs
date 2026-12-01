@@ -14,9 +14,9 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     canvas, div, img, point, px, relative, AnyElement, BoxShadow, Context, DispatchPhase,
     ElementId, Entity, FontWeight, Hitbox, HitboxBehavior, Hsla, InteractiveElement as _,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    ParentElement as _, ScrollHandle, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Window,
+    IntoElement, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, ParentElement as _, ScrollHandle, StatefulInteractiveElement as _, StyleRefinement,
+    Styled as _, StyledImage as _, Subscription, Window,
 };
 use reyalpcisum_core::library::queue::RepeatMode;
 use reyalpcisum_core::player::controller::PlayerControllerCommand;
@@ -30,7 +30,8 @@ use super::state::{lyric_segments, ProgressState, SharedState};
 
 /// 沉浸页辅助按钮的背景/前景色过渡时长（HTML `.overlay-icon-button` 等 180ms）。
 const ICON_MOTION_MS: u64 = 180;
-use super::player::{volume_icon, volume_percent_from_y};
+use super::player::volume_icon;
+use super::volume::{ratio_from_y, VolumeDragSource, VolumeState};
 
 /// 竖向音量条的高度（HTML `.volume-range-control`）。
 const VOLUME_TRACK_HEIGHT: f32 = 92.0;
@@ -379,14 +380,14 @@ impl gpui::Render for ImmersiveProgressView {
 /// 竖向音量条：按下即设定，之后窗口内任意位置的 move/up 都继续跟手。
 fn register_immersive_volume_pointer(
     window: &mut Window,
-    view: &Entity<super::AppView>,
+    volume: &Entity<VolumeState>,
     hitbox: &Hitbox,
 ) {
     let top = hitbox.bounds.top().as_f32();
     let bottom = hitbox.bounds.bottom().as_f32();
 
     let down_hitbox = hitbox.clone();
-    let down_view = view.clone();
+    let down_volume = volume.clone();
     window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
         if phase != DispatchPhase::Bubble
             || event.button != MouseButton::Left
@@ -394,46 +395,51 @@ fn register_immersive_volume_pointer(
         {
             return;
         }
-        let percent = volume_percent_from_y(event.position.y.as_f32(), top, bottom);
-        down_view.update(cx, |this, cx| {
-            this.shared.update(cx, |shared, cx| {
-                shared.set_volume_dragging(true);
-                cx.notify();
-            });
-            this.update_volume(percent, cx);
+        let ratio = ratio_from_y(event.position.y.as_f32(), top, bottom);
+        down_volume.update(cx, |state, cx| {
+            state.begin_drag(VolumeDragSource::Immersive, ratio, cx)
         });
         cx.stop_propagation();
     });
 
-    let move_view = view.clone();
+    let move_volume = volume.clone();
     window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-        if phase != DispatchPhase::Bubble {
+        if phase != DispatchPhase::Bubble || !move_volume.read(cx).dragging() {
             return;
         }
-        if !move_view.read(cx).shared.read(cx).volume_dragging() {
-            return;
-        }
+        // 拖动中丢失按下状态时立即提交最终值。
         if event.pressed_button != Some(MouseButton::Left) {
-            move_view.update(cx, |this, cx| this.end_volume_drag(cx));
+            move_volume.update(cx, |state, cx| state.end_drag(VolumeDragSource::Immersive, cx));
             return;
         }
-        let percent = volume_percent_from_y(event.position.y.as_f32(), top, bottom);
-        move_view.update(cx, |this, cx| this.update_volume(percent, cx));
+        let ratio = ratio_from_y(event.position.y.as_f32(), top, bottom);
+        move_volume.update(cx, |state, cx| {
+            state.drag_to(VolumeDragSource::Immersive, ratio, cx)
+        });
     });
 
-    let up_view = view.clone();
+    let up_volume = volume.clone();
     window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
         if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
             return;
         }
-        if !up_view.read(cx).shared.read(cx).volume_dragging() {
+        if !up_volume.read(cx).dragging() {
             return;
         }
-        let percent = volume_percent_from_y(event.position.y.as_f32(), top, bottom);
-        up_view.update(cx, |this, cx| {
-            this.update_volume(percent, cx);
-            this.end_volume_drag(cx);
+        let ratio = ratio_from_y(event.position.y.as_f32(), top, bottom);
+        up_volume.update(cx, |state, cx| {
+            state.drag_to(VolumeDragSource::Immersive, ratio, cx);
+            state.end_drag(VolumeDragSource::Immersive, cx);
         });
+    });
+
+    let exit_volume = volume.clone();
+    window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+        if phase != DispatchPhase::Bubble {
+            return;
+        }
+        // 指针离开窗口时不会再有 MouseUp：无论谁发起的拖拽都立即提交。
+        exit_volume.update(cx, |state, cx| state.cancel_drag(cx));
     });
 }
 
@@ -479,7 +485,8 @@ fn immersive_empty_state(title: &str, detail: &str, s: f32) -> AnyElement {
 }
 
 /// 全屏页内的图标按钮：背景/前景按参考稿 180ms 过渡，保留按下阻尼反馈。
-fn immersive_icon_button<F>(
+/// 泛型参数让沉浸页音量浮层可以在自己的 Entity 里复用同一套视觉。
+fn immersive_icon_button<V, F>(
     id: &'static str,
     icon: Icon,
     glyph: f32,
@@ -488,10 +495,11 @@ fn immersive_icon_button<F>(
     dim: bool,
     action: F,
     window: &mut Window,
-    cx: &mut Context<super::AppView>,
+    cx: &mut Context<V>,
 ) -> AnyElement
 where
-    F: Fn(&mut super::AppView, &mut Window, &mut Context<super::AppView>) + 'static,
+    V: 'static,
+    F: Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
 {
     let pressed_opacity = if dim { 0.38 } else { 0.92 };
     let hovered = crate::app::motion::hovered_page(id);
@@ -506,7 +514,6 @@ where
     // 用同一条进度插值，使进入和离开都平滑。
     let bg = m::mix(m::alpha(0x00000000), m::alpha(0xFFFFFF1A), hover_t);
     let fg = m::mix(color, m::immersive_text(), hover_t);
-    let _view = cx.entity();
 
     div()
         .id(id)
@@ -530,6 +537,182 @@ where
         .into_any_element()
 }
 
+/// 沉浸页音量浮层：开关按钮、百分比文本、竖向水条与圆形滑块都属于这个
+/// 独立 Entity。父视图只负责把它放进信息行，不再读取音量值。
+pub(super) struct ImmersiveVolumeView {
+    shared: Entity<SharedState>,
+    volume: Entity<VolumeState>,
+    /// 缓存子视图不会因“读取的普通 Entity” notify 而失效，必须显式观察。
+    _volume_subscription: Subscription,
+    _shared_subscription: Subscription,
+}
+
+impl ImmersiveVolumeView {
+    pub(super) fn new(
+        cx: &mut Context<Self>,
+        shared: Entity<SharedState>,
+        volume: Entity<VolumeState>,
+    ) -> Self {
+        let volume_subscription = cx.observe(&volume, |_, _, cx| cx.notify());
+        let shared_subscription = cx.observe(&shared, |_, _, cx| cx.notify());
+        Self {
+            shared,
+            volume,
+            _volume_subscription: volume_subscription,
+            _shared_subscription: shared_subscription,
+        }
+    }
+}
+
+impl gpui::Render for ImmersiveVolumeView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 全屏/缩放时整体等比放大缩小（基准稿 1480×940）。
+        let s = m::ui_scale(window);
+        let scaled = move |value: f32| px(value * s);
+        let text = move |value: f32| px(value * s + 3.0);
+        let (open, volume_fraction, percent) = {
+            let shared = self.shared.read(cx);
+            let volume = self.volume.read(cx);
+            (
+                shared.immersive_volume_open(),
+                // 用连续比例：拖动时水条与滑块跟手，不等内核回传。
+                volume.ratio().clamp(0.0, 1.0),
+                volume.percent(),
+            )
+        };
+
+        // 对齐 HTML：音量浮层 180ms 淡入/淡出，并轻微上浮 6px。
+        let popover_progress = transition(
+            ("immersive-volume", "popover"),
+            if open { 1.0_f32 } else { 0.0_f32 },
+            Transition::new(Duration::from_millis(180)).easing(Easing::CubicBezier {
+                x1: 0.25,
+                y1: 0.1,
+                x2: 0.25,
+                y2: 1.0,
+            }),
+            window,
+            cx,
+        );
+
+        let toggle = immersive_icon_button(
+            "immersive-volume-toggle",
+            Icon::new(volume_icon(percent)),
+            19.0 * s,
+            36.0 * s,
+            m::alpha(0xFFFFFFC2),
+            false,
+            |this: &mut ImmersiveVolumeView, _, cx| {
+                let open = !this.shared.read(cx).immersive_volume_open();
+                this.shared.update(cx, |shared, cx| {
+                    shared.set_immersive_volume_open(open);
+                    cx.notify();
+                });
+            },
+            window,
+            cx,
+        );
+
+        let pointer = self.volume.clone();
+        // 悬停视觉依赖 transition 插值；缓存子树必须被自己的 hover 通知，
+        // 否则 `set_hovered` 只改了快照而不会重新渲染。
+        let toggle = div()
+            .id("immersive-volume-hover")
+            .on_hover(cx.listener(|_, _: &bool, _, cx| cx.notify()))
+            .child(toggle);
+        div()
+            .relative()
+            .size_full()
+            .child(toggle)
+            .when(popover_progress > 0.0, move |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left(px(-16.0 * s))
+                        .bottom(px(46.0 * s + (1.0 - popover_progress) * 6.0 * s))
+                        .w(px(68.0 * s))
+                        .v_flex()
+                        .items_center()
+                        .gap(scaled(9.0))
+                        .p(scaled(8.0))
+                        .pt(scaled(12.0))
+                        .pb(scaled(9.0))
+                        .rounded(scaled(15.0))
+                        .bg(m::color(0x2C2C2E))
+                        .shadow_xs()
+                        .opacity(popover_progress)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .text_size(text(10.0))
+                                .font_weight(FontWeight(600.0))
+                                .text_color(m::alpha(0xFFFFFF99))
+                                .child(format!("{percent}%")),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .w(px(18.0 * s))
+                                .h(px(VOLUME_TRACK_HEIGHT * s))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top(px(0.0))
+                                        .left(px(7.0 * s))
+                                        .w(px(4.0 * s))
+                                        .h_full()
+                                        .rounded(px(999.0))
+                                        .bg(m::alpha(0xFFFFFF38)),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .bottom(px(0.0))
+                                        .left(px(7.0 * s))
+                                        .w(px(4.0 * s))
+                                        .h(px(VOLUME_TRACK_HEIGHT * s * volume_fraction))
+                                        .rounded(px(999.0))
+                                        .bg(m::immersive_text()),
+                                )
+                                .child(
+                                    // 圆心落在水面线上（HTML `translate(-50%, 50%)`）。
+                                    div()
+                                        .absolute()
+                                        .left(px(3.0 * s))
+                                        .bottom(px(
+                                            VOLUME_TRACK_HEIGHT * s * volume_fraction - 6.0 * s,
+                                        ))
+                                        .w(px(12.0 * s))
+                                        .h(px(12.0 * s))
+                                        .rounded_full()
+                                        .bg(m::immersive_text()),
+                                )
+                                .child({
+                                    let volume = pointer.clone();
+                                    canvas(
+                                        move |bounds, window, _| {
+                                            window.insert_hitbox(
+                                                bounds,
+                                                HitboxBehavior::Normal,
+                                            )
+                                        },
+                                        move |_, hitbox, window, _| {
+                                            register_immersive_volume_pointer(
+                                                window, &volume, &hitbox,
+                                            );
+                                        },
+                                    )
+                                    .absolute()
+                                    .inset_0()
+                                }),
+                        ),
+                )
+            })
+    }
+}
+
 impl super::AppView {
     pub(super) fn render_fullscreen_lyrics(
         &mut self,
@@ -544,35 +727,15 @@ impl super::AppView {
         let text = move |value: f32| px(value * s + 3.0);
         // 参考稿 650px 断点：沉浸页从左右双栏改为上下堆叠。
         let narrow = window.viewport_size().width.as_f32() <= 650.0;
-        // 歌词与进度由独立子 Entity 渲染；这里不再读取 ProgressState。
-        let (player, favorite, volume_open, volume) = {
+        // 歌词、进度与音量浮层都由独立子 Entity 渲染；这里不读取音量值。
+        let (player, favorite) = {
             let shared = self.shared.read(cx);
-            (
-                shared.player().clone(),
-                shared.favorite(),
-                shared.immersive_volume_open(),
-                // 用乐观值：拖拽时立即跟手，不等播放内核回传。
-                shared.display_volume(),
-            )
+            (shared.player().clone(), shared.favorite())
         };
-        // 对齐 HTML：音量浮层 180ms 淡入/淡出，并轻微上浮 6px。
-        let popover_progress = transition(
-            ("immersive-volume", "popover"),
-            if volume_open { 1.0_f32 } else { 0.0_f32 },
-            Transition::new(Duration::from_millis(180)).easing(Easing::CubicBezier {
-                x1: 0.25,
-                y1: 0.1,
-                x2: 0.25,
-                y2: 1.0,
-            }),
-            window,
-            cx,
-        );
         let has_song = player.song_id().is_some();
         let playing = player.state().is_playing();
         let repeat = player.repeat();
         let shuffle = player.shuffle();
-        let volume_fraction = (volume as f32 / 100.0).clamp(0.0, 1.0);
 
         let title = player
             .track()
@@ -735,7 +898,6 @@ impl super::AppView {
         } else {
             (window.viewport_size().width.as_f32() * 0.08).clamp(54.0 * s, 112.0 * s)
         });
-        let volume_view = cx.entity();
         let left = div()
             .flex_shrink_0()
             // 对齐 HTML 网格第一列 minmax(330px, 440px)：封面/信息 400 居中。
@@ -779,122 +941,12 @@ impl super::AppView {
                             .items_center()
                             .gap(scaled(3.0))
                             .child(
-                                div()
-                                    .relative()
-                                    .id("immersive-volume-anchor")
-                                    .child(immersive_icon_button(
-                                        "immersive-volume-toggle",
-                                        Icon::new(volume_icon(volume)),
-                                        19.0 * s,
-                                        36.0 * s,
-                                        m::alpha(0xFFFFFFC2),
-                                        false,
-                                        |this, _, cx| {
-                                            let open =
-                                                !this.shared.read(cx).immersive_volume_open();
-                                            this.shared.update(cx, |shared, cx| {
-                                                shared.set_immersive_volume_open(open);
-                                                cx.notify();
-                                            });
-                                        },
-                                        window,
-                                        cx,
-                                    ))
-                                    .when(popover_progress > 0.0, move |el| {
-                                        el.child(
-                                            div()
-                                                .absolute()
-                                                .left(px(-16.0 * s))
-                                                .bottom(px(
-                                                    46.0 * s + (1.0 - popover_progress) * 6.0 * s,
-                                                ))
-                                                .w(px(68.0 * s))
-                                                .v_flex()
-                                                .items_center()
-                                                .gap(scaled(9.0))
-                                                .p(scaled(8.0))
-                                                .pt(scaled(12.0))
-                                                .pb(scaled(9.0))
-                                                .rounded(scaled(15.0))
-                                                .bg(m::color(0x2C2C2E))
-                                                .shadow_xs()
-                                                .opacity(popover_progress)
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                })
-                                                .child(
-                                                    div()
-                                                        .text_size(text(10.0))
-                                                        .font_weight(FontWeight(600.0))
-                                                        .text_color(m::alpha(0xFFFFFF99))
-                                                        .child(format!("{volume}%")),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .relative()
-                                                        .w(px(18.0 * s))
-                                                        .h(px(VOLUME_TRACK_HEIGHT * s))
-                                                        .child(
-                                                            div()
-                                                                .absolute()
-                                                                .top(px(0.0))
-                                                                .left(px(7.0 * s))
-                                                                .w(px(4.0 * s))
-                                                                .h_full()
-                                                                .rounded(px(999.0))
-                                                                .bg(m::alpha(0xFFFFFF38)),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .absolute()
-                                                                .bottom(px(0.0))
-                                                                .left(px(7.0 * s))
-                                                                .w(px(4.0 * s))
-                                                                .h(px(
-                                                                    VOLUME_TRACK_HEIGHT
-                                                                        * s
-                                                                        * volume_fraction
-                                                                ))
-                                                                .rounded(px(999.0))
-                                                                .bg(m::immersive_text()),
-                                                        )
-                                                        .child(
-                                                            // 圆心落在水面线上（HTML `translate(-50%, 50%)`）。
-                                                            div()
-                                                                .absolute()
-                                                                .left(px(3.0 * s))
-                                                                .bottom(px(
-                                                                    VOLUME_TRACK_HEIGHT
-                                                                        * s
-                                                                        * volume_fraction
-                                                                        - 6.0 * s,
-                                                                ))
-                                                                .w(px(12.0 * s))
-                                                                .h(px(12.0 * s))
-                                                                .rounded_full()
-                                                                .bg(m::immersive_text()),
-                                                        )
-                                                        .child({
-                                                            let view = volume_view.clone();
-                                                            canvas(
-                                                                move |bounds, window, _| {
-                                                                    window.insert_hitbox(
-                                                                        bounds,
-                                                                        HitboxBehavior::Normal,
-                                                                    )
-                                                                },
-                                                                move |_, hitbox, window, _| {
-                                                                    register_immersive_volume_pointer(
-                                                                        window, &view, &hitbox,
-                                                                    );
-                                                                },
-                                                            )
-                                                            .absolute()
-                                                            .inset_0()
-                                                        }),
-                                                ),
-                                        )
-                                    }),
+                                self.immersive_volume.clone().cached(
+                                    StyleRefinement::default()
+                                        .w(px(36.0 * s))
+                                        .h(px(36.0 * s))
+                                        .flex_shrink_0(),
+                                ),
                             )
                             .child(immersive_icon_button(
                                 "immersive-favorite",

@@ -232,7 +232,6 @@ pub struct PlayerSnapshot {
     state: PlaybackState,
     song_id: Option<u64>,
     track: Option<TrackInfo>,
-    volume: u32,
     repeat: RepeatMode,
     shuffle: bool,
     /// 控制器的唯一队列顺序（随机播放时为实际播放顺序）。
@@ -250,7 +249,6 @@ impl PlayerSnapshot {
             state: PlaybackState::Idle,
             song_id: None,
             track: None,
-            volume: 100,
             repeat: RepeatMode::All,
             shuffle: false,
             queue_ids: Arc::new(Vec::new()),
@@ -297,19 +295,41 @@ impl PlayerSnapshot {
         self.lyric.clone()
     }
 
-    /// 播放控制器的唯一事件入口。
-    pub fn apply(&mut self, event: PlayerControllerEvent) {
+    /// 播放控制器的唯一事件入口；返回快照是否真正发生变化。
+    /// 高频进度由 ProgressState 承担，音量由 VolumeState 承担，都不写入低频快照。
+    pub fn apply(&mut self, event: PlayerControllerEvent) -> bool {
         match event {
-            PlayerControllerEvent::StateChanged { state } => self.state = state,
+            PlayerControllerEvent::StateChanged { state } => {
+                if self.state == state {
+                    return false;
+                }
+                self.state = state;
+            }
             PlayerControllerEvent::CurrentSongChanged { song_id } => {
+                if self.song_id == song_id {
+                    // 已经有歌词时仍然要响应“切到无歌曲”的清理。
+                    let no_visible_change = song_id.is_some()
+                        || (self.lyric.lines().is_empty() && self.lyric_state == LyricState::Empty);
+                    if no_visible_change {
+                        return false;
+                    }
+                }
                 self.song_id = song_id;
                 if song_id.is_none() {
                     self.lyric = Arc::new(Lyric::default());
                     self.lyric_state = LyricState::Empty;
                 }
             }
-            PlayerControllerEvent::TrackInfoChanged { track } => self.track = track,
+            PlayerControllerEvent::TrackInfoChanged { track } => {
+                if self.track == track {
+                    return false;
+                }
+                self.track = track;
+            }
             PlayerControllerEvent::LyricChanged { state } => {
+                if self.lyric_state == state {
+                    return false;
+                }
                 self.lyric = match &state {
                     LyricState::Ready(lyric) => lyric.clone(),
                     LyricState::Loading | LyricState::Empty | LyricState::Failed(_) => {
@@ -318,16 +338,38 @@ impl PlayerSnapshot {
                 };
                 self.lyric_state = state;
             }
-            // 高频进度由 ProgressState 承载，不写入低频快照。
+            // 高频进度由 ProgressState 承载，音量由 VolumeState 承载。
             PlayerControllerEvent::PositionChanged { .. }
-            | PlayerControllerEvent::DurationChanged { .. } => {}
-            PlayerControllerEvent::VolumeChanged { volume } => self.volume = volume,
-            PlayerControllerEvent::RepeatModeChanged { mode } => self.repeat = mode,
-            PlayerControllerEvent::ShuffleChanged { enabled } => self.shuffle = enabled,
-            PlayerControllerEvent::QueueChanged { song_ids } => self.queue_ids = song_ids,
-            PlayerControllerEvent::EndOfQueue => {}
-            PlayerControllerEvent::Failed { message } => self.error = Some(message),
+            | PlayerControllerEvent::DurationChanged { .. }
+            | PlayerControllerEvent::VolumeChanged { .. } => return false,
+            PlayerControllerEvent::RepeatModeChanged { mode } => {
+                if self.repeat == mode {
+                    return false;
+                }
+                self.repeat = mode;
+            }
+            PlayerControllerEvent::ShuffleChanged { enabled } => {
+                if self.shuffle == enabled {
+                    return false;
+                }
+                self.shuffle = enabled;
+            }
+            PlayerControllerEvent::QueueChanged { song_ids } => {
+                if Arc::ptr_eq(&self.queue_ids, &song_ids) {
+                    return false;
+                }
+                self.queue_ids = song_ids;
+            }
+            // 队列末尾只是通知播放循环是否切歌，本身不改变展示状态。
+            PlayerControllerEvent::EndOfQueue => return false,
+            PlayerControllerEvent::Failed { message } => {
+                if self.error.as_ref() == Some(&message) {
+                    return false;
+                }
+                self.error = Some(message);
+            }
         }
+        true
     }
 }
 
@@ -338,8 +380,6 @@ pub struct SharedState {
     osd_enabled: bool,
     favorite: bool,
     volume_expanded: bool,
-    display_volume: u32,
-    volume_dragging: bool,
     immersive_volume_open: bool,
     /// 进度条拖动预览：（0..1 的比例，目标位置）。拖动时优先于播放器位置展示。
     scrub_preview: Option<(f32, Duration)>,
@@ -354,8 +394,6 @@ impl SharedState {
             osd_enabled: false,
             favorite: false,
             volume_expanded: false,
-            display_volume: 72,
-            volume_dragging: false,
             immersive_volume_open: false,
             scrub_preview: None,
             scrub_dragging: false,
@@ -383,7 +421,8 @@ impl SharedState {
     }
 
     /// 低频播放事件的写入口；返回是否需要让展示层刷新。
-    /// 高频进度不在这里 notify，`publish` 会单独处理 ProgressState。
+    /// 高频进度不在这里 notify，`publish` 会单独处理 ProgressState；
+    /// 音量由 `VolumeState` 独立处理，不经过共享状态。
     pub fn apply_playback_event(&mut self, event: &PlayerControllerEvent) -> bool {
         let mut changed = false;
         if matches!(event, PlayerControllerEvent::CurrentSongChanged { .. })
@@ -393,13 +432,6 @@ impl SharedState {
             self.set_scrub_preview(None);
             self.set_scrub_dragging(false);
             changed = true;
-        }
-        if let PlayerControllerEvent::VolumeChanged { volume } = event {
-            // 内核回传的音量不覆盖拖拽中的乐观值。
-            if !self.volume_dragging() && self.display_volume() != *volume {
-                self.set_display_volume(*volume);
-                changed = true;
-            }
         }
         if let PlayerControllerEvent::PositionChanged { position } = event {
             // 松手后等播放位置落到目标附近再清预览，避免进度条回跳。
@@ -412,8 +444,7 @@ impl SharedState {
                 }
             }
         }
-        self.player.apply(event.clone());
-        changed
+        changed | self.player.apply(event.clone())
     }
 
     pub fn volume_expanded(&self) -> bool {
@@ -422,14 +453,6 @@ impl SharedState {
 
     pub fn set_volume_expanded(&mut self, value: bool) {
         self.volume_expanded = value;
-    }
-
-    pub fn volume_dragging(&self) -> bool {
-        self.volume_dragging
-    }
-
-    pub fn set_volume_dragging(&mut self, value: bool) {
-        self.volume_dragging = value;
     }
 
     pub fn immersive_volume_open(&self) -> bool {
@@ -455,14 +478,6 @@ impl SharedState {
 
     pub fn set_scrub_dragging(&mut self, value: bool) {
         self.scrub_dragging = value;
-    }
-
-    pub fn display_volume(&self) -> u32 {
-        self.display_volume
-    }
-
-    pub fn set_display_volume(&mut self, value: u32) {
-        self.display_volume = value.min(100);
     }
 
     pub fn favorite(&self) -> bool {
@@ -683,6 +698,37 @@ mod tests {
             song_ids: Arc::new(vec![4, 2, 9]),
         });
         assert_eq!(player.queue_ids(), &[4, 2, 9]);
+    }
+
+    #[test]
+    fn volume_events_never_change_shared_state() {
+        // 音量已经不在 SharedState 里：拖动/回传都不得让共享状态发生变化，
+        // 因此 publish 不会 notify SharedState，也就不会重建根视图。
+        let mut shared = SharedState::new();
+        for volume in [0, 33, 100, 33] {
+            assert!(!shared.apply_playback_event(&PlayerControllerEvent::VolumeChanged {
+                volume,
+            }));
+        }
+        assert_eq!(shared.player().song_id(), None);
+        assert_eq!(shared.player().track(), None);
+    }
+
+    #[test]
+    fn repeated_low_frequency_events_report_no_change() {
+        let mut shared = SharedState::new();
+        assert!(shared.apply_playback_event(&PlayerControllerEvent::StateChanged {
+            state: PlaybackState::Paused,
+        }));
+        assert!(!shared.apply_playback_event(&PlayerControllerEvent::StateChanged {
+            state: PlaybackState::Paused,
+        }));
+        assert!(shared.apply_playback_event(&PlayerControllerEvent::CurrentSongChanged {
+            song_id: Some(7),
+        }));
+        assert!(!shared.apply_playback_event(&PlayerControllerEvent::CurrentSongChanged {
+            song_id: Some(7),
+        }));
     }
 
     #[test]

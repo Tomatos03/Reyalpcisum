@@ -6,7 +6,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use gpui::{App, Entity, Task, WeakEntity, WindowHandle, WindowId};
+use gpui::{App, AppContext as _, Entity, Task, WeakEntity, WindowHandle, WindowId};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::Notify;
 
@@ -17,6 +17,7 @@ use reyalpcisum_core::service::music::MusicService;
 use super::close_action::CloseAction;
 use super::close_dialog::{self, CloseDialogRequest};
 use super::state::{osd_frame, NavPage, ProgressState, SharedState};
+use super::volume::VolumeState;
 use super::{open_main_window, playback, runtime, tray, AppView};
 
 /// 所有任务共用的当前窗口引用；新窗口创建时替换，旧窗口失效后由 GPUI 拒绝更新。
@@ -30,6 +31,8 @@ pub struct AppHost {
     pub shared: Entity<SharedState>,
     /// 高频播放进度与低频共享状态分开，避免进度更新重绘整个主窗口。
     pub progress: Entity<ProgressState>,
+    /// 音量交互状态：拖动期间只失效音量视图，不重建整棵界面。
+    pub volume: Entity<VolumeState>,
     close_dialog_commands: UnboundedSender<CloseDialogRequest>,
     close_dialog_open: Arc<AtomicBool>,
     dialog_window: Arc<Mutex<Option<WindowId>>>,
@@ -49,6 +52,7 @@ impl AppHost {
     ) -> Self {
         let active_view = Arc::new(Mutex::new(None));
         let (commands, command_rx) = mpsc::unbounded_channel();
+        let volume = cx.new(|_| VolumeState::new(commands.clone()));
         let (tray_commands, tray_rx) = mpsc::unbounded_channel();
         let (close_dialog_commands, close_dialog_rx) = mpsc::unbounded_channel();
         let osd_wakeup = Arc::new(Notify::new());
@@ -60,6 +64,7 @@ impl AppHost {
             service,
             shared,
             progress,
+            volume: volume.clone(),
             close_dialog_commands,
             close_dialog_open: Arc::new(AtomicBool::new(false)),
             dialog_window: Arc::new(Mutex::new(None)),
@@ -73,6 +78,7 @@ impl AppHost {
             active_view,
             host.shared.clone(),
             host.progress.clone(),
+            volume,
             Arc::clone(&host.tray),
             command_rx,
             osd_wakeup,
@@ -261,6 +267,7 @@ fn spawn_playback(
     view: ActiveView,
     shared: Entity<SharedState>,
     progress: Entity<ProgressState>,
+    volume: Entity<VolumeState>,
     tray: Arc<Mutex<tray::AppTray>>,
     commands: UnboundedReceiver<PlayerControllerCommand>,
     osd_wakeup: Arc<Notify>,
@@ -269,7 +276,7 @@ fn spawn_playback(
 ) {
     let task = cx.spawn(async move |cx| {
         playback::run(
-            service, view, shared, progress, tray, commands, osd_wakeup, osd_epoch, cx,
+            service, view, shared, progress, volume, tray, commands, osd_wakeup, osd_epoch, cx,
         )
         .await;
     });

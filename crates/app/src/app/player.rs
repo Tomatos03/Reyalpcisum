@@ -17,14 +17,16 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     canvas, div, img, point, relative, AnyElement, Bounds, Context, DispatchPhase, Entity,
     FontWeight, Hitbox, HitboxBehavior, Hsla, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _, Path, PathBuilder,
-    Pixels, Styled as _, StyledImage as _, WeakEntity, Window,
+    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _,
+    Path, PathBuilder, Pixels, StyleRefinement, Styled as _, StyledImage as _, Subscription,
+    WeakEntity, Window,
 };
 use reyalpcisum_core::library::queue::RepeatMode;
 use reyalpcisum_core::player::controller::PlayerControllerCommand;
 
 use super::metrics::sp as px;
 use super::motion::motion;
+use super::volume::{ratio_from_y, VolumeDragSource, VolumeState};
 use super::{
     metrics,
     state::{format_duration, NavPage, ProgressState, SharedState},
@@ -147,28 +149,287 @@ impl gpui::Render for PlayerProgressView {
     }
 }
 
+/// 播放条音量杯：独立 Entity，拖动/回传只重绘这一小块。
+///
+/// 父视图只负责布局位置与展开状态；连续比例、节流提交、过期回传
+/// 全部由 `VolumeState` 与这里自己处理。
+pub(super) struct VolumeControlView {
+    shared: Entity<SharedState>,
+    volume: Entity<VolumeState>,
+    /// 缓存子视图不会因“读取的普通 Entity” notify 而失效，必须显式观察。
+    _volume_subscription: Subscription,
+    _shared_subscription: Subscription,
+    icon_width: f32,
+    control_height: f32,
+    /// 沉浸页完全展开时播放条是透明的，不注册指针监听，避免抢同一次拖拽。
+    immersive: bool,
+}
+
+impl VolumeControlView {
+    pub(super) fn new(
+        cx: &mut Context<Self>,
+        shared: Entity<SharedState>,
+        volume: Entity<VolumeState>,
+    ) -> Self {
+        let volume_subscription = cx.observe(&volume, |_, _, cx| cx.notify());
+        let shared_subscription = cx.observe(&shared, |_, _, cx| cx.notify());
+        Self {
+            shared,
+            volume,
+            _volume_subscription: volume_subscription,
+            _shared_subscription: shared_subscription,
+            icon_width: 57.6,
+            control_height: 64.0,
+            immersive: false,
+        }
+    }
+
+    /// 父布局变化时同步尺寸；只有真正变化才通知，避免无意义重绘。
+    pub(super) fn set_layout(
+        &mut self,
+        icon_width: f32,
+        control_height: f32,
+        immersive: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.icon_width == icon_width
+            && self.control_height == control_height
+            && self.immersive == immersive
+        {
+            return;
+        }
+        self.icon_width = icon_width;
+        self.control_height = control_height;
+        self.immersive = immersive;
+        cx.notify();
+    }
+}
+
+impl gpui::Render for VolumeControlView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let state = self.volume.read(cx);
+        let ratio = state.ratio();
+        let percent = state.percent();
+        let dragging = state.dragging();
+        let expanded = self.shared.read(cx).volume_expanded();
+
+        // 与参考 HTML 一致：水位 240ms、杯子升降 380ms，统一 cubic-bezier(.25,.1,.25,1)。
+        let cup_ease = Easing::CubicBezier {
+            x1: 0.25,
+            y1: 0.1,
+            x2: 0.25,
+            y2: 1.0,
+        };
+        let cup_expansion = transition(
+            ("player-volume", "expansion"),
+            if expanded { 1.0_f32 } else { 0.0 },
+            Transition::new(Duration::from_millis(380)).easing(cup_ease.clone()),
+            window,
+            cx,
+        );
+        // 拖拽时直接跟手；静止时才让水位做缓动，避免松手后回跳。
+        let level_motion = if dragging {
+            Transition::new(Duration::ZERO)
+        } else {
+            Transition::new(Duration::from_millis(240)).easing(cup_ease)
+        };
+        let fill_ratio = transition(
+            ("player-volume", "level"),
+            ratio,
+            level_motion,
+            window,
+            cx,
+        );
+
+        let icon_size = 16.0;
+        let icon_bottom = (self.control_height - icon_size) / 2.0;
+        let cup_height = self.control_height + (180.0 - self.control_height) * cup_expansion;
+        let cup_radius = 15.0 + cup_expansion;
+        let empty_height = (cup_height * (1.0 - fill_ratio)).max(0.0);
+        let fill_height = (cup_height - empty_height).max(0.0);
+        let icon_top = cup_height - icon_bottom - icon_size;
+        let volume_t = hover_progress("player-volume", 260, window, cx);
+        let transparent = metrics::alpha(0x00000000);
+        let transform = self.volume.clone();
+        let shared = self.shared.clone();
+        let immersive = self.immersive;
+
+        div().relative().size_full().child(
+            Button::new("player-volume")
+                .custom(hover_variant(
+                    volume_t,
+                    transparent,
+                    transparent,
+                    metrics::player_control(),
+                    metrics::player_control(),
+                    transparent,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .relative()
+                        .size_full()
+                        // 杯壁与水位由 canvas 按同一个圆角形状切分绘制：
+                        // 两段各自的外轮廓只被抗锯齿裁剪一次，不会叠出暗边。
+                        .child(
+                            canvas(
+                                move |bounds, window, _| {
+                                    window.insert_hitbox(bounds, HitboxBehavior::Normal)
+                                },
+                                move |bounds, hitbox, window, _| {
+                                    paint_volume_cup(
+                                        window,
+                                        bounds,
+                                        fill_ratio,
+                                        cup_radius,
+                                    );
+                                    // 沉浸页展开时由按下处理拒绝开始拖拽；
+                                    // 监听始终注册，避免中途展开时丢掉 MouseUp。
+                                    register_volume_control_pointer(
+                                        window,
+                                        &transform,
+                                        &shared,
+                                        immersive,
+                                        &hitbox,
+                                    );
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .child(
+                            // 水位以下：浅色水面上的图标用深色描绘。
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .bottom_0()
+                                .h(px(fill_height))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .right_0()
+                                        .bottom(px(icon_bottom))
+                                        .flex()
+                                        .justify_center()
+                                        .child(
+                                            Icon::new(volume_icon(percent))
+                                                .with_size(px(icon_size))
+                                                .text_color(metrics::player_control()),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            // 水位以上：深色杯壁上的图标用白色描绘。
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .top_0()
+                                .h(px(empty_height))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .right_0()
+                                        .top(px(icon_top))
+                                        .flex()
+                                        .justify_center()
+                                        .child(
+                                            Icon::new(volume_icon(percent))
+                                                .with_size(px(icon_size))
+                                                .text_color(metrics::cover_white()),
+                                        ),
+                                ),
+                        ),
+                )
+                // 展开后不再显示 "Volume" 文本提示，避免遮挡长杯体。
+                .when(!expanded, |button| {
+                    button.tooltip(t!("player.volume", volume = percent))
+                })
+                .accessibility_label(t!("player.volume", volume = percent))
+                .absolute()
+                .left_0()
+                .bottom_0()
+                .w(px(self.icon_width))
+                .h(px(cup_height))
+                .min_w(px(self.icon_width))
+                .p(px(0.0))
+                .rounded(px(cup_radius))
+                // 展开后杯体高出播放条，需要自己遮挡背景内容。
+                .occlude()
+                .on_mouse_down_out(cx.listener(
+                    move |this, _: &gpui::MouseDownEvent, _, cx| {
+                        if !this.shared.read(cx).volume_expanded() {
+                            return;
+                        }
+                        this.shared.update(cx, |shared, cx| {
+                            shared.set_volume_expanded(false);
+                            cx.notify();
+                        });
+                    },
+                ))
+                .on_key_down(cx.listener(
+                    move |this, event: &gpui::KeyDownEvent, _, cx| {
+                        let step = if event.keystroke.modifiers.shift {
+                            10
+                        } else {
+                            2
+                        };
+                        match event.keystroke.key.as_str() {
+                            "enter" | "space" => {
+                                cx.stop_propagation();
+                                let expanded = this.shared.read(cx).volume_expanded();
+                                this.shared.update(cx, |shared, cx| {
+                                    shared.set_volume_expanded(!expanded);
+                                    cx.notify();
+                                });
+                            }
+                            "up" | "right" => {
+                                cx.stop_propagation();
+                                let current = this.volume.read(cx).percent();
+                                this.volume.update(cx, |state, cx| {
+                                    state.adjust(current.saturating_add(step).min(100), cx)
+                                });
+                            }
+                            "down" | "left" => {
+                                cx.stop_propagation();
+                                let current = this.volume.read(cx).percent();
+                                this.volume.update(cx, |state, cx| {
+                                    state.adjust(current.saturating_sub(step), cx)
+                                });
+                            }
+                            "home" => {
+                                cx.stop_propagation();
+                                this.volume
+                                    .update(cx, |state, cx| state.adjust(0, cx));
+                            }
+                            "end" => {
+                                cx.stop_propagation();
+                                this.volume
+                                    .update(cx, |state, cx| state.adjust(100, cx));
+                            }
+                            _ => {}
+                        }
+                    },
+                )),
+        )
+    }
+}
+
 /// 已喜欢状态用的实心爱心；形状与内置的 Heart 图标一致。
 /// 播放条与沉浸页共用，避免两处视觉不一致。
 pub(super) const FILLED_HEART_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M2 9.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5c0 2.29-1.5 4-3 5.5l-5.492 5.313a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5" fill="currentColor"/></svg>"#;
 
-/// 与 HTML `volumePercentFromPointer` 一致：线性换算，不做边缘吸附。
-pub(super) fn volume_percent_from_y(y: f32, top: f32, bottom: f32) -> u32 {
-    if bottom <= top {
-        return 0;
-    }
-
-    (((bottom - y) / (bottom - top)) * 100.0)
-        .round()
-        .clamp(0.0, 100.0) as u32
-}
-
 /// 播放条每个控件用自身 id 读取悬停进度，避免多个按钮共用同一状态。
-fn hover_progress(
-    _view: &super::AppView,
+fn hover_progress<V>(
     key: &str,
     ms: u64,
     window: &mut Window,
-    cx: &mut Context<super::AppView>,
+    cx: &mut Context<V>,
 ) -> f32 {
     let hovered = super::motion::hovered_page(key);
     transition(
@@ -244,7 +505,7 @@ fn hover_variant(
     fg: Hsla,
     fg_hover: Hsla,
     active: Hsla,
-    cx: &mut Context<super::AppView>,
+    cx: &mut gpui::App,
 ) -> ButtonCustomVariant {
     let bg = metrics::mix(bg, bg_hover, t);
     ButtonCustomVariant::new(cx)
@@ -255,28 +516,6 @@ fn hover_variant(
 }
 
 impl super::AppView {
-    pub(super) fn update_volume(&self, volume: u32, cx: &mut Context<Self>) {
-        let volume = volume.min(100);
-        // 拖拽时按 1% 粒度去重，避免指针水平移动时重复发送命令/重绘。
-        if self.shared.read(cx).volume_dragging() && self.shared.read(cx).display_volume() == volume
-        {
-            return;
-        }
-        self.shared.update(cx, |shared, cx| {
-            shared.set_display_volume(volume);
-            cx.notify();
-        });
-        self.send_command(PlayerControllerCommand::SetVolume { volume });
-    }
-
-    /// 结束音量拖拽；允许在 `&self` 的监听器里统一收尾。
-    pub(super) fn end_volume_drag(&self, cx: &mut Context<Self>) {
-        self.shared.update(cx, |shared, cx| {
-            shared.set_volume_dragging(false);
-            cx.notify();
-        });
-    }
-
     /// 进度条按下/拖动：只更新预览，不改播放位置。
     pub(super) fn update_scrub(&self, fraction: f32, cx: &mut Context<Self>) {
         let duration = self.progress.read(cx).duration();
@@ -325,38 +564,6 @@ impl super::AppView {
         let favorite = has_track && self.shared.read(cx).favorite();
         let shuffle = player.shuffle();
         let repeat = player.repeat();
-        let volume = self.shared.read(cx).display_volume();
-        let volume_expanded = self.shared.read(cx).volume_expanded();
-
-        // 与参考 HTML 一致：水位 240ms、杯子升降 380ms，统一 cubic-bezier(.25,.1,.25,1)。
-        let volume_ratio = volume.min(100) as f32 / 100.0;
-        let volume_dragging = self.shared.read(cx).volume_dragging();
-        let cup_ease = Easing::CubicBezier {
-            x1: 0.25,
-            y1: 0.1,
-            x2: 0.25,
-            y2: 1.0,
-        };
-        let cup_expansion = transition(
-            ("player-volume", "expansion"),
-            if volume_expanded { 1.0_f32 } else { 0.0 },
-            Transition::new(Duration::from_millis(380)).easing(cup_ease.clone()),
-            window,
-            cx,
-        );
-        // 拖拽时直接跟手；静止时才让水位做缓动，避免松手后回跳。
-        let level_motion = if volume_dragging {
-            Transition::new(Duration::ZERO)
-        } else {
-            Transition::new(Duration::from_millis(240)).easing(cup_ease)
-        };
-        let fill_ratio = transition(
-            ("player-volume", "level"),
-            volume_ratio,
-            level_motion,
-            window,
-            cx,
-        );
 
         // 进度条与时间由 PlayerProgressView 独立渲染，
         // 20Hz 进度不会让这里连同标题栏、侧栏和当前页面一起重建。
@@ -450,16 +657,15 @@ impl super::AppView {
         // 参考稿：transport 组 180ms，其余 player-button / expand 260ms，
         // 收藏当前歌曲 220ms；每个按钮按自己的 id 读取独立悬停进度。
         let transparent = metrics::alpha(0x00000000);
-        let prev_t = hover_progress(self, "player-previous", 180, window, cx);
-        let play_t = hover_progress(self, "player-play", 180, window, cx);
-        let next_t = hover_progress(self, "player-next", 180, window, cx);
-        let play_mode_t = hover_progress(self, "player-play-mode", 260, window, cx);
-        let volume_t = hover_progress(self, "player-volume", 260, window, cx);
-        let queue_t = hover_progress(self, "player-queue", 260, window, cx);
-        let desktop_lyrics_t = hover_progress(self, "player-desktop-lyrics", 260, window, cx);
+        let prev_t = hover_progress("player-previous", 180, window, cx);
+        let play_t = hover_progress("player-play", 180, window, cx);
+        let next_t = hover_progress("player-next", 180, window, cx);
+        let play_mode_t = hover_progress("player-play-mode", 260, window, cx);
+        let queue_t = hover_progress("player-queue", 260, window, cx);
+        let desktop_lyrics_t = hover_progress("player-desktop-lyrics", 260, window, cx);
         let desktop_lyrics_active = self.shared.read(cx).osd_enabled();
-        let expand_t = hover_progress(self, "player-expand", 260, window, cx);
-        let favorite_t = hover_progress(self, "player-favorite", 220, window, cx);
+        let expand_t = hover_progress("player-expand", 260, window, cx);
+        let favorite_t = hover_progress("player-favorite", 220, window, cx);
         let playback_mode = PlaybackMode::from_state(shuffle, repeat);
         let play_mode_label = playback_mode.label();
         let favorite_base_fg = if favorite {
@@ -476,15 +682,11 @@ impl super::AppView {
 
         let bar_height = if compact_player { 76.0 } else { 84.0 };
         let control_height = if compact_player { 58.0 } else { 64.0 };
-        // 参考 HTML：音量图标圆心距按钮底部 32px——收起时居中，展开时贴近杯底。
-        let icon_size = 16.0;
-        let icon_bottom = (control_height - icon_size) / 2.0;
-        let cup_height = control_height + (180.0 - control_height) * cup_expansion;
-        let cup_offset = -116.0 * cup_expansion;
-        let cup_radius = 15.0 + cup_expansion;
-        let empty_height = (cup_height * (1.0 - fill_ratio)).max(0.0);
-        let fill_height = (cup_height - empty_height).max(0.0);
-        let icon_top = cup_height - icon_bottom - icon_size;
+        // 音量杯的展开动画与指针/键盘监听都在 VolumeControlView 内部；
+        // 父视图只同步布局尺寸与低频的沉浸页开关。
+        self.volume_control.update(cx, |view, cx| {
+            view.set_layout(icon_width, control_height, immersive, cx);
+        });
         // 上一首 / 播放 / 下一首是一个整体，宽度按 1 : 2 : 1 分配。
         let transport_side_width = if player_width <= 650.0 { 24.0 } else { 36.0 };
         let transport_play_width = transport_side_width * 2.0;
@@ -872,167 +1074,15 @@ impl super::AppView {
                     .items_center()
                     .gap(px(8.0))
                     .when(!compact_player, |right| {
-                        let pointer_view = cx.entity();
                         right.child(
-                            Button::new("player-volume")
-                                .custom(hover_variant(
-                                    volume_t,
-                                    transparent,
-                                    transparent,
-                                    metrics::player_control(),
-                                    metrics::player_control(),
-                                    transparent,
-                                    cx,
-                                ))
-                                .child(
-                                    div()
-                                        .relative()
-                                        .w_full()
-                                        .h_full()
-                                        // 杯壁与水位由 canvas 按同一个圆角形状切分绘制：
-                                        // 两段各自的外轮廓只被抗锯齿裁剪一次，不会叠出暗边。
-                                        .child(
-                                            canvas(
-                                                move |bounds, window, _| {
-                                                    window.insert_hitbox(
-                                                        bounds,
-                                                        HitboxBehavior::Normal,
-                                                    )
-                                                },
-                                                move |bounds, hitbox, window, _| {
-                                                    paint_volume_cup(
-                                                        window, bounds, fill_ratio, cup_radius,
-                                                    );
-                                                    // 沉浸页展开时播放条是透明的，不注册指针监听：
-                                                    // 否则会和沉浸页的音量条抢同一次拖拽。
-                                                    if !immersive {
-                                                        register_volume_pointer(
-                                                            window,
-                                                            &pointer_view,
-                                                            &hitbox,
-                                                        );
-                                                    }
-                                                },
-                                            )
-                                            .absolute()
-                                            .inset_0(),
-                                        )
-                                        .child(
-                                            // 水位以下：浅色水面上的图标用深色描绘。
-                                            div()
-                                                .absolute()
-                                                .left_0()
-                                                .right_0()
-                                                .bottom_0()
-                                                .h(px(fill_height))
-                                                .overflow_hidden()
-                                                .child(
-                                                    div()
-                                                        .absolute()
-                                                        .left_0()
-                                                        .right_0()
-                                                        .bottom(px(icon_bottom))
-                                                        .flex()
-                                                        .justify_center()
-                                                        .child(
-                                                            Icon::new(volume_icon(volume))
-                                                                .with_size(px(icon_size))
-                                                                .text_color(
-                                                                    metrics::player_control(),
-                                                                ),
-                                                        ),
-                                                ),
-                                        )
-                                        .child(
-                                            // 水位以上：深色杯壁上的图标用白色描绘。
-                                            div()
-                                                .absolute()
-                                                .left_0()
-                                                .right_0()
-                                                .top_0()
-                                                .h(px(empty_height))
-                                                .overflow_hidden()
-                                                .child(
-                                                    div()
-                                                        .absolute()
-                                                        .left_0()
-                                                        .right_0()
-                                                        .top(px(icon_top))
-                                                        .flex()
-                                                        .justify_center()
-                                                        .child(
-                                                            Icon::new(volume_icon(volume))
-                                                                .with_size(px(icon_size))
-                                                                .text_color(metrics::cover_white()),
-                                                        ),
-                                                ),
-                                        ),
-                                )
-                                // 展开后不再显示 "Volume" 文本提示，避免遮挡长杯体。
-                                .when(!volume_expanded, |button| {
-                                    button.tooltip(t!("player.volume", volume = volume))
-                                })
-                                .accessibility_label(t!("player.volume", volume = volume))
-                                .w(px(icon_width))
-                                .h(px(cup_height))
-                                .min_w(px(icon_width))
-                                .mt(px(cup_offset))
-                                .p(px(0.0))
-                                .rounded(px(cup_radius))
-                                // 展开后杯体高出播放条，需要自己遮挡背景内容。
-                                .occlude()
-                                .on_mouse_down_out(cx.listener(
-                                    move |this, _: &gpui::MouseDownEvent, _, cx| {
-                                        if !this.shared.read(cx).volume_expanded() {
-                                            return;
-                                        }
-                                        this.shared.update(cx, |shared, cx| {
-                                            shared.set_volume_expanded(false);
-                                            cx.notify();
-                                        });
-                                    },
-                                ))
-                                .on_key_down(cx.listener(
-                                    move |this, event: &gpui::KeyDownEvent, _, cx| {
-                                        let step = if event.keystroke.modifiers.shift {
-                                            10
-                                        } else {
-                                            2
-                                        };
-                                        match event.keystroke.key.as_str() {
-                                            "enter" | "space" => {
-                                                cx.stop_propagation();
-                                                let expanded =
-                                                    this.shared.read(cx).volume_expanded();
-                                                this.shared.update(cx, |shared, cx| {
-                                                    shared.set_volume_expanded(!expanded);
-                                                    cx.notify();
-                                                });
-                                            }
-                                            "up" | "right" => {
-                                                cx.stop_propagation();
-                                                this.update_volume(
-                                                    volume.saturating_add(step).min(100),
-                                                    cx,
-                                                );
-                                            }
-                                            "down" | "left" => {
-                                                cx.stop_propagation();
-                                                this.update_volume(volume.saturating_sub(step), cx);
-                                            }
-                                            "home" => {
-                                                cx.stop_propagation();
-                                                this.update_volume(0, cx);
-                                            }
-                                            "end" => {
-                                                cx.stop_propagation();
-                                                this.update_volume(100, cx);
-                                            }
-                                            _ => {}
-                                        }
-                                    },
-                                ))
-                                .into_any_element(),
+                            self.volume_control
+                                .clone()
+                                .cached(
+                                    StyleRefinement::default()
+                                        .w(px(icon_width))
+                                        .h(px(control_height))
+                                        .flex_shrink_0(),
+                                ),
                         )
                     })
                     .when(player_width > 900.0, |right| {
@@ -1391,12 +1441,20 @@ pub(super) fn register_scrub_pointer(
     });
 }
 
-fn register_volume_pointer(window: &mut Window, view: &Entity<super::AppView>, hitbox: &Hitbox) {
+/// 播放条音量杯：按下先展开，再次按下拖动水位；Move/Up 在窗口任意位置跟手。
+fn register_volume_control_pointer(
+    window: &mut Window,
+    volume: &Entity<VolumeState>,
+    shared: &Entity<SharedState>,
+    immersive: bool,
+    hitbox: &Hitbox,
+) {
     let top = hitbox.bounds.top().as_f32();
     let bottom = hitbox.bounds.bottom().as_f32();
 
     let down_hitbox = hitbox.clone();
-    let down_view = view.clone();
+    let down_volume = volume.clone();
+    let down_shared = shared.clone();
     window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
         if phase != DispatchPhase::Bubble
             || event.button != MouseButton::Left
@@ -1404,14 +1462,16 @@ fn register_volume_pointer(window: &mut Window, view: &Entity<super::AppView>, h
         {
             return;
         }
+        // 沉浸页展开时播放条是透明的，不能和沉浸页抢同一次拖拽。
+        if immersive {
+            return;
+        }
 
-        let expanded = down_view.read(cx).shared.read(cx).volume_expanded();
+        let expanded = down_shared.read(cx).volume_expanded();
         if !expanded {
-            down_view.update(cx, |this, cx| {
-                this.shared.update(cx, |shared, cx| {
-                    shared.set_volume_expanded(true);
-                    cx.notify();
-                });
+            down_shared.update(cx, |shared, cx| {
+                shared.set_volume_expanded(true);
+                cx.notify();
             });
             cx.stop_propagation();
             return;
@@ -1419,56 +1479,59 @@ fn register_volume_pointer(window: &mut Window, view: &Entity<super::AppView>, h
 
         // 参考 HTML：展开后底部 34px 是收起热区。
         if event.position.y.as_f32() >= bottom - metrics::scaled(34.0) {
-            down_view.update(cx, |this, cx| {
-                this.shared.update(cx, |shared, cx| {
-                    shared.set_volume_expanded(false);
-                    cx.notify();
-                });
+            down_shared.update(cx, |shared, cx| {
+                shared.set_volume_expanded(false);
+                cx.notify();
             });
             cx.stop_propagation();
             return;
         }
 
-        let percent = volume_percent_from_y(event.position.y.as_f32(), top, bottom);
-        down_view.update(cx, |this, cx| {
-            this.shared.update(cx, |shared, cx| {
-                shared.set_volume_dragging(true);
-                cx.notify();
-            });
-            this.update_volume(percent, cx);
+        let ratio = ratio_from_y(event.position.y.as_f32(), top, bottom);
+        down_volume.update(cx, |state, cx| {
+            state.begin_drag(VolumeDragSource::PlayerBar, ratio, cx)
         });
         cx.stop_propagation();
     });
 
-    let move_view = view.clone();
+    let move_volume = volume.clone();
     window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-        if phase != DispatchPhase::Bubble {
+        if phase != DispatchPhase::Bubble || !move_volume.read(cx).dragging() {
             return;
         }
-        if !move_view.read(cx).shared.read(cx).volume_dragging() {
-            return;
-        }
+        // 拖动中丢失按下状态（焦点切换、窗口外松开）时立即收尾并提交。
         if event.pressed_button != Some(MouseButton::Left) {
-            move_view.update(cx, |this, cx| this.end_volume_drag(cx));
+            move_volume.update(cx, |state, cx| state.end_drag(VolumeDragSource::PlayerBar, cx));
             return;
         }
-        let percent = volume_percent_from_y(event.position.y.as_f32(), top, bottom);
-        move_view.update(cx, |this, cx| this.update_volume(percent, cx));
+        let ratio = ratio_from_y(event.position.y.as_f32(), top, bottom);
+        move_volume.update(cx, |state, cx| {
+            state.drag_to(VolumeDragSource::PlayerBar, ratio, cx)
+        });
     });
 
-    let up_view = view.clone();
+    let up_volume = volume.clone();
     window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
         if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
             return;
         }
-        if !up_view.read(cx).shared.read(cx).volume_dragging() {
+        if !up_volume.read(cx).dragging() {
             return;
         }
-        let percent = volume_percent_from_y(event.position.y.as_f32(), top, bottom);
-        up_view.update(cx, |this, cx| {
-            this.update_volume(percent, cx);
-            this.end_volume_drag(cx);
+        let ratio = ratio_from_y(event.position.y.as_f32(), top, bottom);
+        up_volume.update(cx, |state, cx| {
+            state.drag_to(VolumeDragSource::PlayerBar, ratio, cx);
+            state.end_drag(VolumeDragSource::PlayerBar, cx);
         });
+    });
+
+    let exit_volume = volume.clone();
+    window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+        if phase != DispatchPhase::Bubble {
+            return;
+        }
+        // 指针离开窗口时不会再有 MouseUp：无论谁发起的拖拽都立即提交。
+        exit_volume.update(cx, |state, cx| state.cancel_drag(cx));
     });
 }
 
@@ -1480,9 +1543,9 @@ mod tests {
     use reyalpcisum_core::library::queue::RepeatMode;
 
     use super::{
-        cup_air_path, cup_water_edges, cup_water_path, volume_icon, volume_percent_from_y,
-        PlaybackMode,
+        cup_air_path, cup_water_edges, cup_water_path, volume_icon, PlaybackMode,
     };
+    use crate::app::volume::ratio_from_y;
 
     #[test]
     fn volume_icon_reflects_the_level() {
@@ -1549,11 +1612,13 @@ mod tests {
 
     #[test]
     fn volume_drag_follows_track_position() {
-        assert_eq!(volume_percent_from_y(100.0, 100.0, 280.0), 100);
-        assert_eq!(volume_percent_from_y(90.0, 100.0, 280.0), 100);
-        assert_eq!(volume_percent_from_y(280.0, 100.0, 280.0), 0);
-        assert_eq!(volume_percent_from_y(300.0, 100.0, 280.0), 0);
-        assert_eq!(volume_percent_from_y(190.0, 100.0, 280.0), 50);
+        assert_eq!(ratio_from_y(100.0, 100.0, 280.0), 1.0);
+        assert_eq!(ratio_from_y(90.0, 100.0, 280.0), 1.0);
+        assert_eq!(ratio_from_y(280.0, 100.0, 280.0), 0.0);
+        assert_eq!(ratio_from_y(300.0, 100.0, 280.0), 0.0);
+        assert_eq!(ratio_from_y(190.0, 100.0, 280.0), 0.5);
+        // 连续比例不再取整，视觉跟手且文本再四舍五入。
+        assert!((ratio_from_y(203.7, 100.0, 280.0) - 0.423_889).abs() < 1e-5);
     }
 
     #[test]
