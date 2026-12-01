@@ -180,6 +180,62 @@ fn hover_progress(
     )
 }
 
+/// 底部播放条的播放模式三态：列表循环 → 单曲循环 → 随机播放。
+/// 下一态总是由当前 `PlayerSnapshot` 推导，视图不保存本地副本。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaybackMode {
+    ListLoop,
+    SingleLoop,
+    Shuffle,
+}
+
+impl PlaybackMode {
+    /// 随机优先于循环；`RepeatMode::None` 与 `All` 都显示为列表循环。
+    fn from_state(shuffle: bool, repeat: RepeatMode) -> Self {
+        if shuffle {
+            Self::Shuffle
+        } else if repeat == RepeatMode::One {
+            Self::SingleLoop
+        } else {
+            Self::ListLoop
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::ListLoop => Self::SingleLoop,
+            Self::SingleLoop => Self::Shuffle,
+            Self::Shuffle => Self::ListLoop,
+        }
+    }
+
+    /// 切换到该模式需要发送的 `(shuffle, repeat)`；调用方先发 shuffle 再发 repeat。
+    fn commands(self) -> (bool, RepeatMode) {
+        match self {
+            Self::ListLoop => (false, RepeatMode::All),
+            Self::SingleLoop => (false, RepeatMode::One),
+            Self::Shuffle => (true, RepeatMode::All),
+        }
+    }
+
+    fn icon(self) -> IconName {
+        match self {
+            Self::ListLoop => IconName::Repeat,
+            Self::SingleLoop => IconName::Repeat1,
+            Self::Shuffle => IconName::Shuffle,
+        }
+    }
+
+    /// tooltip 与 accessibility label 共用当前模式名。
+    fn label(self) -> String {
+        match self {
+            Self::ListLoop => t!("player.mode_repeat_all").to_string(),
+            Self::SingleLoop => t!("player.mode_repeat_one").to_string(),
+            Self::Shuffle => t!("player.mode_shuffle").to_string(),
+        }
+    }
+}
+
 /// ButtonCustomVariant 的 hover 层会覆盖 color，因此两层都写同一个插值结果。
 fn hover_variant(
     t: f32,
@@ -397,19 +453,15 @@ impl super::AppView {
         let prev_t = hover_progress(self, "player-previous", 180, window, cx);
         let play_t = hover_progress(self, "player-play", 180, window, cx);
         let next_t = hover_progress(self, "player-next", 180, window, cx);
-        let shuffle_t = hover_progress(self, "player-shuffle", 260, window, cx);
-        let repeat_t = hover_progress(self, "player-repeat", 260, window, cx);
+        let play_mode_t = hover_progress(self, "player-play-mode", 260, window, cx);
         let volume_t = hover_progress(self, "player-volume", 260, window, cx);
         let queue_t = hover_progress(self, "player-queue", 260, window, cx);
         let desktop_lyrics_t = hover_progress(self, "player-desktop-lyrics", 260, window, cx);
         let desktop_lyrics_active = self.shared.read(cx).osd_enabled();
         let expand_t = hover_progress(self, "player-expand", 260, window, cx);
         let favorite_t = hover_progress(self, "player-favorite", 220, window, cx);
-        let shuffle_bg = if shuffle {
-            metrics::surface_control()
-        } else {
-            metrics::player_progress_remaining()
-        };
+        let playback_mode = PlaybackMode::from_state(shuffle, repeat);
+        let play_mode_label = playback_mode.label();
         let favorite_base_fg = if favorite {
             metrics::blue()
         } else {
@@ -420,21 +472,6 @@ impl super::AppView {
             Icon::new(IconName::Heart).data(FILLED_HEART_SVG)
         } else {
             Icon::new(IconName::Heart)
-        };
-        let repeat_icon = if repeat == RepeatMode::One {
-            IconName::Repeat1
-        } else {
-            IconName::Repeat
-        };
-        let next_repeat = match repeat {
-            RepeatMode::None => RepeatMode::All,
-            RepeatMode::All => RepeatMode::One,
-            RepeatMode::One => RepeatMode::None,
-        };
-        let repeat_tooltip = match repeat {
-            RepeatMode::None => t!("player.repeat_all"),
-            RepeatMode::All => t!("player.repeat_one"),
-            RepeatMode::One => t!("player.repeat_off"),
         };
 
         let bar_height = if compact_player { 76.0 } else { 84.0 };
@@ -743,62 +780,30 @@ impl super::AppView {
             )
             .child(transport_surface(
                 icon_width,
-                shuffle_bg,
-                Button::new("player-shuffle")
+                metrics::surface_control(),
+                Button::new("player-play-mode")
                     .custom(hover_variant(
-                        shuffle_t,
+                        play_mode_t,
                         transparent,
                         metrics::player_surface_hover(),
-                        metrics::player_control(),
-                        metrics::text(),
-                        if shuffle {
-                            metrics::active_black()
-                        } else {
-                            metrics::dark_surface()
-                        },
-                        cx,
-                    ))
-                    .icon(Icon::new(IconName::Shuffle).with_size(px(16.0)))
-                    .tooltip(if shuffle {
-                        t!("player.shuffle_off")
-                    } else {
-                        t!("player.shuffle_on")
-                    })
-                    .accessibility_label(t!("player.shuffle"))
-                    .w(px(icon_width))
-                    .h(px(control_height))
-                    .min_w(px(icon_width))
-                    .p(px(0.0))
-                    .rounded(px(15.0))
-                    .on_click(cx.listener(move |this, _, _, _| {
-                        this.send_command(PlayerControllerCommand::SetShuffle {
-                            enabled: !shuffle,
-                        });
-                    })),
-            ))
-            .child(transport_surface(
-                icon_width,
-                metrics::surface_control(),
-                Button::new("player-repeat")
-                    .custom(hover_variant(
-                        repeat_t,
-                        transparent,
-                        metrics::surface_hover(),
                         metrics::player_control(),
                         metrics::text(),
                         metrics::active_black(),
                         cx,
                     ))
-                    .icon(Icon::new(repeat_icon).with_size(px(16.0)))
-                    .tooltip(repeat_tooltip)
-                    .accessibility_label(t!("player.repeat"))
+                    .icon(Icon::new(playback_mode.icon()).with_size(px(16.0)))
+                    .tooltip(play_mode_label.clone())
+                    .accessibility_label(play_mode_label)
                     .w(px(icon_width))
                     .h(px(control_height))
                     .min_w(px(icon_width))
                     .p(px(0.0))
                     .rounded(px(15.0))
                     .on_click(cx.listener(move |this, _, _, _| {
-                        this.send_command(PlayerControllerCommand::SetRepeat { mode: next_repeat });
+                        // 顺序固定：先同步 shuffle，再同步 repeat，避免中间态被外部观察。
+                        let (shuffle, repeat) = playback_mode.next().commands();
+                        this.send_command(PlayerControllerCommand::SetShuffle { enabled: shuffle });
+                        this.send_command(PlayerControllerCommand::SetRepeat { mode: repeat });
                     })),
             ))
             .child(transport_surface(
@@ -1472,8 +1477,11 @@ mod tests {
     use gpui::assets::IconName;
     use gpui::{point, px, size, Bounds};
 
+    use reyalpcisum_core::library::queue::RepeatMode;
+
     use super::{
         cup_air_path, cup_water_edges, cup_water_path, volume_icon, volume_percent_from_y,
+        PlaybackMode,
     };
 
     #[test]
@@ -1486,6 +1494,57 @@ mod tests {
         assert!(matches!(volume_icon(67), IconName::Volume2));
         assert!(matches!(volume_icon(100), IconName::Volume2));
         assert!(matches!(volume_icon(120), IconName::Volume2));
+    }
+
+    #[test]
+    fn playback_mode_prefers_shuffle_over_repeat() {
+        assert_eq!(
+            PlaybackMode::from_state(true, RepeatMode::None),
+            PlaybackMode::Shuffle
+        );
+        assert_eq!(
+            PlaybackMode::from_state(true, RepeatMode::All),
+            PlaybackMode::Shuffle
+        );
+        assert_eq!(
+            PlaybackMode::from_state(true, RepeatMode::One),
+            PlaybackMode::Shuffle
+        );
+        assert_eq!(
+            PlaybackMode::from_state(false, RepeatMode::One),
+            PlaybackMode::SingleLoop
+        );
+        assert_eq!(
+            PlaybackMode::from_state(false, RepeatMode::All),
+            PlaybackMode::ListLoop
+        );
+        assert_eq!(
+            PlaybackMode::from_state(false, RepeatMode::None),
+            PlaybackMode::ListLoop
+        );
+    }
+
+    #[test]
+    fn playback_mode_cycles_list_single_shuffle() {
+        let mut mode = PlaybackMode::ListLoop;
+        for expected in [
+            PlaybackMode::SingleLoop,
+            PlaybackMode::Shuffle,
+            PlaybackMode::ListLoop,
+        ] {
+            mode = mode.next();
+            assert_eq!(mode, expected);
+        }
+    }
+
+    #[test]
+    fn playback_mode_maps_to_controller_commands() {
+        assert_eq!(PlaybackMode::ListLoop.commands(), (false, RepeatMode::All));
+        assert_eq!(
+            PlaybackMode::SingleLoop.commands(),
+            (false, RepeatMode::One)
+        );
+        assert_eq!(PlaybackMode::Shuffle.commands(), (true, RepeatMode::All));
     }
 
     #[test]

@@ -309,9 +309,15 @@ player.repeat_all:
 player.repeat_one:
   en: Turn on repeat one
   zh-CN: 开启单曲循环
-player.repeat_off:
-  en: Turn off repeat
-  zh-CN: 关闭循环
+player.mode_repeat_all:
+  en: Repeat all
+  zh-CN: 列表循环
+player.mode_repeat_one:
+  en: Repeat one
+  zh-CN: 单曲循环
+player.mode_shuffle:
+  en: Shuffle
+  zh-CN: 随机播放
 player.repeat:
   en: Repeat
   zh-CN: 循环
@@ -339,12 +345,6 @@ player.next:
 player.shuffle:
   en: Shuffle
   zh-CN: 随机播放
-player.shuffle_on:
-  en: Turn on shuffle
-  zh-CN: 开启随机播放
-player.shuffle_off:
-  en: Turn off shuffle
-  zh-CN: 关闭随机播放
 player.lyrics_on:
   en: Turn on desktop lyrics
   zh-CN: 开启桌面歌词
