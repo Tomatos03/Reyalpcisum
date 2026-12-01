@@ -551,7 +551,8 @@ fn restore_session_cookie(store: &CookieStore) -> Option<String> {
 pub(super) fn check_response(status: &i64, body: &Value) -> Result<(), ServiceError> {
     if *status != 200 {
         return Err(match *status {
-            301 => ServiceError::AuthRequired(api_message(body, "需要登录")),
+            // 301（网易云需要登录）与 HTTP 401 都走同一套会话失效路径。
+            301 | 401 => ServiceError::AuthRequired(api_message(body, "需要登录")),
             300..=399 => ServiceError::Redirect {
                 code: *status,
                 message: api_message(body, "请求被重定向"),
@@ -889,6 +890,10 @@ mod tests {
         let body = serde_json::json!({ "code": 301, "msg": "need login" });
         assert_eq!(
             check_response(&301, &body),
+            Err(ServiceError::AuthRequired("need login".into()))
+        );
+        assert_eq!(
+            check_response(&401, &body),
             Err(ServiceError::AuthRequired("need login".into()))
         );
 
