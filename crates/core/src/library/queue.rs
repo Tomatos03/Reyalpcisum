@@ -23,8 +23,15 @@ pub struct PlaybackQueue {
     shuffle: bool,
 }
 
+/// 按输入顺序保留首次出现；队列中的歌曲 ID 不允许重复。
+fn dedup_ids(ids: impl IntoIterator<Item = u64>) -> Vec<u64> {
+    let mut seen = std::collections::HashSet::new();
+    ids.into_iter().filter(|id| seen.insert(*id)).collect()
+}
+
 impl PlaybackQueue {
     pub fn new(song_ids: Vec<u64>) -> Self {
+        let song_ids = dedup_ids(song_ids);
         Self {
             play_order: song_ids.clone(),
             song_ids,
@@ -49,20 +56,41 @@ impl PlaybackQueue {
     }
 
     /// 把歌曲追加到队列末尾，不打断当前播放。
+    /// 已在队列中的 ID 与本次输入内的重复项都不会再次加入。
     /// 随机模式下新歌曲也进入播放顺序的末尾。
     pub fn append(&mut self, ids: &[u64]) {
-        self.song_ids.extend_from_slice(ids);
+        let existing: std::collections::HashSet<u64> = self.song_ids.iter().copied().collect();
+        let appended = dedup_ids(ids.iter().copied().filter(|id| !existing.contains(id)));
+        if appended.is_empty() {
+            return;
+        }
+        self.song_ids.extend_from_slice(&appended);
         if self.shuffle {
-            self.play_order.extend_from_slice(ids);
+            self.play_order.extend_from_slice(&appended);
         } else {
             self.play_order = self.song_ids.clone();
         }
     }
 
-    /// 启用随机播放。`order` 必须是 `song_ids` 的一个排列，由服务层生成。
+    /// 启用随机播放。`order` 通常由服务层生成为 `song_ids` 的排列；
+    /// 这里仍会过滤未知 ID、去掉重复项，并把缺失的歌曲按原始顺序补到末尾，
+    /// 保证 `play_order` 始终是 `song_ids` 的唯一排列。
     /// 切换时按歌曲 ID 保持当前歌曲；若它不在新顺序里，`next` 会从第一首开始。
     pub fn enable_shuffle(&mut self, order: Vec<u64>) {
-        self.play_order = order;
+        let available: std::collections::HashSet<u64> = self.song_ids.iter().copied().collect();
+        let mut seen = std::collections::HashSet::with_capacity(self.song_ids.len());
+        let mut play_order = Vec::with_capacity(self.song_ids.len());
+        for id in order {
+            if available.contains(&id) && seen.insert(id) {
+                play_order.push(id);
+            }
+        }
+        for id in &self.song_ids {
+            if seen.insert(*id) {
+                play_order.push(*id);
+            }
+        }
+        self.play_order = play_order;
         self.shuffle = true;
     }
 
@@ -161,9 +189,22 @@ impl PlaybackQueue {
     /// 即使新歌单不含当前歌曲，也继续播放它；`next` 会从新歌单第一首开始。
     /// 切换后随机模式关闭，需要时用 `enable_shuffle` 注入新顺序。
     pub fn replace_songs(&mut self, song_ids: Vec<u64>) {
-        self.song_ids = song_ids;
+        self.song_ids = dedup_ids(song_ids);
         self.play_order = self.song_ids.clone();
         self.shuffle = false;
+    }
+
+    /// 从 `play_order` 中截掉指定歌曲之前的项，并让它成为当前曲。
+    ///
+    /// 找不到该歌曲时不修改队列并返回 `None`。截断后随机模式关闭，
+    /// `song_ids` 与 `play_order` 保持为截断后的实际顺序。
+    pub fn truncate_from(&mut self, song_id: u64) -> Option<u64> {
+        let index = self.play_order.iter().position(|&id| id == song_id)?;
+        self.play_order.drain(..index);
+        self.song_ids = self.play_order.clone();
+        self.current_song = Some(song_id);
+        self.shuffle = false;
+        Some(song_id)
     }
 }
 
@@ -298,5 +339,102 @@ mod tests {
         assert_eq!(queue.current(), Some(2));
         assert_eq!(queue.cursor(), None);
         assert_eq!(queue.next(), Some(7));
+    }
+
+    #[test]
+    fn new_and_replace_songs_dedup_keeping_first_occurrence() {
+        let queue = PlaybackQueue::new(vec![1, 2, 1, 3, 2]);
+        assert_eq!(queue.song_ids(), &[1u64, 2, 3]);
+        assert_eq!(queue.play_order(), &[1u64, 2, 3]);
+
+        let mut queue = PlaybackQueue::new(Vec::new());
+        queue.replace_songs(vec![4, 5, 4, 6, 5]);
+        assert_eq!(queue.song_ids(), &[4u64, 5, 6]);
+        assert_eq!(queue.play_order(), &[4u64, 5, 6]);
+    }
+
+    #[test]
+    fn append_dedups_against_existing_and_within_input() {
+        let mut queue = PlaybackQueue::new(vec![1, 2, 1]);
+        queue.append(&[2, 3, 3, 4, 1]);
+        assert_eq!(queue.song_ids(), &[1u64, 2, 3, 4]);
+        assert_eq!(queue.play_order(), &[1u64, 2, 3, 4]);
+
+        queue.append(&[2, 4]);
+        assert_eq!(queue.song_ids(), &[1u64, 2, 3, 4]);
+    }
+
+    #[test]
+    fn append_dedups_in_shuffle_order_at_the_tail() {
+        let mut queue = PlaybackQueue::new(vec![1, 2, 3]);
+        queue.enable_shuffle(vec![3, 1, 2]);
+        queue.append(&[2, 4, 4, 1, 5]);
+
+        assert_eq!(queue.song_ids(), &[1u64, 2, 3, 4, 5]);
+        assert_eq!(queue.play_order(), &[3u64, 1, 2, 4, 5]);
+    }
+
+    #[test]
+    fn enable_shuffle_filters_unknown_and_duplicate_ids() {
+        let mut queue = PlaybackQueue::new(vec![1, 2, 3]);
+        queue.enable_shuffle(vec![2, 2, 9, 1]);
+
+        assert!(queue.is_shuffled());
+        assert_eq!(queue.play_order(), &[2u64, 1, 3]);
+    }
+
+    #[test]
+    fn truncate_from_in_normal_order_keeps_suffix() {
+        let mut queue = PlaybackQueue::new(vec![1, 2, 3, 4]);
+        queue.set_repeat(RepeatMode::None);
+        assert_eq!(queue.start_at(2), Some(2));
+
+        assert_eq!(queue.truncate_from(3), Some(3));
+        assert_eq!(queue.current(), Some(3));
+        assert_eq!(queue.song_ids(), &[3u64, 4]);
+        assert_eq!(queue.play_order(), &[3u64, 4]);
+        assert_eq!(queue.next(), Some(4));
+        assert_eq!(queue.previous(), Some(3));
+    }
+
+    #[test]
+    fn truncate_from_in_shuffle_order_uses_play_order_and_disables_shuffle() {
+        let mut queue = PlaybackQueue::new(vec![1, 2, 3, 4]);
+        queue.set_repeat(RepeatMode::None);
+        queue.enable_shuffle(vec![4, 2, 3, 1]);
+        assert_eq!(queue.start_at(2), Some(2));
+
+        assert_eq!(queue.truncate_from(3), Some(3));
+        assert!(!queue.is_shuffled());
+        assert_eq!(queue.current(), Some(3));
+        assert_eq!(queue.song_ids(), &[3u64, 1]);
+        assert_eq!(queue.play_order(), &[3u64, 1]);
+        assert_eq!(queue.next(), Some(1));
+        assert_eq!(queue.previous(), Some(3));
+    }
+
+    #[test]
+    fn truncate_from_unknown_id_leaves_queue_unchanged() {
+        let mut queue = PlaybackQueue::new(vec![1, 2, 3]);
+        queue.enable_shuffle(vec![2, 3, 1]);
+        assert_eq!(queue.start_at(2), Some(2));
+
+        assert_eq!(queue.truncate_from(9), None);
+        assert_eq!(queue.current(), Some(2));
+        assert_eq!(queue.song_ids(), &[1u64, 2, 3]);
+        assert_eq!(queue.play_order(), &[2u64, 3, 1]);
+        assert!(queue.is_shuffled());
+    }
+
+    #[test]
+    fn repeat_mode_survives_queue_changes_and_truncation() {
+        let mut queue = PlaybackQueue::new(vec![1, 2, 3]);
+        queue.set_repeat(RepeatMode::One);
+        queue.replace_songs(vec![3, 2, 1]);
+        assert_eq!(queue.repeat(), RepeatMode::One);
+
+        queue.truncate_from(2);
+        assert_eq!(queue.repeat(), RepeatMode::One);
+        assert_eq!(queue.next(), Some(2));
     }
 }
