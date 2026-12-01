@@ -22,7 +22,7 @@ use crate::app::image_cache::BoundedImageCache;
 
 use super::super::metrics as m;
 use super::super::metrics::sp as px;
-use super::super::presentation::{cover_color, cover_mark};
+use super::super::presentation::{cover_color, cover_mark, SongRowCache};
 use super::super::smooth_scroll::{self, SmoothScroll};
 use super::super::state::{CollectionRef, NavPage};
 use super::super::{AppView, HomeLoadState, SongListSource};
@@ -319,8 +319,17 @@ pub(super) fn song_virtual_table(
                 .filter_map(|index| songs.get(index))
                 .take(limit)
                 .map(|song| {
-                    content_song_row(cx, window, &this.images, song, id_prefix, small, play)
-                        .into_any_element()
+                    content_song_row(
+                        cx,
+                        window,
+                        &this.images,
+                        &this.song_row_cache,
+                        song,
+                        id_prefix,
+                        small,
+                        play,
+                    )
+                    .into_any_element()
                 })
                 .collect()
         },
@@ -333,14 +342,14 @@ pub(super) fn content_song_row(
     cx: &mut Context<AppView>,
     window: &mut Window,
     images: &Entity<BoundedImageCache>,
+    rows: &SongRowCache,
     song: &Song,
     id_prefix: &'static str,
     small: bool,
     play: fn(&mut AppView, u64, &mut Context<AppView>),
 ) -> Button {
-    let view = cx.entity();
     let song_id = song.id();
-    let song_view = view.read(cx).song_row_cache.get_or_insert(id_prefix, song);
+    let song_view = rows.get_or_insert(id_prefix, song);
     let key = song_view.key.clone();
     let t = page_hover_t(key.as_ref(), window, cx, 260);
     let bg = m::mix(cx.theme().transparent, m::hover_black(), t);

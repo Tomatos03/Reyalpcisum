@@ -21,7 +21,7 @@ use crate::app::image_cache::BoundedImageCache;
 // 参考稿像素在渲染时按窗口大小等比缩放。
 use super::super::metrics as m;
 use super::super::metrics::sp as px;
-use super::super::presentation::{cover_color, cover_mark};
+use super::super::presentation::{cover_color, cover_mark, SongRowCache};
 
 use super::super::state::{AuthState, CollectionRef, NavPage};
 use super::super::{AppView, HomeLoadState};
@@ -61,14 +61,11 @@ fn recent_song_tile(
     cx: &mut Context<AppView>,
     window: &mut Window,
     images: &Entity<BoundedImageCache>,
+    rows: &SongRowCache,
     song: &Song,
 ) -> Button {
-    let view = cx.entity();
     let song_id = song.id();
-    let row = view
-        .read(cx)
-        .song_row_cache
-        .get_or_insert("home-recent", song);
+    let row = rows.get_or_insert("home-recent", song);
     let key = row.key.clone();
     let t = page_hover_t(key.as_ref(), window, cx, 300);
     let bg = m::mix(m::soft_black(), m::hover_black(), t);
@@ -428,6 +425,8 @@ impl AppView {
                 height: virtual_grid_height(window, recent_rows, recent_row_height),
             },
             move |this, visible_range: Range<usize>, window, cx| {
+                let images = &this.images;
+                let rows = &this.song_row_cache;
                 this.home_recent
                     .chunks(recent_columns)
                     .enumerate()
@@ -439,7 +438,7 @@ impl AppView {
                             .children(
                                 chunk
                                     .iter()
-                                    .map(|song| recent_song_tile(cx, window, &this.images, song)),
+                                    .map(|song| recent_song_tile(cx, window, images, rows, song)),
                             )
                             .into_any_element()
                     })

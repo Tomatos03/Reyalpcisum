@@ -23,7 +23,7 @@ use reyalpcisum_core::player::controller::PlayerControllerCommand;
 use super::super::image_cache::BoundedImageCache;
 use super::super::metrics as m;
 use super::super::metrics::sp as px;
-use super::super::presentation::{cover_color, cover_mark};
+use super::super::presentation::{cover_color, cover_mark, SongRowCache};
 use super::super::state::NavPage;
 use super::super::AppView;
 use super::common::{heading, note_text, page_hover, page_hover_t, section_heading, soft_button};
@@ -350,6 +350,7 @@ impl AppView {
                                     cx,
                                     window,
                                     &this.images,
+                                    &this.song_row_cache,
                                     song_id,
                                     this.queue_songs.get(&song_id),
                                     offset + 1,
@@ -417,6 +418,7 @@ fn queue_row(
     cx: &mut Context<AppView>,
     window: &mut Window,
     images: &Entity<BoundedImageCache>,
+    rows: &SongRowCache,
     song_id: u64,
     song: Option<&Song>,
     index: usize,
@@ -433,9 +435,8 @@ fn queue_row(
         .foreground(cx.theme().foreground)
         .active(m::active_black())
         .shadow(false);
-    let view = cx.entity();
     // 缺详情时不查缓存，保持原有的加载占位。
-    let row = song.map(|song| view.read(cx).song_row_cache.get_or_insert("queue", song));
+    let row = song.map(|song| rows.get_or_insert("queue", song));
     let title: SharedString = match row.as_ref() {
         Some(v) if v.title.is_empty() => t!("common.unknown_title").into(),
         Some(v) => v.title.clone(),
