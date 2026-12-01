@@ -103,6 +103,9 @@ impl PlayerProgressView {
     }
 }
 
+/// 进度条容器的圆角；剩余段路径与容器共用同一个半径，切出的圆角才能完全重合。
+const PLAYER_PROGRESS_RADIUS: f32 = 15.0;
+
 impl gpui::Render for PlayerProgressView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let progress_state = self.progress.read(cx);
@@ -115,47 +118,56 @@ impl gpui::Render for PlayerProgressView {
             None => (position.as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0),
         };
         let shown_position = scrub.map(|(_, target)| target).unwrap_or(position);
+        let progress_ratio = progress as f32;
 
         div()
             .absolute()
             .inset_0()
-            .flex()
-            .items_center()
+            // 剩余段由 canvas 按容器圆角切出；不再叠一个固定圆角的色块，
+            // 剩余宽度小于两倍圆角时也不会在右上角顶出方形缺口。
+            .child(
+                canvas(
+                    move |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        paint_player_progress(
+                            window,
+                            bounds,
+                            progress_ratio,
+                            PLAYER_PROGRESS_RADIUS,
+                        );
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
             .child(
                 div()
                     .absolute()
-                    .right_0()
-                    .top_0()
-                    .h_full()
-                    .w(relative((1.0 - progress) as f32))
-                    .rounded_tr(px(15.0))
-                    .rounded_br(px(15.0))
-                    .when(progress <= 0.0, |el| {
-                        el.rounded_tl(px(15.0)).rounded_bl(px(15.0))
-                    })
-                    .bg(metrics::player_progress_remaining()),
-            )
-            .child(
-                div()
-                    .relative()
-                    .w(px(self.time_width))
-                    .flex_shrink_0()
-                    .pl(px(self.time_padding))
-                    .text_size(metrics::text_px(self.time_font_size))
-                    .text_color(metrics::text())
-                    .child(clock(shown_position)),
-            )
-            .child(
-                div()
-                    .relative()
-                    .ml_auto()
-                    .w(px(self.time_width))
-                    .flex_shrink_0()
-                    .pr(px(self.time_padding))
-                    .text_right()
-                    .text_size(metrics::text_px(self.time_font_size))
-                    .text_color(metrics::surface_raised())
-                    .child(clock(duration)),
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .relative()
+                            .w(px(self.time_width))
+                            .flex_shrink_0()
+                            .pl(px(self.time_padding))
+                            .text_size(metrics::text_px(self.time_font_size))
+                            .text_color(metrics::text())
+                            .child(clock(shown_position)),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .ml_auto()
+                            .w(px(self.time_width))
+                            .flex_shrink_0()
+                            .pr(px(self.time_padding))
+                            .text_right()
+                            .text_size(metrics::text_px(self.time_font_size))
+                            .text_color(metrics::text())
+                            .child(clock(duration)),
+                    ),
             )
     }
 }
@@ -863,7 +875,7 @@ impl super::AppView {
                     .flex()
                     .items_center()
                     .overflow_hidden()
-                    .rounded(px(15.0))
+                    .rounded(px(PLAYER_PROGRESS_RADIUS))
                     .bg(metrics::surface_control())
                     .when(has_track, |el| {
                         el.hover(|style| style.bg(metrics::surface_hover()))
@@ -1391,6 +1403,97 @@ fn paint_volume_cup(window: &mut Window, bounds: Bounds<Pixels>, fill_ratio: f32
     }
     if let Some(air) = cup_air_path(bounds, water_top, radius) {
         window.paint_path(air, metrics::volume_empty());
+    }
+}
+
+/// 进度条剩余段：从 `x_cut` 到右边缘的圆角矩形切片。
+///
+/// 右端沿用容器的两个圆角，左端是垂直切边；切边落在左/右侧圆角区内时，
+/// 顶/底两端按对应圆弧的交点内缩。这样即使剩余宽度小于两倍圆角，
+/// 形状也只是圆角矩形里的一条切片，不会在切边或右上角顶出方形缺口。
+fn progress_remaining_path(
+    bounds: Bounds<Pixels>,
+    x_cut: Pixels,
+    radius: f32,
+) -> Option<Path<Pixels>> {
+    let px = gpui::px;
+    // 入参半径是参考稿单位，先换算成实际像素（bounds 已是实际像素）。
+    let radius = metrics::scaled(radius);
+    let left = bounds.left().as_f32();
+    let top = bounds.top().as_f32();
+    let right = bounds.right().as_f32();
+    let bottom = bounds.bottom().as_f32();
+    let x_cut = x_cut.as_f32().clamp(left, right);
+
+    if x_cut <= left {
+        return Some(rounded_rect_path(bounds, radius));
+    }
+    if x_cut >= right {
+        return None;
+    }
+
+    // 切边落在左/右侧圆角区内时，该侧顶/底边要按圆弧交点内缩。
+    let left_inset = corner_inset(x_cut - left, radius);
+    let right_inset = corner_inset(right - x_cut, radius);
+    let inset = left_inset.max(right_inset);
+    let y_top = top + inset;
+    let y_bottom = bottom - inset;
+    let left_arc = left_inset > 0.0;
+    let right_arc = right_inset > 0.0;
+    let corner = point(px(radius), px(radius));
+
+    let mut path = PathBuilder::fill();
+    path.move_to(point(px(x_cut), px(y_top)));
+    if right_arc {
+        // 切边已在右侧圆角内：沿右上圆弧直接走到右边缘。
+        path.arc_to(corner, px(0.0), false, true, point(px(right), px(top + radius)));
+    } else {
+        if left_arc {
+            // 左侧切边在圆角内：先沿左上圆弧补到顶边。
+            path.arc_to(corner, px(0.0), false, true, point(px(left + radius), px(top)));
+        }
+        path.line_to(point(px(right - radius), px(top)));
+        path.arc_to(corner, px(0.0), false, true, point(px(right), px(top + radius)));
+    }
+    path.line_to(point(px(right), px(bottom - radius)));
+    if right_arc {
+        // 底边同理：右下圆弧只画到切边为止。
+        path.arc_to(corner, px(0.0), false, true, point(px(x_cut), px(y_bottom)));
+    } else {
+        path.arc_to(
+            corner,
+            px(0.0),
+            false,
+            true,
+            point(px(right - radius), px(bottom)),
+        );
+        if left_arc {
+            // 左下圆弧逆着外轮廓向上回到切边（顺时针遍历）。
+            path.line_to(point(px(left + radius), px(bottom)));
+            path.arc_to(corner, px(0.0), false, true, point(px(x_cut), px(y_bottom)));
+        } else {
+            path.line_to(point(px(x_cut), px(bottom)));
+        }
+    }
+    path.close();
+    Some(path.build().expect("player progress remaining path is valid"))
+}
+
+/// 切边距离某侧边缘 `distance` 时，顶/底边需要的内缩量；不在圆角区返回 0。
+fn corner_inset(distance: f32, radius: f32) -> f32 {
+    if distance >= radius {
+        return 0.0;
+    }
+    let offset = radius - distance;
+    radius - (radius * radius - offset * offset).max(0.0).sqrt()
+}
+
+/// 已播放部分由容器底色绘制，这里只盖住剩余段。
+fn paint_player_progress(window: &mut Window, bounds: Bounds<Pixels>, progress: f32, radius: f32) {
+    let progress = progress.clamp(0.0, 1.0);
+    let x_cut = bounds.left() + bounds.size.width * progress;
+    if let Some(remaining) = progress_remaining_path(bounds, x_cut, radius) {
+        window.paint_path(remaining, metrics::player_progress_remaining());
     }
 }
 
