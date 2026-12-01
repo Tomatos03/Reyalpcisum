@@ -222,12 +222,14 @@ fn show_main_window(
     }
 
     // 没有窗口，或 active_view 已失效：走与托盘一致的创建流程。
-    let handle = open_main_window(cx, host.clone(), token)?;
+    let (handle, view) = open_main_window(cx, host.clone(), token)?;
     if let Some(nav) = nav {
-        handle.update(cx, |view, window, cx| {
-            window.activate_window();
-            view.focus_handle.focus(window, cx);
-            view.go_to_view(nav, None, cx);
+        handle.update(cx, |_root, window, cx| {
+            view.update(cx, |view, cx| {
+                window.activate_window();
+                view.focus_handle.focus(window, cx);
+                view.go_to_view(nav, None, cx);
+            });
         })?;
     }
     Ok(())
