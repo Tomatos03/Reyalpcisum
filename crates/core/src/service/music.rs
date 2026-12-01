@@ -21,8 +21,7 @@ use crate::service::dto::{
     PhoneLoginRequest, PlaylistDetailRequest, PlaylistDetailResponse, QrCheckRequest, QrCreateData,
     QrCreateRequest, QrCreateResponse, QrKeyRequest, QrKeyResponse, QrLoginStatus,
     RefreshLoginRequest, SearchRequest, SearchResponse, SearchResult, SongDetailRequest,
-    SongDetailResponse, SongDetailsRequest,
-    SongUrlRequest, SongUrlResponse, SongUrlsRequest,
+    SongDetailResponse, SongDetailsRequest, SongUrlRequest, SongUrlResponse, SongUrlsRequest,
 };
 
 /// UI 可直接显示的服务错误；不 panic，也不泄漏 SDK 内部类型。
@@ -111,10 +110,7 @@ impl MusicService {
         Self::request_with_timeout(future, Self::REQUEST_TIMEOUT).await
     }
 
-    async fn request_with_timeout<F, T>(
-        future: F,
-        limit: Duration,
-    ) -> Result<T, ServiceError>
+    async fn request_with_timeout<F, T>(future: F, limit: Duration) -> Result<T, ServiceError>
     where
         F: Future<Output = Result<T, NcmError>>,
     {
@@ -155,7 +151,10 @@ impl MusicService {
         if let Some(store) = &self.cookie_store {
             store.clear()?;
         }
-        *self.client.lock().unwrap_or_else(|error| error.into_inner()) = create_client(None);
+        *self
+            .client
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = create_client(None);
         Ok(())
     }
 

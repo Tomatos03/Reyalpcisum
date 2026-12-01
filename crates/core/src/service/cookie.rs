@@ -14,9 +14,7 @@ pub(crate) fn config_home() -> io::Result<PathBuf> {
         .filter(|value| Path::new(value).is_absolute())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "XDG_CONFIG_HOME 和 HOME 均未设置")
-        })
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "XDG_CONFIG_HOME 和 HOME 均未设置"))
 }
 
 /// 某个应用的 cookie 存储位置；当前路径为 `<config_home>/<app_id>/cookie.txt`。

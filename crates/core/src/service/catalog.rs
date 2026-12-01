@@ -253,10 +253,7 @@ impl MusicService {
         }
         let mut by_id: std::collections::HashMap<u64, Song> =
             songs.into_iter().map(|song| (song.id(), song)).collect();
-        Ok(ids
-            .iter()
-            .filter_map(|id| by_id.remove(id))
-            .collect())
+        Ok(ids.iter().filter_map(|id| by_id.remove(id)).collect())
     }
 
     /// 最近播放的歌曲，来自 `record_recent_song`；首页只取前几条。
@@ -327,20 +324,14 @@ impl MusicService {
     }
 
     /// 专辑动态信息：收藏、评论、分享数不参与曲目详情的成败。
-    pub async fn album_dynamic(&self, request: &AlbumRequest) -> Result<AlbumDynamic, ServiceError> {
+    pub async fn album_dynamic(
+        &self,
+        request: &AlbumRequest,
+    ) -> Result<AlbumDynamic, ServiceError> {
         let response = Self::request(self.api().album_detail_dynamic(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         Ok(album_dynamic_from(&body))
-    }
-
-    /// 兼容只关心标题与曲目 ID 的调用方。
-    pub async fn album_track_ids(
-        &self,
-        request: &AlbumRequest,
-    ) -> Result<(String, Vec<u64>), ServiceError> {
-        let detail = self.album_detail(request).await?;
-        Ok((detail.name, detail.song_ids))
     }
 
     /// 歌手专辑：文档没有“相似专辑”接口，同艺人专辑是最接近的真实数据源。
@@ -505,10 +496,7 @@ fn playlists_from(body: &Value, path: &[&str]) -> Vec<CatalogPlaylist> {
 /// `/api/v1/album/{id}` 的歌曲可能在 `song` 包装层里，也可能是裸对象。
 fn album_detail_from(body: &Value) -> AlbumDetail {
     let name = first_text(body, &[&["album", "name"], &["name"]]);
-    let artist = first_text(
-        body,
-        &[&["album", "artist", "name"], &["artist", "name"]],
-    );
+    let artist = first_text(body, &[&["album", "artist", "name"], &["artist", "name"]]);
     let cover_url = first_text(
         body,
         &[&["album", "picUrl"], &["album", "cover"], &["picUrl"]],
@@ -524,10 +512,7 @@ fn album_detail_from(body: &Value) -> AlbumDetail {
         .cloned()
         .unwrap_or_default();
     let decoded = decode_songs(&songs);
-    let duration_secs = decoded
-        .iter()
-        .map(|song| song.duration / 1000)
-        .sum();
+    let duration_secs = decoded.iter().map(|song| song.duration / 1000).sum();
     AlbumDetail {
         name,
         artist_id,
@@ -570,12 +555,14 @@ fn album_dynamic_from(body: &Value) -> AlbumDynamic {
             .unwrap_or(false),
         liked_count: first_u64(
             body,
-            &[&["likedCount"], &["data", "likedCount"], &["subCount"], &["data", "subCount"]],
+            &[
+                &["likedCount"],
+                &["data", "likedCount"],
+                &["subCount"],
+                &["data", "subCount"],
+            ],
         ),
-        comment_count: first_u64(
-            body,
-            &[&["commentCount"], &["data", "commentCount"]],
-        ),
+        comment_count: first_u64(body, &[&["commentCount"], &["data", "commentCount"]]),
         share_count: first_u64(body, &[&["shareCount"], &["data", "shareCount"]]),
     }
 }
@@ -598,9 +585,7 @@ fn album_artist_name(item: &Value) -> String {
     {
         return name.to_string();
     }
-    item.get("album")
-        .map(album_artist_name)
-        .unwrap_or_default()
+    item.get("album").map(album_artist_name).unwrap_or_default()
 }
 
 fn first_u64(value: &Value, paths: &[&[&str]]) -> u64 {
@@ -632,12 +617,6 @@ fn first_text(value: &Value, paths: &[&[&str]]) -> String {
         .map(|path| text_at(value, path))
         .find(|text| !text.is_empty())
         .unwrap_or_default()
-}
-
-/// 兼容旧的测试与字面量入口。
-fn album_track_ids_from(body: &Value) -> (String, Vec<u64>) {
-    let detail = album_detail_from(body);
-    (detail.name, detail.song_ids)
 }
 
 fn albums_from(body: &Value, path: &[&str]) -> Vec<CatalogAlbum> {
@@ -727,14 +706,14 @@ mod tests {
     }
 
     #[test]
-    fn album_track_ids_accept_wrapped_songs() {
+    fn album_detail_accepts_wrapped_songs() {
         let body: Value = serde_json::from_str(
             r#"{"album":{"name":"Blonde"},"songs":[{"song":{"id":5,"name":"Pink + White"}},{"id":7,"name":"Solo"}]}"#,
         )
         .unwrap();
-        let (name, ids) = album_track_ids_from(&body);
-        assert_eq!(name, "Blonde");
-        assert_eq!(ids, vec![5, 7]);
+        let detail = album_detail_from(&body);
+        assert_eq!(detail.name, "Blonde");
+        assert_eq!(detail.song_ids, vec![5, 7]);
     }
 
     #[test]
