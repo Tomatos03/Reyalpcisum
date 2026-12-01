@@ -96,6 +96,114 @@ impl LyricsRowMetrics {
     }
 }
 
+/// 行在活跃行周围的角色；只有这三类参与 180ms 过渡。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LyricRowRole {
+    Active,
+    Next,
+    Previous,
+    Static,
+}
+
+fn lyric_row_role(index: usize, active_index: Option<usize>) -> LyricRowRole {
+    let Some(active) = active_index else {
+        return LyricRowRole::Static;
+    };
+    if index == active {
+        LyricRowRole::Active
+    } else if active.checked_add(1) == Some(index) {
+        LyricRowRole::Next
+    } else if active.checked_sub(1) == Some(index) {
+        LyricRowRole::Previous
+    } else {
+        LyricRowRole::Static
+    }
+}
+
+/// 单行某一帧的过渡快照；在视图 render 主体中采样，虚拟列表闭包只读取。
+#[derive(Clone, Copy, Debug)]
+struct LyricRowStyle {
+    color: Hsla,
+    shift: f32,
+    size: f32,
+    weight: f32,
+}
+
+/// 活跃行及其前后行的本帧过渡快照。
+#[derive(Clone, Copy, Debug)]
+struct LyricsMotion {
+    active_index: usize,
+    active: LyricRowStyle,
+    next: Option<LyricRowStyle>,
+    previous: Option<LyricRowStyle>,
+}
+
+impl LyricsMotion {
+    fn style_for(self, index: usize) -> Option<LyricRowStyle> {
+        match lyric_row_role(index, Some(self.active_index)) {
+            LyricRowRole::Active => Some(self.active),
+            LyricRowRole::Next => self.next,
+            LyricRowRole::Previous => self.previous,
+            LyricRowRole::Static => None,
+        }
+    }
+}
+
+/// 在视图 render 中推进活跃/前后行的过渡，每帧固定 12 次采样。
+///
+/// 过渡状态不能放在虚拟列表闭包里：那里只会采样可见行，行离开可见区后
+/// keyed state 会被丢弃，重新进入时直接采用目标值，表现为没有动画。
+fn transition_lyric_row(
+    index: usize,
+    role: LyricRowRole,
+    active_font: f32,
+    lyric_font: f32,
+    scale: f32,
+    ease: &Easing,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) -> LyricRowStyle {
+    let policy = || Transition::new(Duration::from_millis(180)).easing(ease.clone());
+    let active = role == LyricRowRole::Active;
+    let target_color = if active {
+        m::immersive_text()
+    } else if role == LyricRowRole::Next {
+        m::alpha(0xFFFFFF70)
+    } else {
+        m::alpha(0xFFFFFF38)
+    };
+    LyricRowStyle {
+        color: transition(
+            format!("immersive-lyric-color-{index}"),
+            target_color,
+            policy(),
+            window,
+            cx,
+        ),
+        shift: transition(
+            format!("immersive-lyric-shift-{index}"),
+            if active { 4.0 * scale } else { 0.0 },
+            policy(),
+            window,
+            cx,
+        ),
+        size: transition(
+            format!("immersive-lyric-size-{index}"),
+            if active { active_font } else { lyric_font },
+            policy(),
+            window,
+            cx,
+        ),
+        weight: transition(
+            format!("immersive-lyric-weight-{index}"),
+            if active { 700.0 } else { 580.0 },
+            policy(),
+            window,
+            cx,
+        ),
+    }
+}
+
 /// 沉浸页歌词列：唯一每帧读取进度的 UI 块。
 ///
 /// 父视图保留静态外壳，只在这里重建歌词行，避免 20Hz 进度把整棵 AppView
@@ -223,6 +331,50 @@ impl gpui::Render for ImmersiveLyricsView {
             x2: 0.25,
             y2: 1.0,
         };
+        // 过渡在这里按绝对行索引推进，虚拟列表闭包只读取本帧快照；
+        // 这样动画不再依赖行的可见范围，每帧采样数固定为 O(1)。
+        let motion = active_index.map(|index| {
+            let active = transition_lyric_row(
+                index,
+                LyricRowRole::Active,
+                active_font,
+                lyric_font,
+                s,
+                &ease,
+                window,
+                cx,
+            );
+            let next = (index + 1 < line_count).then(|| {
+                transition_lyric_row(
+                    index + 1,
+                    LyricRowRole::Next,
+                    active_font,
+                    lyric_font,
+                    s,
+                    &ease,
+                    window,
+                    cx,
+                )
+            });
+            let previous = index.checked_sub(1).map(|previous| {
+                transition_lyric_row(
+                    previous,
+                    LyricRowRole::Previous,
+                    active_font,
+                    lyric_font,
+                    s,
+                    &ease,
+                    window,
+                    cx,
+                )
+            });
+            LyricsMotion {
+                active_index: index,
+                active,
+                next,
+                previous,
+            }
+        });
         let content: AnyElement = if line_count == 0 {
             div()
                 .id("immersive-lyrics-empty")
@@ -251,16 +403,13 @@ impl gpui::Render for ImmersiveLyricsView {
                 cx.entity(),
                 "immersive-lyrics-lines",
                 item_sizes,
-                move |this, visible_range, window, cx| {
+                move |this, visible_range, _window, _cx| {
                     let commands = &this.commands;
                     let mut rows = Vec::with_capacity(visible_range.len());
                     for ix in visible_range {
                         let line = &lyric.lines()[ix];
                         let active = active_index == Some(ix);
-                        let next = !active && active_index == Some(ix.saturating_sub(1));
-                        let previous = !active && active_index == Some(ix + 1);
-                        // 只有活跃行及其前后行做过渡；其余行静态。
-                        let animate = active || next || previous;
+                        let role = lyric_row_role(ix, active_index);
                         let text_element: AnyElement = if active && !segments.current.is_empty() {
                             div()
                                 .child(format!("{}{}", segments.current, segments.pending))
@@ -268,48 +417,18 @@ impl gpui::Render for ImmersiveLyricsView {
                         } else {
                             div().child(line.text().to_string()).into_any_element()
                         };
-                        let font = if active { active_font } else { lyric_font };
-                        let target_color = if active {
-                            m::immersive_text()
-                        } else if next {
-                            m::alpha(0xFFFFFF70)
-                        } else {
-                            m::alpha(0xFFFFFF38)
-                        };
-                        let (color, shift, size, weight) = if animate {
-                            (
-                                transition(
-                                    format!("immersive-lyric-color-{ix}"),
-                                    target_color,
-                                    Transition::new(Duration::from_millis(180)).easing(ease.clone()),
-                                    window,
-                                    cx,
-                                ),
-                                transition(
-                                    format!("immersive-lyric-shift-{ix}"),
-                                    if active { 4.0_f32 * s } else { 0.0 },
-                                    Transition::new(Duration::from_millis(180)).easing(ease.clone()),
-                                    window,
-                                    cx,
-                                ),
-                                transition(
-                                    format!("immersive-lyric-size-{ix}"),
-                                    font,
-                                    Transition::new(Duration::from_millis(180)).easing(ease.clone()),
-                                    window,
-                                    cx,
-                                ),
-                                transition(
-                                    format!("immersive-lyric-weight-{ix}"),
-                                    if active { 700.0_f32 } else { 580.0 },
-                                    Transition::new(Duration::from_millis(180)).easing(ease.clone()),
-                                    window,
-                                    cx,
-                                ),
-                            )
-                        } else {
-                            (target_color, 0.0_f32, font, 580.0_f32)
-                        };
+                        // 活跃行及其前后行使用 render 中采样的快照；其余行静态。
+                        let (color, shift, size, weight) = motion
+                            .and_then(|motion| motion.style_for(ix))
+                            .map(|style| (style.color, style.shift, style.size, style.weight))
+                            .unwrap_or_else(|| {
+                                let color = if role == LyricRowRole::Next {
+                                    m::alpha(0xFFFFFF70)
+                                } else {
+                                    m::alpha(0xFFFFFF38)
+                                };
+                                (color, 0.0, lyric_font, 580.0)
+                            });
                         // 绝对行索引保证虚拟列表滚动时身份稳定，且不会与窗口内
                         // 相对下标或重复文本/时间戳冲突。
                         let id = ElementId::named_usize("immersive-lyric", ix);
@@ -1290,7 +1409,7 @@ impl super::AppView {
 
 #[cfg(test)]
 mod tests {
-    use super::LyricsRowMetrics;
+    use super::{lyric_row_role, LyricRowRole, LyricsRowMetrics};
 
     fn metrics(active_index: Option<usize>, line_count: usize) -> LyricsRowMetrics {
         LyricsRowMetrics {
@@ -1309,6 +1428,23 @@ mod tests {
             padding: 4.0,
             ..metrics(active_index, line_count)
         }
+    }
+
+    #[test]
+    fn lyric_row_role_marks_active_and_immediate_neighbors() {
+        assert_eq!(lyric_row_role(4, Some(4)), LyricRowRole::Active);
+        assert_eq!(lyric_row_role(5, Some(4)), LyricRowRole::Next);
+        assert_eq!(lyric_row_role(3, Some(4)), LyricRowRole::Previous);
+        assert_eq!(lyric_row_role(2, Some(4)), LyricRowRole::Static);
+        assert_eq!(lyric_row_role(6, Some(4)), LyricRowRole::Static);
+    }
+
+    #[test]
+    fn lyric_row_role_handles_boundaries_and_missing_active_line() {
+        assert_eq!(lyric_row_role(0, Some(0)), LyricRowRole::Active);
+        assert_eq!(lyric_row_role(1, Some(0)), LyricRowRole::Next);
+        assert_eq!(lyric_row_role(0, Some(1)), LyricRowRole::Previous);
+        assert_eq!(lyric_row_role(usize::MAX, None), LyricRowRole::Static);
     }
 
     #[test]
