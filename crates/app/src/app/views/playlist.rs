@@ -65,7 +65,7 @@ impl AppView {
         let cover: AnyElement = if cover_url.is_empty() {
             symbol_square(cover_size, "♫").into_any_element()
         } else {
-            img(crate::app::image_url::hero(cover_url))
+            img(crate::app::image_url::card(cover_url))
                 .image_cache(&self.images)
                 .id(("playlist-cover", cover_id))
                 .w(px(cover_size))

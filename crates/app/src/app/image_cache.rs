@@ -14,9 +14,9 @@ use gpui::{
 };
 
 /// 条目数上限。超过时只淘汰已经离开视口足够久的条目。
-const MAX_ENTRIES: usize = 256;
-/// 解码后 BGRA 图片的字节预算（128 MiB），按第 0 帧字节数估算。
-const MAX_BYTES: usize = 128 * 1024 * 1024;
+const MAX_ENTRIES: usize = 160;
+/// 解码后 BGRA 图片的字节预算（64 MiB），按第 0 帧字节数估算。
+const MAX_BYTES: usize = 64 * 1024 * 1024;
 /// 超过这个时间没有再被渲染，才认为已经离开视口、可以淘汰。
 const STALE_AFTER: Duration = Duration::from_secs(2);
 /// 图片加载失败后的初次重试等待；按失败次数指数退避直到上限。

@@ -179,7 +179,7 @@ impl AppView {
             .filter(|url| !url.is_empty())
             .map(str::to_string)
         {
-            Some(url) => img(crate::app::image_url::hero(&url))
+            Some(url) => img(crate::app::image_url::card(&url))
                 .image_cache(&self.images)
                 .id(("recent-hero-cover", first_id.unwrap_or(0)))
                 .w(px(cover_size))
