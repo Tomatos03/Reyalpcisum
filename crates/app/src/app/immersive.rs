@@ -3,19 +3,22 @@
 //! 返回值是绝对定位的不透明覆盖层；调用方应把它作为根视图的最后一个 child，
 //! 以盖住导航栏和底部播放条。
 
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use rust_i18n::t;
 
 use gpui::assets::IconName;
-use gpui::base::{h_flex, transition, Easing, StyledExt as _, Transition};
+use gpui::base::{
+    h_flex, transition, v_virtual_list, Easing, StyledExt as _, Transition, VirtualListScrollHandle,
+};
 use gpui::component::Icon;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    canvas, div, img, point, px, relative, AnyElement, BoxShadow, Context, DispatchPhase,
+    canvas, div, img, point, px, relative, size, AnyElement, BoxShadow, Context, DispatchPhase,
     ElementId, Entity, FontWeight, Hitbox, HitboxBehavior, Hsla, InteractiveElement as _,
     IntoElement, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, ParentElement as _, ScrollHandle, StatefulInteractiveElement as _, StyleRefinement,
+    ObjectFit, ParentElement as _, Size, StatefulInteractiveElement as _, StyleRefinement,
     Styled as _, StyledImage as _, Subscription, Window,
 };
 use reyalpcisum_core::library::queue::RepeatMode;
@@ -45,6 +48,54 @@ struct LyricsFollowAnim {
     duration: Duration,
 }
 
+/// 歌词行的虚拟列表几何：行高按目标字号计算，180ms 字号/字重过渡只影响绘制。
+///
+/// 首行包含顶部留白、末行包含底部留白，让留白成为滚动内容的一部分；
+/// 中间行之间由 VirtualList 的 gap 提供 17/19 间距。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LyricsRowMetrics {
+    inactive_height: f32,
+    active_height: f32,
+    gap: f32,
+    padding: f32,
+    active_index: Option<usize>,
+    line_count: usize,
+}
+
+impl LyricsRowMetrics {
+    fn row_height(self, index: usize) -> f32 {
+        if self.active_index == Some(index) {
+            self.active_height
+        } else {
+            self.inactive_height
+        }
+    }
+
+    fn item_height(self, index: usize) -> f32 {
+        self.row_height(index)
+            + if index == 0 { self.padding } else { 0.0 }
+            + if index + 1 == self.line_count {
+                self.padding
+            } else {
+                0.0
+            }
+    }
+
+    fn content_height(self) -> f32 {
+        if self.line_count == 0 {
+            return 0.0;
+        }
+        let rows: f32 = (0..self.line_count).map(|ix| self.item_height(ix)).sum();
+        rows + self.gap * self.line_count.saturating_sub(1) as f32
+    }
+
+    fn item_sizes(self) -> Vec<Size<gpui::Pixels>> {
+        (0..self.line_count)
+            .map(|ix| size(px(0.0), px(self.item_height(ix))))
+            .collect()
+    }
+}
+
 /// 沉浸页歌词列：唯一每帧读取进度的 UI 块。
 ///
 /// 父视图保留静态外壳，只在这里重建歌词行，避免 20Hz 进度把整棵 AppView
@@ -53,7 +104,7 @@ pub(super) struct ImmersiveLyricsView {
     shared: Entity<SharedState>,
     progress: Entity<ProgressState>,
     commands: UnboundedSender<PlayerControllerCommand>,
-    scroll: ScrollHandle,
+    scroll: VirtualListScrollHandle,
     /// 与主内容区共享同一个轻量补间状态，不拥有独立副本。
     smooth_scroll: Entity<SmoothScroll>,
     centered_lyric: Option<usize>,
@@ -72,7 +123,7 @@ impl ImmersiveLyricsView {
             shared,
             progress,
             commands,
-            scroll: ScrollHandle::new(),
+            scroll: VirtualListScrollHandle::new(),
             smooth_scroll,
             centered_lyric: None,
             active_lyric_index: None,
@@ -90,7 +141,7 @@ impl ImmersiveLyricsView {
 
 impl gpui::Render for ImmersiveLyricsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let scroll = self.scroll.clone();
+        let scroll = self.scroll.base_handle().clone();
         self.smooth_scroll.update(cx, |smooth, _| {
             smooth.register_area("immersive-lyrics-lines", scroll);
         });
@@ -118,6 +169,15 @@ impl gpui::Render for ImmersiveLyricsView {
         } else {
             (window.viewport_size().height.as_f32() * 0.68).min(570.0 * s)
         };
+        let line_count = lyric.lines().len();
+        let metrics = LyricsRowMetrics {
+            inactive_height: lyric_font * 1.5 + 4.0 * s,
+            active_height: active_font * 1.5 + 4.0 * s,
+            gap: (if narrow { 17.0 } else { 19.0 }) * s,
+            padding: (if narrow { 4.0 } else { 280.0 }) * s,
+            active_index,
+            line_count,
+        };
 
         self.active_lyric_index = active_index;
         if active_index.is_none() {
@@ -127,11 +187,12 @@ impl gpui::Render for ImmersiveLyricsView {
         if let Some(index) = active_index {
             if self.centered_lyric != Some(index) {
                 self.centered_lyric = Some(index);
-                let inactive_height = lyric_font * 1.5 + 4.0 * s;
-                let active_height = active_font * 1.5 + 4.0 * s;
+                // 与优化前完全一致的居中目标：窄布局的 line_base 仍取 0，
+                // 行间仍按 19 计算，避免改变既有滚动位置。
                 let line_base = if narrow { 0.0 } else { 280.0 * s };
-                let line_center =
-                    line_base + index as f32 * (inactive_height + 19.0 * s) + active_height / 2.0;
+                let line_center = line_base
+                    + index as f32 * (metrics.inactive_height + 19.0 * s)
+                    + metrics.active_height / 2.0;
                 let target = -((line_center - lyrics_max_height / 2.0).max(0.0));
                 self.follow_anim = Some(LyricsFollowAnim {
                     from: self.scroll.offset().y.as_f32(),
@@ -156,112 +217,151 @@ impl gpui::Render for ImmersiveLyricsView {
             }
         }
 
-        let has_lyrics = !lyric.lines().is_empty();
         let ease = Easing::CubicBezier {
             x1: 0.25,
             y1: 0.1,
             x2: 0.25,
             y2: 1.0,
         };
-        let mut rows: Vec<AnyElement> = Vec::with_capacity(lyric.lines().len());
-        for (ix, line) in lyric.lines().iter().enumerate() {
-            let active = active_index == Some(ix);
-            let next = !active && active_index == Some(ix.saturating_sub(1));
-            let previous = !active && active_index == Some(ix + 1);
-            // 只有活跃行及其前后行做过渡；其余行静态，省掉 4 × N 次插值。
-            let animate = active || next || previous;
-            let text_element: AnyElement = if active && !segments.current.is_empty() {
-                div()
-                    .child(format!("{}{}", segments.current, segments.pending))
-                    .into_any_element()
-            } else {
-                div().child(line.text().to_string()).into_any_element()
-            };
-            let font = if active { active_font } else { lyric_font };
-            let target_color = if active {
-                m::immersive_text()
-            } else if next {
-                m::alpha(0xFFFFFF70)
-            } else {
-                m::alpha(0xFFFFFF38)
-            };
-            let (color, shift, size, weight) = if animate {
-                (
-                    transition(
-                        format!("immersive-lyric-color-{ix}"),
-                        target_color,
-                        Transition::new(Duration::from_millis(180)).easing(ease.clone()),
-                        window,
-                        cx,
-                    ),
-                    transition(
-                        format!("immersive-lyric-shift-{ix}"),
-                        if active { 4.0_f32 * s } else { 0.0 },
-                        Transition::new(Duration::from_millis(180)).easing(ease.clone()),
-                        window,
-                        cx,
-                    ),
-                    transition(
-                        format!("immersive-lyric-size-{ix}"),
-                        font,
-                        Transition::new(Duration::from_millis(180)).easing(ease.clone()),
-                        window,
-                        cx,
-                    ),
-                    transition(
-                        format!("immersive-lyric-weight-{ix}"),
-                        if active { 700.0_f32 } else { 580.0 },
-                        Transition::new(Duration::from_millis(180)).easing(ease.clone()),
-                        window,
-                        cx,
-                    ),
-                )
-            } else {
-                (target_color, 0.0_f32, font, 580.0_f32)
-            };
-            let id = ElementId::NamedInteger(
-                format!("immersive-lyric-{}", line.text()).into(),
-                line.time().as_millis() as u64,
-            );
-            let commands = self.commands.clone();
-            let seek = line.time();
-            rows.push(
-                div()
-                    .id(id)
-                    .w_full()
-                    .py(scaled(2.0))
-                    .pl(px(shift))
-                    .rounded(scaled(9.0))
-                    .text_size(px(size + 3.0))
-                    .line_height(px(size * 1.5))
-                    .font_weight(FontWeight(weight))
-                    .text_color(color)
-                    .hover(|style| style.text_color(m::alpha(0xFFFFFF9E)))
-                    .active(|style| style.opacity(0.85))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, _, _| {
-                        let _ = commands.send(PlayerControllerCommand::Seek { position: seek });
-                    })
-                    .child(text_element)
-                    .into_any_element(),
-            );
-        }
-
-        div()
-            .id("immersive-lyrics-lines")
-            .track_scroll(&self.scroll)
-            .v_flex()
-            .gap(scaled(if narrow { 17.0 } else { 19.0 }))
-            .overflow_y_scroll()
-            .max_h(px(lyrics_max_height))
+        let content: AnyElement = if line_count == 0 {
+            div()
+                .id("immersive-lyrics-empty")
+                .w_full()
+                .h(px(lyrics_max_height))
+                .v_flex()
+                .items_center()
+                .justify_center()
+                .pr(scaled(8.0))
+                .overflow_y_scroll()
+                .track_scroll(self.scroll.base_handle())
+                .when(narrow, |el| el.pt(scaled(4.0)).pb(scaled(4.0)))
+                .child(immersive_empty_state(
+                    &t!("immersive.no_lyrics"),
+                    &t!("immersive.no_lyrics_hint"),
+                    s,
+                ))
+                .into_any_element()
+        } else {
+            // 留白不用 VirtualList 自带的 padding（它会从可见高度里扣除），
+            // 也不用独立 spacer（list gap 会在 spacer 和首/末行之间多插一道间距），
+            // 而是并入首/末行 item 高度，让留白随内容一起滚动。
+            let list_height = metrics.content_height().min(lyrics_max_height);
+            let item_sizes = Rc::new(metrics.item_sizes());
+            v_virtual_list(
+                cx.entity(),
+                "immersive-lyrics-lines",
+                item_sizes,
+                move |this, visible_range, window, cx| {
+                    let commands = &this.commands;
+                    let mut rows = Vec::with_capacity(visible_range.len());
+                    for ix in visible_range {
+                        let line = &lyric.lines()[ix];
+                        let active = active_index == Some(ix);
+                        let next = !active && active_index == Some(ix.saturating_sub(1));
+                        let previous = !active && active_index == Some(ix + 1);
+                        // 只有活跃行及其前后行做过渡；其余行静态。
+                        let animate = active || next || previous;
+                        let text_element: AnyElement = if active && !segments.current.is_empty() {
+                            div()
+                                .child(format!("{}{}", segments.current, segments.pending))
+                                .into_any_element()
+                        } else {
+                            div().child(line.text().to_string()).into_any_element()
+                        };
+                        let font = if active { active_font } else { lyric_font };
+                        let target_color = if active {
+                            m::immersive_text()
+                        } else if next {
+                            m::alpha(0xFFFFFF70)
+                        } else {
+                            m::alpha(0xFFFFFF38)
+                        };
+                        let (color, shift, size, weight) = if animate {
+                            (
+                                transition(
+                                    format!("immersive-lyric-color-{ix}"),
+                                    target_color,
+                                    Transition::new(Duration::from_millis(180)).easing(ease.clone()),
+                                    window,
+                                    cx,
+                                ),
+                                transition(
+                                    format!("immersive-lyric-shift-{ix}"),
+                                    if active { 4.0_f32 * s } else { 0.0 },
+                                    Transition::new(Duration::from_millis(180)).easing(ease.clone()),
+                                    window,
+                                    cx,
+                                ),
+                                transition(
+                                    format!("immersive-lyric-size-{ix}"),
+                                    font,
+                                    Transition::new(Duration::from_millis(180)).easing(ease.clone()),
+                                    window,
+                                    cx,
+                                ),
+                                transition(
+                                    format!("immersive-lyric-weight-{ix}"),
+                                    if active { 700.0_f32 } else { 580.0 },
+                                    Transition::new(Duration::from_millis(180)).easing(ease.clone()),
+                                    window,
+                                    cx,
+                                ),
+                            )
+                        } else {
+                            (target_color, 0.0_f32, font, 580.0_f32)
+                        };
+                        // 绝对行索引保证虚拟列表滚动时身份稳定，且不会与窗口内
+                        // 相对下标或重复文本/时间戳冲突。
+                        let id = ElementId::named_usize("immersive-lyric", ix);
+                        let commands = commands.clone();
+                        let seek = line.time();
+                        rows.push(
+                            div()
+                                .w_full()
+                                .h(px(metrics.item_height(ix)))
+                                .when(ix == 0, |el| el.pt(px(metrics.padding)))
+                                .when(ix + 1 == line_count, |el| el.pb(px(metrics.padding)))
+                                .child(
+                                    div()
+                                        .id(id)
+                                        .w_full()
+                                        .py(scaled(2.0))
+                                        .pl(px(shift))
+                                        .rounded(scaled(9.0))
+                                        .text_size(px(size + 3.0))
+                                        .line_height(px(size * 1.5))
+                                        .font_weight(FontWeight(weight))
+                                        .text_color(color)
+                                        .hover(|style| style.text_color(m::alpha(0xFFFFFF9E)))
+                                        .active(|style| style.opacity(0.85))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(move |_, _, _| {
+                                            let _ = commands.send(
+                                                PlayerControllerCommand::Seek { position: seek },
+                                            );
+                                        })
+                                        .child(text_element),
+                                ),
+                        );
+                    }
+                    rows
+                },
+            )
+            .w_full()
+            .h(px(list_height))
             .pr(scaled(8.0))
-            .when(!has_lyrics, |el| {
-                el.h(px(lyrics_max_height)).items_center().justify_center()
-            })
-            .when(narrow, |el| el.pt(scaled(4.0)).pb(scaled(4.0)))
-            .when(!narrow && has_lyrics, |el| {
-                el.pt(scaled(280.0)).pb(scaled(280.0))
-            })
+            .gap(px(metrics.gap))
+            .overflow_x_hidden()
+            .track_scroll(&self.scroll)
+            .into_any_element()
+        };
+
+        // 外层只负责事件；内缩、滚动和留白全部属于滚动内容。
+        div()
+            .id("immersive-lyrics-shell")
+            .w_full()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, _| {
@@ -272,14 +372,7 @@ impl gpui::Render for ImmersiveLyricsView {
             .on_scroll(cx.listener(|this, _: &gpui::ScrollEvent, _, _| {
                 this.interrupt_follow();
             }))
-            .children(rows)
-            .when(!has_lyrics, |el| {
-                el.child(immersive_empty_state(
-                    &t!("immersive.no_lyrics"),
-                    &t!("immersive.no_lyrics_hint"),
-                    s,
-                ))
-            })
+            .child(content)
     }
 }
 
@@ -1192,5 +1285,77 @@ impl super::AppView {
             );
         // 覆盖层也要与窗口圆角一致（对应 HTML 桌面容器的 overflow: hidden）。
         super::window_rounding::round_untiled(overlay, window)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LyricsRowMetrics;
+
+    fn metrics(active_index: Option<usize>, line_count: usize) -> LyricsRowMetrics {
+        LyricsRowMetrics {
+            inactive_height: 30.0,
+            active_height: 40.0,
+            gap: 19.0,
+            padding: 280.0,
+            active_index,
+            line_count,
+        }
+    }
+
+    fn narrow_metrics(active_index: Option<usize>, line_count: usize) -> LyricsRowMetrics {
+        LyricsRowMetrics {
+            gap: 17.0,
+            padding: 4.0,
+            ..metrics(active_index, line_count)
+        }
+    }
+
+    #[test]
+    fn empty_lyrics_have_no_virtual_rows() {
+        let metrics = metrics(None, 0);
+        assert_eq!(metrics.content_height(), 0.0);
+        assert!(metrics.item_sizes().is_empty());
+    }
+
+    #[test]
+    fn single_line_owns_both_outer_paddings() {
+        let metrics = narrow_metrics(Some(0), 1);
+        assert_eq!(metrics.item_height(0), 40.0 + 4.0 + 4.0);
+        assert_eq!(metrics.content_height(), metrics.item_height(0));
+    }
+
+    #[test]
+    fn content_height_sums_rows_gap_and_outer_padding() {
+        let metrics = metrics(Some(1), 3);
+        let rows: f32 = (0..3).map(|ix| metrics.row_height(ix)).sum();
+        assert_eq!(metrics.content_height(), rows + 2.0 * 280.0 + 2.0 * 19.0);
+    }
+
+    #[test]
+    fn active_line_can_be_first_middle_or_last() {
+        let first = metrics(Some(0), 5);
+        let middle = metrics(Some(2), 5);
+        let last = metrics(Some(4), 5);
+
+        assert_eq!(first.row_height(0), 40.0);
+        assert_eq!(first.row_height(1), 30.0);
+        assert_eq!(middle.row_height(2), 40.0);
+        assert_eq!(middle.row_height(1), 30.0);
+        assert_eq!(last.row_height(4), 40.0);
+        assert_eq!(last.row_height(3), 30.0);
+
+        // 固定行数下只有一行是活跃行，内容总高与活跃行位置无关。
+        assert_eq!(first.content_height(), middle.content_height());
+        assert_eq!(middle.content_height(), last.content_height());
+    }
+
+    #[test]
+    fn first_and_last_items_include_outer_padding() {
+        let metrics = metrics(Some(2), 4);
+        assert_eq!(metrics.item_height(0), metrics.row_height(0) + 280.0);
+        assert_eq!(metrics.item_height(1), metrics.row_height(1));
+        assert_eq!(metrics.item_height(2), metrics.row_height(2));
+        assert_eq!(metrics.item_height(3), metrics.row_height(3) + 280.0);
     }
 }
