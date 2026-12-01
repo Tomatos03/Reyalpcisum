@@ -9,9 +9,9 @@ use gpui::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui::component::ActiveTheme;
 
 use gpui::{
-    div, img, AnyElement, Context, ElementId, Entity, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement, ObjectFit, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Window,
+    div, img, AnyElement, Context, ElementId, Entity, FontWeight, InteractiveElement as _,
+    IntoElement, ObjectFit, ParentElement as _, SharedString, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, Window,
 };
 use reyalpcisum_core::library::model::Song;
 use reyalpcisum_core::service::catalog::CatalogAlbum;
@@ -21,6 +21,7 @@ use crate::app::image_cache::BoundedImageCache;
 // 参考稿像素在渲染时按窗口大小等比缩放。
 use super::super::metrics as m;
 use super::super::metrics::sp as px;
+use super::super::presentation::{cover_color, cover_mark};
 
 use super::super::state::{AuthState, CollectionRef, NavPage};
 use super::super::{AppView, HomeLoadState};
@@ -30,21 +31,6 @@ use super::content_widgets::{
     content_list_state, virtual_grid_height, virtual_rows, ContentEmpty, ContentSkeleton,
     VirtualListSpec,
 };
-
-const COVER_COLORS: [u32; 4] = [0x303035, 0x45454B, 0x5A5A61, 0x77777E];
-
-/// 中性灰阶占位：真封面还没加载/不可用时仍然保持一致的视觉语言。
-fn cover_color(id: u64) -> Hsla {
-    m::color(COVER_COLORS[(id % COVER_COLORS.len() as u64) as usize])
-}
-
-fn cover_mark(text: &str, fallback: char) -> String {
-    text.chars()
-        .find(|c| !c.is_whitespace())
-        .map(|c| c.to_ascii_uppercase())
-        .unwrap_or(fallback)
-        .to_string()
-}
 
 /// 三块内容共用的状态渲染：骨架 / 失败重试 / 空 / 正常内容。
 fn home_section_content(
@@ -77,10 +63,14 @@ fn recent_song_tile(
     images: &Entity<BoundedImageCache>,
     song: &Song,
 ) -> Button {
+    let view = cx.entity();
     let song_id = song.id();
-    let key = format!("home-recent-{song_id}");
-    let t = page_hover_t(&key, window, cx, 300);
-    let _view = cx.entity();
+    let row = view
+        .read(cx)
+        .song_row_cache
+        .get_or_insert("home-recent", song);
+    let key = row.key.clone();
+    let t = page_hover_t(key.as_ref(), window, cx, 300);
     let bg = m::mix(m::soft_black(), m::hover_black(), t);
     let variant = ButtonCustomVariant::new(cx)
         .color(bg)
@@ -89,14 +79,14 @@ fn recent_song_tile(
         .active(m::active_black())
         .shadow(false);
 
-    let title = song.title().to_string();
-    let artist = if song.artist().is_empty() {
-        t!("common.unknown_artist").to_string()
+    let title: SharedString = row.title.clone();
+    let artist: SharedString = if row.artist.is_empty() {
+        t!("common.unknown_artist").into()
     } else {
-        song.artist().to_string()
+        row.artist.clone()
     };
-    let color = cover_color(song.id());
-    let mark = cover_mark(song.title(), '♪');
+    let color = row.color;
+    let mark = row.mark.clone();
     let fallback = {
         let mark = mark.clone();
         move || {
@@ -116,12 +106,8 @@ fn recent_song_tile(
                 .into_any_element()
         }
     };
-    let cover: AnyElement = match song
-        .cover_url()
-        .filter(|url| !url.is_empty())
-        .map(str::to_string)
-    {
-        Some(url) => img(crate::app::image_url::row(&url))
+    let cover: AnyElement = match row.thumbnail_url.clone() {
+        Some(url) => img(url)
             .image_cache(images)
             .id(("home-recent-cover", song.id()))
             .w(px(42.0))
@@ -136,14 +122,14 @@ fn recent_song_tile(
 
     Button::new(ElementId::NamedInteger("home-recent".into(), song.id()))
         .custom(variant)
-        .accessibility_label(t!("common.play_title", title = title))
+        .accessibility_label(t!("common.play_title", title = title.as_ref()))
         .flex_1()
         .min_w_0()
         .mt(px(-1.0 * t))
         .h(px(64.0))
         .p(px(11.0))
         .rounded(px(12.0))
-        .on_hover(page_hover(&key))
+        .on_hover(page_hover(key.as_ref()))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.play_home_recent_song(song_id, cx);
         }))

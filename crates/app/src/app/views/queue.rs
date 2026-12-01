@@ -14,7 +14,7 @@ use gpui::component::{ActiveTheme, Icon};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     div, img, point, AnyElement, BoxShadow, Context, ElementId, Entity, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
+    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
 };
 use reyalpcisum_core::library::model::Song;
@@ -23,14 +23,14 @@ use reyalpcisum_core::player::controller::PlayerControllerCommand;
 use super::super::image_cache::BoundedImageCache;
 use super::super::metrics as m;
 use super::super::metrics::sp as px;
-use super::super::state::{format_duration, NavPage};
+use super::super::presentation::{cover_color, cover_mark};
+use super::super::state::NavPage;
 use super::super::AppView;
 use super::common::{heading, note_text, page_hover, page_hover_t, section_heading, soft_button};
 use super::content_widgets::{
     content_empty_state, windowed_range, windowed_rows, WindowedListSpec,
 };
 
-const COVER_COLORS: [u32; 4] = [0x303035, 0x45454B, 0x5A5A61, 0x77777E];
 const COVER_SIZE: f32 = 40.0;
 /// 列表按固定行高窗口化。
 /// 行高 = 内容高度（紧凑 52 / 常规 62）+ 上下 7px 留白 + 2px 行间距离。
@@ -45,29 +45,15 @@ fn queue_row_height(small: bool) -> f32 {
     }
 }
 
-fn cover_color(id: u64) -> Hsla {
-    m::color(COVER_COLORS[(id % COVER_COLORS.len() as u64) as usize])
-}
-
-fn cover_mark(title: &str) -> String {
-    title
-        .chars()
-        .find(|c| !c.is_whitespace())
-        .map(|c| c.to_ascii_uppercase())
-        .unwrap_or('♪')
-        .to_string()
-}
-
 /// 封面缩略图与首字占位共用一套主题色，不引入新的视觉语言。
 fn cover_thumb(
     images: &Entity<BoundedImageCache>,
     id: u64,
-    title: &str,
-    cover_url: Option<&str>,
+    color: Hsla,
+    mark: SharedString,
+    thumbnail_url: Option<SharedString>,
     size: f32,
 ) -> AnyElement {
-    let color = cover_color(id);
-    let mark = cover_mark(title);
     let fallback = {
         let mark = mark.clone();
         move || {
@@ -87,8 +73,8 @@ fn cover_thumb(
                 .into_any_element()
         }
     };
-    match cover_url.filter(|url| !url.is_empty()) {
-        Some(url) => img(crate::app::image_url::row(url))
+    match thumbnail_url {
+        Some(url) => img(url)
             .image_cache(images)
             .id(("queue-cover", id))
             .w(px(size))
@@ -100,6 +86,27 @@ fn cover_thumb(
             .into_any_element(),
         None => fallback(),
     }
+}
+
+/// 当前曲目面板的封面：详情来源可能是播放快照而非队列行，沿用原样构造。
+fn current_cover_thumb(
+    images: &Entity<BoundedImageCache>,
+    id: u64,
+    title: &str,
+    cover_url: Option<&str>,
+    size: f32,
+) -> AnyElement {
+    cover_thumb(
+        images,
+        id,
+        cover_color(id),
+        cover_mark(title, '♪').into(),
+        cover_url
+            .filter(|url| !url.is_empty())
+            .map(crate::app::image_url::row)
+            .map(SharedString::from),
+        size,
+    )
 }
 
 /// 当前曲目之后的部分才是「Up next」；当前曲目不在队列里时整队都算待播。
@@ -254,7 +261,7 @@ impl AppView {
         let visible_end = visible.end.min(total);
         self.ensure_queue_song_details(&upcoming[visible_start..visible_end], cx);
 
-        let cover = cover_thumb(
+        let cover = current_cover_thumb(
             &self.images,
             current_id.unwrap_or(0),
             &title,
@@ -426,28 +433,54 @@ fn queue_row(
         .foreground(cx.theme().foreground)
         .active(m::active_black())
         .shadow(false);
-    let title = match song {
-        Some(song) if song.title().is_empty() => t!("common.unknown_title").to_string(),
-        Some(song) => song.title().to_string(),
-        None => t!("load_more.loading").to_string(),
+    let view = cx.entity();
+    // 缺详情时不查缓存，保持原有的加载占位。
+    let row = song.map(|song| view.read(cx).song_row_cache.get_or_insert("queue", song));
+    let title: SharedString = match row.as_ref() {
+        Some(v) if v.title.is_empty() => t!("common.unknown_title").into(),
+        Some(v) => v.title.clone(),
+        None => t!("load_more.loading").into(),
     };
-    let artist = match song {
-        Some(song) if song.artist().is_empty() => t!("common.unknown_artist").to_string(),
-        Some(song) => song.artist().to_string(),
-        None => "—".to_string(),
+    let artist: SharedString = match row.as_ref() {
+        Some(v) if v.artist.is_empty() => t!("common.unknown_artist").into(),
+        Some(v) => v.artist.clone(),
+        None => "—".into(),
     };
-    let album = match song {
-        Some(song) if !song.album().is_empty() => song.album().to_string(),
-        _ => "—".to_string(),
-    };
-    let duration = song
-        .map(|song| format_duration(song.duration()))
-        .unwrap_or_else(|| "--:--".to_string());
-    let cover_url = song.and_then(Song::cover_url);
-    let start_url = song.and_then(|song| song.audio_url().map(str::to_string));
-    let accessible_label =
-        t!("common.play_artist_title", artist = artist, title = title).to_string();
+    let album: SharedString = row
+        .as_ref()
+        .filter(|v| !v.album.is_empty())
+        .map(|v| v.album.clone())
+        .unwrap_or_else(|| "—".into());
+    let duration: SharedString = row
+        .as_ref()
+        .map(|v| v.duration.clone())
+        .unwrap_or_else(|| "--:--".into());
+    let start_url = row.as_ref().and_then(|v| v.audio_url.clone());
+    let accessible_label = t!(
+        "common.play_artist_title",
+        artist = artist.as_ref(),
+        title = title.as_ref()
+    )
+    .to_string();
     let title_clone = title.clone();
+    let cover = match row.as_ref() {
+        Some(v) => cover_thumb(
+            images,
+            song_id,
+            v.color,
+            v.mark.clone(),
+            v.thumbnail_url.clone(),
+            COVER_SIZE,
+        ),
+        None => cover_thumb(
+            images,
+            song_id,
+            cover_color(song_id),
+            cover_mark(title.as_ref(), '♪').into(),
+            None,
+            COVER_SIZE,
+        ),
+    };
 
     let mut content = h_flex()
         .w_full()
@@ -468,7 +501,7 @@ fn queue_row(
                 .min_w_0()
                 .items_center()
                 .gap(px(11.0))
-                .child(cover_thumb(images, song_id, &title, cover_url, COVER_SIZE))
+                .child(cover)
                 .child(
                     div()
                         .min_w_0()
@@ -521,7 +554,7 @@ fn queue_row(
         .on_click(cx.listener(move |this, _, _, cx| {
             this.send_command(PlayerControllerCommand::JumpTo {
                 song_id,
-                start_url: start_url.clone(),
+                start_url: start_url.as_deref().map(str::to_string),
             });
             this.show_preview_toast(t!("queue.playing_selected").to_string(), cx);
             cx.notify();

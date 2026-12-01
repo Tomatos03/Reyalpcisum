@@ -5,15 +5,14 @@
 use rust_i18n::t;
 
 use std::ops::Range;
-use std::rc::Rc;
 
 use gpui::base::{h_flex, v_virtual_list, StyledExt as _, VirtualListScrollHandle};
 use gpui::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui::component::ActiveTheme;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, img, point, size, AnyElement, Context, ElementId, Entity, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Pixels,
+    div, img, point, AnyElement, Context, ElementId, Entity, FontWeight, InteractiveElement as _,
+    IntoElement, ObjectFit, ParentElement as _, Pixels, SharedString,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
 };
 use reyalpcisum_core::library::model::Song;
@@ -23,8 +22,9 @@ use crate::app::image_cache::BoundedImageCache;
 
 use super::super::metrics as m;
 use super::super::metrics::sp as px;
+use super::super::presentation::{cover_color, cover_mark};
 use super::super::smooth_scroll::{self, SmoothScroll};
-use super::super::state::{format_duration, CollectionRef, NavPage};
+use super::super::state::{CollectionRef, NavPage};
 use super::super::{AppView, HomeLoadState, SongListSource};
 use super::common::{
     link_button, note_text, page_hover, page_hover_t, section_heading, symbol_square,
@@ -50,8 +50,6 @@ pub(super) fn song_cover_size(small: bool) -> f32 {
         39.0
     }
 }
-
-const COVER_COLORS: [u32; 4] = [0x303035, 0x45454B, 0x5A5A61, 0x77777E];
 
 /// 虚拟曲目表的配置：数据源决定分页入口，`limit` 支持「最近 20 首」这类截断。
 pub(super) struct VirtualSongTable {
@@ -92,7 +90,7 @@ pub(super) fn virtual_rows(
     let columns = spec.columns.max(1);
     // 新内容高度下的最大偏移：行高/列数变化后先用它夹取旧位置。
     let max_offset = (row_height * spec.rows as f32 - spec.height.as_f32()).max(0.0);
-    smooth.update(cx, |this, _| {
+    let sizes = smooth.update(cx, |this, _| {
         if let Some(previous) = this.update_row_metrics(spec.id, row_height, columns) {
             // 尺寸变化才重锚定：用户正常滚动不会进入这里。
             let offset = handle.offset();
@@ -107,8 +105,8 @@ pub(super) fn virtual_rows(
             handle.set_offset(point(offset.x, gpui::px(y)));
             this.cancel_animation(spec.id);
         }
+        this.size_table(spec.id, spec.rows, row_height)
     });
-    let sizes = Rc::new(vec![size(px(0.0), spec.row_height); spec.rows]);
     smooth_scroll::smooth_virtual_list(
         cx,
         smooth,
@@ -329,18 +327,6 @@ pub(super) fn song_virtual_table(
     )
 }
 
-fn cover_color(id: u64) -> Hsla {
-    m::color(COVER_COLORS[(id % COVER_COLORS.len() as u64) as usize])
-}
-
-fn cover_mark(text: &str, fallback: char) -> String {
-    text.chars()
-        .find(|c| !c.is_whitespace())
-        .map(|c| c.to_ascii_uppercase())
-        .unwrap_or(fallback)
-        .to_string()
-}
-
 /// 曲目行：封面、歌名、艺人、专辑与时长全部来自接口数据；点击把所在列表设为播放队列。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn content_song_row(
@@ -352,10 +338,11 @@ pub(super) fn content_song_row(
     small: bool,
     play: fn(&mut AppView, u64, &mut Context<AppView>),
 ) -> Button {
+    let view = cx.entity();
     let song_id = song.id();
-    let key = format!("{id_prefix}-{song_id}");
-    let t = page_hover_t(&key, window, cx, 260);
-    let _view = cx.entity();
+    let song_view = view.read(cx).song_row_cache.get_or_insert(id_prefix, song);
+    let key = song_view.key.clone();
+    let t = page_hover_t(key.as_ref(), window, cx, 260);
     let bg = m::mix(cx.theme().transparent, m::hover_black(), t);
     let variant = ButtonCustomVariant::new(cx)
         .color(bg)
@@ -364,23 +351,28 @@ pub(super) fn content_song_row(
         .active(m::active_black())
         .shadow(false);
 
-    let title = if song.title().is_empty() {
-        t!("common.unknown_title").to_string()
+    // 翻译后的 fallback 仍在渲染时解析，不写进缓存。
+    let title: SharedString = if song_view.title.is_empty() {
+        t!("common.unknown_title").into()
     } else {
-        song.title().to_string()
+        song_view.title.clone()
     };
-    let artist = if song.artist().is_empty() {
-        t!("common.unknown_artist").to_string()
+    let artist: SharedString = if song_view.artist.is_empty() {
+        t!("common.unknown_artist").into()
     } else {
-        song.artist().to_string()
+        song_view.artist.clone()
     };
-    let album = if song.album().is_empty() {
-        "—".to_string()
+    let album: SharedString = if song_view.album.is_empty() {
+        "—".into()
     } else {
-        song.album().to_string()
+        song_view.album.clone()
     };
-    let color = cover_color(song_id);
-    let mark = cover_mark(&title, '♪');
+    let color = song_view.color;
+    let mark: SharedString = if song_view.title.is_empty() {
+        cover_mark(title.as_ref(), '♪').into()
+    } else {
+        song_view.mark.clone()
+    };
     let cover_size = song_cover_size(small);
     let fallback = {
         let mark = mark.clone();
@@ -401,12 +393,8 @@ pub(super) fn content_song_row(
                 .into_any_element()
         }
     };
-    let cover: AnyElement = match song
-        .cover_url()
-        .filter(|url| !url.is_empty())
-        .map(str::to_string)
-    {
-        Some(url) => img(crate::app::image_url::row(&url))
+    let cover: AnyElement = match song_view.thumbnail_url.clone() {
+        Some(url) => img(url)
             .image_cache(images)
             .id(("content-song-cover", song_id))
             .w(px(cover_size))
@@ -477,7 +465,7 @@ pub(super) fn content_song_row(
             .text_right()
             .text_size(m::text_px(10.0))
             .text_color(cx.theme().muted_foreground)
-            .child(format_duration(song.duration())),
+            .child(song_view.duration.clone()),
     );
 
     Button::new(ElementId::NamedInteger("content-song".into(), song_id))
@@ -488,7 +476,7 @@ pub(super) fn content_song_row(
         .px(px(12.0))
         .py(px(if small { 3.0 } else { 5.0 }))
         .rounded(px(11.0))
-        .on_hover(page_hover(&key))
+        .on_hover(page_hover(key.as_ref()))
         .on_click(cx.listener(move |this, _, _, cx| {
             play(this, song_id, cx);
             cx.notify();

@@ -13,8 +13,8 @@ use gpui::rgb;
 
 use gpui::{
     div, img, AnyElement, Context, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ObjectFit, ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    Window,
+    ObjectFit, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Window,
 };
 
 use reyalpcisum_core::library::model::Song as CoreSong;
@@ -299,22 +299,22 @@ impl AppView {
 
 pub(crate) struct SearchSong {
     id: u64,
-    title: String,
-    artist: String,
-    album: String,
-    published: String,
-    cover_url: Option<String>,
-    duration: String,
-    mark: String,
+    title: SharedString,
+    artist: SharedString,
+    album: SharedString,
+    published: SharedString,
+    thumbnail_url: Option<SharedString>,
+    duration: SharedString,
+    mark: SharedString,
     color: Hsla,
 }
 
 pub(crate) struct SearchAlbum {
     id: u64,
-    title: String,
-    artist: String,
-    cover_url: Option<String>,
-    mark: String,
+    title: SharedString,
+    artist: SharedString,
+    thumbnail_url: Option<SharedString>,
+    mark: SharedString,
     color: Hsla,
 }
 
@@ -363,18 +363,22 @@ fn search_song_view(song: &CoreSong) -> SearchSong {
     let title = song.title().to_string();
     SearchSong {
         id: song.id(),
-        mark: cover_mark(&title, '♪', ""),
+        mark: cover_mark(&title, '♪', "").into(),
         color: cover_color(song.id()),
-        title,
-        artist: song.artist().to_string(),
+        title: title.clone().into(),
+        artist: song.artist().into(),
         album: if song.album().is_empty() {
-            "—".to_string()
+            "—".into()
         } else {
-            song.album().to_string()
+            song.album().into()
         },
-        published: format_publish_date(song.publish_time_ms()),
-        cover_url: song.cover_url().map(str::to_string),
-        duration: format_duration(song.duration()),
+        published: format_publish_date(song.publish_time_ms()).into(),
+        // 保留空串为 Some("")，与原来的缩略图回退行为一致。
+        thumbnail_url: song
+            .cover_url()
+            .map(crate::app::image_url::row)
+            .map(SharedString::from),
+        duration: format_duration(song.duration()).into(),
     }
 }
 
@@ -384,11 +388,15 @@ fn search_album_view(album: &CoreSearchAlbum) -> SearchAlbum {
     let title = album.name.clone();
     SearchAlbum {
         id: album.id,
-        mark: cover_mark(&title, '♫', "."),
+        mark: cover_mark(&title, '♫', ".").into(),
         color: cover_color(album.id),
-        title,
-        artist: album.artist.name.clone(),
-        cover_url: album.cover_url.clone(),
+        title: title.into(),
+        artist: album.artist.name.clone().into(),
+        thumbnail_url: album
+            .cover_url
+            .clone()
+            .map(crate::app::image_url::card)
+            .map(SharedString::from),
     }
 }
 
@@ -442,7 +450,7 @@ fn search_song_row(
         .hover(bg)
         .active(m::active_black())
         .shadow(false);
-    let label = t!("common.play_title", title = song.title).to_string();
+    let label = t!("common.play_title", title = song.title.as_ref()).to_string();
     let cover_color = song.color;
     let cover_mark = song.mark.clone();
 
@@ -452,8 +460,8 @@ fn search_song_row(
             .flex_1()
             .items_center()
             .gap(px(11.0))
-            .child(match song.cover_url.as_deref() {
-                Some(url) => img(crate::app::image_url::row(url))
+            .child(match song.thumbnail_url.clone() {
+                Some(url) => img(url)
                     .image_cache(images)
                     .id(("search-song-cover", song.id))
                     .w(px(song_cover_size(small)))
@@ -491,7 +499,7 @@ fn search_song_row(
                     .text_size(m::text_px(11.0))
                     .font_weight(FontWeight(700.0))
                     .text_color(m::cover_white())
-                    .child(song.mark.to_string())
+                    .child(song.mark.clone())
                     .into_any_element(),
             })
             .child(
@@ -504,7 +512,7 @@ fn search_song_row(
                             .truncate()
                             .text_size(m::text_px(11.0))
                             .font_weight(FontWeight(650.0))
-                            .child(song.title.to_string()),
+                            .child(song.title.clone()),
                     )
                     .child(
                         div()
@@ -513,7 +521,7 @@ fn search_song_row(
                             .truncate()
                             .text_size(m::text_px(10.0))
                             .text_color(m::muted())
-                            .child(song.artist.to_string()),
+                            .child(song.artist.clone()),
                     ),
             ),
     );
@@ -526,7 +534,7 @@ fn search_song_row(
                     .truncate()
                     .text_size(m::text_px(10.0))
                     .text_color(m::muted())
-                    .child(song.album.to_string()),
+                    .child(song.album.clone()),
             )
             .child(
                 div()
@@ -535,7 +543,7 @@ fn search_song_row(
                     .truncate()
                     .text_size(m::text_px(10.0))
                     .text_color(m::muted())
-                    .child(song.published.to_string()),
+                    .child(song.published.clone()),
             );
     }
     row = row.child(
@@ -545,7 +553,7 @@ fn search_song_row(
             .text_right()
             .text_size(m::text_px(10.0))
             .text_color(m::muted())
-            .child(song.duration.to_string()),
+            .child(song.duration.clone()),
     );
 
     let song_id = song.id;
@@ -580,7 +588,7 @@ fn search_album_card(
     let fallback_color = album.color;
     let album_id = album.id;
     let album_name = album.title.clone();
-    let album_cover = album.cover_url.clone().unwrap_or_default();
+    let album_cover = album.thumbnail_url.clone();
     div()
         .id(id.clone())
         .mt(px(-2.0 * t))
@@ -598,8 +606,8 @@ fn search_album_card(
                 NavPage::Playlist,
                 Some(CollectionRef::album(
                     album_id,
-                    album_name.clone(),
-                    album_cover.clone(),
+                    album_name.clone().to_string(),
+                    album_cover.clone().unwrap_or_default().to_string(),
                 )),
                 cx,
             );
@@ -608,7 +616,7 @@ fn search_album_card(
             div()
                 .v_flex()
                 .w_full()
-                .child(match album.cover_url.as_deref() {
+                .child(match album.thumbnail_url.clone() {
                     Some(url) => div()
                         .relative()
                         .w_full()
@@ -617,7 +625,7 @@ fn search_album_card(
                         .rounded(px(13.0))
                         .bg(fallback_color)
                         .child(
-                            img(crate::app::image_url::card(url))
+                            img(url.clone())
                                 .image_cache(images)
                                 .id(("search-album-cover", album.id))
                                 .absolute()
@@ -660,7 +668,7 @@ fn search_album_card(
                                         .text_size(m::text_px(32.0))
                                         .font_weight(FontWeight(750.0))
                                         .text_color(m::cover_white())
-                                        .child(album.mark.to_string()),
+                                        .child(album.mark.clone()),
                                 ),
                         )
                         .into_any_element(),
@@ -673,7 +681,7 @@ fn search_album_card(
                         .text_size(m::text_px(12.0))
                         .font_weight(FontWeight(650.0))
                         .text_color(foreground)
-                        .child(album.title.to_string()),
+                        .child(album.title.clone()),
                 )
                 .child(
                     div()
@@ -682,7 +690,7 @@ fn search_album_card(
                         .truncate()
                         .text_size(m::text_px(11.0))
                         .text_color(muted)
-                        .child(album.artist.to_string()),
+                        .child(album.artist.clone()),
                 ),
         )
         .into_any_element()
@@ -752,10 +760,10 @@ mod search_album_cache_tests {
     fn album(id: u64) -> SearchAlbum {
         SearchAlbum {
             id,
-            title: format!("专辑 {id}"),
-            artist: "艺人".to_string(),
-            cover_url: None,
-            mark: cover_mark("专辑", '♫', "."),
+            title: format!("专辑 {id}").into(),
+            artist: "艺人".into(),
+            thumbnail_url: None,
+            mark: cover_mark("专辑", '♫', ".").into(),
             color: cover_color(id),
         }
     }

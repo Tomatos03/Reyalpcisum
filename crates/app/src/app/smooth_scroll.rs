@@ -6,13 +6,14 @@
 //! 动画由独立 Entity 用 `window.on_next_frame` 驱动，只刷新窗口、不重建视图。
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::base::VirtualListScrollHandle;
 
 use gpui::{
-    canvas, point, px, Context, DispatchPhase, Entity, IntoElement, IsZero, Pixels, Point,
-    ScrollEvent, ScrollHandle, ScrollSource, Styled as _, WeakEntity, Window,
+    canvas, point, px, size, Context, DispatchPhase, Entity, IntoElement, IsZero, Pixels, Point,
+    ScrollEvent, ScrollHandle, ScrollSource, Size, Styled as _, WeakEntity, Window,
 };
 
 use super::AppView;
@@ -143,6 +144,21 @@ impl RowMetrics {
     }
 }
 
+/// 虚拟列表尺寸表：行数或行高的位模式变化时才重建。
+struct SizeTableEntry {
+    rows: usize,
+    row_height_bits: u32,
+    sizes: Rc<Vec<Size<Pixels>>>,
+}
+
+fn size_table_matches(entry: Option<&SizeTableEntry>, rows: usize, row_height_bits: u32) -> bool {
+    entry.is_some_and(|entry| entry.rows == rows && entry.row_height_bits == row_height_bits)
+}
+
+fn build_size_table(rows: usize, row_height: f32) -> Rc<Vec<Size<Pixels>>> {
+    Rc::new(vec![size(px(0.0), px(row_height)); rows])
+}
+
 /// 按区域 id 保存动画与当前可滚动区域。
 pub(super) struct SmoothScroll {
     enabled: bool,
@@ -154,6 +170,8 @@ pub(super) struct SmoothScroll {
     row_metrics: HashMap<&'static str, RowMetrics>,
     /// 页面滚动窗口化列表上一帧的行高与视口高度。
     windowed_metrics: HashMap<&'static str, (f32, f32)>,
+    /// 固定行高虚拟列表的尺寸表：每个 id 一条，天然有界。
+    size_tables: HashMap<&'static str, SizeTableEntry>,
     ticker_running: bool,
     /// 最近两帧页面滚动偏移，供窗口化列表根据上一帧锚点推算当前可见区间。
     pub(super) last_page_scroll_y: Pixels,
@@ -169,6 +187,7 @@ impl SmoothScroll {
             view: None,
             row_metrics: HashMap::new(),
             windowed_metrics: HashMap::new(),
+            size_tables: HashMap::new(),
             ticker_running: false,
             last_page_scroll_y: px(0.0),
             previous_page_scroll_y: px(0.0),
@@ -246,6 +265,31 @@ impl SmoothScroll {
                 Some(previous)
             }
         }
+    }
+
+    /// 返回列表尺寸表；行数与行高（按 f32 位模式比较）不变时复用同一份 Rc。
+    pub(super) fn size_table(
+        &mut self,
+        id: &'static str,
+        rows: usize,
+        row_height: f32,
+    ) -> Rc<Vec<Size<Pixels>>> {
+        let row_height_bits = row_height.to_bits();
+        if let Some(entry) = self.size_tables.get(&id) {
+            if size_table_matches(Some(entry), rows, row_height_bits) {
+                return Rc::clone(&entry.sizes);
+            }
+        }
+        let sizes = build_size_table(rows, row_height);
+        self.size_tables.insert(
+            id,
+            SizeTableEntry {
+                rows,
+                row_height_bits,
+                sizes: Rc::clone(&sizes),
+            },
+        );
+        sizes
     }
 
     /// 丢掉该区域的弹簧动画：重锚定之后不能让动画把位置拉回旧目标。
@@ -596,5 +640,56 @@ mod tests {
         smooth.begin_frame(px(-20.0));
         assert_eq!(smooth.previous_page_scroll_y, px(-20.0));
         assert_eq!(smooth.last_page_scroll_y, px(-20.0));
+    }
+
+    #[test]
+    fn size_table_helpers_check_geometry_and_build_rows() {
+        let entry = SizeTableEntry {
+            rows: 2,
+            row_height_bits: 8.0f32.to_bits(),
+            sizes: build_size_table(2, 8.0),
+        };
+        assert!(size_table_matches(Some(&entry), 2, 8.0f32.to_bits()));
+        assert!(!size_table_matches(Some(&entry), 3, 8.0f32.to_bits()));
+        assert!(!size_table_matches(None, 2, 8.0f32.to_bits()));
+        assert_eq!(build_size_table(2, 8.0).len(), 2);
+    }
+
+    #[test]
+    fn size_table_reuses_rc_for_identical_geometry() {
+        let mut smooth = SmoothScroll::new(false);
+        let first = smooth.size_table("tracks", 12, 88.0);
+        let second = smooth.size_table("tracks", 12, 88.0);
+        assert!(Rc::ptr_eq(&first, &second));
+        assert_eq!(second.len(), 12);
+        assert_eq!(second[0].height, px(88.0));
+    }
+
+    #[test]
+    fn size_table_rebuilds_when_rows_change() {
+        let mut smooth = SmoothScroll::new(false);
+        let first = smooth.size_table("tracks", 12, 88.0);
+        let second = smooth.size_table("tracks", 13, 88.0);
+        assert!(!Rc::ptr_eq(&first, &second));
+        assert_eq!(second.len(), 13);
+    }
+
+    #[test]
+    fn size_table_rebuilds_when_row_height_changes() {
+        let mut smooth = SmoothScroll::new(false);
+        let first = smooth.size_table("tracks", 12, 88.0);
+        let second = smooth.size_table("tracks", 12, 88.5);
+        assert!(!Rc::ptr_eq(&first, &second));
+        assert_eq!(second[0].height, px(88.5));
+    }
+
+    #[test]
+    fn size_table_keeps_distinct_ids_separate() {
+        let mut smooth = SmoothScroll::new(false);
+        let tracks = smooth.size_table("tracks", 12, 88.0);
+        let albums = smooth.size_table("albums", 12, 88.0);
+        assert!(!Rc::ptr_eq(&tracks, &albums));
+        assert!(Rc::ptr_eq(&tracks, &smooth.size_table("tracks", 12, 88.0)));
+        assert!(Rc::ptr_eq(&albums, &smooth.size_table("albums", 12, 88.0)));
     }
 }

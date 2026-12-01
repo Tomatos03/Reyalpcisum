@@ -74,6 +74,7 @@ use self::image_cache::BoundedImageCache;
 use self::views::search::{SearchAlbum as SearchAlbumView, SearchSong};
 // 所有参考稿像素都经过窗口缩放，窗口全屏/缩小时整体等比变化。
 use self::metrics::sp as px;
+use self::presentation::SongRowCache;
 
 use close_action::CloseAction;
 use host::AppHost;
@@ -363,6 +364,8 @@ pub struct AppView {
     /// 搜索专辑的视图模型缓存：按 revision + 展示数量 + 已加载数量失效，
     /// 只保存当前游标截断后的卡片数据。
     search_album_views: RefCell<Option<(u64, usize, usize, Rc<Vec<SearchAlbumView>>)>>,
+    /// 曲目行展示缓存；账号/语言/列表替换时清空。
+    song_row_cache: SongRowCache,
     selected_song_id: Option<u64>,
     nav: NavPage,
     playlist_name: String,
@@ -656,6 +659,10 @@ impl AppView {
                     let choice = *value;
                     this.locale_choice = choice;
                     this.save_settings();
+                    // fallback 文案与搜索文本均已缓存，切换语言必须一起失效。
+                    this.song_row_cache.clear();
+                    this.search_song_views = RefCell::new(None);
+                    this.search_album_views = RefCell::new(None);
                     i18n::switch(choice, cx);
                     this.sync_locale_placeholders(window, cx);
                     this.host.tray_refresh_labels();
@@ -949,6 +956,7 @@ impl AppView {
             search_revision: 0,
             search_song_views: RefCell::new(None),
             search_album_views: RefCell::new(None),
+            song_row_cache: SongRowCache::default(),
             selected_song_id: None,
             nav: NavPage::Home,
             playlist_name: t!("nav.recent").to_string(),
@@ -1057,6 +1065,7 @@ impl AppView {
     /// 首页三个区块在 tokio 运行时并发请求，结果回到主线程视图各自更新。
     /// 已缓存的头像与昵称会保留到服务端确认，避免启动时闪烁。
     fn load_home(&mut self, cx: &mut Context<Self>) {
+        self.song_row_cache.clear();
         self.home_revision += 1;
         let revision = self.home_revision;
         self.home_recent.clear();
@@ -1246,10 +1255,12 @@ impl AppView {
         self.last_playlist_scroll_load = None;
         self.playlist_detail_state = HomeLoadState::Idle;
         self.album_description_open = false;
+        self.song_row_cache.clear();
     }
 
     /// 曲目页数据：最近播放来自真实接口，未登录时保持空状态。
     fn load_library(&mut self, cx: &mut Context<Self>) {
+        self.song_row_cache.clear();
         self.library_revision += 1;
         let revision = self.library_revision;
         self.library_songs.clear();
@@ -1287,6 +1298,7 @@ impl AppView {
 
     /// 收藏页数据：先取喜欢的 ID，再按 ID 批量补歌名/艺人/封面。
     fn load_likes(&mut self, cx: &mut Context<Self>) {
+        self.song_row_cache.clear();
         self.likes_revision += 1;
         let revision = self.likes_revision;
         self.liked_song_ids.clear();
@@ -1581,6 +1593,7 @@ impl AppView {
     /// 打开歌单或专辑：两者共用同一个详情页，只是取曲目 ID 的接口不同。
     /// 详情按 ID 请求，不依赖它是否出现在侧边栏列表里。
     fn load_playlist(&mut self, cx: &mut Context<Self>) {
+        self.song_row_cache.clear();
         self.playlist_revision += 1;
         let revision = self.playlist_revision;
         self.playlist_songs.clear();
@@ -1875,6 +1888,8 @@ impl AppView {
                 self.queue_songs.insert(song.id(), song);
             }
         }
+        // 队列详情可能补全专辑/封面，队列前缀的行展示缓存必须失效。
+        self.song_row_cache.clear();
         // 新一轮列表播放允许重新尝试上一轮失败的详情请求。
         self.queue_song_attempted
             .retain(|id| !queue_ids.contains(id));
@@ -2013,6 +2028,7 @@ impl AppView {
                             for song in songs {
                                 view.queue_songs.insert(song.id(), song);
                             }
+                            view.song_row_cache.clear();
                             view.send_command(PlayerControllerCommand::Enqueue { song_ids: ids });
                             next_offset = Some(offset.saturating_add(added));
                             cx.notify();
@@ -2598,6 +2614,7 @@ impl AppView {
                                 view.queue_songs.insert(song.id(), song);
                             }
                         }
+                        view.song_row_cache.clear();
                         for id in &requested {
                             if !returned.contains(id) && queue_set.contains(id) {
                                 view.queue_song_attempted.insert(*id);
