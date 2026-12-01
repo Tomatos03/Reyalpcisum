@@ -17,6 +17,7 @@ use gpui::{AsyncApp, Entity};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::Notify;
 
+use reyalpcisum_core::library::model::Lyric;
 use reyalpcisum_core::player::controller::{
     PlayerController, PlayerControllerCommand, PlayerControllerEvent,
 };
@@ -504,6 +505,9 @@ fn publish(
 
 /// 记录上一帧已推送给 OSD 的歌词时间轴与时钟状态。
 struct OsdSyncState {
+    /// 构建 `timeline` 时使用的歌词句柄；歌词在 `Arc` 内不可变，
+    /// 指针身份不变即可直接复用缓存。
+    lyric: Option<Arc<Lyric>>,
     timeline: Vec<TimelineLine>,
     mode: OsdMode,
     playing: bool,
@@ -518,6 +522,7 @@ struct OsdSyncState {
 impl OsdSyncState {
     fn new() -> Self {
         Self {
+            lyric: None,
             timeline: Vec::new(),
             mode: OsdMode::Idle,
             playing: false,
@@ -549,33 +554,28 @@ fn sync_osd(
     let resend = !sync.was_enabled || sync.last_epoch != epoch;
     sync.was_enabled = true;
     sync.last_epoch = epoch;
-    let (playing, mode, timeline, position, preview) = cx.update(|cx| {
+    // 只把需要的数据读成拥有所有权的值；SharedState / ProgressState 的读借用
+    // 不跨越下面的 OSD 命令发送。
+    let (playing, mode, lyric, position, preview) = cx.update(|cx| {
         let shared = shared.read(cx);
         let progress = progress.read(cx);
         let player = shared.player();
-        let state = player.state();
-        let mode = osd_mode(player);
-        let timeline = player
-            .lyric()
-            .lines()
-            .iter()
-            .map(|line| TimelineLine {
-                time: line.time(),
-                text: line.text().to_string(),
-            })
-            .collect::<Vec<_>>();
         (
-            state.is_playing(),
-            mode,
-            timeline,
+            player.state().is_playing(),
+            osd_mode(player),
+            player.lyric_arc(),
             progress.position(),
             shared.scrub_preview().map(|(_, target)| target),
         )
     });
 
-    let timeline_changed = resend || timeline != sync.timeline;
-    if timeline_changed {
+    // 歌词 `Arc` 内不可变：指针未变且不是重推时直接复用缓存，
+    // 避免每帧构建 Vec<TimelineLine> 并逐行分配字符串。
+    let lyric_changed = lyric_identity_changed(sync.lyric.as_ref(), &lyric);
+    if resend || lyric_changed {
+        let timeline = timeline_from_lyric(&lyric);
         reyalpcisum_desktop_lyrics::publish_timeline(timeline.clone());
+        sync.lyric = Some(lyric);
         sync.timeline = timeline;
     }
     let mode_changed = resend || mode != sync.mode;
@@ -590,7 +590,7 @@ fn sync_osd(
     let seeked = sync.last_preview.is_none()
         && sync.last_position.abs_diff(anchor_position) > Duration::from_millis(250);
     if resend
-        || timeline_changed
+        || lyric_changed
         || mode_changed
         || playing != sync.playing
         || preview_changed
@@ -602,5 +602,72 @@ fn sync_osd(
         sync.last_clock = Instant::now();
         sync.last_position = anchor_position;
         sync.last_preview = preview;
+    }
+}
+
+/// 歌词句柄身份是否变化。`Lyric` 在 `Arc` 内不可变，
+/// 因此指针相同就等价于内容相同，无需哈希或逐行比较。
+fn lyric_identity_changed(cached: Option<&Arc<Lyric>>, current: &Arc<Lyric>) -> bool {
+    cached.is_none_or(|cached| !Arc::ptr_eq(cached, current))
+}
+
+/// 把歌词投影成 OSD 时间轴；只在歌词句柄变化或 OSD 重新启用时调用。
+fn timeline_from_lyric(lyric: &Lyric) -> Vec<TimelineLine> {
+    lyric
+        .lines()
+        .iter()
+        .map(|line| TimelineLine {
+            time: line.time(),
+            text: line.text().to_string(),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reyalpcisum_core::library::model::LyricLine;
+
+    #[test]
+    fn timeline_follows_lyric_order_and_text() {
+        let lyric = Lyric::new(vec![
+            LyricLine::new(Duration::from_secs(3), "third"),
+            LyricLine::new(Duration::ZERO, "first"),
+            LyricLine::new(Duration::from_secs(2), "second"),
+        ]);
+
+        assert_eq!(
+            timeline_from_lyric(&lyric),
+            vec![
+                TimelineLine {
+                    time: Duration::ZERO,
+                    text: "first".to_owned(),
+                },
+                TimelineLine {
+                    time: Duration::from_secs(2),
+                    text: "second".to_owned(),
+                },
+                TimelineLine {
+                    time: Duration::from_secs(3),
+                    text: "third".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_lyric_yields_empty_timeline() {
+        assert!(timeline_from_lyric(&Lyric::default()).is_empty());
+    }
+
+    #[test]
+    fn lyric_identity_uses_pointer_not_content() {
+        let first = Arc::new(Lyric::new(vec![LyricLine::new(Duration::ZERO, "line")]));
+        let same = Arc::clone(&first);
+        let reloaded = Arc::new(Lyric::new(vec![LyricLine::new(Duration::ZERO, "line")]));
+
+        assert!(lyric_identity_changed(None, &first));
+        assert!(!lyric_identity_changed(Some(&first), &same));
+        assert!(lyric_identity_changed(Some(&first), &reloaded));
     }
 }
