@@ -2,7 +2,10 @@
 //!
 //! 这些类型不依赖 GStreamer；适配层负责在它们与底层播放器之间转换。
 
+use std::sync::Arc;
 use std::time::Duration;
+
+use crate::library::model::Lyric;
 
 /// 播放内核向调用方返回的错误，消息可交给 UI 显示。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,6 +103,22 @@ impl PlaybackState {
     pub fn is_paused(&self) -> bool {
         matches!(self, Self::Paused)
     }
+}
+
+/// 当前歌曲歌词的显式生命周期。
+///
+/// 用状态而不是「空歌词」来区分「还在加载」和「确实没有歌词」，
+/// 让桌面歌词可以显示不同占位文案。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LyricState {
+    /// 正在请求歌词。
+    Loading,
+    /// 歌词已到达且非空。
+    Ready(Arc<Lyric>),
+    /// 请求成功但没有歌词行。
+    Empty,
+    /// 请求失败，消息可交给 UI 显示。
+    Failed(String),
 }
 
 /// 系统音频输出设备：`id` 传给 GStreamer sink 的 `device` 属性。
