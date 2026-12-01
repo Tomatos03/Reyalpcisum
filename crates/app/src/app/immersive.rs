@@ -211,6 +211,9 @@ fn transition_lyric_row(
 pub(super) struct ImmersiveLyricsView {
     shared: Entity<SharedState>,
     progress: Entity<ProgressState>,
+    /// 缓存子视图不会因“读取的普通 Entity” notify 而失效，必须显式观察。
+    _progress_subscription: Subscription,
+    _shared_subscription: Subscription,
     commands: UnboundedSender<PlayerControllerCommand>,
     scroll: VirtualListScrollHandle,
     /// 与主内容区共享同一个轻量补间状态，不拥有独立副本。
@@ -222,14 +225,19 @@ pub(super) struct ImmersiveLyricsView {
 
 impl ImmersiveLyricsView {
     pub(super) fn new(
+        cx: &mut Context<Self>,
         shared: Entity<SharedState>,
         progress: Entity<ProgressState>,
         smooth_scroll: Entity<SmoothScroll>,
         commands: UnboundedSender<PlayerControllerCommand>,
     ) -> Self {
+        let progress_subscription = cx.observe(&progress, |_, _, cx| cx.notify());
+        let shared_subscription = cx.observe(&shared, |_, _, cx| cx.notify());
         Self {
             shared,
             progress,
+            _progress_subscription: progress_subscription,
+            _shared_subscription: shared_subscription,
             commands,
             scroll: VirtualListScrollHandle::new(),
             smooth_scroll,
@@ -499,18 +507,26 @@ impl gpui::Render for ImmersiveLyricsView {
 pub(super) struct ImmersiveProgressView {
     shared: Entity<SharedState>,
     progress: Entity<ProgressState>,
+    /// 缓存子视图不会因“读取的普通 Entity” notify 而失效，必须显式观察。
+    _progress_subscription: Subscription,
+    _shared_subscription: Subscription,
     active_view: ActiveView,
 }
 
 impl ImmersiveProgressView {
     pub(super) fn new(
+        cx: &mut Context<Self>,
         shared: Entity<SharedState>,
         progress: Entity<ProgressState>,
         active_view: ActiveView,
     ) -> Self {
+        let progress_subscription = cx.observe(&progress, |_, _, cx| cx.notify());
+        let shared_subscription = cx.observe(&shared, |_, _, cx| cx.notify());
         Self {
             shared,
             progress,
+            _progress_subscription: progress_subscription,
+            _shared_subscription: shared_subscription,
             active_view,
         }
     }

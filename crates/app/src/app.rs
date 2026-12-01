@@ -514,24 +514,27 @@ impl AppView {
         focus_handle.focus(window, cx);
         let progress = host.progress.clone();
         let smooth_scroll = cx.new(|_| smooth_scroll::SmoothScroll::new(true));
-        let player_progress =
-            cx.new(|_| player::PlayerProgressView::new(shared.clone(), progress.clone()));
+        let player_progress = cx.new(|cx| {
+            player::PlayerProgressView::new(cx, shared.clone(), progress.clone())
+        });
         let volume_control = cx.new(|cx| {
             player::VolumeControlView::new(cx, shared.clone(), host.volume.clone())
         });
         let immersive_volume = cx.new(|cx| {
             immersive::ImmersiveVolumeView::new(cx, shared.clone(), host.volume.clone())
         });
-        let immersive_lyrics = cx.new(|_| {
+        let immersive_lyrics = cx.new(|cx| {
             immersive::ImmersiveLyricsView::new(
+                cx,
                 shared.clone(),
                 progress.clone(),
                 smooth_scroll.clone(),
                 host.commands.clone(),
             )
         });
-        let immersive_progress = cx.new(|_| {
+        let immersive_progress = cx.new(|cx| {
             immersive::ImmersiveProgressView::new(
+                cx,
                 shared.clone(),
                 progress.clone(),
                 host.active_view.clone(),

@@ -59,6 +59,9 @@ pub(super) fn clock(duration: Duration) -> String {
 pub(super) struct PlayerProgressView {
     shared: Entity<SharedState>,
     progress: Entity<ProgressState>,
+    /// 缓存子视图不会因“读取的普通 Entity” notify 而失效，必须显式观察。
+    _progress_subscription: Subscription,
+    _shared_subscription: Subscription,
     control_height: f32,
     time_width: f32,
     time_padding: f32,
@@ -66,10 +69,18 @@ pub(super) struct PlayerProgressView {
 }
 
 impl PlayerProgressView {
-    pub(super) fn new(shared: Entity<SharedState>, progress: Entity<ProgressState>) -> Self {
+    pub(super) fn new(
+        cx: &mut Context<Self>,
+        shared: Entity<SharedState>,
+        progress: Entity<ProgressState>,
+    ) -> Self {
+        let progress_subscription = cx.observe(&progress, |_, _, cx| cx.notify());
+        let shared_subscription = cx.observe(&shared, |_, _, cx| cx.notify());
         Self {
             shared,
             progress,
+            _progress_subscription: progress_subscription,
+            _shared_subscription: shared_subscription,
             control_height: 64.0,
             time_width: 34.0,
             time_padding: 0.0,
