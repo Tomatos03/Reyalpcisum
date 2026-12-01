@@ -304,8 +304,11 @@ fn spawn_bus_worker(
         let pipeline_object: gst::Object = pipeline.clone().upcast();
 
         while !stop.load(Ordering::Relaxed) {
-            // 阻塞等待，Drop 时由 set_flushing(true) 解除。
-            let Some(message) = bus.pop_filtered(watched) else {
+            // `pop_filtered` 只取队列中已有的消息，队列为空时立刻返回 `None`；
+            // 这里需要阻塞等待，否则 worker 启动后第一轮就会退出，
+            // 控制器再也收不到任何 bus 状态（点歌后卡在 Loading）。
+            // `Drop` 时由 `set_flushing(true)` 让阻塞的 pop 返回 `None`。
+            let Some(message) = bus.timed_pop_filtered(gst::ClockTime::NONE, watched) else {
                 break;
             };
 
