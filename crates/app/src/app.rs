@@ -168,6 +168,27 @@ mod color_conversion_tests {
     }
 }
 
+#[cfg(test)]
+mod heartbeat_tests {
+    use super::{build_heartbeat_queue, same_song_set};
+
+    #[test]
+    fn heartbeat_queue_keeps_seed_first_and_dedups() {
+        assert_eq!(
+            build_heartbeat_queue(7, [7, 8, 9, 8, 10, 7]),
+            vec![7, 8, 9, 10]
+        );
+        assert_eq!(build_heartbeat_queue(7, []), vec![7]);
+    }
+
+    #[test]
+    fn same_song_set_ignores_order_but_not_members() {
+        assert!(same_song_set(&[1, 2, 3], &[3, 1, 2]));
+        assert!(!same_song_set(&[1, 2, 3], &[1, 2]));
+        assert!(!same_song_set(&[1, 2, 3], &[1, 2, 4]));
+    }
+}
+
 fn close_action_items() -> Vec<i18n::ChoiceItem<CloseAction>> {
     vec![
         i18n::ChoiceItem::key(CloseAction::Ask, "close.ask"),
@@ -239,6 +260,31 @@ fn end_notice_for_result(added: usize, has_more: bool) -> bool {
     added == 0 || !has_more
 }
 
+/// 心动队列：当前歌曲固定在队首，推荐按原顺序去重并排除当前歌曲。
+fn build_heartbeat_queue(
+    seed_song_id: u64,
+    recommendation_ids: impl IntoIterator<Item = u64>,
+) -> Vec<u64> {
+    let mut queue = Vec::new();
+    let mut seen = HashSet::from([seed_song_id]);
+    queue.push(seed_song_id);
+    for id in recommendation_ids {
+        if seen.insert(id) {
+            queue.push(id);
+        }
+    }
+    queue
+}
+
+/// 整条队列是否仍是同一组歌曲；随机播放或拖动排序不算整条替换。
+fn same_song_set(left: &[u64], right: &[u64]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let right: HashSet<u64> = right.iter().copied().collect();
+    left.iter().all(|id| right.contains(id))
+}
+
 pub struct AppView {
     query: Entity<InputState>,
     new_playlist_input: Entity<InputState>,
@@ -297,6 +343,16 @@ pub struct AppView {
     queue_song_pending: HashSet<u64>,
     queue_song_attempted: HashSet<u64>,
     queue_song_loading: bool,
+    /// 心动模式仅会话内有效：关闭 / 待切换 / 已开启。
+    heartbeat_state: HeartbeatState,
+    /// 每次开关或账号切换递增；旧请求回来时据此丢弃。
+    heartbeat_revision: u64,
+    /// 开启前的队列快照；关闭时用于恢复。
+    heartbeat_saved_queue: Option<Vec<u64>>,
+    /// 本次写入控制器的队列；用于识别队列是否被外部整条替换。
+    heartbeat_queue: Option<Vec<u64>>,
+    /// 当前账号「我喜欢的音乐」歌单 ID，首次成功获取后在会话内缓存。
+    heartbeat_playlist_id: Option<u64>,
     /// 曲目页：最近播放的歌曲。
     library_songs: Vec<Song>,
     library_songs_state: HomeLoadState,
@@ -459,6 +515,7 @@ pub struct AppView {
     playlists_task: Task<()>,
     playlist_task: Task<()>,
     favorite_task: Task<()>,
+    heartbeat_task: Task<()>,
     album_favorite_task: Task<()>,
     qr_task: Task<()>,
     login_task: Task<()>,
@@ -484,6 +541,21 @@ enum HomeLoadState {
     Loading,
     Ready,
     Failed(String),
+}
+
+/// 播放条心动模式的会话状态；不是 `PlaybackMode` 的第四种模式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum HeartbeatState {
+    #[default]
+    Off,
+    Pending,
+    On,
+}
+
+/// 心动模式准备阶段的两类失败：找不到红心歌单，或服务请求失败。
+enum HeartbeatFailure {
+    NoFavoritePlaylist,
+    Service(ServiceError),
 }
 
 /// 长列表的数据源：虚拟列表按可见区间触发对应数据源的分页加载。
@@ -913,6 +985,11 @@ impl AppView {
             queue_song_pending: HashSet::new(),
             queue_song_attempted: HashSet::new(),
             queue_song_loading: false,
+            heartbeat_state: HeartbeatState::Off,
+            heartbeat_revision: 0,
+            heartbeat_saved_queue: None,
+            heartbeat_queue: None,
+            heartbeat_playlist_id: None,
             library_songs: Vec::new(),
             library_songs_state: HomeLoadState::Idle,
             library_revision: 0,
@@ -1033,6 +1110,7 @@ impl AppView {
             playlists_task: Task::ready(()),
             playlist_task: Task::ready(()),
             favorite_task: Task::ready(()),
+            heartbeat_task: Task::ready(()),
             album_favorite_task: Task::ready(()),
             qr_task: Task::ready(()),
             login_task: Task::ready(()),
@@ -1234,6 +1312,7 @@ impl AppView {
         self.liked_state = HomeLoadState::Idle;
         self.liked_visible = LIST_PAGE_STEP;
         self.liked_end_notice = false;
+        self.reset_heartbeat();
         self.library_albums.clear();
         self.library_albums_state = HomeLoadState::Idle;
         self.discover_playlists.clear();
@@ -1259,6 +1338,15 @@ impl AppView {
         self.playlist_detail_state = HomeLoadState::Idle;
         self.album_description_open = false;
         self.song_row_cache.clear();
+    }
+
+    /// 心动模式只在当前会话与当前账号内有效；退出或换号时不恢复旧队列。
+    fn reset_heartbeat(&mut self) {
+        self.heartbeat_revision = self.heartbeat_revision.wrapping_add(1);
+        self.heartbeat_state = HeartbeatState::Off;
+        self.heartbeat_saved_queue = None;
+        self.heartbeat_queue = None;
+        self.heartbeat_playlist_id = None;
     }
 
     /// 曲目页数据：最近播放来自真实接口，未登录时保持空状态。
@@ -2111,6 +2199,179 @@ impl AppView {
                 cx.notify();
             });
         });
+    }
+
+    /// 心动模式：会话内开启/关闭，不改变 `PlaybackMode` 的三态循环。
+    pub(super) fn toggle_heartbeat(&mut self, cx: &mut Context<Self>) {
+        match self.heartbeat_state {
+            HeartbeatState::Pending => return,
+            HeartbeatState::On => {
+                self.disable_heartbeat(cx);
+                return;
+            }
+            HeartbeatState::Off => {}
+        }
+
+        if !self.auth_state.is_signed_in() {
+            self.show_preview_toast(t!("auth.sign_in_first").to_string(), cx);
+            return;
+        }
+        let Some(uid) = self.home_user.as_ref().map(|user| user.uid) else {
+            self.show_preview_toast(t!("auth.sign_in_first").to_string(), cx);
+            return;
+        };
+        let (song_id, saved_queue, was_shuffled) = {
+            let player = self.shared.read(cx).player();
+            let Some(song_id) = player.song_id() else {
+                self.show_preview_toast(t!("immersive.no_song").to_string(), cx);
+                return;
+            };
+            (song_id, player.queue_ids().to_vec(), player.shuffle())
+        };
+
+        // 进入待切换态后，期间点击会被忽略，不支持取消。
+        self.heartbeat_revision = self.heartbeat_revision.wrapping_add(1);
+        let revision = self.heartbeat_revision;
+        self.heartbeat_state = HeartbeatState::Pending;
+        self.heartbeat_saved_queue = None;
+        self.heartbeat_queue = None;
+        cx.notify();
+
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        let cached_playlist = self.heartbeat_playlist_id;
+        self.heartbeat_task = cx.spawn(async move |_, cx| {
+            let playlist_id = match cached_playlist {
+                Some(id) => Ok(id),
+                None => {
+                    // 红心歌单通常排在第一页，取大页一次找全。
+                    let request = UserPlaylistRequest::new(uid).with_page(1000, 0);
+                    match runtime::scope(service.favorite_playlist_id(&request)).await {
+                        Ok(Some(id)) => Ok(id),
+                        Ok(None) => Err(HeartbeatFailure::NoFavoritePlaylist),
+                        Err(error) => Err(HeartbeatFailure::Service(error)),
+                    }
+                }
+            };
+            let result = match playlist_id {
+                Ok(playlist_id) => runtime::scope(service.heartbeat_songs(song_id, playlist_id))
+                    .await
+                    .map(|songs| (playlist_id, songs))
+                    .map_err(HeartbeatFailure::Service),
+                Err(error) => Err(error),
+            };
+
+            let _ = view.update(cx, |this, cx| {
+                if this.heartbeat_state != HeartbeatState::Pending
+                    || this.heartbeat_revision != revision
+                {
+                    return;
+                }
+                let (current_song, current_queue) = {
+                    let player = this.shared.read(cx).player();
+                    (player.song_id(), player.queue_ids().to_vec())
+                };
+                // 请求期间切歌或整条换队列：放弃本次结果，不覆盖用户的新选择。
+                if current_song != Some(song_id) || current_queue != saved_queue {
+                    this.heartbeat_state = HeartbeatState::Off;
+                    this.show_preview_toast(t!("player.heartbeat_interrupted").to_string(), cx);
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok((playlist_id, songs)) => {
+                        if songs.is_empty() {
+                            this.heartbeat_state = HeartbeatState::Off;
+                            this.show_preview_toast(t!("player.heartbeat_empty").to_string(), cx);
+                            cx.notify();
+                            return;
+                        }
+                        let queue = build_heartbeat_queue(song_id, songs.iter().map(Song::id));
+                        this.heartbeat_playlist_id = Some(playlist_id);
+                        this.heartbeat_saved_queue = Some(saved_queue);
+                        this.heartbeat_queue = Some(queue.clone());
+                        this.heartbeat_state = HeartbeatState::On;
+                        this.send_command(PlayerControllerCommand::ReorderQueue {
+                            song_ids: queue,
+                        });
+                        // `ReorderQueue` 会关闭随机播放；用户原本开着就恢复模式，
+                        // 不把心动模式做成第四种播放模式。
+                        if was_shuffled {
+                            this.send_command(PlayerControllerCommand::SetShuffle {
+                                enabled: true,
+                            });
+                        }
+                        this.show_preview_toast(t!("player.heartbeat_on").to_string(), cx);
+                    }
+                    Err(HeartbeatFailure::NoFavoritePlaylist) => {
+                        this.heartbeat_state = HeartbeatState::Off;
+                        this.show_preview_toast(
+                            t!("player.heartbeat_no_favorite_playlist").to_string(),
+                            cx,
+                        );
+                    }
+                    Err(HeartbeatFailure::Service(ServiceError::AuthRequired(_))) => {
+                        this.heartbeat_state = HeartbeatState::Off;
+                        this.invalidate_session();
+                        this.show_preview_toast(t!("auth.sign_in_first").to_string(), cx);
+                    }
+                    Err(HeartbeatFailure::Service(ServiceError::Api { code: 301, .. })) => {
+                        this.heartbeat_state = HeartbeatState::Off;
+                        this.show_preview_toast(t!("auth.sign_in_first").to_string(), cx);
+                    }
+                    Err(HeartbeatFailure::Service(error)) => {
+                        this.heartbeat_state = HeartbeatState::Off;
+                        eprintln!("Heartbeat mode failed: {error}");
+                        this.show_preview_toast(
+                            t!("player.heartbeat_failed", error = error).to_string(),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// 关闭心动模式：队列仍属于本次心动会话时恢复开启前的快照；
+    /// 被其他播放操作整条替换过则放弃恢复，避免旧队列覆盖新队列。
+    fn disable_heartbeat(&mut self, cx: &mut Context<Self>) {
+        let expected = self.heartbeat_queue.take();
+        let saved = self.heartbeat_saved_queue.take();
+        self.heartbeat_revision = self.heartbeat_revision.wrapping_add(1);
+        self.heartbeat_state = HeartbeatState::Off;
+
+        let (current_song, current_queue, was_shuffled) = {
+            let player = self.shared.read(cx).player();
+            (player.song_id(), player.queue_ids().to_vec(), player.shuffle())
+        };
+
+        if let (Some(expected), Some(saved)) = (expected, saved) {
+            if same_song_set(&current_queue, &expected) {
+                let shuffle_order = was_shuffled.then(|| saved.clone());
+                match current_song {
+                    Some(current) if !saved.is_empty() && !saved.contains(&current) => {
+                        // 当前歌不在旧队列里：恢复旧队列并从它的队首继续。
+                        self.send_command(PlayerControllerCommand::PlayQueueAt {
+                            song_ids: saved,
+                            start_song_id: current,
+                            start_url: None,
+                        });
+                    }
+                    _ => {
+                        self.send_command(PlayerControllerCommand::ReorderQueue {
+                            song_ids: saved,
+                        });
+                    }
+                }
+                if let Some(order) = shuffle_order {
+                    // 用保存的顺序重新开启随机，既保留模式也还原可见顺序。
+                    self.send_command(PlayerControllerCommand::Shuffle { order });
+                }
+            }
+        }
+        self.show_preview_toast(t!("player.heartbeat_off").to_string(), cx);
+        cx.notify();
     }
 
     /// cookie 失效或用户退出：清掉内存状态、cookie 与资料缓存。

@@ -570,6 +570,8 @@ impl AppView {
         self.home_user = None;
         // 新会话不能沿用上一账号的歌曲行展示缓存。
         self.song_row_cache.clear();
+        // 红心歌单与心动队列属于上一账号/上一会话。
+        self.reset_heartbeat();
         self.home_user_state = super::HomeLoadState::Loading;
         self.session_refreshable = refreshable;
         self.auth_state = AuthState::SignedIn;

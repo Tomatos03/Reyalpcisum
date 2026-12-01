@@ -91,6 +91,33 @@ impl From<&UserPlaylistRequest> for Query {
     }
 }
 
+/// 心动模式请求：`id` 是当前歌曲，`pid` 必须是「我喜欢的音乐」歌单。
+/// 服务端不接受普通歌单或专辑作为 `pid`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeartbeatRequest {
+    seed_song_id: u64,
+    favorite_playlist_id: u64,
+}
+
+impl HeartbeatRequest {
+    pub fn new(seed_song_id: u64, favorite_playlist_id: u64) -> Self {
+        Self {
+            seed_song_id,
+            favorite_playlist_id,
+        }
+    }
+}
+
+impl From<&HeartbeatRequest> for Query {
+    fn from(request: &HeartbeatRequest) -> Self {
+        Query::new()
+            .param("id", &request.seed_song_id.to_string())
+            .param("pid", &request.favorite_playlist_id.to_string())
+            // SDK 在缺省 count 时只取 1 首；显式要一屏推荐，队列才可连续播放。
+            .param("count", &HEARTBEAT_RECOMMENDATION_COUNT.to_string())
+    }
+}
+
 /// 专辑详情请求；详情接口把曲目放在顶层 `songs`。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AlbumRequest {
@@ -190,6 +217,8 @@ impl From<&PageRequest> for Query {
 
 /// 单次歌曲详情请求的 ID 上限。
 const SONG_DETAILS_BATCH: usize = 50;
+/// 心动模式一次生成的推荐数量；`ncm-api-rs` 的缺省值是 1。
+const HEARTBEAT_RECOMMENDATION_COUNT: u32 = 20;
 
 impl MusicService {
     /// 当前登录用户；未登录返回 `None`。
@@ -230,6 +259,17 @@ impl MusicService {
         Ok(playlists_from(&decode(response.body)?, &["playlist"]))
     }
 
+    /// 「我喜欢的音乐」歌单 ID；服务端用 `specialType == 5` 标记该歌单。
+    /// 没有登录或账号没有该歌单时返回 `None`。
+    pub async fn favorite_playlist_id(
+        &self,
+        request: &UserPlaylistRequest,
+    ) -> Result<Option<u64>, ServiceError> {
+        let response = Self::request(self.api().user_playlist(&query_from(request))).await?;
+        check_response(&response.status, &response.body)?;
+        Ok(favorite_playlist_id_from(&decode(response.body)?))
+    }
+
     /// “我喜欢的音乐”歌曲 ID 列表。
     pub async fn liked_song_ids(&self, request: &UserRequest) -> Result<Vec<u64>, ServiceError> {
         let response = Self::request(self.api().likelist(&query_from(request))).await?;
@@ -240,6 +280,27 @@ impl MusicService {
             .and_then(Value::as_array)
             .map(|ids| ids.iter().filter_map(Value::as_u64).collect())
             .unwrap_or_default())
+    }
+
+    /// 心动模式推荐歌曲：先取服务端返回的歌曲 ID，再复用详情接口转成 `Song`。
+    /// `favorite_playlist_id` 只能来自 `favorite_playlist_id`，否则服务端会拒绝。
+    pub async fn heartbeat_songs(
+        &self,
+        seed_song_id: u64,
+        favorite_playlist_id: u64,
+    ) -> Result<Vec<Song>, ServiceError> {
+        let request = HeartbeatRequest::new(seed_song_id, favorite_playlist_id);
+        let response =
+            Self::request(self.api().playmode_intelligence_list(&query_from(&request))).await?;
+        check_response(&response.status, &response.body)?;
+        let body: Value = decode(response.body)?;
+        let ids = heartbeat_song_ids_from(&body);
+        if ids.is_empty() {
+            // 返回结构没有文档：空结果时留下原始 JSON，便于用真实登录态核对字段。
+            eprintln!("Heartbeat response produced no song ids: {body}");
+            return Ok(Vec::new());
+        }
+        self.songs_by_ids(&ids).await
     }
 
     /// 按 ID 批量取歌曲详情；收藏列表与歌单只返回 ID，需要先转成可展示的歌曲。
@@ -471,6 +532,56 @@ fn profile_from(body: &Value, path: &[&str]) -> Option<UserProfile> {
             .unwrap_or_default()
             .to_string(),
     })
+}
+
+fn favorite_playlist_id_from(body: &Value) -> Option<u64> {
+    body.get("playlist")
+        .and_then(Value::as_array)
+        .and_then(|items| {
+            items.iter().find_map(|item| {
+                if item.get("specialType").and_then(u64_value) != Some(5) {
+                    return None;
+                }
+                item.get("id").and_then(u64_value).filter(|id| *id != 0)
+            })
+        })
+}
+
+/// 心动模式响应：真实结构是 `data: [{ id, songInfo: { id } }]`。
+/// `data[].id` 是推荐记录 ID，优先取歌曲对象里的 `id`，再兼容 `songId`。
+fn heartbeat_song_ids_from(body: &Value) -> Vec<u64> {
+    let mut ids = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in body
+        .get("data")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let song = item
+            .get("songInfo")
+            .or_else(|| item.get("song"))
+            .unwrap_or(item);
+        let id = song
+            .get("id")
+            .and_then(u64_value)
+            .or_else(|| song.get("songId").and_then(u64_value))
+            .or_else(|| item.get("songId").and_then(u64_value))
+            .or_else(|| item.get("id").and_then(u64_value))
+            .filter(|id| *id != 0);
+        if let Some(id) = id {
+            if seen.insert(id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
+
+fn u64_value(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
 }
 
 fn playlists_from(body: &Value, path: &[&str]) -> Vec<CatalogPlaylist> {
@@ -874,5 +985,72 @@ mod tests {
         assert_eq!(songs[0].title(), "般配");
         assert_eq!(songs[0].artist(), "江皓南");
         assert_eq!(songs[0].cover_url(), Some("https://cover"));
+    }
+
+    #[test]
+    fn heartbeat_ids_prefer_song_info_and_keep_first_order() {
+        // 真实结构：data[].id 是推荐记录，歌曲 ID 在 songInfo.id。
+        let body: Value = serde_json::json!({
+            "code": 200,
+            "message": "SUCCESS",
+            "data": [
+                {"id": 1849998058, "alg": "Alg_AI", "songInfo": {"id": 1849998058}},
+                {"id": 2001, "songInfo": {"id": 2001}},
+                {"id": 3001},
+                {"id": 2001, "songInfo": {"id": 2001}}
+            ]
+        });
+        assert_eq!(heartbeat_song_ids_from(&body), vec![1849998058, 2001, 3001]);
+    }
+
+    #[test]
+    fn heartbeat_ids_accept_song_wrapper_and_song_id_alias() {
+        let body: Value = serde_json::json!({
+            "data": [
+                {"song": {"id": 7}},
+                {"songId": 8},
+                {"songInfo": {"songId": 9}}
+            ]
+        });
+        assert_eq!(heartbeat_song_ids_from(&body), vec![7, 8, 9]);
+    }
+
+    #[test]
+    fn heartbeat_ids_handle_empty_and_missing_payloads() {
+        for raw in [
+            r#"{"code":200,"data":[]}"#,
+            r#"{"code":200}"#,
+            r#"{"code":200,"data":{}}"#,
+            r#"{"code":200,"data":[{"alg":"x"},{"songInfo":{}}]}"#,
+        ] {
+            let body: Value = serde_json::from_str(raw).unwrap();
+            assert!(
+                heartbeat_song_ids_from(&body).is_empty(),
+                "unexpected ids for {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn favorite_playlist_uses_special_type_five() {
+        let body: Value = serde_json::json!({
+            "playlist": [
+                {"id": 11, "name": "Normal", "specialType": 0},
+                {"id": 22, "name": "我喜欢的音乐", "specialType": 5},
+                {"id": 33, "name": "Another", "specialType": 5}
+            ]
+        });
+        assert_eq!(favorite_playlist_id_from(&body), Some(22));
+    }
+
+    #[test]
+    fn favorite_playlist_missing_returns_none() {
+        assert_eq!(
+            favorite_playlist_id_from(&serde_json::json!({
+                "playlist": [{"id": 11, "specialType": 0}]
+            })),
+            None
+        );
+        assert_eq!(favorite_playlist_id_from(&serde_json::json!({})), None);
     }
 }

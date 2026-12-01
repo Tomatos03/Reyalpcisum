@@ -15,11 +15,11 @@ use gpui::component::{
 use gpui::prelude::FluentBuilder as _;
 
 use gpui::{
-    canvas, div, img, point, relative, AnyElement, Bounds, Context, DispatchPhase, Entity,
-    FontWeight, Hitbox, HitboxBehavior, Hsla, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _,
-    Path, PathBuilder, Pixels, StyleRefinement, Styled as _, StyledImage as _, Subscription,
-    WeakEntity, Window,
+    canvas, div, img, point, relative, Animation, AnimationExt as _, AnyElement, Bounds, Context,
+    DispatchPhase, Entity, FontWeight, Hitbox, HitboxBehavior, Hsla, InteractiveElement as _,
+    IntoElement, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, ParentElement as _, Path, PathBuilder, Pixels, StyleRefinement, Styled as _,
+    StyledImage as _, Subscription, WeakEntity, Window,
 };
 use reyalpcisum_core::library::queue::RepeatMode;
 use reyalpcisum_core::player::controller::PlayerControllerCommand;
@@ -30,7 +30,7 @@ use super::volume::{ratio_from_y, VolumeDragSource, VolumeState};
 use super::{
     metrics,
     state::{format_duration, NavPage, ProgressState, SharedState},
-    window_rounding,
+    window_rounding, HeartbeatState,
 };
 
 /// 音量图标四级：0 静音、1..=33 低、34..=66 中、67..=100 高。
@@ -689,6 +689,42 @@ impl super::AppView {
         let desktop_lyrics_active = self.shared.read(cx).osd_enabled();
         let expand_t = hover_progress("player-expand", 260, window, cx);
         let favorite_t = hover_progress("player-favorite", 220, window, cx);
+        let heartbeat_t = hover_progress("player-heartbeat", 260, window, cx);
+        let heartbeat_active = self.heartbeat_state == HeartbeatState::On;
+        let heartbeat_pending = self.heartbeat_state == HeartbeatState::Pending;
+        let heartbeat_base_fg = if heartbeat_active || heartbeat_pending {
+            metrics::blue()
+        } else {
+            metrics::player_control()
+        };
+        let heartbeat_fg = metrics::mix(heartbeat_base_fg, metrics::blue(), heartbeat_t);
+        let heartbeat_bg = if heartbeat_active || heartbeat_pending {
+            metrics::blue_soft()
+        } else {
+            metrics::surface_control()
+        };
+        let heartbeat_icon = Icon::new(IconName::Sparkles)
+            .with_size(px(15.0))
+            .text_color(heartbeat_fg);
+        // 待切换态接近已开启：图标做轻微呼吸，等待请求返回。
+        let heartbeat_icon: AnyElement = if heartbeat_pending {
+            div()
+                .child(heartbeat_icon)
+                .with_animation(
+                    "player-heartbeat-pending",
+                    Animation::new(Duration::from_millis(1200)).repeat(),
+                    |el, t| el.opacity(0.7 + 0.3 * (t * std::f32::consts::PI).sin()),
+                )
+                .into_any_element()
+        } else {
+            heartbeat_icon.into_any_element()
+        };
+        let heartbeat_label = match self.heartbeat_state {
+            HeartbeatState::Off => t!("player.heartbeat_enable"),
+            HeartbeatState::Pending => t!("player.heartbeat_pending"),
+            HeartbeatState::On => t!("player.heartbeat_disable"),
+        }
+        .to_string();
         let playback_mode = PlaybackMode::from_state(shuffle, repeat);
         let play_mode_label = playback_mode.label();
         let favorite_base_fg = if favorite {
@@ -826,39 +862,76 @@ impl super::AppView {
                                     ),
                             )
                             .child(
-                                Button::new("player-favorite")
-                                    .custom(hover_variant(
-                                        favorite_t,
-                                        metrics::surface_control(),
-                                        metrics::surface_hover(),
-                                        favorite_base_fg,
-                                        metrics::blue(),
-                                        metrics::active_black(),
-                                        cx,
-                                    ))
-                                    .icon(favorite_icon.with_size(px(15.0)).text_color(favorite_fg))
-                                    .tooltip(if !has_track {
-                                        t!("player.no_track_to_like")
-                                    } else if favorite {
-                                        t!("player.remove_liked")
-                                    } else {
-                                        t!("player.add_liked")
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .when(has_track, |group| {
+                                        group.child(
+                                            Button::new("player-heartbeat")
+                                                .custom(hover_variant(
+                                                    heartbeat_t,
+                                                    heartbeat_bg,
+                                                    metrics::surface_hover(),
+                                                    heartbeat_fg,
+                                                    metrics::blue(),
+                                                    metrics::active_black(),
+                                                    cx,
+                                                ))
+                                                .child(heartbeat_icon)
+                                                .tooltip(heartbeat_label.clone())
+                                                .accessibility_label(heartbeat_label)
+                                                .with_size(px(20.0))
+                                                .w(px(29.0))
+                                                .h(px(29.0))
+                                                .min_w(px(29.0))
+                                                .p(px(0.0))
+                                                .rounded(px(8.0))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_heartbeat(cx);
+                                                })),
+                                        )
                                     })
-                                    .accessibility_label(if has_track {
-                                        t!("player.add_liked")
-                                    } else {
-                                        t!("player.no_track_to_like")
-                                    })
-                                    .disabled(!has_track)
-                                    .with_size(px(20.0))
-                                    .w(px(29.0))
-                                    .h(px(29.0))
-                                    .min_w(px(29.0))
-                                    .p(px(0.0))
-                                    .rounded(px(8.0))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_like(cx);
-                                    })),
+                                    .child(
+                                        Button::new("player-favorite")
+                                            .custom(hover_variant(
+                                                favorite_t,
+                                                metrics::surface_control(),
+                                                metrics::surface_hover(),
+                                                favorite_base_fg,
+                                                metrics::blue(),
+                                                metrics::active_black(),
+                                                cx,
+                                            ))
+                                            .icon(
+                                                favorite_icon
+                                                    .with_size(px(15.0))
+                                                    .text_color(favorite_fg),
+                                            )
+                                            .tooltip(if !has_track {
+                                                t!("player.no_track_to_like")
+                                            } else if favorite {
+                                                t!("player.remove_liked")
+                                            } else {
+                                                t!("player.add_liked")
+                                            })
+                                            .accessibility_label(if has_track {
+                                                t!("player.add_liked")
+                                            } else {
+                                                t!("player.no_track_to_like")
+                                            })
+                                            .disabled(!has_track)
+                                            .with_size(px(20.0))
+                                            .w(px(29.0))
+                                            .h(px(29.0))
+                                            .min_w(px(29.0))
+                                            .p(px(0.0))
+                                            .rounded(px(8.0))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_like(cx);
+                                            })),
+                                    ),
                             )
                     }),
             )

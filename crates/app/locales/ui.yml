@@ -330,6 +330,36 @@ player.remove_liked:
 player.add_liked:
   en: Add to Liked
   zh-CN: 添加到喜欢的音乐
+player.heartbeat:
+  en: Heartbeat mode
+  zh-CN: 心动模式
+player.heartbeat_enable:
+  en: Turn on Heartbeat mode
+  zh-CN: 开启心动模式
+player.heartbeat_disable:
+  en: Turn off Heartbeat mode
+  zh-CN: 关闭心动模式
+player.heartbeat_on:
+  en: Heartbeat mode is on
+  zh-CN: 已开启心动模式
+player.heartbeat_off:
+  en: Heartbeat mode is off
+  zh-CN: 已关闭心动模式
+player.heartbeat_pending:
+  en: Turning on Heartbeat mode…
+  zh-CN: 正在开启心动模式…
+player.heartbeat_no_favorite_playlist:
+  en: Liked playlist not found
+  zh-CN: 未找到「我喜欢的音乐」歌单
+player.heartbeat_empty:
+  en: No recommendations found
+  zh-CN: 没有获取到推荐歌曲
+player.heartbeat_interrupted:
+  en: Queue changed; Heartbeat mode was not enabled
+  zh-CN: 播放队列已变化，未开启心动模式
+player.heartbeat_failed:
+  en: "Heartbeat mode failed: %{error}"
+  zh-CN: "心动模式失败：%{error}"
 player.previous:
   en: Previous
   zh-CN: 上一首
