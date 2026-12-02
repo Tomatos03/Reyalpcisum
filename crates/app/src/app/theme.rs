@@ -29,6 +29,17 @@ pub fn apply_mode(dark: bool, cx: &mut App) {
         theme.colors.border = border;
         theme.colors.primary = m::blue();
         theme.colors.primary_foreground = m::primary_foreground();
+        // 实心主按钮的底色必须足够深，白色文字才有对比度；`primary` 仍保留
+        // 深色下更亮的强调蓝，用于链接与选中文字。
+        theme.colors.button_primary = m::button_accent_background();
+        theme.colors.button_primary_hover = m::button_accent_background_hover();
+        theme.colors.button_primary_active = m::button_accent_background_active();
+        theme.colors.button_primary_foreground = m::button_foreground();
+        // 默认按钮 token 的浅色值保持组件库原样，只在深色下覆盖为纯白。
+        if dark {
+            theme.colors.button_foreground = m::button_foreground();
+            theme.colors.button_secondary_foreground = m::button_foreground();
+        }
         theme.colors.primary_hover = m::blue_hover();
         theme.colors.primary_active = m::blue_active();
         theme.colors.accent = m::blue_soft();
@@ -41,7 +52,7 @@ pub fn apply_mode(dark: bool, cx: &mut App) {
         theme.colors.danger_hover = m::destructive_hover();
         theme.colors.danger_active = m::destructive_active();
         theme.colors.button_danger = m::destructive();
-        theme.colors.button_danger_foreground = m::destructive_foreground();
+        theme.colors.button_danger_foreground = m::button_foreground();
         theme.colors.button_danger_hover = m::destructive_hover();
         theme.colors.button_danger_active = m::destructive_active();
         theme.colors.selection = m::selection();

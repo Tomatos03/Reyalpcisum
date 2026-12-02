@@ -10,27 +10,22 @@ use gpui::component::ActiveTheme;
 
 use gpui::{
     div, img, AnyElement, Context, ElementId, Entity, FontWeight, InteractiveElement as _,
-    IntoElement, ObjectFit, ParentElement as _, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, Window,
+    IntoElement, ObjectFit, ParentElement as _, SharedString, Styled as _, StyledImage as _,
+    Window,
 };
 use reyalpcisum_core::library::model::Song;
-use reyalpcisum_core::service::catalog::CatalogAlbum;
 
 use crate::app::image_cache::BoundedImageCache;
 
 // 参考稿像素在渲染时按窗口大小等比缩放。
 use super::super::metrics as m;
 use super::super::metrics::sp as px;
-use super::super::presentation::{cover_color, cover_mark, SongRowCache};
+use super::super::presentation::{cover_mark, SongRowCache};
 
-use super::super::state::{AuthState, CollectionRef, NavPage};
+use super::super::state::{AuthState, CollectionKind, NavPage};
 use super::super::{AppView, HomeLoadState};
 
-use super::common::*;
-use super::content_widgets::{
-    content_list_state, virtual_grid_height, virtual_rows, ContentEmpty, ContentSkeleton,
-    VirtualListSpec,
-};
+use crate::app::component::*;
 
 /// 三块内容共用的状态渲染：骨架 / 失败重试 / 空 / 正常内容。
 fn home_section_content(
@@ -71,7 +66,7 @@ fn recent_song_tile(
     let bg = m::mix(m::soft_black(), m::hover_black(), t);
     let variant = ButtonCustomVariant::new(cx)
         .color(bg)
-        .foreground(cx.theme().foreground)
+        .foreground(m::button_neutral_foreground_hover())
         .hover(bg)
         .active(m::active_black())
         .shadow(false);
@@ -94,7 +89,7 @@ fn recent_song_tile(
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(9.0))
+                .rounded(m::radius_sm())
                 .bg(color)
                 .text_size(m::text_px(15.0))
                 .font_weight(FontWeight(700.0))
@@ -110,7 +105,7 @@ fn recent_song_tile(
             .w(px(42.0))
             .h(px(42.0))
             .flex_shrink_0()
-            .rounded(px(9.0))
+            .rounded(m::radius_sm())
             .object_fit(ObjectFit::Cover)
             .with_fallback(fallback)
             .into_any_element(),
@@ -125,7 +120,7 @@ fn recent_song_tile(
         .mt(px(-1.0 * t))
         .h(px(64.0))
         .p(px(11.0))
-        .rounded(px(12.0))
+        .rounded(m::radius_md())
         .on_hover(page_hover(key.as_ref()))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.play_home_recent_song(song_id, cx);
@@ -161,116 +156,6 @@ fn recent_song_tile(
         )
 }
 
-/// 收藏专辑卡片：布局沿用参考稿，数据源换成 API，封面走图片缓存。
-fn home_album_card(
-    cx: &mut Context<AppView>,
-    window: &mut Window,
-    images: &Entity<BoundedImageCache>,
-    album: &CatalogAlbum,
-    max_width: f32,
-) -> AnyElement {
-    let album_id = album.id;
-    let album_name = album.name.clone();
-    let album_cover = album.cover_url.clone();
-    let key = format!("home-album-{}", album.id);
-    let t = page_hover_t(&key, window, cx, 240);
-    let _view = cx.entity();
-    let foreground = cx.theme().foreground;
-    let muted = cx.theme().muted_foreground;
-    let color = cover_color(album.id);
-    let mark = cover_mark(&album.name, '♪');
-    let fallback = {
-        let mark = mark.clone();
-        move || {
-            div()
-                .w_full()
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(color)
-                .text_size(m::text_px(32.0))
-                .font_weight(FontWeight(750.0))
-                .text_color(m::cover_white())
-                .child(mark.clone())
-                .into_any_element()
-        }
-    };
-    // 封面自身不设圆角；容器只负责裁剪竖版图片的溢出。
-    let artwork: AnyElement = match album.cover_url.as_str() {
-        "" => fallback(),
-        url => img(crate::app::image_url::card(url))
-            .image_cache(images)
-            .id(("home-album-cover", album.id))
-            .w_full()
-            .h_full()
-            .object_fit(ObjectFit::Cover)
-            .with_loading(move || div().w_full().h_full().bg(color).into_any_element())
-            .with_fallback(fallback)
-            .into_any_element(),
-    };
-
-    div()
-        .id(ElementId::NamedInteger("home-album".into(), album.id))
-        .flex_1()
-        .min_w_0()
-        .max_w(px(max_width))
-        .v_flex()
-        .cursor_pointer()
-        // 按下只做轻微回落；悬浮不移动卡片，也不降低文字亮度。
-        .active(|style| style.opacity(0.92))
-        .on_hover(page_hover(&key))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.go_to_view(
-                NavPage::Playlist,
-                Some(CollectionRef::album(
-                    album_id,
-                    album_name.clone(),
-                    album_cover.clone(),
-                )),
-                cx,
-            );
-        }))
-        .child(
-            div()
-                .relative()
-                .w_full()
-                .aspect_ratio(1.0)
-                .overflow_hidden()
-                // 封面在本体内轻微放大，由容器裁切；方形封面不会出现
-                // 圆角错位、白边，卡片与文字也完全不动。
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(-3.0 * t))
-                        .top(px(-3.0 * t))
-                        .right(px(-3.0 * t))
-                        .bottom(px(-3.0 * t))
-                        .child(artwork),
-                ),
-        )
-        .child(
-            div()
-                .mt(px(10.0))
-                .w_full()
-                .truncate()
-                .text_size(m::text_px(12.0))
-                .font_weight(FontWeight(650.0))
-                .text_color(foreground)
-                .child(album.name.clone()),
-        )
-        .child(
-            div()
-                .mt(px(4.0))
-                .w_full()
-                .truncate()
-                .text_size(m::text_px(11.0))
-                .text_color(muted)
-                .child(album.artist.clone()),
-        )
-        .into_any_element()
-}
-
 impl AppView {
     /// 未登录时的首页分支：只保留引导与探索入口，不加载账号数据。
     pub(super) fn render_signed_out_home_page(
@@ -280,17 +165,19 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let restoring = self.auth.auth_state == AuthState::Restoring;
-        let explore = soft_button(cx, window, "home-guest-explore", &t!("home.explore_music"))
-            .on_click(cx.listener(|this, _, _, cx| {
+        let explore = SoftButton::new("home-guest-explore", t!("home.explore_music")).on_click(
+            cx.listener(|this, _, _, cx| {
                 this.go_to_view(NavPage::Discover, None, cx);
-            }));
+            }),
+        );
         let sign_in = primary_button(cx, window, "home-guest-sign-in", &t!("auth.sign_in"))
             .w_full()
             .h(px(40.0))
             .mt(px(4.0))
-            .rounded(px(10.0))
+            .rounded(m::radius_md())
             .text_size(m::text_px(12.0))
             .on_click(cx.listener(|this, _, _, cx| this.open_sign_in(cx)));
+        let eyebrow = t!("library.eyebrow").to_string();
 
         div()
             .v_flex()
@@ -298,7 +185,7 @@ impl AppView {
             .child(heading(
                 cx,
                 layout,
-                None,
+                Some(eyebrow.as_str()),
                 &t!("nav.home"),
                 None,
                 Some(explore.into_any_element()),
@@ -320,7 +207,7 @@ impl AppView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(18.0))
+                            .rounded(m::radius_xl())
                             .bg(m::blue_soft())
                             .text_color(m::blue())
                             .text_size(m::text_px(30.0))
@@ -368,7 +255,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let explore = soft_button(cx, window, "home-explore", &t!("home.explore_music")).on_click(
+        let explore = SoftButton::new("home-explore", t!("home.explore_music")).on_click(
             cx.listener(|this, _, _, cx| {
                 this.go_to_view(NavPage::Discover, None, cx);
             }),
@@ -406,7 +293,7 @@ impl AppView {
                     .id(("home-avatar", profile.uid))
                     .w(px(66.0))
                     .h(px(66.0))
-                    .rounded(px(16.0))
+                    .rounded(m::radius_lg())
                     .object_fit(ObjectFit::Cover)
                     .with_fallback(move || symbol_square(66.0, &mark).into_any_element())
                     .into_any_element()
@@ -433,7 +320,8 @@ impl AppView {
             move |this, visible_range: Range<usize>, window, cx| {
                 let images = &this.images;
                 let rows = &this.song_row_cache;
-                this.home.recent
+                this.home
+                    .recent
                     .chunks(recent_columns)
                     .enumerate()
                     .filter(|(index, _)| visible_range.contains(index))
@@ -473,7 +361,8 @@ impl AppView {
         let album_columns = layout.album_columns.max(1);
         let card_width = layout.card_width();
         let album_rows = (self.home.albums.len() + album_columns - 1) / album_columns;
-        let album_row_height = px(card_width + 46.0 + 19.0);
+        let album_row_height =
+            cover_grid_uniform_row_height(card_width, CoverTextLayout::album(), COVER_GRID_ROW_GAP);
         let album_scroll = self.scroll.home_album_scroll.clone();
         let album_grid = virtual_rows(
             cx,
@@ -486,17 +375,29 @@ impl AppView {
                 rows: album_rows,
                 height: virtual_grid_height(window, album_rows, album_row_height),
             },
-            move |this, visible_range: Range<usize>, window, cx| {
-                this.home.albums
+            move |this, visible_range: Range<usize>, _window, cx| {
+                this.home
+                    .albums
                     .chunks(album_columns)
                     .enumerate()
                     .filter(|(index, _)| visible_range.contains(index))
                     .map(|(_, chunk)| {
                         h_flex()
                             .w_full()
-                            .gap(px(19.0))
+                            .min_w_0()
+                            .items_start()
+                            .gap(px(COVER_GRID_COMPACT_GAP))
                             .children(chunk.iter().map(|album| {
-                                home_album_card(cx, window, &this.images, album, card_width)
+                                let playing =
+                                    this.is_collection_playing(CollectionKind::Album, album.id, cx);
+                                content_album_card(
+                                    cx,
+                                    &this.images,
+                                    album,
+                                    "home-albums",
+                                    card_width,
+                                    playing,
+                                )
                             }))
                             .into_any_element()
                     })
@@ -521,6 +422,7 @@ impl AppView {
             },
             album_grid,
         );
+        let eyebrow = t!("library.eyebrow").to_string();
 
         div()
             .v_flex()
@@ -529,7 +431,7 @@ impl AppView {
             .child(heading(
                 cx,
                 layout,
-                None,
+                Some(eyebrow.as_str()),
                 &t!("nav.home"),
                 None,
                 Some(actions.into_any_element()),
@@ -544,7 +446,7 @@ impl AppView {
                     .gap(px(25.0))
                     .p(px(22.0))
                     .px(px(24.0))
-                    .rounded(px(16.0))
+                    .rounded(m::radius_lg())
                     .bg(m::surface_group())
                     .child(
                         div()

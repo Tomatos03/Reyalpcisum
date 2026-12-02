@@ -388,7 +388,8 @@ impl AppView {
 
     /// 邮箱或手机号登录；手机号可选短信验证码。
     pub(super) fn submit_login(&mut self, cx: &mut Context<Self>) {
-        if self.auth.login_busy || self.auth.captcha_sending || self.auth.login_tab == LoginTab::Qr {
+        if self.auth.login_busy || self.auth.captcha_sending || self.auth.login_tab == LoginTab::Qr
+        {
             return;
         }
         let tab = self.auth.login_tab;
@@ -634,6 +635,7 @@ fn describe_auth_error(error: &ServiceError) -> String {
         ServiceError::MalformedResponse(message) => {
             t!("auth.bad_response", message = message).to_string()
         }
+        ServiceError::RateLimited(message) => t!("auth.failed", message = message).to_string(),
     }
 }
 

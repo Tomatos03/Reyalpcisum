@@ -19,7 +19,7 @@ use gpui::{
 use super::super::metrics as m;
 use super::super::metrics::sp as px;
 use super::super::{i18n, state::ThemeChoice, AppView};
-use super::common::{page_hover_t, setting_row, soft_button, toggle_with};
+use crate::app::component::*;
 use reyalpcisum_desktop_lyrics as lyrics;
 
 const MODES: [(u8, &str); 2] = [(0, "lyrics.mode.two_line"), (1, "lyrics.mode.single")];
@@ -202,7 +202,7 @@ pub(super) fn appearance_rows(
 
 fn choices(
     cx: &mut Context<AppView>,
-    window: &mut Window,
+    _window: &mut Window,
     prefix: &str,
     items: &[(u8, &'static str)],
     selected: u8,
@@ -212,20 +212,16 @@ fn choices(
     for item in items {
         let (value, label_key) = *item;
         row = row.child(
-            soft_button(
-                cx,
-                window,
-                format!("lyrics-{prefix}-{value}"),
-                &t!(label_key),
-            )
-            .h(px(28.0))
-            .px(px(10.0))
-            .rounded(px(8.0))
-            .when(selected == value, |button| button.primary())
-            .on_click(cx.listener(move |_, _, _, cx| {
-                apply(value);
-                cx.notify();
-            })),
+            SoftButton::new(format!("lyrics-{prefix}-{value}"), t!(label_key))
+                .height(28.0)
+                .padding_x(10.0)
+                .radius(m::radius_sm().as_f32())
+                .text_size(11.0)
+                .primary(selected == value)
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    apply(value);
+                    cx.notify();
+                })),
         );
     }
     row.into_any_element()
@@ -289,13 +285,13 @@ fn icon_button(
     let id: ElementId = id.into();
     let key = id.to_string();
     let t = page_hover_t(&key, window, cx, 300);
-    let bg = m::mix(m::surface_raised(), m::surface_hover(), t);
+    let bg = m::mix(m::button_neutral(), m::button_neutral_hover(), t);
     let foreground = m::mix(cx.theme().muted_foreground, cx.theme().foreground, t);
     let variant = gpui::component::button::ButtonCustomVariant::new(cx)
         .color(bg)
         .foreground(foreground)
         .hover(bg)
-        .active(m::active_black())
+        .active(m::button_neutral_active())
         .shadow(false);
     gpui::component::button::Button::new(id)
         .custom(variant)
@@ -303,7 +299,7 @@ fn icon_button(
         .w(px(28.0))
         .h(px(28.0))
         .px(px(0.0))
-        .rounded(px(8.0))
+        .rounded(m::radius_sm())
         .accessibility_label(label)
 }
 
@@ -332,13 +328,13 @@ fn swatch(
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     let inner = div()
-        .rounded(px(5.0))
+        .rounded(m::radius_xs())
         .size(px(18.0))
         .flex_shrink_0()
         .bg(gpui::rgb(((r as u32) << 16) | ((g as u32) << 8) | b as u32));
 
     div()
-        .rounded(px(8.0))
+        .rounded(m::radius_sm())
         .id(id)
         .size(px(26.0))
         .flex()

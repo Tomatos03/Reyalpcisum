@@ -53,7 +53,7 @@ impl CloseDialogView {
             .gap(px(10.0))
             .px(px(8.0))
             .py(px(7.0))
-            .rounded(px(10.0))
+            .rounded(m::radius_md())
             .hover(|style| style.bg(m::hover_black()))
             .active(|style| style.opacity(0.92))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -109,14 +109,14 @@ impl CloseDialogView {
             .p(px(2.0))
             .flex()
             .items_center()
-            .rounded(px(4.0))
+            .rounded(m::radius_xs())
             .bg(m::mix(m::toggle_off(), m::blue(), t))
             .child(
                 div()
                     .w(px(18.0))
                     .h(px(18.0))
                     .ml(px(16.0 * t))
-                    .rounded(px(3.0))
+                    .rounded(m::radius_xs())
                     .bg(m::surface_raised()),
             )
             .active(|style| style.opacity(0.92))
@@ -135,10 +135,10 @@ impl CloseDialogView {
 impl Render for CloseDialogView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let cancel_variant = ButtonCustomVariant::new(cx)
-            .color(m::blue())
-            .foreground(m::primary_foreground())
-            .hover(m::blue())
-            .active(m::blue_active())
+            .color(m::button_accent_background())
+            .foreground(m::button_foreground())
+            .hover(m::button_accent_background_hover())
+            .active(m::button_accent_background_active())
             .shadow(false);
         let cancel = Button::new("close-dialog-cancel")
             .custom(cancel_variant)
@@ -153,10 +153,10 @@ impl Render for CloseDialogView {
                 window.remove_window();
             }));
         let confirm_variant = ButtonCustomVariant::new(cx)
-            .color(m::surface_control())
-            .foreground(m::text())
-            .hover(m::surface_hover())
-            .active(m::surface_group())
+            .color(m::button_neutral())
+            .foreground(m::button_neutral_foreground_hover())
+            .hover(m::button_neutral_hover())
+            .active(m::button_neutral_active())
             .shadow(false);
         let confirm_commands = self.commands.clone();
         let confirm = Button::new("close-dialog-confirm")

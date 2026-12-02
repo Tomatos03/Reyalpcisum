@@ -12,15 +12,12 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{div, Context, FontWeight, IntoElement, ParentElement as _, Styled as _, Window};
 
 // 参考稿像素在渲染时按窗口大小等比缩放。
+use super::super::format::format_count;
 use super::super::metrics as m;
 use super::super::metrics::sp as px;
 use super::super::{AppView, SongListSource};
 
-use super::common::*;
-use super::content_widgets::{
-    content_empty_state, content_list_state, song_virtual_table, ContentEmpty, ContentSkeleton,
-    VirtualSongTable,
-};
+use crate::app::component::*;
 
 impl AppView {
     pub(super) fn render_favorites_page(
@@ -31,6 +28,7 @@ impl AppView {
     ) -> impl IntoElement {
         let small = layout.small;
         let count = self.liked.song_ids.len();
+        let count_label = format_count(count as u64);
         let first_id = self
             .liked
             .song_ids
@@ -81,13 +79,8 @@ impl AppView {
                         || self.liked.song_cursor < self.liked.song_ids.len()),
                 |el| {
                     el.child(load_more_row(
-                        load_more_button(
-                            cx,
-                            window,
-                            "favorites-load-more",
-                            self.liked.more_loading,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.load_more_current(cx))),
+                        load_more_button("favorites-load-more", self.liked.more_loading)
+                            .on_click(cx.listener(|this, _, _, cx| this.load_more_current(cx))),
                     ))
                 },
             )
@@ -125,11 +118,19 @@ impl AppView {
         } else {
             sign_in
         };
+        let eyebrow = t!("library.eyebrow").to_string();
 
         div()
             .v_flex()
             .w_full()
-            .child(heading(cx, layout, None, &t!("nav.favorites"), None, None))
+            .child(heading(
+                cx,
+                layout,
+                Some(eyebrow.as_str()),
+                &t!("nav.favorites"),
+                None,
+                None,
+            ))
             .child(
                 h_flex()
                     .w_full()
@@ -137,7 +138,7 @@ impl AppView {
                     .gap(px(if small { 12.0 } else { 20.0 }))
                     .p(px(if small { 14.0 } else { 20.0 }))
                     .mb(px(28.0))
-                    .rounded(px(16.0))
+                    .rounded(m::radius_lg())
                     .bg(m::surface_favorites())
                     .child(symbol_square(if small { 70.0 } else { 96.0 }, "♥"))
                     .child(
@@ -163,15 +164,23 @@ impl AppView {
                                     .mt(px(4.0))
                                     .text_size(m::text_px(11.0))
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(t!("favorites.count_curated", count = count)),
+                                    .child(t!(
+                                        "favorites.count_curated",
+                                        count = count_label.clone()
+                                    )),
                             ),
                     )
                     .when(!small, |el| el.child(play)),
             )
-            .child(div().mb(px(16.0)).v_flex().child(section_heading(
-                &t!("favorites.liked_tracks"),
-                Some(note_text(cx, &t!("common.count_songs", count = count)).into_any_element()),
-            )))
+            .child(
+                div().mb(px(16.0)).v_flex().child(section_heading(
+                    &t!("favorites.liked_tracks"),
+                    Some(
+                        note_text(cx, &t!("common.count_songs", count = count_label))
+                            .into_any_element(),
+                    ),
+                )),
+            )
             .child(list)
     }
 }

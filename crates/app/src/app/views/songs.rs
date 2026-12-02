@@ -17,11 +17,7 @@ use super::super::metrics::sp as px;
 use super::super::state::LibraryFilter;
 use super::super::{AppView, SongListSource};
 
-use super::common::*;
-use super::content_widgets::{
-    content_empty_state, content_list_state, song_virtual_table, ContentEmpty, ContentSkeleton,
-    VirtualSongTable,
-};
+use crate::app::component::*;
 
 impl AppView {
     pub(super) fn render_songs_page(
@@ -129,7 +125,7 @@ impl AppView {
             })
             .when(!show_end && self.use_button_load() && has_more, |el| {
                 el.child(load_more_row(
-                    load_more_button(cx, window, "songs-load-more", busy)
+                    load_more_button("songs-load-more", busy)
                         .on_click(cx.listener(|this, _, _, cx| this.load_more_current(cx))),
                 ))
             })
@@ -164,11 +160,19 @@ impl AppView {
         } else {
             sign_in
         };
+        let eyebrow = t!("library.eyebrow").to_string();
 
         div()
             .v_flex()
             .w_full()
-            .child(heading(cx, layout, None, &t!("nav.songs"), None, None))
+            .child(heading(
+                cx,
+                layout,
+                Some(eyebrow.as_str()),
+                &t!("nav.songs"),
+                None,
+                None,
+            ))
             .child(
                 h_flex()
                     .w_full()
@@ -179,61 +183,40 @@ impl AppView {
                         h_flex()
                             .gap(px(6.0))
                             .child(
-                                pill_button(
-                                    cx,
-                                    window,
-                                    "songs-filter-all",
-                                    &t!("songs.all"),
-                                    filter == LibraryFilter::All,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
+                                PillButton::new("songs-filter-all", t!("songs.all"))
+                                    .active(filter == LibraryFilter::All)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
                                         if this.library.filter != LibraryFilter::All {
                                             this.library.end_notice = false;
                                             this.liked.end_notice = false;
                                         }
                                         this.library.filter = LibraryFilter::All;
                                         cx.notify();
-                                    },
-                                )),
+                                    })),
                             )
                             .child(
-                                pill_button(
-                                    cx,
-                                    window,
-                                    "songs-filter-recent",
-                                    &t!("songs.recently_added"),
-                                    filter == LibraryFilter::Recent,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
+                                PillButton::new("songs-filter-recent", t!("songs.recently_added"))
+                                    .active(filter == LibraryFilter::Recent)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
                                         if this.library.filter != LibraryFilter::Recent {
                                             this.library.end_notice = false;
                                             this.liked.end_notice = false;
                                         }
                                         this.library.filter = LibraryFilter::Recent;
                                         cx.notify();
-                                    },
-                                )),
+                                    })),
                             )
                             .child(
-                                pill_button(
-                                    cx,
-                                    window,
-                                    "songs-filter-liked",
-                                    &t!("songs.liked"),
-                                    filter == LibraryFilter::Liked,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
+                                PillButton::new("songs-filter-liked", t!("songs.liked"))
+                                    .active(filter == LibraryFilter::Liked)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
                                         if this.library.filter != LibraryFilter::Liked {
                                             this.library.end_notice = false;
                                             this.liked.end_notice = false;
                                         }
                                         this.library.filter = LibraryFilter::Liked;
                                         cx.notify();
-                                    },
-                                )),
+                                    })),
                             ),
                     ),
             )

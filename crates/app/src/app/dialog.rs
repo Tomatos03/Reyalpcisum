@@ -55,20 +55,20 @@ impl RenderOnce for DialogButton {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (bg, fg, hover, pressed): (Hsla, Hsla, Hsla, Hsla) = match self.action {
             DialogAction::Cancel => (
-                m::surface_control(),
-                m::text(),
-                m::surface_hover(),
-                m::surface_group(),
+                m::button_neutral(),
+                m::button_neutral_foreground_hover(),
+                m::button_neutral_hover(),
+                m::button_neutral_active(),
             ),
             DialogAction::Primary => (
-                m::blue(),
-                m::primary_foreground(),
-                m::blue_hover(),
-                m::blue_active(),
+                m::button_accent_background(),
+                m::button_foreground(),
+                m::button_accent_background_hover(),
+                m::button_accent_background_active(),
             ),
             DialogAction::Destructive => (
                 m::destructive(),
-                m::destructive_foreground(),
+                m::button_foreground(),
                 m::destructive_hover(),
                 m::destructive_active(),
             ),
@@ -108,7 +108,7 @@ impl RenderOnce for DialogButton {
             .h(px(40.0))
             .min_w(px(96.0))
             .px(px(20.0))
-            .rounded(px(999.0))
+            .rounded_full()
             .text_size(m::text_px(13.0))
             .font_weight(FontWeight(600.0));
 
@@ -168,7 +168,7 @@ pub(super) fn dialog_surface(progress: f32) -> Div {
         .items_center()
         .gap(px(20.0))
         .p(px(32.0))
-        .rounded(px(18.0))
+        .rounded(m::radius_xl())
         .bg(m::surface_raised())
         .shadow(vec![BoxShadow {
             color: m::alpha(0x00000014),

@@ -16,6 +16,7 @@ use gpui::{
     ScrollEvent, ScrollHandle, ScrollSource, Size, Styled as _, WeakEntity, Window,
 };
 
+use super::component::virtual_list::RowGeometry;
 use super::AppView;
 
 /// 弹簧刚度；越大越快贴近目标。
@@ -159,6 +160,13 @@ fn build_size_table(rows: usize, row_height: f32) -> Rc<Vec<Size<Pixels>>> {
     Rc::new(vec![size(px(0.0), px(row_height)); rows])
 }
 
+/// 页面滚动窗口化列表上一帧的行几何、列数与视口高度。
+struct WindowedMetrics {
+    geometry: RowGeometry,
+    columns: usize,
+    viewport_height: f32,
+}
+
 /// 按区域 id 保存动画与当前可滚动区域。
 pub(super) struct SmoothScroll {
     enabled: bool,
@@ -168,8 +176,8 @@ pub(super) struct SmoothScroll {
     view: Option<WeakEntity<AppView>>,
     /// 虚拟列表（行虚拟化网格）上一帧的行高与列数。
     row_metrics: HashMap<&'static str, RowMetrics>,
-    /// 页面滚动窗口化列表上一帧的行高与视口高度。
-    windowed_metrics: HashMap<&'static str, (f32, f32)>,
+    /// 页面滚动窗口化列表上一帧的行几何与视口高度。
+    windowed_metrics: HashMap<&'static str, WindowedMetrics>,
     /// 固定行高虚拟列表的尺寸表：每个 id 一条，天然有界。
     size_tables: HashMap<&'static str, SizeTableEntry>,
     ticker_running: bool,
@@ -241,27 +249,39 @@ impl SmoothScroll {
         }
     }
 
-    /// 记录本帧窗口化列表的行高/视口高度；只在变化时返回上一帧的值。
-    /// 未达到阈值的小变化同样不覆盖缓存。
+    /// 记录本帧窗口化列表的行几何/列数/视口高度；只在变化时返回上一帧的快照。
+    /// 行几何的 fingerprint 已按半像素量化，亚像素噪声不会频繁触发；
+    /// 返回的快照只克隆几何内部的 `Rc`，不会每帧重新分配大数组。
     pub(super) fn update_windowed_metrics(
         &mut self,
         key: &'static str,
-        row_height: f32,
+        geometry: &RowGeometry,
+        columns: usize,
         viewport_height: f32,
-    ) -> Option<(f32, f32)> {
+    ) -> Option<(RowGeometry, usize)> {
         match self.windowed_metrics.entry(key) {
             std::collections::hash_map::Entry::Vacant(vacant) => {
-                vacant.insert((row_height, viewport_height));
+                vacant.insert(WindowedMetrics {
+                    geometry: geometry.clone(),
+                    columns,
+                    viewport_height,
+                });
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut occupied) => {
-                let previous = *occupied.get();
-                let changed = (previous.0 - row_height).abs() >= 0.5
-                    || (previous.1 - viewport_height).abs() >= 1.0;
-                if !changed {
+                let previous = occupied.get();
+                let geometry_changed = !previous.geometry.same_geometry(geometry);
+                let columns_changed = previous.columns != columns;
+                let viewport_changed = (previous.viewport_height - viewport_height).abs() >= 1.0;
+                if !geometry_changed && !columns_changed && !viewport_changed {
                     return None;
                 }
-                occupied.insert((row_height, viewport_height));
+                let previous = (previous.geometry.clone(), previous.columns);
+                occupied.insert(WindowedMetrics {
+                    geometry: geometry.clone(),
+                    columns,
+                    viewport_height,
+                });
                 Some(previous)
             }
         }
@@ -484,24 +504,59 @@ pub(super) fn reanchor_offset(
     next.clamp(-max_offset.max(0.0), 0.0)
 }
 
-/// 行高变化后页面滚动需要补偿的距离（正数表示往下滚）。
+/// 行高几何或列数变化后页面滚动需要补偿的距离（正数表示往下滚）。
 ///
-/// 视口顶部相对列表顶部连续行数不变时，首个可见行会停在屏幕原位；
-/// 其余元素（标题、筛选）的少量位移可接受。
+/// 先把视口顶部换算成旧几何中的「行 + 行内比例」，再按列数把该行
+/// 顶部条目映射到新几何中的行，最后在新行中等比例落点：补偿量就是
+/// 两套前缀偏移之差。列数不变时退化为同一行锚定；行数变化时夹到
+/// 新表范围内，至少保证不跳回顶部、不越界。
 pub(super) fn windowed_scroll_compensation(
     viewport_top: f32,
     list_top: f32,
-    old_row_height: f32,
-    new_row_height: f32,
+    old_geometry: &RowGeometry,
+    old_columns: usize,
+    new_geometry: &RowGeometry,
+    new_columns: usize,
 ) -> f32 {
-    if !old_row_height.is_finite()
-        || old_row_height <= 0.0
-        || (old_row_height - new_row_height).abs() < 0.01
+    if old_geometry.is_empty()
+        || new_geometry.is_empty()
+        || !viewport_top.is_finite()
+        || !list_top.is_finite()
     {
         return 0.0;
     }
-    let rows = ((viewport_top - list_top) / old_row_height).max(0.0);
-    rows * (new_row_height - old_row_height)
+    let relative = viewport_top - list_top;
+    if !relative.is_finite() || relative <= 0.0 {
+        return 0.0;
+    }
+
+    let old_row = old_geometry.row_at(relative).min(old_geometry.rows() - 1);
+    let old_row_top = old_geometry.offset(old_row).as_f32();
+    let old_row_height = old_geometry.height(old_row).as_f32();
+    let intra_row = (relative - old_row_top).max(0.0);
+    let intra_fraction = if old_row_height > 0.0 {
+        (intra_row / old_row_height).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    // 行顶部条目在重排后的新行；列数不变时新行就是旧行。
+    let top_item = old_row.saturating_mul(old_columns.max(1));
+    let new_row = (top_item / new_columns.max(1)).min(new_geometry.rows() - 1);
+    let new_row_height = new_geometry.height(new_row).as_f32();
+    let new_anchor = new_geometry.offset(new_row).as_f32() + intra_fraction * new_row_height;
+    let old_anchor = old_row_top + intra_row;
+
+    let compensation = new_anchor - old_anchor;
+    if !compensation.is_finite() {
+        return 0.0;
+    }
+    let limit = old_geometry
+        .total_height()
+        .as_f32()
+        .max(new_geometry.total_height().as_f32())
+        .max(0.0);
+    compensation.clamp(-limit, limit)
 }
 
 /// 捕获阶段的结果：是否接管了某个区域，以及事件是否落在内容区。
@@ -618,15 +673,72 @@ mod tests {
         assert_eq!(y, 0.0);
     }
 
-    #[test]
-    fn windowed_compensation_matches_row_height_delta() {
-        // 视口顶部停在列表 3.5 行处，行高 100 -> 120 需要多滚 70px。
-        let compensation = windowed_scroll_compensation(0.0, -350.0, 100.0, 120.0);
-        assert_eq!(compensation, 70.0);
+    fn test_geometry(heights: &[f32]) -> RowGeometry {
+        RowGeometry::from_heights(heights.iter().copied().map(px))
+    }
 
-        // 行高没变或列表在视口下方时不补偿。
-        assert_eq!(windowed_scroll_compensation(0.0, -350.0, 100.0, 100.0), 0.0);
-        assert_eq!(windowed_scroll_compensation(0.0, 350.0, 100.0, 120.0), 0.0);
+    #[test]
+    fn windowed_compensation_is_zero_for_identical_geometry() {
+        let geometry = test_geometry(&[60.0, 90.0, 60.0]);
+        assert_eq!(
+            windowed_scroll_compensation(0.0, -160.0, &geometry, 1, &geometry, 1),
+            0.0
+        );
+        // 列表在视口下方时不存在需要保持的内容锚点。
+        assert_eq!(
+            windowed_scroll_compensation(0.0, 350.0, &geometry, 1, &geometry, 1),
+            0.0
+        );
+    }
+
+    #[test]
+    fn windowed_compensation_tracks_growth_above_viewport() {
+        // 视口顶部在旧表第 2 行内 10px；首行变高 30px 后整体下移 30px。
+        let old = test_geometry(&[60.0, 90.0, 60.0]);
+        let new = test_geometry(&[90.0, 90.0, 60.0]);
+        let compensation = windowed_scroll_compensation(0.0, -160.0, &old, 1, &new, 1);
+        assert!((compensation - 30.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn windowed_compensation_tracks_shrink_above_viewport() {
+        // 第 1 行变矮 30px：内容上移，补偿量为负（页面需要往回滚）。
+        let old = test_geometry(&[60.0, 90.0, 60.0]);
+        let new = test_geometry(&[60.0, 60.0, 60.0]);
+        let compensation = windowed_scroll_compensation(0.0, -160.0, &old, 1, &new, 1);
+        assert!((compensation + 30.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn windowed_compensation_maps_top_item_across_column_changes() {
+        // 旧表 25 行 × 4 列，滚到第 10 行（顶部条目 40）；
+        // 新表 50 行 × 2 列，条目 40 落在第 20 行，需要多滚 1000px。
+        let old = RowGeometry::uniform(px(100.0), 25);
+        let new = RowGeometry::uniform(px(100.0), 50);
+        let compensation = windowed_scroll_compensation(0.0, -1000.0, &old, 4, &new, 2);
+        assert!((compensation - 1000.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn windowed_compensation_is_safe_for_empty_or_non_finite_inputs() {
+        let empty = RowGeometry::from_heights([]);
+        let geometry = test_geometry(&[60.0]);
+        assert_eq!(
+            windowed_scroll_compensation(0.0, 0.0, &empty, 1, &geometry, 1),
+            0.0
+        );
+        assert_eq!(
+            windowed_scroll_compensation(0.0, 0.0, &geometry, 1, &empty, 1),
+            0.0
+        );
+        assert_eq!(
+            windowed_scroll_compensation(f32::NAN, 0.0, &geometry, 1, &geometry, 1),
+            0.0
+        );
+        assert_eq!(
+            windowed_scroll_compensation(0.0, f32::INFINITY, &geometry, 1, &geometry, 1),
+            0.0
+        );
     }
 
     #[test]

@@ -16,7 +16,7 @@ use super::super::metrics as m;
 use super::super::metrics::sp as px;
 use super::super::state::{LoginTab, QrStatus};
 use super::super::AppView;
-use super::common::{heading, primary_button};
+use crate::app::component::*;
 
 impl AppView {
     pub(super) fn render_login_page(
@@ -55,7 +55,7 @@ impl AppView {
                     .w_full()
                     .mb(px(28.0))
                     .p(px(if layout.small { 20.0 } else { 30.0 }))
-                    .rounded(px(16.0))
+                    .rounded(m::radius_lg())
                     .child(
                         div()
                             .v_flex()
@@ -134,7 +134,7 @@ impl AppView {
                             .relative()
                             .w(px(164.0))
                             .h(px(164.0))
-                            .rounded(px(10.0))
+                            .rounded(m::radius_md())
                             .bg(m::color(0xFFFFFF))
                             .child(self.render_qr_image())
                             .when(self.auth.qr_status == QrStatus::Scanned, |this| {
@@ -148,7 +148,7 @@ impl AppView {
                                         .justify_center()
                                         .gap(px(4.0))
                                         .px(px(16.0))
-                                        .rounded(px(10.0))
+                                        .rounded(m::radius_md())
                                         .bg(m::qr_confirmation_overlay())
                                         .text_center()
                                         .child(
@@ -212,7 +212,7 @@ impl AppView {
         match &self.auth.qr_image {
             Some(image) => img(image.clone())
                 .object_fit(ObjectFit::Contain)
-                .rounded(px(10.0))
+                .rounded(m::radius_md())
                 .size_full()
                 .into_any_element(),
             None => div()
@@ -295,7 +295,7 @@ impl AppView {
                     .h(px(43.0))
                     .items_center()
                     .px(px(12.0))
-                    .rounded(px(10.0))
+                    .rounded(m::radius_md())
                     .border_1()
                     .border_color(m::border_black())
                     .bg(m::surface_raised())
@@ -331,7 +331,11 @@ impl AppView {
                             })
                             .text_size(m::text_px(11.0))
                             .font_weight(FontWeight(600.0))
-                            .disabled(self.auth.login_busy || self.auth.captcha_sending || self.auth.captcha_sent)
+                            .disabled(
+                                self.auth.login_busy
+                                    || self.auth.captcha_sending
+                                    || self.auth.captcha_sent,
+                            )
                             .on_click(cx.listener(|this, _, _, cx| this.send_login_captcha(cx))),
                     )
                     .into_any_element()
@@ -350,7 +354,7 @@ impl AppView {
                     .w_full()
                     .h(px(43.0))
                     .mt(px(8.0))
-                    .rounded(px(10.0))
+                    .rounded(m::radius_md())
                     .text_size(m::text_px(13.0))
                     .disabled(self.auth.login_busy || self.auth.captcha_sending)
                     .on_click(cx.listener(|this, _, _, cx| this.submit_login(cx))),
@@ -430,7 +434,7 @@ fn text_field(
         .h(px(43.0))
         .items_center()
         .px(px(12.0))
-        .rounded(px(10.0))
+        .rounded(m::radius_md())
         .border_1()
         .border_color(m::border_black())
         .bg(m::surface_raised())

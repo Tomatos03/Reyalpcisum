@@ -84,7 +84,7 @@ impl AppView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(7.0))
+                .rounded(m::radius_sm())
                 .bg(if sidebar_toggled {
                     m::blue_soft()
                 } else {
@@ -101,7 +101,9 @@ impl AppView {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
                     let enabled = !this.setting_enabled("settings-sidebar-collapsed");
-                    this.settings_ui.settings.insert("settings-sidebar-collapsed", enabled);
+                    this.settings_ui
+                        .settings
+                        .insert("settings-sidebar-collapsed", enabled);
                     this.save_settings();
                     cx.notify();
                 }))
@@ -169,7 +171,8 @@ impl AppView {
         let user_menu_open = self.auth.user_menu_open;
         let signed_in = self.auth.auth_state.is_signed_in();
         let user_name = if signed_in {
-            self.home.user
+            self.home
+                .user
                 .as_ref()
                 .filter(|profile| !profile.nickname.is_empty())
                 .map(|profile| profile.nickname.clone())
@@ -248,7 +251,7 @@ impl AppView {
             .items_center()
             .gap(px(9.0))
             .px(px(11.0))
-            .rounded(px(10.0))
+            .rounded(m::radius_md())
             .border_1()
             .border_color(m::mix(m::alpha(0x00000000), m::focus_ring(), search_t))
             // 聚焦不改变背景材质：始终使用同一层级表面，避免“材质跳变”。
@@ -307,7 +310,8 @@ impl AppView {
             .to_string();
         let titlebar_avatar: AnyElement = if signed_in {
             match self
-                .home.user
+                .home
+                .user
                 .as_ref()
                 .filter(|profile| !profile.avatar_url.is_empty())
             {
@@ -378,7 +382,7 @@ impl AppView {
             .flex()
             .items_center()
             .flex_shrink_0()
-            .rounded(px(10.0))
+            .rounded(m::radius_md())
             .pl(px(8.0))
             .pr(px(6.0))
             .py(px(3.0))
@@ -411,7 +415,7 @@ impl AppView {
                     .items_center()
                     .justify_center()
                     .flex_shrink_0()
-                    .rounded(px(7.0))
+                    .rounded(m::radius_sm())
                     // 参考稿 `.user-chevron` 的 2px 左间距；用负 margin 抵消通用 gap。
                     .when(layout.titlebar_height > 50.0, |el| el.ml(px(-6.0)))
                     .bg(user_bg)
@@ -478,7 +482,7 @@ impl AppView {
                 .custom(variant)
                 .w(px(30.0))
                 .h(px(30.0))
-                .rounded(px(9.0))
+                .rounded(m::radius_sm())
                 .tooltip(t!(tooltip))
                 .icon(Icon::new(icon).w(px(16.0)).h(px(16.0)))
                 .disabled(!available)
@@ -674,7 +678,7 @@ fn window_control(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(8.0))
+        .rounded(m::radius_sm())
         .bg(bg)
         .active(move |style| {
             if close {
@@ -728,7 +732,7 @@ impl AppView {
             .v_flex()
             .p(px(6.0))
             .gap(px(2.0))
-            .rounded(px(12.0))
+            .rounded(m::radius_md())
             .border_1()
             .border_color(m::border_black())
             .bg(m::surface_raised())
@@ -747,7 +751,7 @@ impl AppView {
                     .items_center()
                     .gap(px(9.0))
                     .px(px(10.0))
-                    .rounded(px(8.0))
+                    .rounded(m::radius_sm())
                     .text_size(m::text_px(11.0))
                     .text_color(m::text())
                     .hover(|style| style.bg(m::hover_black()))
@@ -785,7 +789,7 @@ impl AppView {
                     .items_center()
                     .gap(px(9.0))
                     .px(px(10.0))
-                    .rounded(px(8.0))
+                    .rounded(m::radius_sm())
                     .text_size(m::text_px(11.0))
                     .text_color(m::text())
                     .hover(|style| style.bg(m::hover_black()))

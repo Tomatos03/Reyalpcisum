@@ -14,10 +14,11 @@ use gpui::component::{ActiveTheme, Icon};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     div, Context, ElementId, Font, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, TextRun,
-    Window,
+    ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TextRun, Window,
 };
 
+use super::format::format_count;
 use super::metrics as m;
 use super::metrics::sp as px;
 use super::motion::set_hovered;
@@ -47,7 +48,7 @@ fn transparent() -> gpui::Hsla {
 
 /// 数量为 0 时隐藏徽标，不展示扎眼的「0」。
 fn count_badge(count: usize) -> Option<String> {
-    (count > 0).then(|| count.to_string())
+    (count > 0).then(|| format_count(count as u64))
 }
 
 impl AppView {
@@ -61,8 +62,8 @@ impl AppView {
         // 动画结束时宽度才到折叠档，此时才真正移除文字节点；过渡期间靠透明度淡化。
         let compact = layout.sidebar_width <= m::SIDEBAR_COMPACT_WIDTH;
         // 专辑详情借用了 Playlist 视图状态，侧边栏仍然属于 Albums。
-        let showing_album =
-            self.navigation.nav == NavPage::Playlist && self.navigation.playlist_kind == CollectionKind::Album;
+        let showing_album = self.navigation.nav == NavPage::Playlist
+            && self.navigation.playlist_kind == CollectionKind::Album;
         // 导航项可用宽度：侧栏内边距之外的整行宽度，文字测量与截断判断共用。
         let nav_content_width = layout.sidebar_width - 2.0 * (9.0 + 5.0 * expanded);
         let library = div()
@@ -310,7 +311,7 @@ fn create_playlist_button(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(8.0))
+        .rounded(m::radius_sm())
         .text_color(fg)
         .bg(bg)
         .active(|style| style.opacity(0.92))
@@ -391,12 +392,8 @@ fn nav_item(
         .map(|value| text_width(value, m::text_px(10.0), nav_weight, window, cx))
         .unwrap_or(px(0.0));
     let badge_gap = if count.is_some() { px(11.0) } else { px(0.0) };
-    let available_width = px(content_width)
-        - px(24.0)
-        - px(NAV_ICON_SIZE)
-        - px(11.0)
-        - badge_gap
-        - badge_width;
+    let available_width =
+        px(content_width) - px(24.0) - px(NAV_ICON_SIZE) - px(11.0) - badge_gap - badge_width;
     let truncated = !compact && available_width > px(0.0) && label_width > available_width;
     let active_t = transition(
         format!("sidebar-nav-active-{key}"),
@@ -438,7 +435,7 @@ fn nav_item(
         .justify_center()
         .when(!compact, |el| el.justify_start())
         .px(px(12.0))
-        .rounded(px(10.0))
+        .rounded(m::radius_md())
         .text_left()
         .text_size(m::text_px(NAV_TEXT_SIZE))
         .font_weight(nav_weight)

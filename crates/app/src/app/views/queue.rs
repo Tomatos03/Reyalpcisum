@@ -19,17 +19,16 @@ use gpui::{
 };
 use reyalpcisum_core::library::model::Song;
 use reyalpcisum_core::player::controller::PlayerControllerCommand;
+use reyalpcisum_core::service::dto::ResolvedSongUrl;
 
+use super::super::format::format_count;
 use super::super::image_cache::BoundedImageCache;
 use super::super::metrics as m;
 use super::super::metrics::sp as px;
 use super::super::presentation::{cover_color, cover_mark, SongRowCache};
 use super::super::state::NavPage;
 use super::super::AppView;
-use super::common::{heading, note_text, page_hover, page_hover_t, section_heading, soft_button};
-use super::content_widgets::{
-    content_empty_state, windowed_range, windowed_rows, WindowedListSpec,
-};
+use crate::app::component::*;
 
 const COVER_SIZE: f32 = 40.0;
 /// 列表按固定行高窗口化。
@@ -64,7 +63,7 @@ fn cover_thumb(
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(9.0))
+                .rounded(m::radius_sm())
                 .bg(color)
                 .text_size(m::text_px(size * 0.3))
                 .font_weight(FontWeight(700.0))
@@ -80,7 +79,7 @@ fn cover_thumb(
             .w(px(size))
             .h(px(size))
             .flex_shrink_0()
-            .rounded(px(9.0))
+            .rounded(m::radius_sm())
             .object_fit(ObjectFit::Cover)
             .with_fallback(fallback)
             .into_any_element(),
@@ -123,10 +122,9 @@ fn queue_visible_range(
     view: &AppView,
     cx: &Context<AppView>,
     window: &Window,
-    row_height: f32,
-    rows: usize,
+    geometry: &RowGeometry,
 ) -> Range<usize> {
-    if rows == 0 {
+    if geometry.is_empty() {
         return 0..0;
     }
     let page = &view.scroll.content_scroll;
@@ -155,8 +153,7 @@ fn queue_visible_range(
         viewport_height,
         anchor_top,
         scroll_delta,
-        row_height,
-        rows,
+        geometry,
     )
 }
 
@@ -256,7 +253,8 @@ impl AppView {
         let total = upcoming.len();
         // 队列可能包含整张歌单或全部搜索结果：只为当前可见窗口补详情。
         let row_height = queue_row_height(small);
-        let visible = queue_visible_range(self, cx, window, row_height, total);
+        let geometry = RowGeometry::uniform(px(row_height), total);
+        let visible = queue_visible_range(self, cx, window, &geometry);
         let visible_start = visible.start.min(total);
         let visible_end = visible.end.min(total);
         self.ensure_queue_song_details(&upcoming[visible_start..visible_end], cx);
@@ -275,7 +273,7 @@ impl AppView {
             .gap(px(if small { 13.0 } else { 18.0 }))
             .when(small, |el| el.items_start())
             .p(px(if small { 14.0 } else { 20.0 }))
-            .rounded(px(16.0))
+            .rounded(m::radius_lg())
             .bg(m::surface_group())
             .shadow(vec![BoxShadow {
                 color: m::alpha(0x0000000A),
@@ -311,11 +309,12 @@ impl AppView {
                 el.child(note_text(cx, &t!("queue.current_track")))
             });
 
-        let count = t!("common.count_tracks", count = total).to_string();
-        let browse = soft_button(cx, window, "queue-browse-songs", &t!("queue.browse_songs"))
-            .on_click(cx.listener(|this, _, _, cx| {
+        let count = t!("common.count_tracks", count = format_count(total as u64)).to_string();
+        let browse = SoftButton::new("queue-browse-songs", t!("queue.browse_songs")).on_click(
+            cx.listener(|this, _, _, cx| {
                 this.go_to_view(NavPage::Songs, None, cx);
-            }));
+            }),
+        );
         let empty = content_empty_state(
             cx,
             "≡",
@@ -339,8 +338,8 @@ impl AppView {
                     WindowedListSpec {
                         id: "queue-upcoming-windowed",
                         scroll: self.scroll.queue_song_scroll.clone(),
-                        row_height: px(row_height),
-                        rows: total,
+                        geometry,
+                        columns: 1,
                     },
                     move |this, range, window, cx| {
                         range
@@ -377,7 +376,6 @@ impl AppView {
                         &t!("queue.up_next"),
                         Some(note_text(cx, &count).into_any_element()),
                     ))
-                    .child(note_text(cx, &t!("queue.hint")))
                     .child(div().mt(px(14.0)).child(list)),
             )
     }
@@ -432,7 +430,7 @@ fn queue_row(
     let variant = ButtonCustomVariant::new(cx)
         .color(cx.theme().transparent)
         .hover(cx.theme().transparent)
-        .foreground(cx.theme().foreground)
+        .foreground(m::button_neutral_foreground_hover())
         .active(m::active_black())
         .shadow(false);
     // 缺详情时不查缓存，保持原有的加载占位。
@@ -456,7 +454,12 @@ fn queue_row(
         .as_ref()
         .map(|v| v.duration.clone())
         .unwrap_or_else(|| "--:--".into());
-    let start_url = row.as_ref().and_then(|v| v.audio_url.clone());
+    let start_source = row.as_ref().and_then(|v| {
+        v.audio_url.as_ref().map(|url| ResolvedSongUrl {
+            url: url.to_string(),
+            trial: v.audio_trial,
+        })
+    });
     let accessible_label = t!(
         "common.play_artist_title",
         artist = artist.as_ref(),
@@ -555,7 +558,7 @@ fn queue_row(
         .on_click(cx.listener(move |this, _, _, cx| {
             this.send_command(PlayerControllerCommand::JumpTo {
                 song_id,
-                start_url: start_url.as_deref().map(str::to_string),
+                start_source: start_source.clone(),
             });
             this.show_preview_toast(t!("queue.playing_selected").to_string(), cx);
             cx.notify();
@@ -601,7 +604,7 @@ fn queue_row(
                 .w(px(26.0))
                 .h(px(26.0))
                 .p(px(0.0))
-                .rounded(px(8.0))
+                .rounded(m::radius_sm())
                 .disabled(index == 0)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     move_queue_track(this, current_id, index.saturating_sub(1), -1, cx);
@@ -621,7 +624,7 @@ fn queue_row(
                 .w(px(26.0))
                 .h(px(26.0))
                 .p(px(0.0))
-                .rounded(px(8.0))
+                .rounded(m::radius_sm())
                 .disabled(index + 1 == total)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     move_queue_track(this, current_id, index.saturating_sub(1), 1, cx);
@@ -637,7 +640,7 @@ fn queue_row(
         .gap(px(8.0))
         .px(px(11.0))
         .py(px(7.0))
-        .rounded(px(10.0))
+        .rounded(m::radius_md())
         .bg(row_bg)
         .on_hover(page_hover(&key))
         .child(select)

@@ -15,11 +15,7 @@ use super::super::metrics as m;
 use super::super::metrics::sp as px;
 use super::super::{AppView, SongListSource};
 
-use super::common::*;
-use super::content_widgets::{
-    content_empty_state, content_list_state, song_virtual_table, ContentEmpty, ContentSkeleton,
-    VirtualSongTable,
-};
+use crate::app::component::*;
 
 const COVER_COLORS: [u32; 4] = [0x303035, 0x45454B, 0x5A5A61, 0x77777E];
 
@@ -95,7 +91,7 @@ impl AppView {
             })
             .when(!show_end && self.use_button_load() && has_more, |el| {
                 el.child(load_more_row(
-                    load_more_button(cx, window, "recent-load-more", busy)
+                    load_more_button("recent-load-more", busy)
                         .on_click(cx.listener(|this, _, _, cx| this.load_more_current(cx))),
                 ))
             })
@@ -121,11 +117,19 @@ impl AppView {
         } else {
             sign_in
         };
+        let eyebrow = t!("library.eyebrow").to_string();
 
         div()
             .v_flex()
             .w_full()
-            .child(heading(cx, layout, None, &t!("nav.recent"), None, None))
+            .child(heading(
+                cx,
+                layout,
+                Some(eyebrow.as_str()),
+                &t!("nav.recent"),
+                None,
+                None,
+            ))
             .when(signed_in, |el| el.child(hero))
             .child(div().mt(px(40.0)).child(list))
     }
@@ -165,7 +169,7 @@ impl AppView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(14.0))
+                    .rounded(m::radius_md())
                     .bg(color)
                     .text_color(m::cover_white())
                     .text_size(m::text_px(24.0))
@@ -184,7 +188,7 @@ impl AppView {
                 .id(("recent-hero-cover", first_id.unwrap_or(0)))
                 .w(px(cover_size))
                 .h(px(cover_size))
-                .rounded(px(14.0))
+                .rounded(m::radius_md())
                 .object_fit(ObjectFit::Cover)
                 .with_fallback(fallback)
                 .into_any_element(),
@@ -210,7 +214,7 @@ impl AppView {
             .gap(px(24.0))
             .when(small, |el| el.flex_col().items_start())
             .p(px(if small { 20.0 } else { 28.0 }))
-            .rounded(px(20.0))
+            .rounded(m::radius_xl())
             .bg(m::surface_group())
             .shadow(vec![BoxShadow {
                 color: m::alpha(0x0000000A),

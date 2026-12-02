@@ -20,8 +20,8 @@ use super::super::metrics as m;
 use super::super::metrics::sp as px;
 use super::super::AppView;
 
-use super::common::*;
 use super::desktop_lyrics_settings::appearance_rows;
+use crate::app::component::*;
 
 impl AppView {
     pub(super) fn render_profile_page(
@@ -98,17 +98,12 @@ impl AppView {
             .w(px(150.0))
             .into_any_element();
 
-        let check_update = soft_button(
-            cx,
-            window,
-            "settings-check-update",
-            &t!("settings.check_updates"),
-        )
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.show_preview_toast(t!("settings.up_to_date").to_string(), cx);
-        }))
-        .into_any_element();
-        let open_logs = soft_button(cx, window, "settings-open-logs", &t!("common.open"))
+        let check_update = SoftButton::new("settings-check-update", t!("settings.check_updates"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.show_preview_toast(t!("settings.up_to_date").to_string(), cx);
+            }))
+            .into_any_element();
+        let open_logs = SoftButton::new("settings-open-logs", t!("common.open"))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.show_preview_toast(t!("settings.logs_folder_toast").to_string(), cx);
             }))
@@ -119,13 +114,14 @@ impl AppView {
         let _view = cx.entity();
         let logout_variant = ButtonCustomVariant::new(cx)
             .color(logout_bg)
-            .foreground(m::secondary())
+            .foreground(m::button_subtle_foreground())
             .hover(logout_bg)
             .active(m::destructive_soft_active())
             .shadow(false);
         let signed_in = self.auth.auth_state.is_signed_in();
         let user_name = if signed_in {
-            self.home.user
+            self.home
+                .user
                 .as_ref()
                 .filter(|profile| !profile.nickname.is_empty())
                 .map(|profile| profile.nickname.clone())
@@ -136,7 +132,8 @@ impl AppView {
 
         let user_avatar: AnyElement = if signed_in {
             match self
-                .home.user
+                .home
+                .user
                 .as_ref()
                 .filter(|profile| !profile.avatar_url.is_empty())
             {
@@ -146,7 +143,7 @@ impl AppView {
                     .w(px(46.0))
                     .h(px(46.0))
                     .flex_shrink_0()
-                    .rounded(px(15.0))
+                    .rounded(m::radius_lg())
                     .object_fit(ObjectFit::Cover)
                     .with_fallback(|| avatar_square().into_any_element())
                     .into_any_element(),
@@ -160,7 +157,7 @@ impl AppView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(15.0))
+                .rounded(m::radius_lg())
                 .bg(m::blue_soft())
                 .text_color(m::blue())
                 .child(Icon::new(IconName::User).w(px(21.0)).h(px(21.0)))
@@ -174,7 +171,7 @@ impl AppView {
                 .gap(px(7.0))
                 .ml_auto()
                 .px(px(12.0))
-                .rounded(px(9.0))
+                .rounded(m::radius_sm())
                 .text_size(m::text_px(11.0))
                 .font_weight(FontWeight(550.0))
                 .accessibility_label(t!("auth.sign_out"))
@@ -186,11 +183,15 @@ impl AppView {
                 }))
                 .into_any_element()
         } else {
-            soft_button(cx, window, "profile-sign-in", &t!("auth.sign_in"))
+            div()
                 .ml_auto()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.open_sign_in(cx);
-                }))
+                .child(
+                    SoftButton::new("profile-sign-in", t!("auth.sign_in")).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.open_sign_in(cx);
+                        },
+                    )),
+                )
                 .into_any_element()
         };
 
@@ -276,7 +277,7 @@ impl AppView {
                     .p(px(21.0))
                     .px(px(22.0))
                     .mb(px(28.0))
-                    .rounded(px(15.0))
+                    .rounded(m::radius_lg())
                     .bg(m::surface_group())
                     .child(user_avatar)
                     .child(

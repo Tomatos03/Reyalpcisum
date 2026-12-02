@@ -48,6 +48,7 @@ pub(super) struct SongRowView {
     pub duration: SharedString,
     pub thumbnail_url: Option<SharedString>,
     pub audio_url: Option<SharedString>,
+    pub audio_trial: bool,
     pub mark: SharedString,
     pub color: Hsla,
 }
@@ -72,6 +73,7 @@ fn song_row_view(prefix: &'static str, song: &Song) -> SongRowView {
             .map(super::image_url::row)
             .map(SharedString::from),
         audio_url: song.audio_url().map(SharedString::from),
+        audio_trial: song.audio_trial(),
         mark: cover_mark(song.title(), '♪').into(),
         color: cover_color(id),
     }
