@@ -268,6 +268,9 @@ window.close:
 nav.library:
   en: Library
   zh-CN: 音乐库
+library.eyebrow:
+  en: LIBRARY
+  zh-CN: 音乐库
 nav.home:
   en: Home
   zh-CN: 首页
@@ -284,11 +287,11 @@ nav.favorites:
   en: My Likes
   zh-CN: 我喜欢的音乐
 nav.explore:
-  en: Explore
-  zh-CN: 发现
-nav.discover:
   en: Discover
-  zh-CN: 探索
+  zh-CN: 推荐
+nav.discover:
+  en: For you
+  zh-CN: 为你推荐
 nav.playlists:
   en: Playlists
   zh-CN: 歌单
@@ -303,6 +306,9 @@ player.nothing_playing:
 player.start_hint:
   en: Pick a song to start listening
   zh-CN: 选择一首歌曲开始播放
+player.trial:
+  en: Preview
+  zh-CN: 试听中
 player.repeat_all:
   en: Turn on repeat all
   zh-CN: 开启列表循环
@@ -445,6 +451,7 @@ albums.sign_in_hint:
 albums.empty_saved:
   en: No saved albums
   zh-CN: 暂无收藏专辑
+
 album.play:
   en: Play album
   zh-CN: 播放专辑
@@ -454,9 +461,7 @@ album.in_library:
 album.add_library:
   en: Add to library
   zh-CN: 添加到音乐库
-album.view_description:
-  en: View description
-  zh-CN: 查看简介
+
 album.no_tracks:
   en: No tracks
   zh-CN: 暂无曲目
@@ -469,6 +474,16 @@ album.tracks:
 album.related:
   en: You may also like
   zh-CN: 你可能也喜欢
+
+album.loading_related:
+  en: Loading related albums...
+  zh-CN: 正在加载相关专辑…
+album.no_related:
+  en: No related albums
+  zh-CN: 暂无相关专辑
+album.no_related_hint:
+  en: Albums by the same artist will appear here.
+  zh-CN: 同艺人的其他专辑会显示在这里。
 
 # Tables and common states
 table.title:
@@ -520,13 +535,79 @@ common.loading_releases:
   en: Loading new releases...
   zh-CN: 正在加载新发行…
 common.loading_categories:
-  en: Loading categories...
-  zh-CN: 正在加载分类…
+  en: Loading genres...
+  zh-CN: 正在加载曲风…
 
 # Discover
-discover.browse_hint:
-  en: Browse playlists in this category
-  zh-CN: 浏览此分类的歌单
+discover.eyebrow:
+  en: RECOMMENDATIONS
+  zh-CN: 推荐
+discover.greeting:
+  en: "Picked for %{name}"
+  zh-CN: "为 %{name} 挑选"
+discover.greeting_guest:
+  en: Recommendations drawn from today's catalog
+  zh-CN: 从今日曲库中挑选的推荐
+discover.hero_title:
+  en: Today's picks
+  zh-CN: 今日推荐
+discover.hero_desc:
+  en: Songs from today's catalog, ready to play.
+  zh-CN: 来自今日曲库的歌曲，可直接播放。
+discover.hero_desc_style:
+  en: A rotating selection from this genre.
+  zh-CN: 该曲风下轮换的歌曲。
+discover.hero_tag_daily:
+  en: "Daily picks · %{count} songs"
+  zh-CN: "每日精选 · %{count} 首"
+discover.hero_tag_guest:
+  en: "Recommendations · %{count} songs"
+  zh-CN: "推荐 · %{count} 首"
+discover.hero_tag_style:
+  en: "%{name} · %{count} songs"
+  zh-CN: "%{name} · %{count} 首"
+discover.hero_meta:
+  en: "%{count} songs · %{minutes} min"
+  zh-CN: "%{count} 首 · %{minutes} 分钟"
+discover.hero_label:
+  en: TRACKLIST
+  zh-CN: 推荐曲目
+discover.play_all:
+  en: Play all
+  zh-CN: 播放全部
+discover.no_hero:
+  en: No tracks to show
+  zh-CN: 暂无可播放歌曲
+discover.no_hero_hint:
+  en: Try another genre or check back later.
+  zh-CN: 换个曲风或稍后再来。
+discover.playlists_title:
+  en: Picked for you
+  zh-CN: 为你精选
+discover.playlists_note:
+  en: Real playlists from the catalog.
+  zh-CN: 来自曲库的真实歌单。
+discover.refresh:
+  en: Shuffle
+  zh-CN: 换一批
+discover.no_new_batch:
+  en: No new batch right now.
+  zh-CN: 暂时没有新的一批。
+discover.albums_title:
+  en: New albums
+  zh-CN: 新碟上架
+discover.albums_note:
+  en: New albums from the catalog.
+  zh-CN: 来自曲库的新专辑。
+discover.tags_note:
+  en: Genres from the catalog.
+  zh-CN: 来自曲库的曲风。
+discover.all:
+  en: All
+  zh-CN: 全部
+discover.browse_genre:
+  en: View genre
+  zh-CN: 查看曲风
 discover.no_playlists:
   en: No playlists to show
   zh-CN: 暂无歌单
@@ -540,23 +621,14 @@ discover.no_releases_hint:
   en: Check back soon for fresh albums.
   zh-CN: 稍后再来查看新专辑。
 discover.no_categories:
-  en: No categories available
-  zh-CN: 暂无分类
+  en: No genres available
+  zh-CN: 暂无曲风
 discover.no_categories_hint:
-  en: The catalog did not return any categories.
-  zh-CN: 曲库未返回任何分类。
+  en: The catalog did not return any genres.
+  zh-CN: 曲库未返回任何曲风。
 discover.explore_mood:
-  en: Explore by mood
-  zh-CN: 按心情探索
-discover.for_you:
-  en: For you
-  zh-CN: 为你推荐
-discover.new_releases:
-  en: New releases
-  zh-CN: 新发行
-discover.essentials:
-  en: Essentials
-  zh-CN: 经典精选
+  en: Explore by genre
+  zh-CN: 按曲风探索
 
 # Favorites
 favorites.nothing_to_play:
@@ -682,15 +754,38 @@ login.send_code:
 playlist.nothing_to_play:
   en: No songs to play in this playlist
   zh-CN: 歌单中没有可播放的歌曲
-playlist.save:
-  en: Save playlist
-  zh-CN: 保存歌单
-playlist.sign_in_save:
-  en: Sign in to save playlists
-  zh-CN: 登录后保存歌单
-playlist.save_unavailable:
-  en: Playlist saving is not available yet
-  zh-CN: 歌单保存功能尚未开放
+playlist.eyebrow:
+  en: PLAYLIST
+  zh-CN: 歌单
+playlist.play:
+  en: Play playlist
+  zh-CN: 播放歌单
+playlist.created_on:
+  en: Created %{date}
+  zh-CN: 创建于 %{date}
+playlist.updated_on:
+  en: Updated %{date}
+  zh-CN: 更新于 %{date}
+playlist.recent_saves:
+  en: Recently saved · %{count}
+  zh-CN: 最近收藏 · %{count}
+
+playlist.similar_songs:
+  en: Similar songs
+  zh-CN: 相似歌曲
+playlist.loading_similar_songs:
+  en: Finding similar songs...
+  zh-CN: 正在寻找相似歌曲…
+playlist.no_similar_songs:
+  en: No similar songs
+  zh-CN: 暂无相似歌曲
+playlist.no_similar_songs_hint:
+  en: Try another playlist to discover more music.
+  zh-CN: 换一个歌单也许会有新发现。
+
+playlist.tracks:
+  en: Tracks
+  zh-CN: 曲目
 playlist.sign_in_view:
   en: Sign in to view songs
   zh-CN: 登录后查看歌曲
@@ -720,9 +815,7 @@ queue.empty_hint:
 queue.up_next:
   en: Up next
   zh-CN: 接下来播放
-queue.hint:
-  en: Select a track to play it now, or use the arrows to change its position.
-  zh-CN: 选择曲目立即播放，或使用箭头调整顺序。
+
 queue.playing_selected:
   en: Playing selected track
   zh-CN: 正在播放所选曲目
@@ -754,6 +847,24 @@ search.no_results:
 search.hint:
   en: Type a title or artist, then press Enter to search.
   zh-CN: 输入歌曲名或艺术家，然后按回车搜索。
+search.no_results_hint:
+  en: Try a shorter keyword, or search with a different one.
+  zh-CN: 试试更短的关键词，或换一个关键词重试。
+search.filter_artists:
+  en: Artists
+  zh-CN: 歌手
+search.filter_playlists:
+  en: Playlists
+  zh-CN: 歌单
+search.filter_users:
+  en: Users
+  zh-CN: 用户
+search.results_for:
+  en: "Results for “%{query}”"
+  zh-CN: "“%{query}”的搜索结果"
+search.results_summary:
+  en: "Songs %{songs} · Albums %{albums} · Artists %{artists} · Playlists %{playlists} · Users %{users}"
+  zh-CN: "单曲 %{songs} · 专辑 %{albums} · 歌手 %{artists} · 歌单 %{playlists} · 用户 %{users}"
 
 # Songs
 songs.empty:
@@ -863,6 +974,9 @@ common.count_albums:
 common.count_tracks:
   en: "%{count} tracks"
   zh-CN: "%{count} 首曲目"
+common.view_description:
+  en: View description
+  zh-CN: 查看简介
 common.count_songs:
   en: "%{count} songs"
   zh-CN: "%{count} 首歌曲"
@@ -914,9 +1028,6 @@ queue.move_down:
 queue.track_number:
   en: "Track %{id}"
   zh-CN: "第 %{id} 首"
-discover.browsing_soon:
-  en: "Browsing %{category} coming soon"
-  zh-CN: "即将支持浏览 %{category}"
 discover.browse_category:
   en: "Browse %{category}"
   zh-CN: "浏览 %{category}"
@@ -962,6 +1073,9 @@ search.input_placeholder:
 search.cancelled:
   en: Search request was cancelled
   zh-CN: 搜索请求已取消
+search.rate_limited:
+  en: Too many requests. Please try again shortly.
+  zh-CN: 操作频繁，请稍候再试
 tray.show_window:
   en: Show Main Window
   zh-CN: 显示主窗口
@@ -992,3 +1106,24 @@ search.searching:
 common.load_failed:
   en: Couldn’t load this section
   zh-CN: 无法加载此部分内容
+common.follow:
+  en: Follow
+  zh-CN: 关注
+common.following:
+  en: Following
+  zh-CN: 已关注
+common.unfollow:
+  en: Unfollow
+  zh-CN: 取消关注
+common.processing:
+  en: Processing…
+  zh-CN: 处理中…
+search.follow_success:
+  en: Followed
+  zh-CN: 已关注
+search.unfollow_success:
+  en: Unfollowed
+  zh-CN: 已取消关注
+search.follow_failed:
+  en: Couldn’t update follow status
+  zh-CN: 无法更新关注状态

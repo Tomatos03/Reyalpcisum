@@ -5,12 +5,15 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::time::{Duration, Instant};
 
 mod auth;
 mod close_action;
 mod close_dialog;
+mod component;
 mod dialog;
+mod format;
 
 pub mod host;
 pub mod http;
@@ -52,17 +55,18 @@ use gpui::{
     Subscription, Task, Tiling, Window, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
     WindowDecorations, WindowOptions,
 };
-use reyalpcisum_core::library::model::Song;
+use reyalpcisum_core::library::model::{PlaylistMeta, Song};
 
 use reyalpcisum_core::player::controller::{PlayerControllerCommand, PlayerControllerEvent};
 use reyalpcisum_core::player::engine::list_audio_devices;
+use reyalpcisum_core::player::model::PlaybackState;
 use reyalpcisum_core::service::catalog::{
-    AlbumDetail, AlbumDynamic, AlbumRequest, ArtistAlbumRequest, CatalogAlbum, CatalogPlaylist,
-    PageRequest, UserPlaylistRequest, UserRequest,
+    AlbumDetail, AlbumDynamic, AlbumRequest, ArtistAlbumRequest, CatalogAlbum, CatalogPage,
+    CatalogPlaylist, PageRequest, SimiSongRequest, UserPlaylistRequest, UserRequest,
 };
 use reyalpcisum_core::service::cookie::CookieStore;
 use reyalpcisum_core::service::dto::{
-    LikeRequest, PlaylistDetailRequest, SearchRequest, SearchType,
+    LikeRequest, PlaylistDetailRequest, ResolvedSongUrl, SearchRequest, SearchType,
 };
 use reyalpcisum_core::service::music::{MusicService, ServiceError};
 use reyalpcisum_core::service::profile::{CachedSession, ProfileStore};
@@ -77,11 +81,13 @@ use close_action::CloseAction;
 use host::AppHost;
 use settings_store::{theme_index, StoredSettings};
 use state::{
-    AlbumDetailState, AuthSession, AuthState, CatalogState, CollectionKind, CollectionRef,
-    DiscoverState, DiscoverTab, HeartbeatSession, HomeState, LibraryFilter, LibraryState,
-    LikedState, LoginTab, NavPage, NavigationState, PlaylistDetailState, ProgressState, QrStatus,
-    ScrollHandles, SearchFilter, SearchState, SettingsUiState, SharedState, Tasks, ThemeChoice,
-    ToastState, ViewState, PLAYLIST_PAGE_SONGS, SEARCH_PAGE_ALBUMS, SEARCH_PAGE_SONGS,
+    favorite_for, AlbumDetailState, AuthSession, AuthState, CatalogState, CollectionKind,
+    CollectionRef, DiscoverState, DiscoverTab, FollowTarget, HeartbeatSession, HomeState,
+    LazySection, LibraryFilter, LibraryState, LikedState, LoginTab, NavPage, NavigationState,
+    PlaylistDetailState, ProgressState, QrStatus, ScrollHandles, SearchFilter, SearchState,
+    SettingsUiState, SharedState, Tasks, ThemeChoice, ToastState, ViewState, PLAYLIST_PAGE_SONGS,
+    SEARCH_PAGE_ALBUMS, SEARCH_PAGE_ARTISTS, SEARCH_PAGE_PLAYLISTS, SEARCH_PAGE_SONGS,
+    SEARCH_PAGE_USERS,
 };
 
 /// 启动时读取持久化语言；在创建组件与窗口前应用到全局 locale。
@@ -210,10 +216,25 @@ const HOME_ALBUM_LIMIT: u32 = 6;
 const LIBRARY_SONG_LIMIT: u32 = 200;
 const LIBRARY_ALBUM_LIMIT: u32 = 200;
 const PLAYLIST_LIMIT: u32 = 60;
-const DISCOVER_LIMIT: u32 = 30;
+/// 歌单详情「相似歌曲」最多保留几首。
+const SIMILAR_SONG_LIMIT: usize = 8;
+/// Discover Hero 一次展示的曲目数。
+const DISCOVER_HERO_LIMIT: u32 = 20;
+/// Discover「为你精选」与「换一批」每页的歌单数。
+const DISCOVER_PLAYLIST_LIMIT: u32 = 9;
+/// Discover「查看全部」每页的新碟数。
+const DISCOVER_ALBUM_PAGE: u32 = 12;
 const LIKED_DETAIL_LIMIT: usize = 200;
 /// 搜索队列后台补页每页请求的歌曲数。
 const SEARCH_QUEUE_BACKFILL_PAGE: u32 = 50;
+/// 搜索命中的首次冷却时长，连续命中按 2 的幂递增。
+const SEARCH_RATE_LIMIT_BASE_COOLDOWN: Duration = Duration::from_secs(10);
+/// 搜索冷却上限，避免连续命中后无限等待。
+const SEARCH_RATE_LIMIT_MAX_COOLDOWN: Duration = Duration::from_secs(300);
+/// 搜索队列后台补页最多补到多少首，防止极端结果数把请求打到限流。
+const SEARCH_QUEUE_BACKFILL_MAX: u32 = 300;
+/// 搜索队列后台补页每页之间的间隔，逐页请求而非瞬间打满。
+const SEARCH_QUEUE_BACKFILL_INTERVAL: Duration = Duration::from_millis(1200);
 /// 曲目列表首屏行数，也是滚动到底时一次展开的行数。
 const LIST_PAGE_STEP: usize = 40;
 /// 喜欢列表详情按页补齐的后续页大小。
@@ -259,6 +280,12 @@ fn end_notice_for_result(added: usize, has_more: bool) -> bool {
     added == 0 || !has_more
 }
 
+/// 连续被限流的搜索请求需要等待多久；命中次数越多等待越久，并封顶。
+fn search_cooldown(strikes: u32) -> Duration {
+    let factor = 1u32 << strikes.saturating_sub(1).min(5);
+    (SEARCH_RATE_LIMIT_BASE_COOLDOWN * factor).min(SEARCH_RATE_LIMIT_MAX_COOLDOWN)
+}
+
 /// 心动队列：当前歌曲固定在队首，推荐按原顺序去重并排除当前歌曲。
 fn build_heartbeat_queue(
     seed_song_id: u64,
@@ -273,6 +300,16 @@ fn build_heartbeat_queue(
         }
     }
     queue
+}
+
+/// 详情页一次请求拿到的曲目、元数据与附加区块。
+///
+/// 歌单与专辑共用同一套加载流程，用具名结构体代替长元组。
+struct CollectionDetailLoad {
+    detail: AlbumDetail,
+    playlist_meta: Option<PlaylistMeta>,
+    songs: Vec<Song>,
+    dynamic: Option<AlbumDynamic>,
 }
 
 /// 整条队列是否仍是同一组歌曲；随机播放或拖动排序不算整条替换。
@@ -292,13 +329,19 @@ pub struct AppView {
     /// 歌单/专辑详情页的曲目分页。
     playlist_detail: PlaylistDetailState,
     create_playlist_open: bool,
-    /// 专辑简介被截断时打开的全文阅读弹窗。
-    album_description_open: bool,
+    /// 歌单/专辑简介被截断时打开的全文阅读弹窗。
+    description_open: bool,
 
     /// 登录会话与登录页表单。
     auth: AuthSession,
     /// 从列表开始一次新播放时递增；旧搜索补页任务据此停止。
     playback_generation: u64,
+    /// 从封面卡启动的当前合集；仅在当前歌曲与播放状态仍有效时对外报告。
+    playing_collection: Option<(CollectionKind, u64)>,
+    /// 正在加载详情的合集，防止同一合集加载中重复点击。
+    collection_play_pending: Option<(CollectionKind, u64)>,
+    /// 合集播放请求序号；过期回调据此丢弃。
+    collection_play_request: u64,
     /// 首页最近歌曲点击后等待完整最近列表的请求序号；新点击会让旧请求失效。
     home_recent_request: u64,
     /// 播放队列页按需加载的歌曲详情缓存。
@@ -318,7 +361,7 @@ pub struct AppView {
     albums_revision: u64,
     /// 专辑详情头部的元数据与末尾推荐。
     album_detail: AlbumDetailState,
-    /// 发现页：推荐歌单、新碟与分类。
+    /// Discover 页：Hero、为你精选、新碟与曲风。
     discover: DiscoverState,
     /// 首页三块数据各自持有加载状态，避免一处失败拖垮整页。
     home: HomeState,
@@ -377,6 +420,53 @@ enum HomeLoadState {
     Failed(String),
 }
 
+/// Discover 的每次网络请求都单独套 15 秒超时，避免某个接口卡住骨架屏。
+async fn discover_request<T>(
+    future: impl Future<Output = Result<T, ServiceError>>,
+) -> Result<T, ServiceError> {
+    tokio::time::timeout(Duration::from_secs(15), future)
+        .await
+        .unwrap_or_else(|_| Err(ServiceError::Request(t!("common.timeout").to_string())))
+}
+
+/// 日推 Hero 没有 offset，包装成不可继续翻页的分页结果。
+fn daily_page(items: Vec<Song>) -> CatalogPage<Song> {
+    CatalogPage {
+        items,
+        next_cursor: 0,
+        has_more: false,
+    }
+}
+
+/// 把单个区块的结果转成独立状态；游客的 301 只提示登录，不视为会话失效。
+fn apply_discover_section<T>(
+    result: Result<T, ServiceError>,
+    signed_in: bool,
+    apply: impl FnOnce(T),
+) -> HomeLoadState {
+    match result {
+        Ok(value) => {
+            apply(value);
+            HomeLoadState::Ready
+        }
+        Err(ServiceError::AuthRequired(_)) if !signed_in => {
+            HomeLoadState::Failed(t!("discover.sign_in_hint").to_string())
+        }
+        Err(error) => {
+            eprintln!("Discover section failed: {error}");
+            HomeLoadState::Failed(error.to_string())
+        }
+    }
+}
+
+fn same_songs(old: &[Song], new: &[Song]) -> bool {
+    !old.is_empty() && old.len() == new.len() && old.iter().zip(new).all(|(a, b)| a.id() == b.id())
+}
+
+fn same_playlists(old: &[CatalogPlaylist], new: &[CatalogPlaylist]) -> bool {
+    !old.is_empty() && old.len() == new.len() && old.iter().zip(new).all(|(a, b)| a.id == b.id)
+}
+
 /// 播放条心动模式的会话状态；不是 `PlaybackMode` 的第四种模式。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum HeartbeatState {
@@ -397,7 +487,6 @@ enum HeartbeatFailure {
 pub(super) enum SongListSource {
     Library,
     Liked,
-    Playlist,
 }
 
 impl AppView {
@@ -420,15 +509,12 @@ impl AppView {
         focus_handle.focus(window, cx);
         let progress = host.progress.clone();
         let smooth_scroll = cx.new(|_| smooth_scroll::SmoothScroll::new(true));
-        let player_progress = cx.new(|cx| {
-            player::PlayerProgressView::new(cx, shared.clone(), progress.clone())
-        });
-        let volume_control = cx.new(|cx| {
-            player::VolumeControlView::new(cx, shared.clone(), host.volume.clone())
-        });
-        let immersive_volume = cx.new(|cx| {
-            immersive::ImmersiveVolumeView::new(cx, shared.clone(), host.volume.clone())
-        });
+        let player_progress =
+            cx.new(|cx| player::PlayerProgressView::new(cx, shared.clone(), progress.clone()));
+        let volume_control =
+            cx.new(|cx| player::VolumeControlView::new(cx, shared.clone(), host.volume.clone()));
+        let immersive_volume = cx
+            .new(|cx| immersive::ImmersiveVolumeView::new(cx, shared.clone(), host.volume.clone()));
         let immersive_lyrics = cx.new(|cx| {
             immersive::ImmersiveLyricsView::new(
                 cx,
@@ -450,7 +536,10 @@ impl AppView {
         let subscription =
             cx.subscribe_in(&query, window, |this, state, event, _, cx| match event {
                 InputEvent::PressEnter { .. } => {
-                    let text = state.read(cx).value().to_string();
+                    let text = state.read(cx).value().trim().to_string();
+                    if text.is_empty() {
+                        return;
+                    }
                     this.search.query = text.clone();
                     this.search.filter = SearchFilter::All;
                     this.go_to_view(NavPage::Search, None, cx);
@@ -572,6 +661,7 @@ impl AppView {
                     this.song_row_cache.clear();
                     this.search.song_views = RefCell::new(None);
                     this.search.album_views = RefCell::new(None);
+                    this.search.playlist_views = RefCell::new(None);
                     i18n::switch(choice, cx);
                     this.sync_locale_placeholders(window, cx);
                     this.host.tray_refresh_labels();
@@ -779,6 +869,8 @@ impl AppView {
             playlist_detail: PlaylistDetailState {
                 songs: Vec::new(),
                 song_ids: Vec::new(),
+                similar_songs: Vec::new(),
+                meta: PlaylistMeta::default(),
                 song_cursor: 0,
                 more_loading: false,
                 more_error: None,
@@ -786,10 +878,11 @@ impl AppView {
                 last_scroll_load: None,
                 visible: LIST_PAGE_STEP,
                 detail_state: HomeLoadState::Idle,
+                similar_state: HomeLoadState::Idle,
                 revision: 0,
             },
             create_playlist_open: false,
-            album_description_open: false,
+            description_open: false,
             auth: AuthSession {
                 auth_state,
                 session_refreshable,
@@ -816,6 +909,9 @@ impl AppView {
                 restore_task: Task::ready(()),
             },
             playback_generation: 0,
+            playing_collection: None,
+            collection_play_pending: None,
+            collection_play_request: 0,
             home_recent_request: 0,
             queue_songs: HashMap::new(),
             queue_song_pending: HashSet::new(),
@@ -849,6 +945,8 @@ impl AppView {
                 end_notice: false,
                 state: HomeLoadState::Idle,
                 revision: 0,
+                epoch: 0,
+                mutation_seq: 0,
             },
             library_albums: Vec::new(),
             library_albums_state: HomeLoadState::Idle,
@@ -857,15 +955,9 @@ impl AppView {
                 meta: AlbumDetail::default(),
                 dynamic: None,
                 similar: Vec::new(),
+                similar_state: HomeLoadState::Idle,
             },
-            discover: DiscoverState {
-                playlists: Vec::new(),
-                albums: Vec::new(),
-                categories: Vec::new(),
-                state: HomeLoadState::Idle,
-                revision: 0,
-                tab: DiscoverTab::ForYou,
-            },
+            discover: DiscoverState::default(),
             home: HomeState {
                 user: cached_profile,
                 user_state: cached_home_state,
@@ -879,25 +971,52 @@ impl AppView {
                 query: String::new(),
                 songs: Vec::new(),
                 albums: Vec::new(),
+                artists: Vec::new(),
+                playlists: Vec::new(),
+                users: Vec::new(),
                 song_count: 0,
                 album_count: 0,
+                artist_count: 0,
+                playlist_count: 0,
+                user_count: 0,
                 song_has_more: false,
                 album_has_more: false,
+                artist_has_more: false,
+                playlist_has_more: false,
+                user_has_more: false,
                 song_more_loading: false,
                 album_more_loading: false,
+                artist_more_loading: false,
+                playlist_more_loading: false,
+                user_more_loading: false,
                 song_end_notice: false,
                 album_end_notice: false,
+                artist_end_notice: false,
+                playlist_end_notice: false,
+                user_end_notice: false,
                 status: SearchStatus::Idle,
                 filter: SearchFilter::All,
                 song_cursor: 0,
                 album_cursor: 0,
+                artist_cursor: 0,
+                playlist_cursor: 0,
+                user_cursor: 0,
                 last_scroll_load: None,
+                rate_limit_until: None,
+                rate_limit_strikes: 0,
                 revision: 0,
+                follow_pending: HashSet::new(),
+                follow_hovered: HashSet::new(),
+                follow_tasks: HashMap::new(),
                 song_views: RefCell::new(None),
                 album_views: RefCell::new(None),
+                playlist_views: RefCell::new(None),
                 search_task: Task::ready(()),
                 song_more_task: Task::ready(()),
                 album_more_task: Task::ready(()),
+                artist_more_task: Task::ready(()),
+                playlist_more_task: Task::ready(()),
+                user_more_task: Task::ready(()),
                 queue_task: Task::ready(()),
             },
             song_row_cache: SongRowCache::default(),
@@ -972,7 +1091,7 @@ impl AppView {
             ],
         };
         view.restore_session(cx);
-        // 发现页依赖的 catalog 接口不需要登录，启动即加载，与账号状态解耦。
+        // Discover 页依赖的 catalog 接口不需要登录，启动即加载，与账号状态解耦。
         view.load_discover(cx);
         view
     }
@@ -988,7 +1107,7 @@ impl AppView {
         // Restoring 也需要发起校验请求，只有明确的 SignedOut 才跳过。
         if self.auth.auth_state == AuthState::SignedOut {
             self.clear_account_data();
-            // 发现页不依赖登录：游客也能看到推荐歌单与新碟。
+            // Discover 页不依赖登录：游客也能看到推荐歌单与新碟。
             self.load_discover(cx);
             cx.notify();
             return;
@@ -1051,7 +1170,8 @@ impl AppView {
                 let mut invalid_session = false;
                 match user {
                     Ok(Some(profile)) => {
-                        let session = CachedSession::new(profile.clone(), view.auth.session_refreshable);
+                        let session =
+                            CachedSession::new(profile.clone(), view.auth.session_refreshable);
                         if let Some(store) = &view.auth.profile_store {
                             if let Err(error) = store.save(&session) {
                                 eprintln!("Saving session cache failed: {error}");
@@ -1123,16 +1243,21 @@ impl AppView {
         self.search.reset();
         self.library.reset();
         self.liked.reset();
+        // 账号切换后立即清掉桌面歌词喜欢态；UI 从已清空的集合派生。
+        reyalpcisum_desktop_lyrics::set_liked(false);
         self.albums_revision += 1;
         self.discover.reset();
         self.catalog.reset();
         self.heartbeat.reset();
+        // 退出账号后不再需要推荐结果，取消仍在飞行的请求。
+        self.tasks.playlist_similar_task = Task::ready(());
+        self.tasks.album_related_task = Task::ready(());
         self.library_albums.clear();
         self.library_albums_state = HomeLoadState::Idle;
         self.navigation.clear_collection();
         self.playlist_detail.reset();
         self.album_detail.reset();
-        self.album_description_open = false;
+        self.description_open = false;
         self.song_row_cache.clear();
     }
 
@@ -1179,8 +1304,8 @@ impl AppView {
         self.song_row_cache.clear();
         self.liked.revision += 1;
         let revision = self.liked.revision;
-        self.liked.song_ids.clear();
-        self.liked.songs.clear();
+        let mutation_seq = self.liked.mutation_seq;
+        // 刷新期间保留旧集合：切歌仍要从已喜欢的权威集合派生按钮状态。
         self.liked.song_cursor = 0;
         self.liked.more_loading = false;
         self.liked.more_error = None;
@@ -1209,6 +1334,14 @@ impl AppView {
                 if this.liked.revision != revision {
                     return;
                 }
+                if this.liked.mutation_seq != mutation_seq {
+                    // 已有更新的本地点赞写入，旧快照不能把它们覆盖回去。
+                    this.liked.state = HomeLoadState::Ready;
+                    let current = this.shared.read(cx).player().song_id();
+                    this.sync_favorite(current);
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok((ids, songs)) => {
                         this.liked.song_ids = ids;
@@ -1218,6 +1351,8 @@ impl AppView {
                         this.liked.more_loading = false;
                         this.liked.more_error = None;
                         this.liked.state = HomeLoadState::Ready;
+                        let current_song_id = this.shared.read(cx).player().song_id();
+                        this.sync_favorite(current_song_id);
                     }
                     Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
                     Err(error) => {
@@ -1292,13 +1427,15 @@ impl AppView {
     /// 列表复用页面滚动条：滚到阈值就推进喜欢列表的下一页。
     fn maybe_load_liked_more(&mut self, cx: &mut Context<Self>) {
         let viewing_liked = self.navigation.nav == NavPage::Favorites
-            || (self.navigation.nav == NavPage::Songs && self.library.filter == LibraryFilter::Liked);
+            || (self.navigation.nav == NavPage::Songs
+                && self.library.filter == LibraryFilter::Liked);
         if !should_auto_load(
             self.settings_ui.load_more_on_scroll,
             self.page_forces_button_load(),
             viewing_liked && self.content_near_bottom(),
             self.liked.more_loading,
-            self.liked.last_load
+            self.liked
+                .last_load
                 .is_some_and(|at| at.elapsed() < LOAD_MORE_THROTTLE),
         ) {
             return;
@@ -1351,79 +1488,484 @@ impl AppView {
         });
     }
 
-    /// 发现页数据：推荐歌单、新碟与曲风分类互不依赖，一起刷新。
+    /// Discover 完整刷新：曲风标签、Hero、为你精选与新碟互不阻塞。
     fn load_discover(&mut self, cx: &mut Context<Self>) {
-        self.discover.revision += 1;
+        self.discover.revision = self.discover.revision.wrapping_add(1);
+        self.discover.aux_revision = self.discover.aux_revision.wrapping_add(1);
         let revision = self.discover.revision;
+        let aux_revision = self.discover.aux_revision;
+        let signed_in = self.auth.auth_state.is_signed_in();
+        let tab = self.discover.tab.clone();
+
+        self.discover.hero_songs.clear();
         self.discover.playlists.clear();
         self.discover.albums.clear();
-        self.discover.categories.clear();
-        self.discover.state = HomeLoadState::Loading;
+        self.discover.style_tags.clear();
+        self.discover.hero_state = HomeLoadState::Loading;
+        self.discover.playlists_state = HomeLoadState::Loading;
+        self.discover.albums_state = HomeLoadState::Loading;
+        self.discover.tags_state = HomeLoadState::Loading;
+        self.discover.hero_cursor = 0;
+        self.discover.hero_has_more = false;
+        self.discover.playlist_cursor = 0;
+        self.discover.playlist_before = 0;
+        self.discover.playlists_has_more = false;
+        self.discover.playlists_loading = false;
+        self.discover.playlists_notice = None;
+        self.discover.album_offset = 0;
+        self.discover.albums_expanded = false;
+        self.discover.albums_has_more = false;
+        self.discover.albums_loading = false;
+        self.discover.albums_notice = None;
+
         let service = self.service.clone();
         let view = cx.entity().downgrade();
+        let task_tab = tab.clone();
         self.tasks.discover_task = cx.spawn(async move |_, cx| {
-            let (playlists, albums, categories) = runtime::scope(async move {
-                let request = PageRequest::new(DISCOVER_LIMIT, 0);
-                // 网络卡住时也要给骨架屏一个明确结局，而不是无限 Loading。
-                tokio::time::timeout(Duration::from_secs(15), async {
-                    (
-                        service.recommended_playlists(&request).await,
-                        service.newest_albums().await,
-                        service.playlist_categories().await,
-                    )
-                })
-                .await
-                .unwrap_or_else(|_| {
-                    let error = || ServiceError::Request(t!("common.timeout").to_string());
-                    (
-                        Err::<Vec<CatalogPlaylist>, _>(error()),
-                        Err::<Vec<CatalogAlbum>, _>(error()),
-                        Err::<Vec<String>, _>(error()),
-                    )
-                })
+            let (tags, hero, playlists, albums) = runtime::scope(async move {
+                let hero = async {
+                    match &task_tab {
+                        DiscoverTab::Daily if signed_in => {
+                            discover_request(service.recommended_songs())
+                                .await
+                                .map(daily_page)
+                        }
+                        DiscoverTab::Daily => {
+                            discover_request(service.recommended_new_songs(DISCOVER_HERO_LIMIT))
+                                .await
+                                .map(daily_page)
+                        }
+                        DiscoverTab::Style { tag_id, .. } => {
+                            discover_request(service.style_songs(*tag_id, DISCOVER_HERO_LIMIT, 0))
+                                .await
+                        }
+                    }
+                };
+                let playlists =
+                    async {
+                        match &task_tab {
+                            DiscoverTab::Daily => discover_request(service.recommended_playlists(
+                                &PageRequest::new(DISCOVER_PLAYLIST_LIMIT, 0),
+                            ))
+                            .await
+                            .map(|items| CatalogPage {
+                                items,
+                                next_cursor: 0,
+                                has_more: true,
+                            }),
+                            DiscoverTab::Style { tag_id, .. } => {
+                                discover_request(service.style_playlists(
+                                    *tag_id,
+                                    DISCOVER_PLAYLIST_LIMIT,
+                                    0,
+                                ))
+                                .await
+                            }
+                        }
+                    };
+                futures::join!(
+                    discover_request(service.style_tags()),
+                    hero,
+                    playlists,
+                    discover_request(service.newest_albums()),
+                )
+            })
+            .await;
+
+            let _ = view.update(cx, |this, cx| {
+                let hero_current = this.discover.revision == revision;
+                let aux_current = this.discover.aux_revision == aux_revision;
+                if !hero_current && !aux_current {
+                    return;
+                }
+                // 只有当前代际的鉴权失败才清理会话，避免切换场景后的旧响应误伤账号。
+                let auth_failed = hero_current
+                    && (matches!(&hero, Err(ServiceError::AuthRequired(_)))
+                        || matches!(&playlists, Err(ServiceError::AuthRequired(_))))
+                    || aux_current
+                        && (matches!(&tags, Err(ServiceError::AuthRequired(_)))
+                            || matches!(&albums, Err(ServiceError::AuthRequired(_))));
+                if auth_failed && signed_in && this.auth.auth_state.is_signed_in() {
+                    this.invalidate_session();
+                    this.load_discover(cx);
+                    cx.notify();
+                    return;
+                }
+
+                if hero_current {
+                    let daily = matches!(tab, DiscoverTab::Daily);
+                    let hero_state = apply_discover_section(hero, signed_in, |page| {
+                        this.discover.hero_songs = page.items;
+                        this.discover.hero_cursor = page.next_cursor;
+                        this.discover.hero_has_more = page.has_more;
+                    });
+                    this.discover.hero_state = hero_state;
+
+                    let playlists_state = apply_discover_section(playlists, signed_in, |page| {
+                        this.discover.playlists = page.items;
+                        if daily {
+                            // 日推歌单来自无 offset 的 personalized；「换一批」改走精品歌单。
+                            this.discover.playlist_before = 0;
+                            this.discover.playlist_cursor = 0;
+                            this.discover.playlists_has_more = true;
+                        } else {
+                            this.discover.playlist_cursor = page.next_cursor;
+                            this.discover.playlists_has_more = page.has_more;
+                        }
+                    });
+                    this.discover.playlists_state = playlists_state;
+                }
+
+                if aux_current {
+                    let albums_state = apply_discover_section(albums, signed_in, |items| {
+                        this.discover.album_offset = items.len() as u32;
+                        this.discover.albums_has_more = true;
+                        this.discover.albums = items;
+                    });
+                    this.discover.albums_state = albums_state;
+                    if !matches!(this.discover.albums_state, HomeLoadState::Ready) {
+                        // 首屏新碟失败时仍允许「查看全部」直接尝试 `album_new`。
+                        this.discover.albums_has_more = true;
+                    }
+
+                    this.discover.tags_state = apply_discover_section(tags, signed_in, |tags| {
+                        this.discover.style_tags = tags;
+                    });
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// 切换 Discover 场景：只重载 Hero 与「为你精选」，新碟与曲风标签保持不动。
+    fn select_discover_tab(&mut self, tab: DiscoverTab, cx: &mut Context<Self>) {
+        if self.discover.tab == tab {
+            return;
+        }
+        self.discover.tab = tab.clone();
+        self.discover.revision = self.discover.revision.wrapping_add(1);
+        let revision = self.discover.revision;
+        let signed_in = self.auth.auth_state.is_signed_in();
+
+        self.discover.hero_songs.clear();
+        self.discover.playlists.clear();
+        self.discover.hero_state = HomeLoadState::Loading;
+        self.discover.playlists_state = HomeLoadState::Loading;
+        self.discover.hero_cursor = 0;
+        self.discover.hero_has_more = false;
+        self.discover.playlist_cursor = 0;
+        self.discover.playlist_before = 0;
+        self.discover.playlists_has_more = false;
+        self.discover.playlists_loading = false;
+        self.discover.playlists_notice = None;
+
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        let task_tab = tab.clone();
+        self.tasks.discover_tab_task = cx.spawn(async move |_, cx| {
+            let (hero, playlists) = runtime::scope(async move {
+                let hero = async {
+                    match &task_tab {
+                        DiscoverTab::Daily if signed_in => {
+                            discover_request(service.recommended_songs())
+                                .await
+                                .map(daily_page)
+                        }
+                        DiscoverTab::Daily => {
+                            discover_request(service.recommended_new_songs(DISCOVER_HERO_LIMIT))
+                                .await
+                                .map(daily_page)
+                        }
+                        DiscoverTab::Style { tag_id, .. } => {
+                            discover_request(service.style_songs(*tag_id, DISCOVER_HERO_LIMIT, 0))
+                                .await
+                        }
+                    }
+                };
+                let playlists =
+                    async {
+                        match &task_tab {
+                            DiscoverTab::Daily => discover_request(service.recommended_playlists(
+                                &PageRequest::new(DISCOVER_PLAYLIST_LIMIT, 0),
+                            ))
+                            .await
+                            .map(|items| CatalogPage {
+                                items,
+                                next_cursor: 0,
+                                has_more: true,
+                            }),
+                            DiscoverTab::Style { tag_id, .. } => {
+                                discover_request(service.style_playlists(
+                                    *tag_id,
+                                    DISCOVER_PLAYLIST_LIMIT,
+                                    0,
+                                ))
+                                .await
+                            }
+                        }
+                    };
+                futures::join!(hero, playlists)
+            })
+            .await;
+
+            let _ = view.update(cx, |this, cx| {
+                if this.discover.revision != revision {
+                    return;
+                }
+                let auth_failed = matches!(&hero, Err(ServiceError::AuthRequired(_)))
+                    || matches!(&playlists, Err(ServiceError::AuthRequired(_)));
+                if auth_failed && signed_in {
+                    this.invalidate_session();
+                    this.load_discover(cx);
+                    cx.notify();
+                    return;
+                }
+                let daily = matches!(tab, DiscoverTab::Daily);
+                this.discover.hero_state = apply_discover_section(hero, signed_in, |page| {
+                    this.discover.hero_songs = page.items;
+                    this.discover.hero_cursor = page.next_cursor;
+                    this.discover.hero_has_more = page.has_more;
+                });
+                this.discover.playlists_state =
+                    apply_discover_section(playlists, signed_in, |page| {
+                        this.discover.playlists = page.items;
+                        if daily {
+                            this.discover.playlist_before = 0;
+                            this.discover.playlist_cursor = 0;
+                            this.discover.playlists_has_more = true;
+                        } else {
+                            this.discover.playlist_cursor = page.next_cursor;
+                            this.discover.playlists_has_more = page.has_more;
+                        }
+                    });
+                cx.notify();
+            });
+        });
+    }
+
+    /// 「换一批」：日推场景轮换精品歌单；曲风场景推进歌曲与歌单游标。
+    fn refresh_discover_playlists(&mut self, cx: &mut Context<Self>) {
+        if self.discover.playlists_loading {
+            return;
+        }
+        let tab = self.discover.tab.clone();
+        if matches!(tab, DiscoverTab::Daily) {
+            if !self.discover.playlists_has_more && !self.discover.playlists.is_empty() {
+                self.discover.playlists_notice = Some(t!("load_more.end_hint").to_string());
+                cx.notify();
+                return;
+            }
+        } else if !self.discover.playlists_has_more && !self.discover.hero_has_more {
+            self.discover.playlists_notice = Some(t!("load_more.end_hint").to_string());
+            cx.notify();
+            return;
+        }
+
+        let revision = self.discover.revision;
+        let signed_in = self.auth.auth_state.is_signed_in();
+        let before = self.discover.playlist_before;
+        let playlist_cursor = self.discover.playlist_cursor;
+        let hero_cursor = self.discover.hero_cursor;
+        let hero_has_more = self.discover.hero_has_more;
+        let playlists_has_more = self.discover.playlists_has_more;
+        self.discover.playlists_loading = true;
+        self.discover.playlists_notice = None;
+
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        let task_tab = tab.clone();
+        self.tasks.discover_more_task = cx.spawn(async move |_, cx| {
+            let (hero, playlists) = runtime::scope(async move {
+                match task_tab {
+                    DiscoverTab::Daily => {
+                        let page = discover_request(service.highquality_playlists(
+                            "全部",
+                            before,
+                            DISCOVER_PLAYLIST_LIMIT,
+                        ))
+                        .await;
+                        (None::<Result<CatalogPage<Song>, ServiceError>>, Some(page))
+                    }
+                    DiscoverTab::Style { tag_id, .. } => {
+                        let hero = async {
+                            if hero_has_more {
+                                Some(
+                                    discover_request(service.style_songs(
+                                        tag_id,
+                                        DISCOVER_HERO_LIMIT,
+                                        hero_cursor,
+                                    ))
+                                    .await,
+                                )
+                            } else {
+                                None
+                            }
+                        };
+                        let playlists = async {
+                            if playlists_has_more {
+                                Some(
+                                    discover_request(service.style_playlists(
+                                        tag_id,
+                                        DISCOVER_PLAYLIST_LIMIT,
+                                        playlist_cursor,
+                                    ))
+                                    .await,
+                                )
+                            } else {
+                                None
+                            }
+                        };
+                        futures::join!(hero, playlists)
+                    }
+                }
             })
             .await;
             let _ = view.update(cx, |this, cx| {
                 if this.discover.revision != revision {
                     return;
                 }
-                let auth_failed = matches!(&playlists, Err(ServiceError::AuthRequired(_)))
-                    || matches!(&albums, Err(ServiceError::AuthRequired(_)))
-                    || matches!(&categories, Err(ServiceError::AuthRequired(_)));
-                if auth_failed {
-                    if this.auth.auth_state.is_signed_in() {
-                        this.invalidate_session();
-                    } else {
-                        // 游客访问需要登录的推荐接口时只是提示登录，不把游客态当成会话失效。
-                        this.discover.state =
-                            HomeLoadState::Failed(t!("discover.sign_in_hint").to_string());
-                    }
+                this.discover.playlists_loading = false;
+                let auth_failed = matches!(&hero, Some(Err(ServiceError::AuthRequired(_))))
+                    || matches!(&playlists, Some(Err(ServiceError::AuthRequired(_))));
+                if auth_failed && signed_in {
+                    this.invalidate_session();
+                    this.load_discover(cx);
                     cx.notify();
                     return;
                 }
-                let failure = if let Err(error) = &playlists {
-                    Some(error.to_string())
-                } else if let Err(error) = &albums {
-                    Some(error.to_string())
-                } else {
-                    categories.as_ref().err().map(ToString::to_string)
-                };
-                if let Ok(items) = playlists {
-                    this.discover.playlists = items;
-                }
-                if let Ok(items) = albums {
-                    this.discover.albums = items;
-                }
-                if let Ok(items) = categories {
-                    this.discover.categories = items;
-                }
-                this.discover.state = match failure {
-                    Some(message) => {
-                        eprintln!("Discover failed: {message}");
-                        HomeLoadState::Failed(message)
+
+                let mut notice = None;
+                if let Some(result) = hero {
+                    match result {
+                        Ok(page) => {
+                            let same = same_songs(&this.discover.hero_songs, &page.items);
+                            this.discover.hero_songs = page.items;
+                            this.discover.hero_cursor = page.next_cursor;
+                            this.discover.hero_has_more = page.has_more;
+                            this.discover.hero_state = HomeLoadState::Ready;
+                            if same {
+                                notice = Some(t!("discover.no_new_batch").to_string());
+                            }
+                        }
+                        Err(ServiceError::AuthRequired(_)) if !signed_in => {
+                            notice = Some(t!("discover.sign_in_hint").to_string());
+                        }
+                        Err(error) => {
+                            eprintln!("Discover hero refresh failed: {error}");
+                            notice = Some(error.to_string());
+                        }
                     }
-                    None => HomeLoadState::Ready,
-                };
+                }
+                if let Some(result) = playlists {
+                    match result {
+                        Ok(page) => {
+                            let same = same_playlists(&this.discover.playlists, &page.items);
+                            let next = page.next_cursor;
+                            this.discover.playlists = page.items;
+                            this.discover.playlists_has_more = page.has_more;
+                            if matches!(tab, DiscoverTab::Daily) {
+                                this.discover.playlist_before = next;
+                            } else {
+                                this.discover.playlist_cursor = next;
+                            }
+                            this.discover.playlists_state = HomeLoadState::Ready;
+                            if same {
+                                notice = Some(t!("discover.no_new_batch").to_string());
+                            }
+                        }
+                        Err(ServiceError::AuthRequired(_)) if !signed_in => {
+                            notice = Some(t!("discover.sign_in_hint").to_string());
+                        }
+                        Err(error) => {
+                            eprintln!("Discover playlists refresh failed: {error}");
+                            notice = Some(error.to_string());
+                        }
+                    }
+                }
+                if notice.is_none()
+                    && !this.discover.playlists_has_more
+                    && !this.discover.hero_has_more
+                {
+                    notice = Some(t!("load_more.end_hint").to_string());
+                }
+                this.discover.playlists_notice = notice;
+                cx.notify();
+            });
+        });
+    }
+
+    /// 「查看全部」：通过 `album_new` 继续加载真实专辑，并按 ID 去重。
+    fn load_more_discover_albums(&mut self, cx: &mut Context<Self>) {
+        if self.discover.albums_loading {
+            return;
+        }
+        if !self.discover.albums_has_more {
+            if !self.discover.albums.is_empty() {
+                self.discover.albums_notice = Some(t!("load_more.end_hint").to_string());
+                cx.notify();
+            }
+            return;
+        }
+        let aux_revision = self.discover.aux_revision;
+        let signed_in = self.auth.auth_state.is_signed_in();
+        let offset = self.discover.album_offset;
+        self.discover.albums_loading = true;
+        self.discover.albums_notice = None;
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.tasks.discover_album_more_task = cx.spawn(async move |_, cx| {
+            let result = runtime::scope(discover_request(service.new_albums(
+                "ALL",
+                DISCOVER_ALBUM_PAGE,
+                offset,
+            )))
+            .await;
+            let _ = view.update(cx, |this, cx| {
+                if this.discover.aux_revision != aux_revision {
+                    return;
+                }
+                this.discover.albums_loading = false;
+                if matches!(&result, Err(ServiceError::AuthRequired(_))) && signed_in {
+                    this.invalidate_session();
+                    this.load_discover(cx);
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(items) => {
+                        let returned = items.len() as u32;
+                        let mut seen: HashSet<u64> =
+                            this.discover.albums.iter().map(|album| album.id).collect();
+                        let mut added = 0usize;
+                        for album in items {
+                            if seen.insert(album.id) {
+                                this.discover.albums.push(album);
+                                added += 1;
+                            }
+                        }
+                        this.discover.album_offset =
+                            this.discover.album_offset.saturating_add(returned);
+                        if added > 0 {
+                            this.discover.albums_expanded = true;
+                        }
+                        this.discover.albums_has_more = returned >= DISCOVER_ALBUM_PAGE;
+                        this.discover.albums_state = HomeLoadState::Ready;
+                        if returned == 0 {
+                            this.discover.albums_notice =
+                                Some(t!("load_more.end_hint").to_string());
+                        } else if added == 0 {
+                            this.discover.albums_notice =
+                                Some(t!("discover.no_new_batch").to_string());
+                        }
+                    }
+                    Err(ServiceError::AuthRequired(_)) if !signed_in => {
+                        this.discover.albums_notice = Some(t!("discover.sign_in_hint").to_string());
+                    }
+                    Err(error) => {
+                        eprintln!("Discover albums load more failed: {error}");
+                        this.discover.albums_notice = Some(error.to_string());
+                    }
+                }
                 cx.notify();
             });
         });
@@ -1484,11 +2026,18 @@ impl AppView {
     /// 详情按 ID 请求，不依赖它是否出现在侧边栏列表里。
     fn load_playlist(&mut self, cx: &mut Context<Self>) {
         self.song_row_cache.clear();
+        // 新详情页会让旧推荐结果失效；同时取消仍在飞行的推荐请求，避免无谓网络开销。
+        self.tasks.playlist_similar_task = Task::ready(());
+        self.tasks.album_related_task = Task::ready(());
         self.playlist_detail.revision += 1;
         let revision = self.playlist_detail.revision;
         self.playlist_detail.songs.clear();
         self.playlist_detail.song_ids.clear();
+        self.playlist_detail.similar_songs.clear();
+        self.playlist_detail.similar_state = HomeLoadState::Idle;
+        self.playlist_detail.meta = PlaylistMeta::default();
         self.album_detail.similar.clear();
+        self.album_detail.similar_state = HomeLoadState::Idle;
         self.album_detail.meta = AlbumDetail::default();
         self.album_detail.dynamic = None;
         self.playlist_detail.visible = LIST_PAGE_STEP;
@@ -1503,32 +2052,27 @@ impl AppView {
         };
         let kind = self.navigation.playlist_kind;
         // 只有红心歌单详情页改用喜欢列表的服务端顺序；普通歌单与专辑保持原接口顺序。
-        let favorite_order_uid =
-            if matches!(kind, CollectionKind::Playlist) && Some(id) == self.catalog.favorite_playlist_id {
-                self.home.user.as_ref().map(|user| user.uid)
-            } else {
-                None
-            };
+        let favorite_order_uid = if matches!(kind, CollectionKind::Playlist)
+            && Some(id) == self.catalog.favorite_playlist_id
+        {
+            self.home.user.as_ref().map(|user| user.uid)
+        } else {
+            None
+        };
         self.playlist_detail.detail_state = HomeLoadState::Loading;
         let service = self.service.clone();
         let view = cx.entity().downgrade();
         self.tasks.playlist_task = cx.spawn(async move |_, cx| {
-            let result: Result<
-                (
-                    AlbumDetail,
-                    Vec<Song>,
-                    Vec<CatalogAlbum>,
-                    Option<AlbumDynamic>,
-                ),
-                ServiceError,
-            > = runtime::scope(async move {
-                let detail = match kind {
-                    CollectionKind::Album => service.album_detail(&AlbumRequest::new(id)).await?,
+            let result: Result<CollectionDetailLoad, ServiceError> = runtime::scope(async move {
+                let (detail, playlist_meta) = match kind {
+                    CollectionKind::Album => {
+                        (service.album_detail(&AlbumRequest::new(id)).await?, None)
+                    }
                     CollectionKind::Playlist => {
                         let playlist = service
                             .playlist_detail(&PlaylistDetailRequest::new(id))
                             .await?;
-                        // 详情请求仍保留歌单标题；曲目顺序由唯一来源覆盖。
+                        // 详情请求仍保留歌单标题与头部元数据；曲目顺序由唯一来源覆盖。
                         let song_ids = match favorite_order_uid {
                             Some(uid) => {
                                 service
@@ -1537,11 +2081,14 @@ impl AppView {
                             }
                             None => playlist.song_ids().to_vec(),
                         };
-                        AlbumDetail {
-                            name: playlist.name().to_string(),
-                            song_ids,
-                            ..Default::default()
-                        }
+                        (
+                            AlbumDetail {
+                                name: playlist.name().to_string(),
+                                song_ids,
+                                ..Default::default()
+                            },
+                            Some(playlist.meta().clone()),
+                        )
                     }
                 };
                 let first_ids: Vec<u64> = detail
@@ -1555,23 +2102,19 @@ impl AppView {
                 } else {
                     service.songs_by_ids(&first_ids).await?
                 };
-                // 推荐与动态信息是附加信息，失败不应让曲目详情一起失败。
-                let is_album = kind == CollectionKind::Album;
-                let similar = if is_album && detail.artist_id != 0 {
-                    service
-                        .artist_albums(&ArtistAlbumRequest::new(detail.artist_id))
-                        .await
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                let dynamic = if is_album {
+                // 动态信息是附加字段，失败不应让曲目详情一起失败。
+                let dynamic = if kind == CollectionKind::Album {
                     let request = AlbumRequest::new(id);
                     service.album_dynamic(&request).await.ok()
                 } else {
                     None
                 };
-                Ok((detail, songs, similar, dynamic))
+                Ok(CollectionDetailLoad {
+                    detail,
+                    playlist_meta,
+                    songs,
+                    dynamic,
+                })
             })
             .await;
             let _ = view.update(cx, |this, cx| {
@@ -1579,11 +2122,16 @@ impl AppView {
                     return;
                 }
                 match result {
-                    Ok((detail, songs, similar, dynamic)) => {
+                    Ok(CollectionDetailLoad {
+                        detail,
+                        playlist_meta,
+                        songs,
+                        dynamic,
+                    }) => {
                         this.navigation.playlist_name = detail.name.clone();
                         this.playlist_detail.song_ids = detail.song_ids.clone();
+                        this.playlist_detail.meta = playlist_meta.unwrap_or_default();
                         this.playlist_detail.songs = songs;
-                        this.album_detail.similar = similar;
                         this.album_detail.meta = detail;
                         this.album_detail.dynamic = dynamic;
                         // 游标按 ID 推进：详情可能缺项，不能用歌曲数当游标。
@@ -1593,10 +2141,13 @@ impl AppView {
                         this.playlist_detail.more_error = None;
                         this.playlist_detail.detail_state = HomeLoadState::Ready;
                     }
-                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(ServiceError::AuthRequired(_)) => {
+                        this.invalidate_session();
+                    }
                     Err(error) => {
                         eprintln!("Collection detail failed: {error}");
-                        this.playlist_detail.detail_state = HomeLoadState::Failed(error.to_string());
+                        this.playlist_detail.detail_state =
+                            HomeLoadState::Failed(error.to_string());
                     }
                 }
                 cx.notify();
@@ -1604,16 +2155,174 @@ impl AppView {
         });
     }
 
+    /// 底部区块是否仍处于「可见才请求」的待触发状态。
+    ///
+    /// 失败不返回 true：失败后只能由视图的重试按钮调用
+    /// `trigger_lazy_section` 重新发起。
+    pub(crate) fn lazy_section_pending(&self, section: LazySection) -> bool {
+        if !matches!(self.playlist_detail.detail_state, HomeLoadState::Ready) {
+            return false;
+        }
+        match section {
+            LazySection::PlaylistSimilarSongs => {
+                self.navigation.playlist_kind == CollectionKind::Playlist
+                    && matches!(self.playlist_detail.similar_state, HomeLoadState::Idle)
+            }
+            LazySection::AlbumRelated => {
+                self.navigation.playlist_kind == CollectionKind::Album
+                    && matches!(self.album_detail.similar_state, HomeLoadState::Idle)
+            }
+        }
+    }
+
+    /// 首次进入区块可见区域或点击重试时触发懒加载。
+    ///
+    /// 只接受 Idle/Failed；Loading/Ready 直接返回，避免重复请求。
+    pub(crate) fn trigger_lazy_section(&mut self, section: LazySection, cx: &mut Context<Self>) {
+        match section {
+            LazySection::PlaylistSimilarSongs => {
+                if !matches!(
+                    self.playlist_detail.similar_state,
+                    HomeLoadState::Idle | HomeLoadState::Failed(_)
+                ) {
+                    return;
+                }
+                if self.navigation.playlist_kind != CollectionKind::Playlist
+                    || !matches!(self.playlist_detail.detail_state, HomeLoadState::Ready)
+                {
+                    return;
+                }
+                let Some(seed) = self.playlist_detail.song_ids.first().copied() else {
+                    self.playlist_detail.similar_state = HomeLoadState::Ready;
+                    self.playlist_detail.similar_songs.clear();
+                    cx.notify();
+                    return;
+                };
+                self.playlist_detail.similar_state = HomeLoadState::Loading;
+                self.playlist_detail.similar_songs.clear();
+                cx.notify();
+                let revision = self.playlist_detail.revision;
+                let existing_ids: HashSet<u64> =
+                    self.playlist_detail.song_ids.iter().copied().collect();
+                let service = self.service.clone();
+                let view = cx.entity().downgrade();
+                self.tasks.playlist_similar_task = cx.spawn(async move |_, cx| {
+                    let result = runtime::scope(async move {
+                        service.similar_songs(&SimiSongRequest::new(seed)).await
+                    })
+                    .await;
+                    let _ = view.update(cx, |this, cx| {
+                        if this.playlist_detail.revision != revision {
+                            return;
+                        }
+                        match result {
+                            Ok(songs) => {
+                                let mut seen = existing_ids;
+                                let mut similar = Vec::new();
+                                for song in songs {
+                                    if similar.len() >= SIMILAR_SONG_LIMIT {
+                                        break;
+                                    }
+                                    if seen.insert(song.id()) {
+                                        similar.push(song);
+                                    }
+                                }
+                                this.playlist_detail.similar_songs = similar;
+                                this.playlist_detail.similar_state = HomeLoadState::Ready;
+                            }
+                            Err(error) => {
+                                eprintln!("Similar songs failed: {error}");
+                                this.playlist_detail.similar_state =
+                                    HomeLoadState::Failed(error.to_string());
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            }
+            LazySection::AlbumRelated => {
+                if !matches!(
+                    self.album_detail.similar_state,
+                    HomeLoadState::Idle | HomeLoadState::Failed(_)
+                ) {
+                    return;
+                }
+                if self.navigation.playlist_kind != CollectionKind::Album
+                    || !matches!(self.playlist_detail.detail_state, HomeLoadState::Ready)
+                {
+                    return;
+                }
+                let artist_id = self.album_detail.meta.artist_id;
+                let album_id = self.navigation.playlist_id.unwrap_or(0);
+                let artist = self.album_artist(album_id, &self.playlist_detail.songs);
+                if artist_id == 0 {
+                    self.album_detail.similar = self.related_albums(album_id, &artist);
+                    self.album_detail.similar_state = HomeLoadState::Ready;
+                    cx.notify();
+                    return;
+                }
+                self.album_detail.similar_state = HomeLoadState::Loading;
+                self.album_detail.similar.clear();
+                cx.notify();
+                let revision = self.playlist_detail.revision;
+                let service = self.service.clone();
+                let view = cx.entity().downgrade();
+                self.tasks.album_related_task = cx.spawn(async move |_, cx| {
+                    let result = runtime::scope(async move {
+                        service
+                            .artist_albums(&ArtistAlbumRequest::new(artist_id))
+                            .await
+                    })
+                    .await;
+                    let _ = view.update(cx, |this, cx| {
+                        if this.playlist_detail.revision != revision {
+                            return;
+                        }
+                        match result {
+                            Ok(albums) => {
+                                let mut albums: Vec<CatalogAlbum> = albums
+                                    .into_iter()
+                                    .filter(|album| album.id != album_id)
+                                    .collect();
+                                if albums.is_empty() {
+                                    albums = this.related_albums(album_id, &artist);
+                                }
+                                this.album_detail.similar = albums;
+                                this.album_detail.similar_state = HomeLoadState::Ready;
+                            }
+                            Err(error) => {
+                                eprintln!("Album related failed: {error}");
+                                // 请求失败时退回本地缓存；没有缓存才展示错误与重试。
+                                let fallback = this.related_albums(album_id, &artist);
+                                if fallback.is_empty() {
+                                    this.album_detail.similar_state =
+                                        HomeLoadState::Failed(error.to_string());
+                                } else {
+                                    this.album_detail.similar = fallback;
+                                    this.album_detail.similar_state = HomeLoadState::Ready;
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            }
+        }
+    }
+
     /// 收藏状态优先用专辑动态接口，接口缺失时回退到本地已收藏列表。
     pub(crate) fn is_album_saved(&self, id: u64) -> bool {
-        self.album_detail.dynamic
+        self.album_detail
+            .dynamic
             .map(|dynamic| dynamic.liked)
             .unwrap_or_else(|| self.library_albums.iter().any(|album| album.id == id))
     }
 
     /// 详情页的“In your library”：写操作走 `album_sub`，成功后同步两处状态。
     pub(super) fn toggle_album_favorite(&mut self, cx: &mut Context<Self>) {
-        if self.navigation.playlist_kind != CollectionKind::Album || !self.auth.auth_state.is_signed_in() {
+        if self.navigation.playlist_kind != CollectionKind::Album
+            || !self.auth.auth_state.is_signed_in()
+        {
             self.show_preview_toast(t!("album.sign_in_save").to_string(), cx);
             return;
         }
@@ -1625,7 +2334,9 @@ impl AppView {
         self.tasks.album_favorite_task = cx.spawn(async move |view, cx| {
             let result = runtime::scope(service.subscribe_album(id, subscribe)).await;
             let _ = view.update(cx, |this, cx| {
-                if this.navigation.playlist_id != Some(id) || this.navigation.playlist_kind != CollectionKind::Album {
+                if this.navigation.playlist_id != Some(id)
+                    || this.navigation.playlist_kind != CollectionKind::Album
+                {
                     return;
                 }
                 match result {
@@ -1648,6 +2359,7 @@ impl AppView {
                                 } else {
                                     this.album_detail.meta.cover_url.clone()
                                 },
+                                track_count: this.playlist_detail.song_ids.len() as u64,
                             };
                             if !this.library_albums.iter().any(|item| item.id == id) {
                                 this.library_albums.push(album);
@@ -1681,6 +2393,126 @@ impl AppView {
                 cx.notify();
             });
         });
+    }
+
+    /// 搜索结果里的歌手关注按钮：走 `subscribe_artist`，按 target 独立保存任务。
+    pub(super) fn toggle_follow_artist(&mut self, artist_id: u64, cx: &mut Context<Self>) {
+        self.toggle_follow(FollowTarget::Artist(artist_id), cx);
+    }
+
+    /// 搜索结果里的用户关注按钮：走 `follow_user`，按 target 独立保存任务。
+    pub(super) fn toggle_follow_user(&mut self, uid: u64, cx: &mut Context<Self>) {
+        self.toggle_follow(FollowTarget::User(uid), cx);
+    }
+
+    /// 关注状态机：先置 pending 再发请求；成功后写回对应结果项，
+    /// 失败只清 pending，绝不伪造 followed。旧 revision 的响应只清理自身。
+    fn toggle_follow(&mut self, target: FollowTarget, cx: &mut Context<Self>) {
+        if !self.auth.auth_state.is_signed_in() {
+            self.show_preview_toast(t!("auth.sign_in_first").to_string(), cx);
+            return;
+        }
+        // 自己不能关注自己；UI 也会隐藏按钮。
+        if let FollowTarget::User(uid) = target {
+            if self.home.user.as_ref().map(|user| user.uid) == Some(uid) {
+                return;
+            }
+        }
+        // 同一 target 的请求还在路上：忽略重复点击。
+        if self.search.follow_pending.contains(&target) {
+            return;
+        }
+        // 目标已不在当前结果中（被新搜索替换）时放弃。
+        let Some(followed) = self.followed_state(target) else {
+            return;
+        };
+        let desired = !followed;
+        self.search.follow_pending.insert(target);
+        cx.notify();
+
+        let revision = self.search.revision;
+        let service = self.service.clone();
+        let task = cx.spawn(async move |view, cx| {
+            let result = match target {
+                FollowTarget::Artist(id) => {
+                    runtime::scope(service.subscribe_artist(id, desired)).await
+                }
+                FollowTarget::User(uid) => runtime::scope(service.follow_user(uid, desired)).await,
+            };
+            let _ = view.update(cx, |this, cx| {
+                if this.search.revision != revision {
+                    this.search.follow_pending.remove(&target);
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        this.apply_followed(target, desired);
+                        this.show_preview_toast(
+                            if desired {
+                                t!("search.follow_success").to_string()
+                            } else {
+                                t!("search.unfollow_success").to_string()
+                            },
+                            cx,
+                        );
+                    }
+                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(ServiceError::Api { code: 301, .. }) => {
+                        this.show_preview_toast(t!("auth.sign_in_first").to_string(), cx);
+                    }
+                    Err(error) => {
+                        eprintln!("Follow target failed: {error}");
+                        this.show_preview_toast(t!("search.follow_failed").to_string(), cx);
+                    }
+                }
+                // 只清理 pending；task 句柄保留到下一次同 target 请求或新搜索时替换，
+                // 避免在任务自身回调里 drop 自己。
+                this.search.follow_pending.remove(&target);
+                cx.notify();
+            });
+        });
+        // 先 spawn 再插入；drop 会取消请求，因此必须由 map 持有句柄。
+        self.search.follow_tasks.insert(target, task);
+    }
+
+    /// 读取当前结果里该 target 的关注状态；已不在结果中返回 None。
+    fn followed_state(&self, target: FollowTarget) -> Option<bool> {
+        match target {
+            FollowTarget::Artist(id) => self
+                .search
+                .artists
+                .iter()
+                .find(|artist| artist.id == id)
+                .map(|artist| artist.followed),
+            FollowTarget::User(uid) => self
+                .search
+                .users
+                .iter()
+                .find(|user| user.uid == uid)
+                .map(|user| user.followed),
+        }
+    }
+
+    /// 成功后把新的关注状态写回对应结果项。
+    fn apply_followed(&mut self, target: FollowTarget, followed: bool) {
+        match target {
+            FollowTarget::Artist(id) => {
+                if let Some(artist) = self
+                    .search
+                    .artists
+                    .iter_mut()
+                    .find(|artist| artist.id == id)
+                {
+                    artist.followed = followed;
+                }
+            }
+            FollowTarget::User(uid) => {
+                if let Some(user) = self.search.users.iter_mut().find(|user| user.uid == uid) {
+                    user.followed = followed;
+                }
+            }
+        }
     }
 
     /// 还有未展开的曲目且没有并发请求时才允许推进游标。
@@ -1757,7 +2589,8 @@ impl AppView {
             self.page_forces_button_load(),
             self.content_near_bottom(),
             self.playlist_detail.more_loading,
-            self.playlist_detail.last_scroll_load
+            self.playlist_detail
+                .last_scroll_load
                 .is_some_and(|at| at.elapsed() < LOAD_MORE_THROTTLE),
         ) {
             return;
@@ -1774,6 +2607,139 @@ impl AppView {
         self.advance_playlist_cursor(cx);
     }
 
+    /// 封面卡播放徽标：返回正在播放或即将开始播放的合集身份。
+    ///
+    /// 详情请求还没返回时优先返回 pending，让用户点击后立刻看到暂停图标；
+    /// 加载阶段也保持暂停，避免从旧状态切到新队列时图标闪回三角。
+    pub(super) fn playing_collection(&self, cx: &App) -> Option<(CollectionKind, u64)> {
+        if let Some(pending) = self.collection_play_pending {
+            return Some(pending);
+        }
+        let player = self.shared.read(cx).player();
+        if player.song_id().is_some()
+            && (player.state().is_playing() || matches!(player.state(), PlaybackState::Loading))
+        {
+            self.playing_collection
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn is_collection_playing(&self, kind: CollectionKind, id: u64, cx: &App) -> bool {
+        self.playing_collection(cx) == Some((kind, id))
+    }
+
+    /// 封面卡播放徽标：载入合集完整曲目，并按详情页的方式从第一首开始播放。
+    pub(super) fn play_collection_from_card(
+        &mut self,
+        collection: CollectionRef,
+        cx: &mut Context<Self>,
+    ) {
+        let (kind, id) = (collection.kind, collection.id);
+        let key = (kind, id);
+        // 同一合集加载中：忽略重复点击，避免重复请求详情。
+        if self.collection_play_pending == Some(key) {
+            return;
+        }
+        // 同一合集已在播放：只切换暂停/恢复，不重载详情、不从头播放。
+        // Loading 阶段忽略重复点击；Ended/Idle/Failed 则继续走下面的重新载入，
+        // 保证专辑播完后再次点击从第一首开始，而不是续播最后一首。
+        let same_collection_action = {
+            let player = self.shared.read(cx).player();
+            let same = self.playing_collection == Some(key);
+            if same && player.song_id().is_some() {
+                if player.state().is_playing() || player.state().is_paused() {
+                    Some(true)
+                } else if matches!(player.state(), PlaybackState::Loading) {
+                    Some(false)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        match same_collection_action {
+            Some(true) => {
+                self.toggle_playback(cx);
+                return;
+            }
+            Some(false) => return,
+            None => {}
+        }
+
+        self.collection_play_request = self.collection_play_request.wrapping_add(1);
+        let request = self.collection_play_request;
+        // 详情请求期间用户可能从歌曲列表等其他入口开始新播放；
+        // 那次播放会递增 generation，本回调必须据此放弃，不能覆盖新队列。
+        let generation = self.playback_generation;
+        self.collection_play_pending = Some(key);
+        // 红心歌单与详情页一致：改用喜欢列表的服务端顺序。
+        let favorite_order_uid = if matches!(kind, CollectionKind::Playlist)
+            && Some(id) == self.catalog.favorite_playlist_id
+        {
+            self.home.user.as_ref().map(|user| user.uid)
+        } else {
+            None
+        };
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.tasks.collection_play_task = cx.spawn(async move |_, cx| {
+            let result: Result<Vec<u64>, ServiceError> = runtime::scope(async move {
+                match kind {
+                    CollectionKind::Album => {
+                        Ok(service.album_detail(&AlbumRequest::new(id)).await?.song_ids)
+                    }
+                    CollectionKind::Playlist => match favorite_order_uid {
+                        Some(uid) => service.ordered_liked_song_ids(&UserRequest::new(uid)).await,
+                        None => Ok(service
+                            .playlist_detail(&PlaylistDetailRequest::new(id))
+                            .await?
+                            .song_ids()
+                            .to_vec()),
+                    },
+                }
+            })
+            .await;
+            let _ = view.update(cx, |this, cx| {
+                if this.collection_play_request != request {
+                    return;
+                }
+                if this.playback_generation != generation {
+                    // 等待期间已开始新播放：丢弃旧回调，并释放本卡片的加载锁，
+                    // 让用户之后仍能再次点击这张卡。
+                    if this.collection_play_pending == Some(key) {
+                        this.collection_play_pending = None;
+                    }
+                    cx.notify();
+                    return;
+                }
+                this.collection_play_pending = None;
+                match result {
+                    Ok(ids) if !ids.is_empty() => {
+                        let first_id = ids[0];
+                        // `play_ids_from` 会先清空旧合集，返回后再记录新合集。
+                        this.play_ids_from(ids, first_id, Vec::new(), cx);
+                        this.playing_collection = Some(key);
+                    }
+                    Ok(_) => {
+                        let message = match kind {
+                            CollectionKind::Album => t!("album.no_tracks"),
+                            CollectionKind::Playlist => t!("playlist.nothing_to_play"),
+                        };
+                        this.show_preview_toast(message.to_string(), cx);
+                    }
+                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(error) => {
+                        eprintln!("Collection playback failed: {error}");
+                        this.show_preview_toast(t!("lyrics.playback_failed").to_string(), cx);
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
     /// 从列表的完整 ID 顺序中取出「点击曲 + 其后所有歌曲」，作为新的播放队列。
     /// 点击曲不在列表中时退回只播放它自己。
     fn play_ids_from(
@@ -1783,12 +2749,14 @@ impl AppView {
         known: Vec<Song>,
         cx: &mut Context<Self>,
     ) {
+        // 任何入口开始新播放都意味着旧封面卡合集已结束。
+        self.playing_collection = None;
         let song_ids = match ids.iter().position(|&id| id == start_song_id) {
             Some(index) => ids[index..].to_vec(),
             None => vec![start_song_id],
         };
         self.navigation.selected_song_id = Some(start_song_id);
-        self.sync_favorite(start_song_id, cx);
+        self.sync_favorite(Some(start_song_id));
         let queue_ids: HashSet<u64> = song_ids.iter().copied().collect();
         for song in known {
             if queue_ids.contains(&song.id()) {
@@ -1800,32 +2768,46 @@ impl AppView {
         // 新一轮列表播放允许重新尝试上一轮失败的详情请求。
         self.queue_song_attempted
             .retain(|id| !queue_ids.contains(id));
-        let start_url = self
-            .queue_songs
-            .get(&start_song_id)
-            .and_then(|song| song.audio_url().map(str::to_string));
+        let start_source = self.queue_songs.get(&start_song_id).and_then(|song| {
+            song.audio_url().map(|url| ResolvedSongUrl {
+                url: url.to_string(),
+                trial: song.audio_trial(),
+            })
+        });
         self.playback_generation = self.playback_generation.wrapping_add(1);
         self.send_command(PlayerControllerCommand::PlayQueueAt {
             song_ids,
             start_song_id,
-            start_url,
+            start_source,
         });
+        cx.notify();
     }
 
-    /// 播放新曲目时立即对齐收藏按钮，不等接口回填。
-    fn sync_favorite(&mut self, song_id: u64, cx: &mut Context<Self>) {
-        let liked = self.liked.song_ids.contains(&song_id);
-        reyalpcisum_desktop_lyrics::set_liked(liked);
-        self.shared.update(cx, |shared, cx| {
-            shared.set_favorite(liked);
-            cx.notify();
-        });
+    /// 把当前曲的喜欢状态同步给桌面歌词；播放条与沉浸页直接派生自同一集合。
+    fn sync_favorite(&mut self, song_id: Option<u64>) {
+        let liked = favorite_for(song_id, &self.liked.song_ids);
+        if reyalpcisum_desktop_lyrics::liked() != liked {
+            reyalpcisum_desktop_lyrics::set_liked(liked);
+        }
     }
 
     fn play_library_song(&mut self, song_id: u64, cx: &mut Context<Self>) {
         let ids = self.library.songs.iter().map(Song::id).collect();
         let known = self.library.songs.clone();
         self.play_ids_from(ids, song_id, known, cx);
+    }
+
+    /// 播放 Discover Hero 曲目；队列顺序与 Hero 列表一致。
+    fn play_discover_song(&mut self, song_id: u64, cx: &mut Context<Self>) {
+        let ids = self.discover.hero_songs.iter().map(Song::id).collect();
+        let known = self.discover.hero_songs.clone();
+        self.play_ids_from(ids, song_id, known, cx);
+    }
+
+    fn play_all_discover(&mut self, cx: &mut Context<Self>) {
+        if let Some(song_id) = self.discover.hero_songs.first().map(Song::id) {
+            self.play_discover_song(song_id, cx);
+        }
     }
 
     fn play_liked_song(&mut self, song_id: u64, cx: &mut Context<Self>) {
@@ -1841,6 +2823,18 @@ impl AppView {
     fn play_playlist_song(&mut self, song_id: u64, cx: &mut Context<Self>) {
         let ids = self.playlist_detail.song_ids.clone();
         let known = self.playlist_detail.songs.clone();
+        self.play_ids_from(ids, song_id, known, cx);
+    }
+
+    /// 相似歌曲的播放队列按列表展示顺序，从点击曲一直播到末尾。
+    pub(crate) fn play_similar_song(&mut self, song_id: u64, cx: &mut Context<Self>) {
+        let ids = self
+            .playlist_detail
+            .similar_songs
+            .iter()
+            .map(Song::id)
+            .collect();
+        let known = self.playlist_detail.similar_songs.clone();
         self.play_ids_from(ids, song_id, known, cx);
     }
 
@@ -1913,7 +2907,16 @@ impl AppView {
         }
         let service = self.service.clone();
         self.search.queue_task = cx.spawn(async move |this, cx| {
-            while (offset as u64) < song_count {
+            while (offset as u64) < song_count.min(SEARCH_QUEUE_BACKFILL_MAX as u64) {
+                // 每页之间留出间隔，避免瞬间把搜索接口打到限流。
+                cx.background_executor()
+                    .timer(SEARCH_QUEUE_BACKFILL_INTERVAL)
+                    .await;
+                // 睡眠期间可能已切新队列，先确认代际再发请求。
+                let alive = this.update(cx, |view, _| view.playback_generation == generation);
+                if !matches!(alive, Ok(true)) {
+                    break;
+                }
                 let request = SearchRequest::new(query.clone())
                     .with_limit(SEARCH_QUEUE_BACKFILL_PAGE)
                     .with_offset(offset)
@@ -1942,7 +2945,13 @@ impl AppView {
                             true
                         }
                         Err(error) => {
-                            eprintln!("Search queue backfill failed: {error}");
+                            if error.is_rate_limited() {
+                                // 补页被限流：进入冷却并停掉本次后台补齐。
+                                view.note_search_rate_limited();
+                                eprintln!("Search queue backfill rate limited: {error}");
+                            } else {
+                                eprintln!("Search queue backfill failed: {error}");
+                            }
                             false
                         }
                     }
@@ -1968,6 +2977,8 @@ impl AppView {
             return;
         };
         let liked = !self.liked.song_ids.contains(&song_id);
+        // 账号切换会推进 epoch，旧账号的点赞回包据此丢弃；列表刷新不影响它。
+        let epoch = self.liked.epoch;
         let service = self.service.clone();
         let view = cx.entity().downgrade();
         self.tasks.favorite_task = cx.spawn(async move |_, cx| {
@@ -1975,8 +2986,12 @@ impl AppView {
                 runtime::scope(service.like_song(&LikeRequest::new(song_id).with_liked(liked)))
                     .await;
             let _ = view.update(cx, |this, cx| {
+                if this.liked.epoch != epoch {
+                    return;
+                }
                 match result {
                     Ok(()) => {
+                        this.liked.mutation_seq = this.liked.mutation_seq.wrapping_add(1);
                         if liked {
                             if !this.liked.song_ids.contains(&song_id) {
                                 this.liked.song_ids.push(song_id);
@@ -1992,11 +3007,10 @@ impl AppView {
                         {
                             this.load_playlist(cx);
                         }
-                        reyalpcisum_desktop_lyrics::set_liked(liked);
-                        this.shared.update(cx, |shared, cx| {
-                            shared.set_favorite(liked);
-                            cx.notify();
-                        });
+                        // 旧歌回包不能覆盖切歌后新歌的收藏状态。
+                        if this.shared.read(cx).player().song_id() == Some(song_id) {
+                            this.sync_favorite(Some(song_id));
+                        }
                         this.show_preview_toast(
                             if liked {
                                 t!("player.add_liked")
@@ -2113,6 +3127,8 @@ impl AppView {
                         this.heartbeat.saved_queue = Some(saved_queue);
                         this.heartbeat.queue = Some(queue.clone());
                         this.heartbeat.state = HeartbeatState::On;
+                        // 心动模式用红心歌单整条替换队列，原先的封面卡合集已不成立。
+                        this.playing_collection = None;
                         this.send_command(PlayerControllerCommand::ReorderQueue {
                             song_ids: queue,
                         });
@@ -2165,7 +3181,11 @@ impl AppView {
 
         let (current_song, current_queue, was_shuffled) = {
             let player = self.shared.read(cx).player();
-            (player.song_id(), player.queue_ids().to_vec(), player.shuffle())
+            (
+                player.song_id(),
+                player.queue_ids().to_vec(),
+                player.shuffle(),
+            )
         };
 
         if let (Some(expected), Some(saved)) = (expected, saved) {
@@ -2174,10 +3194,12 @@ impl AppView {
                 match current_song {
                     Some(current) if !saved.is_empty() && !saved.contains(&current) => {
                         // 当前歌不在旧队列里：恢复旧队列并从它的队首继续。
+                        // 整条队列被替换，封面卡合集不再成立。
+                        self.playing_collection = None;
                         self.send_command(PlayerControllerCommand::PlayQueueAt {
                             song_ids: saved,
                             start_song_id: current,
-                            start_url: None,
+                            start_source: None,
                         });
                     }
                     _ => {
@@ -2239,7 +3261,9 @@ impl AppView {
             return;
         }
 
-        self.navigation.view_history.truncate(self.navigation.history_index + 1);
+        self.navigation
+            .view_history
+            .truncate(self.navigation.history_index + 1);
         self.navigation.view_history.push(next);
         if self.navigation.view_history.len() > MAX_VIEW_HISTORY {
             let overflow = self.navigation.view_history.len() - MAX_VIEW_HISTORY;
@@ -2251,7 +3275,9 @@ impl AppView {
         if current.nav == NavPage::Playlist {
             self.load_playlist(cx);
         }
-        if current.nav == NavPage::Discover && matches!(self.discover.state, HomeLoadState::Idle) {
+        if current.nav == NavPage::Discover
+            && matches!(self.discover.hero_state, HomeLoadState::Idle)
+        {
             self.load_discover(cx);
         }
         if current.nav == NavPage::RecentlyPlayed
@@ -2347,6 +3373,7 @@ impl AppView {
                                 name: name.clone(),
                                 cover_url: String::new(),
                                 track_count: 0,
+                                update_time: 0,
                                 is_liked: false,
                             });
                         }
@@ -2434,16 +3461,26 @@ impl AppView {
             )
     }
 
-    /// 专辑简介全文：独立的阅读窗口，不复用确认对话框的双按钮布局。
-    fn render_album_description_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// 歌单/专辑简介全文：独立的阅读窗口，不复用确认对话框的双按钮布局。
+    fn render_description_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (title, description) = match self.navigation.playlist_kind {
+            CollectionKind::Album => (
+                self.album_detail.meta.name.clone(),
+                self.album_detail.meta.description.clone(),
+            ),
+            CollectionKind::Playlist => (
+                self.navigation.playlist_name.clone(),
+                self.playlist_detail.meta.description.clone(),
+            ),
+        };
         let close = dialog::dialog_button(
             cx,
-            "album-description-close",
+            "description-close",
             "Close",
             dialog::DialogAction::Cancel,
         )
         .on_click(cx.listener(|this, _, _, cx| {
-            this.album_description_open = false;
+            this.description_open = false;
             cx.notify();
         }));
 
@@ -2468,17 +3505,17 @@ impl AppView {
                             .text_size(metrics::text_px(17.0))
                             .font_weight(FontWeight(650.0))
                             .text_color(metrics::text())
-                            .child(self.album_detail.meta.name.clone()),
+                            .child(title),
                     )
                     .child({
-                        let scroll = self.scroll.album_description_scroll.clone();
+                        let scroll = self.scroll.description_scroll.clone();
                         div()
                             .relative()
                             .max_h(px(360.0))
                             .w_full()
                             .child(
                                 div()
-                                    .id("album-description-scroll")
+                                    .id("description-scroll")
                                     .max_h(px(360.0))
                                     .w_full()
                                     .overflow_y_scroll()
@@ -2489,13 +3526,13 @@ impl AppView {
                                             .text_size(metrics::text_px(13.0))
                                             .line_height(metrics::line_px(20.0))
                                             .text_color(metrics::secondary())
-                                            .child(self.album_detail.meta.description.clone()),
+                                            .child(description),
                                     ),
                             )
                             .child(
                                 div().absolute().inset_0().child(
-                                    Scrollbar::new(&self.scroll.album_description_scroll)
-                                        .id("album-description-scrollbar")
+                                    Scrollbar::new(&self.scroll.description_scroll)
+                                        .id("description-scrollbar")
                                         .axis(ScrollbarAxis::Vertical)
                                         .viewport_from_layout(),
                                 ),
@@ -2505,8 +3542,8 @@ impl AppView {
             )
     }
 
-    pub(super) fn open_album_description(&mut self, cx: &mut Context<Self>) {
-        self.album_description_open = true;
+    pub(super) fn open_description(&mut self, cx: &mut Context<Self>) {
+        self.description_open = true;
         cx.notify();
     }
 
@@ -2614,7 +3651,7 @@ impl AppView {
         self.show_preview_toast(t!("player.select_song_first").to_string(), cx);
     }
 
-    /// 共享快照已由播放任务写入；这里只同步当前主窗口自己的选择状态。
+    /// 共享快照已由播放任务写入；这里同步当前主窗口自己的选择状态与收藏状态。
     /// 返回本地状态是否变化；调用方还需在 SharedState 变化时重绘根视图，
     /// 因为播放条/沉浸页在 render 中直接读取共享快照。
     pub(super) fn apply_playback_event(
@@ -2623,14 +3660,15 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> bool {
         let mut changed = false;
-        if let PlayerControllerEvent::CurrentSongChanged {
-            song_id: Some(song_id),
-        } = event
-        {
-            if self.navigation.selected_song_id != Some(*song_id) {
-                self.navigation.selected_song_id = Some(*song_id);
-                changed = true;
+        if let PlayerControllerEvent::CurrentSongChanged { song_id } = event {
+            let song_id = *song_id;
+            if let Some(id) = song_id {
+                if self.navigation.selected_song_id != Some(id) {
+                    self.navigation.selected_song_id = Some(id);
+                    changed = true;
+                }
             }
+            self.sync_favorite(song_id);
         }
         if matches!(
             event,
@@ -2723,7 +3761,28 @@ impl AppView {
         });
     }
 
+    /// 搜索是否仍在限流冷却中。
+    fn search_rate_limited(&self) -> bool {
+        self.search
+            .rate_limit_until
+            .is_some_and(|until| until > Instant::now())
+    }
+
+    /// 记录一次限流：连续命中次数递增，并按次数拉长冷却时长。
+    fn note_search_rate_limited(&mut self) {
+        self.search.rate_limit_strikes = self.search.rate_limit_strikes.saturating_add(1);
+        let cooldown = search_cooldown(self.search.rate_limit_strikes);
+        self.search.rate_limit_until = Some(Instant::now() + cooldown);
+    }
+
+    /// 冷却结束或有完整成功响应后清除限流状态。
+    fn clear_search_rate_limit(&mut self) {
+        self.search.rate_limit_until = None;
+        self.search.rate_limit_strikes = 0;
+    }
+
     fn start_search(&mut self, query: String, cx: &mut Context<Self>) {
+        self.clear_search_rate_limit();
         let keywords = query.trim().to_string();
         if keywords.is_empty() {
             return;
@@ -2733,19 +3792,44 @@ impl AppView {
         self.search.filter = SearchFilter::All;
         self.search.song_cursor = 0;
         self.search.album_cursor = 0;
+        self.search.artist_cursor = 0;
+        self.search.playlist_cursor = 0;
+        self.search.user_cursor = 0;
         self.search.songs.clear();
         self.search.albums.clear();
+        self.search.artists.clear();
+        self.search.playlists.clear();
+        self.search.users.clear();
         self.search.song_count = 0;
         self.search.album_count = 0;
+        self.search.artist_count = 0;
+        self.search.playlist_count = 0;
+        self.search.user_count = 0;
         self.search.song_has_more = false;
         self.search.album_has_more = false;
+        self.search.artist_has_more = false;
+        self.search.playlist_has_more = false;
+        self.search.user_has_more = false;
         self.search.song_more_loading = false;
         self.search.album_more_loading = false;
+        self.search.artist_more_loading = false;
+        self.search.playlist_more_loading = false;
+        self.search.user_more_loading = false;
         self.search.song_end_notice = false;
         self.search.album_end_notice = false;
+        self.search.artist_end_notice = false;
+        self.search.playlist_end_notice = false;
+        self.search.user_end_notice = false;
         self.search.last_scroll_load = None;
         self.search.song_more_task = Task::ready(());
         self.search.album_more_task = Task::ready(());
+        self.search.artist_more_task = Task::ready(());
+        self.search.playlist_more_task = Task::ready(());
+        self.search.user_more_task = Task::ready(());
+        // 新搜索开始：旧关注请求不得再回写结果。
+        self.search.follow_pending.clear();
+        self.search.follow_hovered.clear();
+        self.search.follow_tasks.clear();
         self.search.revision += 1;
         let revision = self.search.revision;
         self.search.status = SearchStatus::Loading;
@@ -2755,45 +3839,91 @@ impl AppView {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let song_request =
             SearchRequest::new(keywords.clone()).with_limit(SEARCH_PAGE_SONGS as u32);
-        let album_request = SearchRequest::new(keywords)
+        let album_request = SearchRequest::new(keywords.clone())
             .with_limit(SEARCH_PAGE_ALBUMS as u32)
             .with_kind(SearchType::Album);
+        let artist_request = SearchRequest::new(keywords.clone())
+            .with_limit(SEARCH_PAGE_ARTISTS as u32)
+            .with_kind(SearchType::Artist);
+        let playlist_request = SearchRequest::new(keywords.clone())
+            .with_limit(SEARCH_PAGE_PLAYLISTS as u32)
+            .with_kind(SearchType::Playlist);
+        let user_request = SearchRequest::new(keywords)
+            .with_limit(SEARCH_PAGE_USERS as u32)
+            .with_kind(SearchType::User);
         runtime::handle().spawn(async move {
-            let songs = service.search(&song_request).await;
-            let albums = service.search(&album_request).await;
-            let _ = sender.send((songs, albums));
+            let (songs, albums, artists, playlists, users) = tokio::join!(
+                service.search(&song_request),
+                service.search(&album_request),
+                service.search(&artist_request),
+                service.search(&playlist_request),
+                service.search(&user_request),
+            );
+            let _ = sender.send((songs, albums, artists, playlists, users));
         });
 
         self.search.search_task = cx.spawn(async move |this, cx| {
             let result = match receiver.await {
                 Ok(result) => result,
-                Err(_) => (
-                    Err(ServiceError::Request(t!("search.cancelled").to_string())),
-                    Err(ServiceError::Request(t!("search.cancelled").to_string())),
-                ),
+                Err(_) => {
+                    let cancelled =
+                        || Err(ServiceError::Request(t!("search.cancelled").to_string()));
+                    (
+                        cancelled(),
+                        cancelled(),
+                        cancelled(),
+                        cancelled(),
+                        cancelled(),
+                    )
+                }
             };
             let _ = this.update(cx, |view, cx| {
                 if view.search.revision != revision {
                     return;
                 }
                 match result {
-                    (Ok(songs), Ok(albums)) => {
+                    (Ok(songs), Ok(albums), Ok(artists), Ok(playlists), Ok(users)) => {
                         view.search.song_count = songs.song_count;
                         view.search.album_count = albums.album_count;
+                        view.search.artist_count = artists.artist_count;
+                        view.search.playlist_count = playlists.playlist_count;
+                        view.search.user_count = users.user_count;
                         view.search.song_has_more = songs
                             .has_more
-                            .unwrap_or(view.search.song_count > songs.songs.len() as u64);
+                            .unwrap_or(songs.song_count > songs.songs.len() as u64);
                         view.search.album_has_more = albums
                             .has_more
-                            .unwrap_or(view.search.album_count > albums.albums.len() as u64);
+                            .unwrap_or(albums.album_count > albums.albums.len() as u64);
+                        view.search.artist_has_more = artists
+                            .has_more
+                            .unwrap_or(artists.artist_count > artists.artists.len() as u64);
+                        view.search.playlist_has_more = playlists
+                            .has_more
+                            .unwrap_or(playlists.playlist_count > playlists.playlists.len() as u64);
+                        view.search.user_has_more = users
+                            .has_more
+                            .unwrap_or(users.user_count > users.users.len() as u64);
                         view.search.song_cursor = songs.songs.len();
                         view.search.album_cursor = albums.albums.len();
+                        view.search.artist_cursor = artists.artists.len();
+                        view.search.playlist_cursor = playlists.playlists.len();
+                        view.search.user_cursor = users.users.len();
                         view.search.songs = songs.songs;
                         view.search.albums = albums.albums;
+                        view.search.artists = artists.artists;
+                        view.search.playlists = playlists.playlists;
+                        view.search.users = users.users;
                         view.search.status = SearchStatus::Idle;
                     }
-                    (Err(error), _) | (_, Err(error)) => {
+                    (Err(error), _, _, _, _)
+                    | (_, Err(error), _, _, _)
+                    | (_, _, Err(error), _, _)
+                    | (_, _, _, Err(error), _)
+                    | (_, _, _, _, Err(error)) => {
                         eprintln!("Search failed: {error}");
+                        if error.is_rate_limited() {
+                            view.note_search_rate_limited();
+                        }
                         view.search.status = SearchStatus::Failed(error.to_string());
                     }
                 }
@@ -2805,7 +3935,7 @@ impl AppView {
     /// 多区块页面无法用滚动表达“加载哪一个”，固定使用按钮。
     fn page_forces_button_load(&self) -> bool {
         match self.navigation.nav {
-            // 单曲列表与专辑网格各自独立分页，滚动无法表达加载哪一个。
+            // 多分类结果（单曲/专辑/歌手/歌单/用户）各自独立分页，滚动无法表达加载哪一个。
             NavPage::Search => matches!(self.search.filter, SearchFilter::All),
             // 这些页面由多个区块/网格组成；若未来加入分页，统一走按钮。
             NavPage::Home | NavPage::Discover => true,
@@ -2821,14 +3951,8 @@ impl AppView {
     /// 页面内容高度不够时，内部虚拟列表/网格也可能先于页面到底。
     fn active_scroll_handles(&self) -> Vec<&ScrollHandle> {
         match self.navigation.nav {
-            NavPage::Search => match self.search.filter {
-                SearchFilter::All => vec![
-                    self.scroll.search_song_scroll.base_handle(),
-                    self.scroll.search_album_scroll.base_handle(),
-                ],
-                SearchFilter::Songs => vec![self.scroll.search_song_scroll.base_handle()],
-                SearchFilter::Albums => vec![self.scroll.search_album_scroll.base_handle()],
-            },
+            // 搜索页各分组跟随页面滚动，没有内部滚动区，统一由页面判底。
+            NavPage::Search => Vec::new(),
             NavPage::Favorites => vec![self.scroll.liked_song_scroll.base_handle()],
             NavPage::Playlist => vec![self.scroll.playlist_song_scroll.base_handle()],
             NavPage::Songs if self.library.filter == LibraryFilter::Liked => {
@@ -2875,6 +3999,9 @@ impl AppView {
         self.playlist_detail.end_notice = false;
         self.search.song_end_notice = false;
         self.search.album_end_notice = false;
+        self.search.artist_end_notice = false;
+        self.search.playlist_end_notice = false;
+        self.search.user_end_notice = false;
     }
 
     /// 平滑滚动在捕获阶段接管事件后，分页仍需在冒泡 listener 之外触发。
@@ -2895,7 +4022,8 @@ impl AppView {
             self.page_forces_button_load(),
             self.content_near_bottom(),
             false,
-            self.library.last_list_scroll_load
+            self.library
+                .last_list_scroll_load
                 .is_some_and(|at| at.elapsed() < LOAD_MORE_THROTTLE),
         ) {
             return;
@@ -2907,15 +4035,20 @@ impl AppView {
     /// 返回是否真的展开过，避免按钮点击重复通知。
     fn expand_visible_rows(&mut self, to_end: bool, cx: &mut Context<Self>) -> bool {
         let library = self.navigation.nav == NavPage::RecentlyPlayed
-            || (self.navigation.nav == NavPage::Songs && self.library.filter != LibraryFilter::Liked);
+            || (self.navigation.nav == NavPage::Songs
+                && self.library.filter != LibraryFilter::Liked);
         let liked = self.navigation.nav == NavPage::Favorites
-            || (self.navigation.nav == NavPage::Songs && self.library.filter == LibraryFilter::Liked);
+            || (self.navigation.nav == NavPage::Songs
+                && self.library.filter == LibraryFilter::Liked);
         let (current, total) = if library {
             (self.library.visible, self.library.songs.len())
         } else if liked {
             (self.liked.visible, self.liked.songs.len())
         } else if self.navigation.nav == NavPage::Playlist {
-            (self.playlist_detail.visible, self.playlist_detail.songs.len())
+            (
+                self.playlist_detail.visible,
+                self.playlist_detail.songs.len(),
+            )
         } else {
             return false;
         };
@@ -2950,7 +4083,8 @@ impl AppView {
         }
         let expanded = self.expand_visible_rows(true, cx);
         let viewing_liked = self.navigation.nav == NavPage::Favorites
-            || (self.navigation.nav == NavPage::Songs && self.library.filter == LibraryFilter::Liked);
+            || (self.navigation.nav == NavPage::Songs
+                && self.library.filter == LibraryFilter::Liked);
         if viewing_liked {
             self.liked.more_error = None;
             let advanced = self.liked_can_advance() && self.advance_liked_cursor(cx);
@@ -2973,6 +4107,9 @@ impl AppView {
         match filter {
             SearchFilter::Songs => self.search.song_more_loading,
             SearchFilter::Albums => self.search.album_more_loading,
+            SearchFilter::Artists => self.search.artist_more_loading,
+            SearchFilter::Playlists => self.search.playlist_more_loading,
+            SearchFilter::Users => self.search.user_more_loading,
             SearchFilter::All => false,
         }
     }
@@ -2981,13 +4118,20 @@ impl AppView {
         match filter {
             SearchFilter::Songs => self.search.song_end_notice = value,
             SearchFilter::Albums => self.search.album_end_notice = value,
+            SearchFilter::Artists => self.search.artist_end_notice = value,
+            SearchFilter::Playlists => self.search.playlist_end_notice = value,
+            SearchFilter::Users => self.search.user_end_notice = value,
             SearchFilter::All => {}
         }
     }
 
-    /// 搜索页的单个结果区（单曲列表或专辑网格）按按钮补下一页。
+    /// 搜索页的单个结果区按按钮补下一页。
     fn load_more_search(&mut self, filter: SearchFilter, cx: &mut Context<Self>) {
         if self.search_more_loading(filter) {
+            return;
+        }
+        if self.search_rate_limited() {
+            self.show_preview_toast(t!("search.rate_limited").to_string(), cx);
             return;
         }
         if !self.advance_search_cursor(Some(filter), cx) {
@@ -2996,7 +4140,7 @@ impl AppView {
         cx.notify();
     }
 
-    /// 单曲/专辑 tab 的搜索结果是滚动加载的，这里推进一页游标。
+    /// 单分类 tab 的搜索结果是滚动加载的，这里推进一页游标。
     /// 返回是否真的前进了（到底后返回 false，避免自动填充死循环）。
     fn advance_search_cursor(
         &mut self,
@@ -3024,6 +4168,24 @@ impl AppView {
                 self.search.album_cursor as u32,
                 self.search.album_count,
             ),
+            SearchFilter::Artists => (
+                SearchType::Artist,
+                SEARCH_PAGE_ARTISTS as u32,
+                self.search.artist_cursor as u32,
+                self.search.artist_count,
+            ),
+            SearchFilter::Playlists => (
+                SearchType::Playlist,
+                SEARCH_PAGE_PLAYLISTS as u32,
+                self.search.playlist_cursor as u32,
+                self.search.playlist_count,
+            ),
+            SearchFilter::Users => (
+                SearchType::User,
+                SEARCH_PAGE_USERS as u32,
+                self.search.user_cursor as u32,
+                self.search.user_count,
+            ),
             SearchFilter::All => return false,
         };
         if offset as u64 >= total {
@@ -3033,6 +4195,9 @@ impl AppView {
         match filter {
             SearchFilter::Songs => self.search.song_more_loading = true,
             SearchFilter::Albums => self.search.album_more_loading = true,
+            SearchFilter::Artists => self.search.artist_more_loading = true,
+            SearchFilter::Playlists => self.search.playlist_more_loading = true,
+            SearchFilter::Users => self.search.user_more_loading = true,
             SearchFilter::All => {}
         }
         self.search.last_scroll_load = Some(Instant::now());
@@ -3060,10 +4225,17 @@ impl AppView {
                 match kind {
                     SearchType::Single => view.search.song_more_loading = false,
                     SearchType::Album => view.search.album_more_loading = false,
+                    SearchType::Artist => view.search.artist_more_loading = false,
+                    SearchType::Playlist => view.search.playlist_more_loading = false,
+                    SearchType::User => view.search.user_more_loading = false,
                     _ => {}
                 }
                 if view.search.revision != revision {
                     return;
+                }
+                // 任意分类补页成功说明限流已解除；失败分支自己处理限流计数。
+                if matches!(&result, (_, Ok(_))) {
+                    view.clear_search_rate_limit();
                 }
                 match result {
                     (SearchType::Single, Ok(result)) => {
@@ -3092,9 +4264,54 @@ impl AppView {
                         view.search.album_end_notice = end_notice_for_result(added, has_more);
                         view.search.status = SearchStatus::Idle;
                     }
+                    (SearchType::Artist, Ok(result)) => {
+                        let added = result.artists.len();
+                        let total = result.artist_count;
+                        let cursor = view.search.artist_cursor + added;
+                        let has_more =
+                            added > 0 && result.has_more.unwrap_or(total > cursor as u64);
+                        view.search.artist_has_more = has_more;
+                        view.search.artist_count = total;
+                        view.search.artists.extend(result.artists);
+                        view.search.artist_cursor = cursor;
+                        view.search.artist_end_notice = end_notice_for_result(added, has_more);
+                        view.search.status = SearchStatus::Idle;
+                    }
+                    (SearchType::Playlist, Ok(result)) => {
+                        let added = result.playlists.len();
+                        let total = result.playlist_count;
+                        let cursor = view.search.playlist_cursor + added;
+                        let has_more =
+                            added > 0 && result.has_more.unwrap_or(total > cursor as u64);
+                        view.search.playlist_has_more = has_more;
+                        view.search.playlist_count = total;
+                        view.search.playlists.extend(result.playlists);
+                        view.search.playlist_cursor = cursor;
+                        view.search.playlist_end_notice = end_notice_for_result(added, has_more);
+                        view.search.status = SearchStatus::Idle;
+                    }
+                    (SearchType::User, Ok(result)) => {
+                        let added = result.users.len();
+                        let total = result.user_count;
+                        let cursor = view.search.user_cursor + added;
+                        let has_more =
+                            added > 0 && result.has_more.unwrap_or(total > cursor as u64);
+                        view.search.user_has_more = has_more;
+                        view.search.user_count = total;
+                        view.search.users.extend(result.users);
+                        view.search.user_cursor = cursor;
+                        view.search.user_end_notice = end_notice_for_result(added, has_more);
+                        view.search.status = SearchStatus::Idle;
+                    }
                     (_, Err(error)) => {
                         // 补页失败只保留现有结果并恢复按钮，不能把另一区块也变成错误页。
-                        eprintln!("Search more failed: {error}");
+                        if error.is_rate_limited() {
+                            // 限流：游标与 end_notice 都不动，等冷却结束后可重试。
+                            eprintln!("Search more rate limited: {error}");
+                            view.note_search_rate_limited();
+                        } else {
+                            eprintln!("Search more failed: {error}");
+                        }
                     }
                     _ => {}
                 }
@@ -3104,6 +4321,9 @@ impl AppView {
         match kind {
             SearchType::Single => self.search.song_more_task = task,
             SearchType::Album => self.search.album_more_task = task,
+            SearchType::Artist => self.search.artist_more_task = task,
+            SearchType::Playlist => self.search.playlist_more_task = task,
+            SearchType::User => self.search.user_more_task = task,
             _ => {}
         }
         true
@@ -3114,14 +4334,21 @@ impl AppView {
         let filter = match self.search.filter {
             SearchFilter::Songs => SearchFilter::Songs,
             SearchFilter::Albums => SearchFilter::Albums,
+            SearchFilter::Artists => SearchFilter::Artists,
+            SearchFilter::Playlists => SearchFilter::Playlists,
+            SearchFilter::Users => SearchFilter::Users,
             SearchFilter::All => return,
         };
+        if self.search_rate_limited() {
+            return;
+        }
         if !should_auto_load(
             self.settings_ui.load_more_on_scroll,
             self.page_forces_button_load(),
             self.content_near_bottom(),
             self.search_more_loading(filter),
-            self.search.last_scroll_load
+            self.search
+                .last_scroll_load
                 .is_some_and(|at| at.elapsed() < LOAD_MORE_THROTTLE),
         ) {
             return;
@@ -3141,6 +4368,21 @@ impl AppView {
                 !self.search.album_end_notice
                     && self.search.album_has_more
                     && (self.search.album_cursor as u64) < self.search.album_count
+            }
+            SearchFilter::Artists => {
+                !self.search.artist_end_notice
+                    && self.search.artist_has_more
+                    && (self.search.artist_cursor as u64) < self.search.artist_count
+            }
+            SearchFilter::Playlists => {
+                !self.search.playlist_end_notice
+                    && self.search.playlist_has_more
+                    && (self.search.playlist_cursor as u64) < self.search.playlist_count
+            }
+            SearchFilter::Users => {
+                !self.search.user_end_notice
+                    && self.search.user_has_more
+                    && (self.search.user_cursor as u64) < self.search.user_count
             }
             SearchFilter::All => false,
         }
@@ -3340,12 +4582,12 @@ impl AppView {
     /// 每帧重建当前可滚动区域列表；虚拟列表在各自渲染时补充注册。
     fn register_scroll_areas(&self, cx: &mut Context<Self>) {
         let content = self.scroll.content_scroll.clone();
-        let dialog = self.scroll.album_description_scroll.clone();
+        let dialog = self.scroll.description_scroll.clone();
         let overlay = self.scroll.fullscreen_overlay_scroll.clone();
         self.smooth_scroll.update(cx, |smooth, _| {
             smooth.clear_areas();
             smooth.register_area("app-content", content);
-            smooth.register_area("album-description", dialog);
+            smooth.register_area("description", dialog);
             smooth.register_area("immersive-overlay", overlay);
         });
     }
@@ -3586,8 +4828,8 @@ impl Render for AppView {
             .when(self.create_playlist_open, |el| {
                 el.child(self.render_create_playlist_dialog(cx))
             })
-            .when(self.album_description_open, |el| {
-                el.child(self.render_album_description_dialog(cx))
+            .when(self.description_open, |el| {
+                el.child(self.render_description_dialog(cx))
             })
             .when(confirm_dialog_open > 0.0, |el| {
                 el.child(self.render_logout_confirm_dialog(confirm_dialog_open, cx))
@@ -3693,6 +4935,19 @@ mod load_more_tests {
         assert_eq!(visible_after_append(true, 40, 300), 300);
         assert_eq!(visible_after_append(false, 40, 300), 40);
         assert_eq!(visible_after_append(true, 120, 90), 120);
+    }
+
+    #[test]
+    fn search_cooldown_grows_and_caps() {
+        assert_eq!(search_cooldown(1), SEARCH_RATE_LIMIT_BASE_COOLDOWN);
+        assert_eq!(search_cooldown(2), SEARCH_RATE_LIMIT_BASE_COOLDOWN * 2);
+        assert_eq!(search_cooldown(3), SEARCH_RATE_LIMIT_BASE_COOLDOWN * 4);
+        assert!(search_cooldown(4) > search_cooldown(3));
+        assert!(search_cooldown(5) > search_cooldown(4));
+        // 继续命中也只能封顶在最大冷却时长。
+        assert_eq!(search_cooldown(6), SEARCH_RATE_LIMIT_MAX_COOLDOWN);
+        assert_eq!(search_cooldown(64), SEARCH_RATE_LIMIT_MAX_COOLDOWN);
+        assert_eq!(search_cooldown(u32::MAX), SEARCH_RATE_LIMIT_MAX_COOLDOWN);
     }
 }
 

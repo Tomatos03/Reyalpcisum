@@ -30,6 +30,8 @@ pub struct Layout {
     /// 悬浮播放条的当前高度（参考稿单位），内容留白由它派生。
     pub player_bar_height: f32,
     pub album_columns: usize,
+    /// Discover 两个网格列数一致；窄窗口降到两列。
+    pub playlist_columns: usize,
     pub quick_columns: usize,
     /// 窄窗口（≤650）时切到单列/精简版式，对齐参考稿的媒体查询。
     pub small: bool,
@@ -41,10 +43,20 @@ impl Layout {
         Self::from_size(viewport.width.as_f32(), window.is_fullscreen())
     }
 
+    /// 内容区可用宽度（参考稿单位，已扣除侧栏与左右留白）。
+    pub fn content_width(&self) -> f32 {
+        (self.width - self.sidebar_width - 2.0 * self.content_padding_x).max(0.0)
+    }
+
     /// 满列网格中单张卡片的宽度；条目不足一行时不会被拉伸成大图。
     pub fn card_width(&self) -> f32 {
-        let columns = self.album_columns.max(1) as f32;
-        let content = (self.width - self.sidebar_width - 2.0 * self.content_padding_x).max(0.0);
+        self.card_width_within(self.album_columns, f32::INFINITY)
+    }
+
+    /// 在指定最大内容宽度内计算卡片宽度。
+    pub fn card_width_within(&self, columns: usize, max_content_width: f32) -> f32 {
+        let columns = columns.max(1) as f32;
+        let content = self.content_width().min(max_content_width);
         ((content - 19.0 * (columns - 1.0)) / columns).max(120.0)
     }
 
@@ -88,14 +100,15 @@ impl Layout {
             // 底部留白永远跟着播放条走，避免悬浮条盖住最后一行内容。
             content_padding_bottom: player_bar_height + PLAYER_BOTTOM_GAP,
             player_bar_height,
-            album_columns: if small_window {
+            album_columns: if small_window || compact_sidebar {
                 2
-            } else if compact_sidebar {
-                3
-            } else if viewport_width <= 1120.0 {
-                4
             } else {
-                5
+                4
+            },
+            playlist_columns: if small_window || compact_sidebar {
+                2
+            } else {
+                4
             },
             quick_columns: if small_window { 2 } else { 3 },
             small: small_window,
@@ -119,6 +132,62 @@ pub fn player_bar_height(viewport_width: f32) -> f32 {
 pub const SIDEBAR_COMPACT_WIDTH: f32 = 81.0;
 pub const SIDEBAR_MEDIUM_WIDTH: f32 = 205.0;
 pub const SIDEBAR_WIDE_WIDTH: f32 = 229.0;
+
+// ---------------------------------------------------------------------------
+// 圆形头像资料卡（搜索页歌手/用户）
+// ---------------------------------------------------------------------------
+
+/// 资料卡列间距。
+pub const PROFILE_COLUMN_GAP: f32 = 20.0;
+/// 资料卡行间距。
+pub const PROFILE_ROW_GAP: f32 = 32.0;
+/// 资料卡最小列宽；据此推导列数。
+pub const PROFILE_MIN_COLUMN_WIDTH: f32 = 140.0;
+/// 头像与名称之间的间距。
+pub const PROFILE_AVATAR_NAME_GAP: f32 = 14.0;
+/// 名称与关注按钮之间的间距。
+pub const PROFILE_NAME_BUTTON_GAP: f32 = 14.0;
+/// 关注按钮高度。
+pub const PROFILE_BUTTON_HEIGHT: f32 = 30.0;
+/// 名称字号（参考稿单位）。
+pub const PROFILE_NAME_TEXT_SIZE: f32 = 15.0;
+
+/// 按最小列宽 140、水平间距 20 推导列数；至少 2 列。
+pub fn profile_columns(content_width: f32) -> usize {
+    let width = content_width.max(0.0);
+    let columns = ((width + PROFILE_COLUMN_GAP) / (PROFILE_MIN_COLUMN_WIDTH + PROFILE_COLUMN_GAP))
+        .floor() as usize;
+    columns.max(2)
+}
+
+/// 每列的实际宽度；最后一行不满列时卡片按此宽度绘制，不会被拉伸。
+pub fn profile_card_width(content_width: f32, columns: usize) -> f32 {
+    let columns = columns.max(1) as f32;
+    let content = content_width.max(0.0);
+    ((content - PROFILE_COLUMN_GAP * (columns - 1.0)) / columns).max(0.0)
+}
+
+/// 头像直径：窄屏固定 90；否则随卡片宽度在 100–120 之间收敛。
+pub fn profile_avatar_size(small: bool, card_width: f32) -> f32 {
+    if small {
+        90.0
+    } else {
+        (card_width * 0.44).clamp(100.0, 120.0)
+    }
+}
+
+/// 资料卡整行高度：头像 + 名称 + 按钮 + 行间距。
+///
+/// 组件内部的间距/字号必须引用上面同一组常量，虚拟滚动才不会错位。
+/// 末端的 `PROFILE_ROW_GAP` 是相邻两行卡片之间的实际留白。
+pub fn profile_card_row_height(small: bool, card_width: f32) -> Pixels {
+    sp(profile_avatar_size(small, card_width))
+        + sp(PROFILE_AVATAR_NAME_GAP)
+        + line_px(PROFILE_NAME_TEXT_SIZE)
+        + sp(PROFILE_NAME_BUTTON_GAP)
+        + sp(PROFILE_BUTTON_HEIGHT)
+        + sp(PROFILE_ROW_GAP)
+}
 
 pub fn color(hex: u32) -> Hsla {
     Hsla::from(rgb(hex))
@@ -194,6 +263,21 @@ pub fn surface_hover() -> Hsla {
     themed(color(0xE4E4E8), color(0x34353D))
 }
 
+/// 按钮中性底色：暗色下必须明显亮于卡片 0x24252B，否则看起来像透明块。
+pub fn button_neutral() -> Hsla {
+    themed(color(0xF1F1F4), color(0x35363E))
+}
+
+/// 按钮中性悬停底色：在 `button_neutral` 上再亮一档，暗色下保持可见的抬升感。
+pub fn button_neutral_hover() -> Hsla {
+    themed(color(0xE4E4E8), color(0x3F4049))
+}
+
+/// 按钮中性按下底色：略暗于悬停态，提供物理按压的沉降反馈。
+pub fn button_neutral_active() -> Hsla {
+    themed(color(0xDCDCE0), color(0x2C2D34))
+}
+
 pub fn text() -> Hsla {
     themed(color(0x1D1D1F), color(0xF1F2F4))
 }
@@ -222,35 +306,6 @@ pub fn blue_active() -> Hsla {
     themed(color(0x005FBC), color(0x5E98E8))
 }
 
-/// 专辑详情按钮组：与参考稿一一对应的按钮底色、描边与按下色。
-pub fn album_primary_button() -> Hsla {
-    themed(color(0x0071E3), color(0x3B85EA))
-}
-
-pub fn album_primary_button_hover() -> Hsla {
-    themed(color(0x0066CE), color(0x5093F0))
-}
-
-pub fn album_primary_button_active() -> Hsla {
-    themed(color(0x005FBC), color(0x2F6FC8))
-}
-
-pub fn album_secondary_button() -> Hsla {
-    themed(color(0xF1F1F4), color(0x2E3037))
-}
-
-pub fn album_secondary_button_hover() -> Hsla {
-    themed(color(0xE4E4E8), color(0x383A43))
-}
-
-pub fn album_secondary_button_active() -> Hsla {
-    themed(color(0xD8D8DC), color(0x24262D))
-}
-
-pub fn album_secondary_border() -> Hsla {
-    themed(color(0xD8D8DC), color(0x3E4048))
-}
-
 pub fn blue_soft_active() -> Hsla {
     themed(alpha(0x0071E333), alpha(0x75ADFF40))
 }
@@ -272,9 +327,68 @@ pub fn switch_thumb() -> Hsla {
     themed(color(0xFFFFFF), color(0xECEEF2))
 }
 
+/// 深色模式下所有带文字按钮的统一前景色；浅色下实心按钮同样保留白字。
+/// 各中性/语义按钮的浅色原色由下面的入口分别保留，视图层不直接写色值。
+pub fn button_foreground() -> Hsla {
+    color(0xFFFFFF)
+}
+
+/// 中性按钮常态前景：浅色沿用次级文字色，深色为纯白。
+pub fn button_neutral_foreground() -> Hsla {
+    themed(muted(), button_foreground())
+}
+
+/// 中性按钮 hover/激活态及静态中性按钮前景：浅色沿用主文字色，深色为纯白。
+/// 过渡两端同色可避免悬停瞬间出现灰字闪烁。
+pub fn button_neutral_foreground_hover() -> Hsla {
+    themed(text(), button_foreground())
+}
+
+/// 选中态按钮前景：浅色保留 Apple 蓝，深色为纯白。
+pub fn button_accent_foreground() -> Hsla {
+    themed(blue(), button_foreground())
+}
+
+/// 实心强调按钮的底色：承载纯白文字。
+///
+/// 浅色使用 Apple 蓝；深色下纯蓝过于饱和，会从灰蓝面板里“跳出来”，
+/// 因此取强调蓝 `0x75ADFF` 向深色底过渡后的低饱和钢蓝。白字对比度
+/// 仍保持在 4.7:1 以上，同时与侧栏、按钮中性灰保持同一色调。
+pub fn button_accent_background() -> Hsla {
+    themed(color(0x0071E3), color(0x4C6C9B))
+}
+
+pub fn button_accent_background_hover() -> Hsla {
+    themed(color(0x0066CE), color(0x5274A6))
+}
+
+pub fn button_accent_background_active() -> Hsla {
+    themed(color(0x005FBC), color(0x45618A))
+}
+
+/// 次级操作按钮前景：浅色保留次级文字色，深色为纯白。
+pub fn button_subtle_foreground() -> Hsla {
+    themed(secondary(), button_foreground())
+}
+
+/// 弱强调文字按钮前景：浅色保留次级文字色，深色为纯白。
+pub fn button_muted_foreground() -> Hsla {
+    themed(muted(), button_foreground())
+}
+
+/// 危险操作按钮前景：浅色保留原白字，深色同样为纯白。
+pub fn button_destructive_foreground() -> Hsla {
+    themed(destructive(), button_foreground())
+}
+
+/// 封面上的按钮文字：浅色沿用封面白，深色为纯白。
+pub fn button_cover_foreground() -> Hsla {
+    themed(cover_white(), button_foreground())
+}
+
 /// 蓝色实心按钮上的前景色。
 pub fn primary_foreground() -> Hsla {
-    themed(color(0xFFFFFF), color(0x101115))
+    button_foreground()
 }
 
 /// 扫码后等待手机确认时覆盖在二维码上的灰层。
@@ -308,7 +422,7 @@ pub fn destructive_soft_active() -> Hsla {
 }
 
 pub fn destructive_foreground() -> Hsla {
-    themed(color(0xFFFFFF), color(0x101115))
+    button_foreground()
 }
 
 /// 播放条内控件的悬停色（对齐 --surface-player-hover）。
@@ -348,11 +462,6 @@ pub fn active_black() -> Hsla {
 
 pub fn soft_black() -> Hsla {
     themed(alpha(0x00000009), alpha(0xFFFFFF0B))
-}
-
-/// 选中态表面（比悬停略亮）。
-pub fn surface_selected() -> Hsla {
-    themed(alpha(0x0000001A), alpha(0xFFFFFF1B))
 }
 
 pub fn border_black() -> Hsla {
@@ -410,16 +519,36 @@ pub fn immersive_text() -> Hsla {
     themed(color(0xF5EEEE), color(0xFFFFFF))
 }
 
+/// 圆角档位（参考稿像素）：视图层只能组合这些 token，不写死圆角数值。
+const RADIUS_XS: f32 = 4.0;
+const RADIUS_SM: f32 = 9.0;
+const RADIUS_MD: f32 = 13.0;
+const RADIUS_LG: f32 = 17.0;
+const RADIUS_XL: f32 = 20.0;
+const RADIUS_2XL: f32 = 26.0;
+
+pub fn radius_xs() -> Pixels {
+    px(RADIUS_XS)
+}
+
 pub fn radius_sm() -> Pixels {
-    px(9.0)
+    px(RADIUS_SM)
 }
 
 pub fn radius_md() -> Pixels {
-    px(13.0)
+    px(RADIUS_MD)
 }
 
 pub fn radius_lg() -> Pixels {
-    px(17.0)
+    px(RADIUS_LG)
+}
+
+pub fn radius_xl() -> Pixels {
+    px(RADIUS_XL)
+}
+
+pub fn radius_2xl() -> Pixels {
+    px(RADIUS_2XL)
 }
 
 /// 以参考稿 1480×940 为基准的等比缩放系数（沉浸页用，两个方向都要装下）。
@@ -491,30 +620,46 @@ mod tests {
     fn layout_breakpoints_match_the_reference() {
         let wide = layout(1480.0);
         assert_eq!(wide.sidebar_width, 229.0);
-        assert_eq!(wide.album_columns, 5);
+        assert_eq!(wide.album_columns, 4);
+        assert_eq!(wide.playlist_columns, 4);
         assert_eq!(wide.quick_columns, 3);
         assert!((wide.width - 1480.0).abs() < 0.01);
         assert!(!wide.small);
-        // 满列时约 217 宽，少量专辑也应保持这个尺寸。
-        assert!((wide.card_width() - 215.8).abs() < 0.01);
+        // 4 列时约 274 宽。
+        assert!((wide.card_width() - 274.5).abs() < 0.01);
 
         let medium = layout(1000.0);
         assert_eq!(medium.sidebar_width, 205.0);
         assert_eq!(medium.album_columns, 4);
+        assert_eq!(medium.playlist_columns, 4);
         assert_eq!(medium.content_padding_x, 34.0);
 
         let compact = layout(900.0);
         assert_eq!(compact.sidebar_width, 81.0);
-        assert_eq!(compact.album_columns, 3);
+        assert_eq!(compact.album_columns, 2);
+        assert_eq!(compact.playlist_columns, 2);
         assert_eq!(compact.content_padding_x, 25.0);
 
         let small = layout(640.0);
         assert_eq!(small.sidebar_width, 81.0);
         assert_eq!(small.album_columns, 2);
+        assert_eq!(small.playlist_columns, 2);
         assert_eq!(small.quick_columns, 2);
         assert_eq!(small.titlebar_height, 50.0);
         assert_eq!(small.content_padding_x, 18.0);
         assert!(small.small);
+    }
+
+    #[test]
+    fn discover_grid_columns_and_card_width_match() {
+        for width in [1480.0, 1000.0, 900.0, 640.0] {
+            let grid = layout(width);
+            assert_eq!(grid.playlist_columns, grid.album_columns);
+            assert_eq!(
+                grid.card_width_within(grid.playlist_columns, f32::INFINITY),
+                grid.card_width()
+            );
+        }
     }
 
     #[test]
@@ -541,6 +686,43 @@ mod tests {
     }
 
     #[test]
+    fn profile_grid_metrics_follow_three_breakpoints() {
+        // 行高按参考稿单位断言，先把缩放固定为 1。
+        set_window_scale(1.0);
+
+        // 宽屏：7 列左右，头像收敛到下限 100。
+        let wide = layout(1480.0);
+        let wide_columns = profile_columns(wide.content_width());
+        let wide_card = profile_card_width(wide.content_width(), wide_columns);
+        assert!(wide_columns >= 2);
+        assert!(wide_card >= PROFILE_MIN_COLUMN_WIDTH);
+        assert_eq!(profile_avatar_size(false, wide_card), 100.0);
+        assert!((profile_card_row_height(false, wide_card).as_f32() - 214.30).abs() < 0.01);
+        // 满列时卡片宽度之和加间距恰好等于内容宽度，最后一行不拉伸。
+        let filled =
+            wide_card * wide_columns as f32 + PROFILE_COLUMN_GAP * (wide_columns - 1) as f32;
+        assert!((filled - wide.content_width()).abs() < 0.01);
+
+        // ≤900：紧凑侧栏，仍使用 100 的头像。
+        let compact = layout(900.0);
+        let compact_columns = profile_columns(compact.content_width());
+        let compact_card = profile_card_width(compact.content_width(), compact_columns);
+        assert!(compact_columns >= 2);
+        assert!(compact_card >= PROFILE_MIN_COLUMN_WIDTH);
+        assert_eq!(profile_avatar_size(false, compact_card), 100.0);
+        assert!((profile_card_row_height(false, compact_card).as_f32() - 214.30).abs() < 0.01);
+
+        // ≤650：走 small 版式，头像固定 90，行高整体少 10。
+        let small = layout(640.0);
+        let small_columns = profile_columns(small.content_width());
+        let small_card = profile_card_width(small.content_width(), small_columns);
+        assert!(small_columns >= 2);
+        assert!(small_card >= PROFILE_MIN_COLUMN_WIDTH);
+        assert_eq!(profile_avatar_size(true, small_card), 90.0);
+        assert!((profile_card_row_height(true, small_card).as_f32() - 204.30).abs() < 0.01);
+    }
+
+    #[test]
     fn dark_palette_matches_reference() {
         set_dark(true);
         assert_eq!(surface(), color(0x1B1C21));
@@ -552,5 +734,53 @@ mod tests {
 
         set_dark(false);
         assert_eq!(blue(), color(0x0071E3));
+    }
+
+    #[test]
+    fn button_foregrounds_are_white_in_dark_mode() {
+        set_dark(true);
+        assert_eq!(button_foreground(), color(0xFFFFFF));
+        assert_eq!(button_neutral_foreground(), color(0xFFFFFF));
+        assert_eq!(button_neutral_foreground_hover(), color(0xFFFFFF));
+        assert_eq!(button_accent_foreground(), color(0xFFFFFF));
+        assert_eq!(button_subtle_foreground(), color(0xFFFFFF));
+        assert_eq!(button_muted_foreground(), color(0xFFFFFF));
+        assert_eq!(button_destructive_foreground(), color(0xFFFFFF));
+        assert_eq!(button_cover_foreground(), color(0xFFFFFF));
+        assert_eq!(primary_foreground(), color(0xFFFFFF));
+        assert_eq!(destructive_foreground(), color(0xFFFFFF));
+        // hover 两端都必须是白色，否则过渡会出现灰字闪烁。
+        assert_eq!(
+            mix(
+                button_neutral_foreground(),
+                button_neutral_foreground_hover(),
+                0.5
+            ),
+            color(0xFFFFFF)
+        );
+
+        set_dark(false);
+        assert_eq!(button_foreground(), color(0xFFFFFF));
+        assert_eq!(button_neutral_foreground(), muted());
+        assert_eq!(button_neutral_foreground_hover(), text());
+        assert_eq!(button_accent_foreground(), blue());
+        assert_eq!(button_subtle_foreground(), secondary());
+        assert_eq!(button_muted_foreground(), muted());
+        assert_eq!(button_destructive_foreground(), destructive());
+        assert_eq!(button_cover_foreground(), cover_white());
+    }
+
+    #[test]
+    fn solid_accent_backgrounds_keep_white_text_readable() {
+        // 深色下实心底色是低饱和钢蓝，既承载白字又不脱离灰蓝面板。
+        set_dark(true);
+        assert_eq!(button_accent_background(), color(0x4C6C9B));
+        assert_eq!(button_accent_background_hover(), color(0x5274A6));
+        assert_eq!(button_accent_background_active(), color(0x45618A));
+
+        set_dark(false);
+        assert_eq!(button_accent_background(), color(0x0071E3));
+        assert_eq!(button_accent_background_hover(), color(0x0066CE));
+        assert_eq!(button_accent_background_active(), color(0x005FBC));
     }
 }
