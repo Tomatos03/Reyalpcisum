@@ -154,9 +154,19 @@ impl AppView {
             ));
 
         // 分组标题固定在滚动区上方，只有歌单条目参与滚动。
-        let playlists_label = div().v_flex().when(!compact, |el| {
-            el.child(section_label("playlists", t!("nav.playlists"), expanded))
-        });
+        // 创建入口收敛为标题行末尾的图标按钮，与标题同步隐藏/淡出。
+        let create_playlist_hovered = crate::app::motion::hovered_page("sidebar-create-playlist");
+        let playlists_label = div()
+            .h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .when(!compact, |el| {
+                el.child(section_label("playlists", t!("nav.playlists"), expanded))
+                    .when(self.auth_state.is_signed_in(), |el| {
+                        el.child(create_playlist_button(window, cx, create_playlist_hovered))
+                    })
+            });
         let mut playlists = div().v_flex();
         // 歌单项完全由用户歌单接口提供；详情按 ID 请求，名字只用于展示。
         for playlist in &self.playlists {
@@ -211,7 +221,7 @@ impl AppView {
             .child(explore)
             .child(drag_spacer("sidebar-gap-explore", 25.0))
             .child(playlists_label)
-            // 歌单过多时只滚动列表，不移动底部按钮；滚动条隐藏以保持简洁。
+            // 歌单过多时只滚动列表，不移动底部拖拽区；滚动条隐藏以保持简洁。
             .child(
                 div()
                     .id("sidebar-playlists-scroll")
@@ -222,16 +232,6 @@ impl AppView {
                     .scrollbar_width(px(0.0))
                     .child(playlists),
             )
-            // 创建歌单属于账号能力；游客侧边栏不展示这个入口。
-            .when(self.auth_state.is_signed_in(), |el| {
-                el.child(create_playlist_button(
-                    window,
-                    cx,
-                    compact,
-                    expanded,
-                    crate::app::motion::hovered_page("sidebar-create-playlist"),
-                ))
-            })
             .child(div().h(px(12.0)).id("sidebar-bottom-drag").on_mouse_down(
                 MouseButton::Left,
                 |_, window, _| {
@@ -274,8 +274,6 @@ fn section_label(
 fn create_playlist_button(
     window: &mut Window,
     cx: &mut Context<AppView>,
-    compact: bool,
-    expanded: f32,
     hovered: bool,
 ) -> impl IntoElement {
     let hover_t = transition(
@@ -291,17 +289,13 @@ fn create_playlist_button(
     div()
         .id("sidebar-new-playlist")
         .cursor_pointer()
-        .w_full()
-        .h(px(38.0))
-        .mt(px(10.0))
+        .w(px(26.0))
+        .h(px(26.0))
         .flex_shrink_0()
         .flex()
         .items_center()
         .justify_center()
-        .when(!compact, |el| el.justify_start().gap(px(10.0)))
-        .px(px(12.0 * expanded))
-        .rounded(px(10.0))
-        .text_size(m::text_px(13.0))
+        .rounded(px(8.0))
         .text_color(fg)
         .bg(bg)
         .active(|style| style.opacity(0.92))
@@ -319,9 +313,6 @@ fn create_playlist_button(
                 .flex_shrink_0()
                 .text_color(fg),
         )
-        .when(!compact, |el| {
-            el.child(div().opacity(expanded).child(t!("playlist.new")))
-        })
 }
 
 fn nav_item(
