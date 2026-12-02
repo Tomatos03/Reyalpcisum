@@ -41,6 +41,96 @@ const ALBUM_TRACK_BUTTON_HEIGHT: f32 = 54.0;
 /// 简介最多显示 4 行，超出部分用省略号收尾并通过按钮查看完整内容。
 const DESCRIPTION_MAX_LINES: usize = 4;
 
+/// 专辑详情封面在两种断点下的固定边长（参考稿单位，宽高保持一致）。
+/// small 从 112 提升到 200：右侧保留标题/歌手/meta/统计/按钮后还要容纳至少
+/// 一行简介，112 在数学上无法装下；200 在约 198 的理论下限上留出取整余量。
+const ALBUM_COVER_SIZE: f32 = 220.0;
+const ALBUM_COVER_SIZE_SMALL: f32 = 200.0;
+
+/// 右侧信息列的垂直间距（参考稿单位）。除简介外，各区块都保持固定高度，
+/// 这些间距为简介让出空间，同时保证标题/元信息/按钮之间的呼吸感。
+const HERO_ARTIST_GAP: f32 = 6.0;
+const HERO_META_GAP: f32 = 8.0;
+const HERO_STATS_GAP: f32 = 8.0;
+const HERO_DESCRIPTION_GAP: f32 = 8.0;
+const HERO_ACTIONS_GAP: f32 = 10.0;
+
+/// 宽字符（中文等）按 1 em，窄字符按 0.55 em 估算字符宽度。
+fn estimated_char_advance(ch: char, font_size: f32) -> f32 {
+    if ch == '\n' {
+        0.0
+    } else if ch.len_utf8() > 1 {
+        font_size
+    } else {
+        font_size * 0.55
+    }
+}
+
+/// 把简介裁剪到最多 `max_lines` 行，并在末尾补省略号。
+///
+/// GPUI 的 `line_clamp` 不会跨显式换行符限制总行数，而接口返回的简介经常带
+/// `\n`；这里先按估算宽度裁出可显示的文本，再用 `line_clamp` 兜底。
+/// 返回值第二项表示文本是否被裁剪。
+fn clamp_description(
+    text: &str,
+    width: f32,
+    font_size: f32,
+    max_lines: usize,
+) -> (String, bool) {
+    if text.is_empty() {
+        return (String::new(), false);
+    }
+    if width <= 0.0 || font_size <= 0.0 || max_lines == 0 {
+        return (String::new(), true);
+    }
+
+    let ellipsis_width = font_size;
+    let mut out = String::new();
+    let mut lines = 1usize;
+    let mut used = 0.0f32;
+    let mut chars = text.chars().peekable();
+
+    // 在行尾补省略号；如果当前行已接近满宽，先回退几个字符避免省略号溢出。
+    let finish = |out: &mut String, used: &mut f32| {
+        while *used + ellipsis_width > width {
+            let Some(prev) = out.pop() else {
+                break;
+            };
+            *used -= estimated_char_advance(prev, font_size);
+        }
+        out.push('…');
+        (out.clone(), true)
+    };
+
+    while let Some(ch) = chars.next() {
+        if ch == '\n' {
+            if lines == max_lines {
+                if chars.peek().is_some() {
+                    return finish(&mut out, &mut used);
+                }
+                return (out, false);
+            }
+            out.push('\n');
+            lines += 1;
+            used = 0.0;
+            continue;
+        }
+
+        let advance = estimated_char_advance(ch, font_size);
+        if used > 0.0 && used + advance > width {
+            if lines == max_lines {
+                return finish(&mut out, &mut used);
+            }
+            lines += 1;
+            used = 0.0;
+        }
+        out.push(ch);
+        used += advance;
+    }
+
+    (out, false)
+}
+
 /// `content_list_state` 的 retry 只接受 fn 指针；当前专辑身份已经存在视图状态里。
 fn retry_album(this: &mut AppView, cx: &mut Context<AppView>) {
     this.load_playlist(cx);
@@ -135,6 +225,7 @@ fn stat_item(cx: &mut Context<AppView>, icon: IconName, value: u64) -> impl Into
         .child(
             div()
                 .text_size(m::text_px(11.0))
+                .line_height(m::line_px(11.0))
                 .text_color(cx.theme().muted_foreground)
                 .child(format_count(value)),
         )
@@ -236,7 +327,11 @@ impl AppView {
                     .filter(|url| !url.is_empty())
             })
             .unwrap_or_default();
-        let cover_size = if small { 112.0 } else { 220.0 };
+        let cover_size = if small {
+            ALBUM_COVER_SIZE_SMALL
+        } else {
+            ALBUM_COVER_SIZE
+        };
         let glyph = album_glyph(&name);
         let cover: AnyElement = if cover_url.is_empty() {
             symbol_square(cover_size, &glyph).into_any_element()
@@ -318,7 +413,7 @@ impl AppView {
         let meta = meta_parts.join(" · ");
         let stats: AnyElement = match self.album_detail.dynamic {
             Some(dynamic) => h_flex()
-                .mt(px(10.0))
+                .mt(px(HERO_STATS_GAP))
                 .gap(px(18.0))
                 .child(stat_item(cx, IconName::Heart, dynamic.liked_count))
                 .child(stat_item(
@@ -331,26 +426,77 @@ impl AppView {
             None => div().into_any_element(),
         };
         let full_description = self.album_detail.meta.description.as_str();
-        let description_truncated = full_description.chars().count() > 120
-            || full_description.lines().count() > DESCRIPTION_MAX_LINES;
-        let description = if full_description.is_empty() {
+
+        // 右侧信息列必须整个压在封面高度以内：标题/歌手/meta/统计/按钮都是固定
+        // 行高，剩下的高度全部留给简介，简介因此是唯一会被压缩的区块。
+        let title_line = m::line_px(if small { 24.0 } else { 37.0 }).as_f32();
+        let artist_line = m::line_px(if small { 12.0 } else { 15.0 }).as_f32();
+        let meta_line = m::line_px(11.0).as_f32();
+        let stats_line = meta_line.max(px(12.0).as_f32());
+        let description_line = m::line_px(17.0).as_f32();
+        let mut reserved = title_line;
+        if !artist.is_empty() {
+            reserved += px(HERO_ARTIST_GAP).as_f32() + artist_line;
+        }
+        if !meta.is_empty() {
+            reserved += px(HERO_META_GAP).as_f32() + meta_line;
+        }
+        if self.album_detail.dynamic.is_some() {
+            reserved += px(HERO_STATS_GAP).as_f32() + stats_line;
+        }
+        reserved += px(HERO_ACTIONS_GAP).as_f32() + px(34.0).as_f32();
+        let cover_height = px(cover_size).as_f32();
+        let description_lines = if full_description.is_empty() {
+            0
+        } else {
+            let available = cover_height - reserved - px(HERO_DESCRIPTION_GAP).as_f32();
+            ((available / description_line).floor() as i32).clamp(1, DESCRIPTION_MAX_LINES as i32)
+                as usize
+        };
+
+        // 简介宽度按 hero 的实际可用宽度估算（与下方 max_w 保持一致），
+        // 再用估算行数与实际行数比较，决定是否显示“查看简介”入口。
+        let content_width =
+            (layout.width - layout.sidebar_width - 2.0 * layout.content_padding_x).min(1200.0);
+        let hero_padding = if small { 14.0 } else { 22.0 };
+        let hero_gap = if small { 15.0 } else { 30.0 };
+        let copy_width = (content_width - 2.0 * hero_padding - hero_gap - cover_size).max(0.0);
+        let description_width = copy_width.min(560.0);
+        let (description_text, description_truncated) = if full_description.is_empty() {
+            (String::new(), false)
+        } else {
+            clamp_description(
+                full_description,
+                description_width,
+                11.0 + 3.0,
+                description_lines,
+            )
+        };
+        let description = if description_text.is_empty() {
             None
         } else {
             Some(
-                div().mt(px(11.0)).max_w(px(560.0)).v_flex().child(
-                    div()
-                        .line_clamp(DESCRIPTION_MAX_LINES)
-                        .text_ellipsis()
-                        .text_size(m::text_px(11.0))
-                        .line_height(m::line_px(17.0))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(full_description.to_string()),
-                ),
+                div()
+                    .mt(px(HERO_DESCRIPTION_GAP))
+                    .w_full()
+                    .max_w(px(560.0))
+                    .v_flex()
+                    .child(
+                        div()
+                            .w_full()
+                            .line_clamp(description_lines)
+                            .text_ellipsis()
+                            .text_size(m::text_px(11.0))
+                            .line_height(m::line_px(17.0))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(description_text),
+                    ),
             )
         };
 
         let mut hero_copy = div().min_w_0().flex_1().child(
             div()
+                .truncate()
                 .text_size(m::text_px(if small { 22.0 } else { 34.0 }))
                 .line_height(m::line_px(if small { 24.0 } else { 37.0 }))
                 .font_weight(FontWeight(720.0))
@@ -360,8 +506,10 @@ impl AppView {
         if !artist.is_empty() {
             hero_copy = hero_copy.child(
                 div()
-                    .mt(px(8.0))
+                    .truncate()
+                    .mt(px(HERO_ARTIST_GAP))
                     .text_size(m::text_px(if small { 12.0 } else { 15.0 }))
+                    .line_height(m::line_px(if small { 12.0 } else { 15.0 }))
                     .font_weight(FontWeight(600.0))
                     .text_color(cx.theme().foreground)
                     .child(artist.clone()),
@@ -370,8 +518,10 @@ impl AppView {
         if !meta.is_empty() {
             hero_copy = hero_copy.child(
                 div()
-                    .mt(px(10.0))
+                    .truncate()
+                    .mt(px(HERO_META_GAP))
                     .text_size(m::text_px(11.0))
+                    .line_height(m::line_px(11.0))
                     .text_color(cx.theme().muted_foreground)
                     .child(meta),
             );
@@ -381,7 +531,7 @@ impl AppView {
             hero_copy = hero_copy.child(description);
         }
         let mut actions = h_flex()
-            .mt(px(18.0))
+            .mt(px(HERO_ACTIONS_GAP))
             .gap(px(8.0))
             .items_center()
             .child(play)
@@ -402,7 +552,7 @@ impl AppView {
         hero_copy = hero_copy.child(actions);
         let hero = h_flex()
             .w_full()
-            .items_center()
+            .items_start()
             .gap(px(if small { 15.0 } else { 30.0 }))
             .p(px(if small { 14.0 } else { 22.0 }))
             .mb(px(31.0))
@@ -721,4 +871,34 @@ fn album_tracks(
                 .collect()
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_description;
+
+    #[test]
+    fn description_clamps_across_explicit_newlines() {
+        // line_clamp 本身不会跨 \n 限行，这里验证预裁剪能真正压到 1 行。
+        let text = "first line\nsecond line\nthird line";
+        let (clamped, truncated) = clamp_description(text, 400.0, 14.0, 1);
+        assert!(truncated);
+        assert_eq!(clamped, "first line…");
+        assert!(!clamped.contains('\n'));
+    }
+
+    #[test]
+    fn description_keeps_short_text_untruncated() {
+        let (clamped, truncated) = clamp_description("short", 400.0, 14.0, 2);
+        assert!(!truncated);
+        assert_eq!(clamped, "short");
+    }
+
+    #[test]
+    fn description_clamps_long_single_line_with_ellipsis() {
+        let text = "a".repeat(200);
+        let (clamped, truncated) = clamp_description(&text, 140.0, 14.0, 1);
+        assert!(truncated);
+        assert!(clamped.ends_with('…'));
+    }
 }
