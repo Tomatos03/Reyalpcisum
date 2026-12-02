@@ -1,8 +1,6 @@
-//! 页面渲染：按导航页面拆分，视图共享控件见 `common`。
+//! 页面渲染：按导航页面拆分，视图共享控件见 `crate::app::component`。
 
 mod albums;
-mod common;
-mod content_widgets;
 mod desktop_lyrics_settings;
 mod discover;
 mod favorites;
