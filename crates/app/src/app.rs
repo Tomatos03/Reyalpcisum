@@ -292,6 +292,8 @@ pub struct AppView {
     playlists: Vec<CatalogPlaylist>,
     playlists_state: HomeLoadState,
     playlists_revision: u64,
+    /// 当前账号红心歌单 ID，用于让 Playlists 入口复用喜欢列表的服务端顺序。
+    favorite_playlist_id: Option<u64>,
     /// 当前打开的歌单内容；曲目详情按游标逐页展开。
     playlist_songs: Vec<Song>,
     playlist_song_ids: Vec<u64>,
@@ -990,6 +992,7 @@ impl AppView {
             heartbeat_saved_queue: None,
             heartbeat_queue: None,
             heartbeat_playlist_id: None,
+            favorite_playlist_id: None,
             library_songs: Vec::new(),
             library_songs_state: HomeLoadState::Idle,
             library_revision: 0,
@@ -1321,6 +1324,7 @@ impl AppView {
         self.discover_state = HomeLoadState::Idle;
         self.playlists.clear();
         self.playlists_state = HomeLoadState::Idle;
+        self.favorite_playlist_id = None;
         self.playlist_id = None;
         self.playlist_kind = CollectionKind::Playlist;
         self.playlist_cover.clear();
@@ -1410,7 +1414,9 @@ impl AppView {
         let view = cx.entity().downgrade();
         self.likes_task = cx.spawn(async move |_, cx| {
             let result: Result<(Vec<u64>, Vec<Song>), ServiceError> = runtime::scope(async move {
-                let ids = service.liked_song_ids(&UserRequest::new(uid)).await?;
+                let ids = service
+                    .ordered_liked_song_ids(&UserRequest::new(uid))
+                    .await?;
                 let shown: Vec<u64> = ids.iter().take(LIKED_DETAIL_LIMIT).copied().collect();
                 let songs = service.songs_by_ids(&shown).await?;
                 Ok((ids, songs))
@@ -1660,12 +1666,21 @@ impl AppView {
                 }
                 match result {
                     Ok(playlists) => {
+                        let favorite_id = playlists
+                            .iter()
+                            .find(|item| item.is_liked)
+                            .map(|item| item.id);
+                        let favorite_changed = this.favorite_playlist_id != favorite_id;
+                        this.favorite_playlist_id = favorite_id;
                         this.playlists = playlists;
                         this.playlists_state = HomeLoadState::Ready;
-                        // go_to_view 已经发起详情请求时不重复拉取：翻页/就绪状态
-                        // 说明当前歌单有内容，冷启动时才是 Idle、需要在这里补上。
+                        // 冷启动时详情可能先于歌单列表加载，此时要用刚解析出的红心 ID 重拉，
+                        // 否则该入口会停留在未重排的 trackIds 之外的顺序。
+                        let showing_favorite =
+                            favorite_id.is_some() && this.playlist_id == favorite_id;
                         if this.nav == NavPage::Playlist
-                            && matches!(this.playlist_detail_state, HomeLoadState::Idle)
+                            && ((favorite_changed && showing_favorite)
+                                || matches!(this.playlist_detail_state, HomeLoadState::Idle))
                         {
                             this.load_playlist(cx);
                         }
@@ -1703,6 +1718,13 @@ impl AppView {
             return;
         };
         let kind = self.playlist_kind;
+        // 只有红心歌单详情页改用喜欢列表的服务端顺序；普通歌单与专辑保持原接口顺序。
+        let favorite_order_uid =
+            if matches!(kind, CollectionKind::Playlist) && Some(id) == self.favorite_playlist_id {
+                self.home_user.as_ref().map(|user| user.uid)
+            } else {
+                None
+            };
         self.playlist_detail_state = HomeLoadState::Loading;
         let service = self.service.clone();
         let view = cx.entity().downgrade();
@@ -1722,9 +1744,18 @@ impl AppView {
                         let playlist = service
                             .playlist_detail(&PlaylistDetailRequest::new(id))
                             .await?;
+                        // 详情请求仍保留歌单标题；曲目顺序由唯一来源覆盖。
+                        let song_ids = match favorite_order_uid {
+                            Some(uid) => {
+                                service
+                                    .ordered_liked_song_ids(&UserRequest::new(uid))
+                                    .await?
+                            }
+                            None => playlist.song_ids().to_vec(),
+                        };
                         AlbumDetail {
                             name: playlist.name().to_string(),
-                            song_ids: playlist.song_ids().to_vec(),
+                            song_ids,
                             ..Default::default()
                         }
                     }
@@ -2170,6 +2201,12 @@ impl AppView {
                             this.liked_song_ids.retain(|id| *id != song_id);
                             this.liked_songs.retain(|song| song.id() != song_id);
                         }
+                        if this.favorite_playlist_id.is_some()
+                            && this.nav == NavPage::Playlist
+                            && this.playlist_id == this.favorite_playlist_id
+                        {
+                            this.load_playlist(cx);
+                        }
                         reyalpcisum_desktop_lyrics::set_liked(liked);
                         this.shared.update(cx, |shared, cx| {
                             shared.set_favorite(liked);
@@ -2526,6 +2563,7 @@ impl AppView {
                                 name: name.clone(),
                                 cover_url: String::new(),
                                 track_count: 0,
+                                is_liked: false,
                             });
                         }
                         this.playlists_state = HomeLoadState::Ready;

@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::library::model::Song;
 
-use super::dto::{SearchSong, SongDetailsRequest};
+use super::dto::{PlaylistDetailRequest, SearchSong, SongDetailsRequest};
 use super::music::{check_response, decode, query_from, MusicService, ServiceError};
 
 /// 用户资料：设置页与标题栏头像使用，同时作为本地缓存的最小字段。
@@ -29,6 +29,8 @@ pub struct CatalogPlaylist {
     pub name: String,
     pub cover_url: String,
     pub track_count: u64,
+    /// 服务端用 `specialType == 5` 标记「我喜欢的音乐」。
+    pub is_liked: bool,
 }
 
 /// 列表页中的专辑摘要。
@@ -280,6 +282,37 @@ impl MusicService {
             .and_then(Value::as_array)
             .map(|ids| ids.iter().filter_map(Value::as_u64).collect())
             .unwrap_or_default())
+    }
+
+    /// 红心歌单的服务端曲目顺序；`likelist` 只决定成员集合与缺项兜底。
+    /// 找不到红心歌单或详情失败时回退为 `likelist` 原序，鉴权错误原样上抛。
+    pub async fn ordered_liked_song_ids(
+        &self,
+        request: &UserRequest,
+    ) -> Result<Vec<u64>, ServiceError> {
+        let liked = self.liked_song_ids(request).await?;
+        let playlist_request = UserPlaylistRequest::new(request.uid).with_page(1000, 0);
+        let playlist_id = match self.favorite_playlist_id(&playlist_request).await {
+            Ok(Some(id)) => id,
+            Ok(None) => return Ok(liked),
+            Err(error) if is_auth_error(&error) => return Err(error),
+            Err(error) => {
+                eprintln!("Favorite playlist lookup failed: {error}");
+                return Ok(liked);
+            }
+        };
+        let detail = match self
+            .playlist_detail(&PlaylistDetailRequest::new(playlist_id))
+            .await
+        {
+            Ok(detail) => detail,
+            Err(error) if is_auth_error(&error) => return Err(error),
+            Err(error) => {
+                eprintln!("Favorite playlist detail failed: {error}");
+                return Ok(liked);
+            }
+        };
+        Ok(merge_liked_order(&liked, detail.song_ids()))
     }
 
     /// 心动模式推荐歌曲：先取服务端返回的歌曲 ID，再复用详情接口转成 `Song`。
@@ -578,6 +611,32 @@ fn heartbeat_song_ids_from(body: &Value) -> Vec<u64> {
     ids
 }
 
+fn is_auth_error(error: &ServiceError) -> bool {
+    matches!(
+        error,
+        ServiceError::AuthRequired(_) | ServiceError::Api { code: 301, .. }
+    )
+}
+
+/// 以红心歌单的 `trackIds` 为唯一展示顺序：只保留喜欢集合内的 ID，
+/// 去重后把集合里未出现在详情中的 ID 按 `likelist` 原序追加在末尾。
+fn merge_liked_order(liked: &[u64], track_ids: &[u64]) -> Vec<u64> {
+    let members: std::collections::HashSet<u64> = liked.iter().copied().collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut ordered = Vec::with_capacity(members.len());
+    for id in track_ids {
+        if members.contains(id) && seen.insert(*id) {
+            ordered.push(*id);
+        }
+    }
+    for id in liked {
+        if seen.insert(*id) {
+            ordered.push(*id);
+        }
+    }
+    ordered
+}
+
 fn u64_value(value: &Value) -> Option<u64> {
     value
         .as_u64()
@@ -598,6 +657,7 @@ fn playlists_from(body: &Value, path: &[&str]) -> Vec<CatalogPlaylist> {
                         .get("trackCount")
                         .and_then(Value::as_u64)
                         .unwrap_or_default(),
+                    is_liked: item.get("specialType").and_then(u64_value) == Some(5),
                 })
                 .collect()
         })
@@ -1052,5 +1112,56 @@ mod tests {
             None
         );
         assert_eq!(favorite_playlist_id_from(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn catalog_playlist_marks_special_type_five() {
+        let body = serde_json::json!({
+            "playlist": [
+                {"id": 1, "name": "Normal", "specialType": 0},
+                {"id": 2, "name": "Liked", "specialType": 5},
+                {"id": 3, "name": "String special", "specialType": "5"}
+            ]
+        });
+        let playlists = playlists_from(&body, &["playlist"]);
+        assert_eq!(
+            playlists
+                .iter()
+                .map(|item| item.is_liked)
+                .collect::<Vec<_>>(),
+            vec![false, true, true]
+        );
+        // 红心歌单仍留在列表里，供侧栏与 Playlists 两个入口展示。
+        assert_eq!(playlists.len(), 3);
+    }
+
+    #[test]
+    fn liked_order_uses_track_ids_filters_members_and_appends_missing() {
+        let liked = [1, 2, 3, 4, 5];
+        // 3,2 重复；9 不在喜欢集合；4 被详情漏掉。
+        let track_ids = [3, 2, 2, 9, 1, 5];
+        assert_eq!(merge_liked_order(&liked, &track_ids), vec![3, 2, 1, 5, 4]);
+    }
+
+    #[test]
+    fn liked_order_falls_back_when_detail_is_empty_or_absent() {
+        let liked = [7, 7, 8, 9];
+        assert_eq!(merge_liked_order(&liked, &[]), vec![7, 8, 9]);
+        assert_eq!(merge_liked_order(&liked, &[9, 9, 7]), vec![9, 7, 8]);
+        assert_eq!(merge_liked_order(&[], &[1, 2]), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn auth_errors_are_kept_for_the_session_layer() {
+        assert!(is_auth_error(&ServiceError::AuthRequired("expired".into())));
+        assert!(is_auth_error(&ServiceError::Api {
+            code: 301,
+            message: "expired".into()
+        }));
+        assert!(!is_auth_error(&ServiceError::Request("offline".into())));
+        assert!(!is_auth_error(&ServiceError::Api {
+            code: 404,
+            message: "missing".into()
+        }));
     }
 }
