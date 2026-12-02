@@ -255,12 +255,6 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let explore = SoftButton::new("home-explore", t!("home.explore_music")).on_click(
-            cx.listener(|this, _, _, cx| {
-                this.go_to_view(NavPage::Discover, None, cx);
-            }),
-        );
-        let actions = h_flex().items_center().child(explore.into_any_element());
         let see_all = link_button(cx, "home-see-all", &t!("common.see_all")).on_click(cx.listener(
             |this, _, _, cx| {
                 this.go_to_view(NavPage::RecentlyPlayed, None, cx);
@@ -359,7 +353,7 @@ impl AppView {
         );
 
         let album_columns = layout.album_columns.max(1);
-        let card_width = layout.card_width();
+        let card_width = m::ALBUM_GRID_CARD_WIDTH;
         let album_rows = (self.home.albums.len() + album_columns - 1) / album_columns;
         let album_row_height =
             cover_grid_uniform_row_height(card_width, CoverTextLayout::album(), COVER_GRID_ROW_GAP);
@@ -434,7 +428,7 @@ impl AppView {
                 Some(eyebrow.as_str()),
                 &t!("nav.home"),
                 None,
-                Some(actions.into_any_element()),
+                None,
             ))
             .child(
                 div()

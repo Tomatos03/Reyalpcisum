@@ -119,6 +119,10 @@ impl Layout {
 /// 播放条与内容区底部之间的固定安全间距（参考稿单位）。
 pub const PLAYER_BOTTOM_GAP: f32 = 12.0;
 
+/// 首页与专辑库共用的专辑网格卡片宽度（参考稿单位）。
+/// 原满列卡片宽度为 274.5，此处直接取缩小后的 192.15。
+pub const ALBUM_GRID_CARD_WIDTH: f32 = 192.15;
+
 /// 悬浮播放条的高度（参考稿单位）；渲染与内容底部留白共用这一个来源。
 pub fn player_bar_height(viewport_width: f32) -> f32 {
     if viewport_width <= 650.0 {

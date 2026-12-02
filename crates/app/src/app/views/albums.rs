@@ -124,7 +124,7 @@ impl AppView {
                 id_prefix: "library-albums",
                 source: VirtualAlbumSource::Library,
                 columns: layout.album_columns,
-                max_width: layout.card_width(),
+                max_width: m::ALBUM_GRID_CARD_WIDTH,
                 scroll: self.scroll.library_album_scroll.clone(),
             },
             self.library_albums.len(),
