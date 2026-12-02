@@ -43,8 +43,8 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let small = layout.small;
-        let signed_in = self.auth_state.is_signed_in();
-        let first = self.library_songs.first();
+        let signed_in = self.auth.auth_state.is_signed_in();
+        let first = self.library.songs.first();
 
         let hero = if signed_in {
             self.render_recent_hero(cx, window, first, small)
@@ -63,10 +63,10 @@ impl AppView {
             Some(sign_in_action),
         );
 
-        let has_more = self.library_visible < self.library_songs.len();
-        let show_end = self.library_end_notice && !self.library_songs.is_empty();
+        let has_more = self.library.visible < self.library.songs.len();
+        let show_end = self.library.end_notice && !self.library.songs.is_empty();
         let busy = matches!(
-            self.library_songs_state,
+            self.library.songs_state,
             super::super::HomeLoadState::Loading
         );
 
@@ -84,10 +84,10 @@ impl AppView {
                     id_prefix: "recent",
                     small,
                     source: SongListSource::Library,
-                    limit: self.library_visible,
+                    limit: self.library.visible,
                     play: AppView::play_library_song,
-                    scroll: self.library_song_scroll.clone(),
-                    rows: self.library_songs.len(),
+                    scroll: self.scroll.library_song_scroll.clone(),
+                    rows: self.library.songs.len(),
                 },
             ))
             .when(show_end, |el| {
@@ -104,7 +104,7 @@ impl AppView {
         let list = if signed_in {
             content_list_state(
                 cx,
-                &self.library_songs_state,
+                &self.library.songs_state,
                 &t!("common.loading_recent"),
                 ContentEmpty {
                     glyph: "♪",
@@ -114,7 +114,7 @@ impl AppView {
                 },
                 "recent-retry",
                 AppView::load_library,
-                self.library_songs.is_empty(),
+                self.library.songs.is_empty(),
                 ContentSkeleton::Songs { rows: 5, small },
                 content,
             )

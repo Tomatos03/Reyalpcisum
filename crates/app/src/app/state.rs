@@ -3,15 +3,32 @@
 //! `SharedState` 保存低频播放状态，两个窗口只读它；
 //! 高频进度单独放在 `ProgressState`，避免每帧失效整个窗口。
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use reyalpcisum_core::library::model::Lyric;
+use gpui::component::color_picker::ColorPickerState;
+use gpui::component::input::InputState;
+use gpui::component::select::{SearchableVec, SelectState};
+use gpui::component::slider::SliderState;
+use gpui::Entity;
+use reyalpcisum_core::library::model::{Lyric, Song};
 use reyalpcisum_core::library::queue::RepeatMode;
 use reyalpcisum_core::player::controller::PlayerControllerEvent;
-use reyalpcisum_core::player::model::{LyricState, PlaybackState, TrackInfo};
+use reyalpcisum_core::player::model::{AudioDevice, LyricState, PlaybackState, TrackInfo};
+use reyalpcisum_core::service::catalog::{
+    AlbumDetail, AlbumDynamic, CatalogAlbum, CatalogPlaylist, UserProfile,
+};
+use reyalpcisum_core::service::dto::SearchAlbum;
+use reyalpcisum_core::service::profile::ProfileStore;
 use reyalpcisum_desktop_lyrics::{project, OsdFrame, OsdMode, TimelineLine};
 use rust_i18n::t;
+
+use super::close_action::CloseAction;
+use super::views::search::{SearchAlbum as SearchAlbumView, SearchSong};
+use super::{i18n, HeartbeatState, HomeLoadState, SearchStatus, LIST_PAGE_STEP};
 
 /// 高频播放进度：播放中每秒变化约 20 次。
 ///
@@ -373,6 +390,423 @@ impl PlayerSnapshot {
     }
 }
 
+/// 主窗口全部滚动位置。
+///
+/// 这些句柄只承载布局偏移，不参与账号失效；分组后让 AppView 的根字段只保留
+/// 页面级状态，滚动与分页任务各自归位。
+pub(super) struct ScrollHandles {
+    pub(super) content_scroll: gpui::ScrollHandle,
+    pub(super) album_description_scroll: gpui::ScrollHandle,
+    pub(super) fullscreen_overlay_scroll: gpui::ScrollHandle,
+    pub(super) home_recent_scroll: gpui::base::VirtualListScrollHandle,
+    pub(super) home_album_scroll: gpui::base::VirtualListScrollHandle,
+    pub(super) discover_playlist_scroll: gpui::base::VirtualListScrollHandle,
+    pub(super) discover_album_scroll: gpui::base::VirtualListScrollHandle,
+    pub(super) library_album_scroll: gpui::base::VirtualListScrollHandle,
+    pub(super) library_song_scroll: gpui::base::VirtualListScrollHandle,
+    pub(super) liked_song_scroll: gpui::base::VirtualListScrollHandle,
+    pub(super) playlist_song_scroll: gpui::base::VirtualListScrollHandle,
+    pub(super) queue_song_scroll: gpui::base::VirtualListScrollHandle,
+    pub(super) search_song_scroll: gpui::base::VirtualListScrollHandle,
+    pub(super) search_album_scroll: gpui::base::VirtualListScrollHandle,
+}
+
+impl ScrollHandles {
+    pub(super) fn new() -> Self {
+        Self {
+            content_scroll: gpui::ScrollHandle::new(),
+            album_description_scroll: gpui::ScrollHandle::new(),
+            fullscreen_overlay_scroll: gpui::ScrollHandle::new(),
+            home_recent_scroll: gpui::base::VirtualListScrollHandle::new(),
+            home_album_scroll: gpui::base::VirtualListScrollHandle::new(),
+            discover_playlist_scroll: gpui::base::VirtualListScrollHandle::new(),
+            discover_album_scroll: gpui::base::VirtualListScrollHandle::new(),
+            library_album_scroll: gpui::base::VirtualListScrollHandle::new(),
+            library_song_scroll: gpui::base::VirtualListScrollHandle::new(),
+            liked_song_scroll: gpui::base::VirtualListScrollHandle::new(),
+            playlist_song_scroll: gpui::base::VirtualListScrollHandle::new(),
+            queue_song_scroll: gpui::base::VirtualListScrollHandle::new(),
+            search_song_scroll: gpui::base::VirtualListScrollHandle::new(),
+            search_album_scroll: gpui::base::VirtualListScrollHandle::new(),
+        }
+    }
+}
+
+/// 主窗口发起的后台请求句柄。
+///
+/// 保持“新的赋值即取消旧任务”的现状语义；这里只做字段归拢，
+/// 不改变每个任务自身的 revision/代际判断。
+pub(super) struct Tasks {
+    pub(super) queue_song_task: gpui::Task<()>,
+    pub(super) home_recent_task: gpui::Task<()>,
+    pub(super) home_task: gpui::Task<()>,
+    pub(super) library_task: gpui::Task<()>,
+    pub(super) likes_task: gpui::Task<()>,
+    pub(super) albums_task: gpui::Task<()>,
+    pub(super) discover_task: gpui::Task<()>,
+    pub(super) playlists_task: gpui::Task<()>,
+    pub(super) playlist_task: gpui::Task<()>,
+    pub(super) favorite_task: gpui::Task<()>,
+    pub(super) album_favorite_task: gpui::Task<()>,
+}
+
+impl Tasks {
+    pub(super) fn new() -> Self {
+        Self {
+            queue_song_task: gpui::Task::ready(()),
+            home_recent_task: gpui::Task::ready(()),
+            home_task: gpui::Task::ready(()),
+            library_task: gpui::Task::ready(()),
+            likes_task: gpui::Task::ready(()),
+            albums_task: gpui::Task::ready(()),
+            discover_task: gpui::Task::ready(()),
+            playlists_task: gpui::Task::ready(()),
+            playlist_task: gpui::Task::ready(()),
+            favorite_task: gpui::Task::ready(()),
+            album_favorite_task: gpui::Task::ready(()),
+        }
+    }
+}
+
+/// 预览提示（Toast）的文本、可见性与自动隐藏任务。
+pub(super) struct ToastState {
+    pub(super) message: Option<String>,
+    pub(super) visible: bool,
+    pub(super) task: gpui::Task<()>,
+}
+
+impl ToastState {
+    pub(super) fn new() -> Self {
+        Self {
+            message: None,
+            visible: false,
+            task: gpui::Task::ready(()),
+        }
+    }
+}
+
+/// 设置页跨帧持有的全部交互状态与已应用的偏好。
+///
+/// 只影响“外观与加载偏好”，不参与账号失效；`settings_store.rs` 仍是唯一
+/// 的持久化读写处，这里只保存内存中的当前值。
+pub(super) struct SettingsUiState {
+    pub(super) settings: HashMap<&'static str, bool>,
+    pub(super) theme_choice: ThemeChoice,
+    pub(super) locale_choice: i18n::LocaleChoice,
+    pub(super) tray_theme_choice: ThemeChoice,
+    pub(super) applied_dark: Option<bool>,
+    /// 已推送给桌面歌词的系统明暗（auto 主题的来源）。
+    pub(super) applied_system_dark: Option<bool>,
+    pub(super) theme_select: Entity<SelectState<SearchableVec<i18n::ChoiceItem<ThemeChoice>>>>,
+    pub(super) tray_theme_select: Entity<SelectState<SearchableVec<i18n::ChoiceItem<ThemeChoice>>>>,
+    pub(super) lyrics_theme_select:
+        Entity<SelectState<SearchableVec<i18n::ChoiceItem<ThemeChoice>>>>,
+    pub(super) close_action_select:
+        Entity<SelectState<SearchableVec<i18n::ChoiceItem<CloseAction>>>>,
+    pub(super) output_device_select: Entity<SelectState<SearchableVec<i18n::ChoiceItem<String>>>>,
+    pub(super) locale_select:
+        Entity<SelectState<SearchableVec<i18n::ChoiceItem<i18n::LocaleChoice>>>>,
+    pub(super) load_more_select: Entity<SelectState<SearchableVec<i18n::ChoiceItem<bool>>>>,
+    pub(super) transparency_slider: Entity<SliderState>,
+    pub(super) base_color_picker: Entity<ColorPickerState>,
+    pub(super) active_color_picker: Entity<ColorPickerState>,
+    pub(super) audio_devices: Vec<AudioDevice>,
+    pub(super) output_device: String,
+    pub(super) load_more_on_scroll: bool,
+    pub(super) close_preference: CloseAction,
+}
+
+/// 登录会话与登录页表单的全部状态。
+///
+/// 登录/登出/换号是同一失效边界；`reset()` 只恢复会话身份，
+/// 缓存与页面数据的清理仍由 `clear_account_data` 负责。
+pub(super) struct AuthSession {
+    pub(super) auth_state: AuthState,
+    /// 当前 cookie 是否来自可刷新的账号登录（二维码 cookie 不可刷新）。
+    pub(super) session_refreshable: bool,
+    /// 最小用户资料缓存；与 cookie 一起生效、一起清除。
+    pub(super) profile_store: Option<ProfileStore>,
+    pub(super) login_tab: LoginTab,
+    pub(super) qr_status: QrStatus,
+    pub(super) qr_key: String,
+    pub(super) qr_image: Option<Arc<gpui::Image>>,
+    pub(super) phone_code_mode: bool,
+    pub(super) login_busy: bool,
+    pub(super) captcha_sending: bool,
+    pub(super) captcha_sent: bool,
+    pub(super) login_error: Option<String>,
+    pub(super) login_revision: u64,
+    pub(super) captcha_revision: u64,
+    pub(super) login_account: Entity<InputState>,
+    pub(super) login_password: Entity<InputState>,
+    pub(super) login_code: Entity<InputState>,
+    /// 标题栏用户区的下拉菜单。
+    pub(super) user_menu_open: bool,
+    /// 退出登录的二次确认弹窗。
+    pub(super) logout_confirm_open: bool,
+    pub(super) qr_task: gpui::Task<()>,
+    pub(super) login_task: gpui::Task<()>,
+    pub(super) captcha_task: gpui::Task<()>,
+    pub(super) restore_task: gpui::Task<()>,
+}
+
+impl AuthSession {
+    /// 会话身份失效；不清登录页表单，与现有登出行为保持一致。
+    pub(super) fn reset(&mut self) {
+        self.auth_state = AuthState::SignedOut;
+        self.session_refreshable = false;
+    }
+}
+
+/// 首页三个区块与当前账号资料。
+///
+/// 三块数据各自持有加载状态，避免一处失败拖垮整页；
+/// `revision` 用于丢弃账号切换前发出的旧响应。
+pub(super) struct HomeState {
+    pub(super) user: Option<UserProfile>,
+    pub(super) user_state: HomeLoadState,
+    pub(super) recent: Vec<Song>,
+    pub(super) recent_state: HomeLoadState,
+    pub(super) albums: Vec<CatalogAlbum>,
+    pub(super) albums_state: HomeLoadState,
+    pub(super) revision: u64,
+}
+
+impl HomeState {
+    pub(super) fn reset(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.user = None;
+        self.user_state = HomeLoadState::Idle;
+        self.recent.clear();
+        self.recent_state = HomeLoadState::Idle;
+        self.albums.clear();
+        self.albums_state = HomeLoadState::Idle;
+    }
+}
+
+/// 曲目页（最近播放）数据与渐进渲染位置。
+///
+/// `last_list_scroll_load` 同时为图书馆/喜欢/详情列表的滚动展开提供节流，
+/// 保持现有单一时钟的节流语义。
+pub(super) struct LibraryState {
+    pub(super) songs: Vec<Song>,
+    pub(super) songs_state: HomeLoadState,
+    pub(super) revision: u64,
+    pub(super) filter: LibraryFilter,
+    pub(super) visible: usize,
+    pub(super) end_notice: bool,
+    pub(super) last_list_scroll_load: Option<Instant>,
+}
+
+impl LibraryState {
+    pub(super) fn reset(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.songs.clear();
+        self.songs_state = HomeLoadState::Idle;
+        self.visible = LIST_PAGE_STEP;
+        self.end_notice = false;
+        self.last_list_scroll_load = None;
+    }
+}
+
+/// 收藏页：完整喜欢 ID 顺序与按游标展开的详情。
+pub(super) struct LikedState {
+    pub(super) song_ids: Vec<u64>,
+    pub(super) songs: Vec<Song>,
+    pub(super) song_cursor: usize,
+    pub(super) more_loading: bool,
+    pub(super) more_error: Option<String>,
+    pub(super) last_load: Option<Instant>,
+    pub(super) visible: usize,
+    pub(super) end_notice: bool,
+    pub(super) state: HomeLoadState,
+    pub(super) revision: u64,
+}
+
+impl LikedState {
+    pub(super) fn reset(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.song_ids.clear();
+        self.songs.clear();
+        self.song_cursor = 0;
+        self.more_loading = false;
+        self.more_error = None;
+        self.last_load = None;
+        self.visible = LIST_PAGE_STEP;
+        self.end_notice = false;
+        self.state = HomeLoadState::Idle;
+    }
+}
+
+/// 歌单/专辑详情页的曲目分页状态。
+pub(super) struct PlaylistDetailState {
+    pub(super) songs: Vec<Song>,
+    pub(super) song_ids: Vec<u64>,
+    pub(super) song_cursor: usize,
+    pub(super) more_loading: bool,
+    pub(super) more_error: Option<String>,
+    pub(super) end_notice: bool,
+    pub(super) last_scroll_load: Option<Instant>,
+    pub(super) visible: usize,
+    pub(super) detail_state: HomeLoadState,
+    pub(super) revision: u64,
+}
+
+impl PlaylistDetailState {
+    pub(super) fn reset(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.songs.clear();
+        self.song_ids.clear();
+        self.song_cursor = 0;
+        self.more_loading = false;
+        self.more_error = None;
+        self.end_notice = false;
+        self.last_scroll_load = None;
+        self.visible = LIST_PAGE_STEP;
+        self.detail_state = HomeLoadState::Idle;
+    }
+}
+
+/// 发现页：推荐歌单、新碟与分类。
+pub(super) struct DiscoverState {
+    pub(super) playlists: Vec<CatalogPlaylist>,
+    pub(super) albums: Vec<CatalogAlbum>,
+    pub(super) categories: Vec<String>,
+    pub(super) state: HomeLoadState,
+    pub(super) revision: u64,
+    pub(super) tab: DiscoverTab,
+}
+
+impl DiscoverState {
+    pub(super) fn reset(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.playlists.clear();
+        self.albums.clear();
+        self.categories.clear();
+        self.state = HomeLoadState::Idle;
+    }
+}
+
+/// 专辑详情头部的发行信息、简介与动态计数。
+pub(super) struct AlbumDetailState {
+    pub(super) meta: AlbumDetail,
+    pub(super) dynamic: Option<AlbumDynamic>,
+    /// 专辑详情末尾的同艺人推荐，来自 `artist_album` 接口。
+    pub(super) similar: Vec<CatalogAlbum>,
+}
+
+impl AlbumDetailState {
+    pub(super) fn reset(&mut self) {
+        self.meta = AlbumDetail::default();
+        self.dynamic = None;
+        self.similar.clear();
+    }
+}
+
+/// 侧边栏歌单与当前账号红心歌单 ID。
+pub(super) struct CatalogState {
+    pub(super) playlists: Vec<CatalogPlaylist>,
+    pub(super) state: HomeLoadState,
+    pub(super) revision: u64,
+    /// 当前账号红心歌单 ID，用于让 Playlists 入口复用喜欢列表的服务端顺序。
+    pub(super) favorite_playlist_id: Option<u64>,
+}
+
+impl CatalogState {
+    pub(super) fn reset(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.playlists.clear();
+        self.state = HomeLoadState::Idle;
+        self.favorite_playlist_id = None;
+    }
+}
+
+/// 搜索页：查询、双区块结果、分页游标与视图缓存。
+///
+/// 两个结果区各自持有补页状态与任务，All 过滤下互不取消；
+/// 视图缓存按 `revision` + 已加载数量失效。
+pub(super) struct SearchState {
+    pub(super) query: String,
+    pub(super) songs: Vec<Song>,
+    pub(super) albums: Vec<SearchAlbum>,
+    pub(super) song_count: u64,
+    pub(super) album_count: u64,
+    pub(super) song_has_more: bool,
+    pub(super) album_has_more: bool,
+    pub(super) song_more_loading: bool,
+    pub(super) album_more_loading: bool,
+    pub(super) song_end_notice: bool,
+    pub(super) album_end_notice: bool,
+    pub(super) status: SearchStatus,
+    pub(super) filter: SearchFilter,
+    pub(super) song_cursor: usize,
+    pub(super) album_cursor: usize,
+    pub(super) last_scroll_load: Option<Instant>,
+    pub(super) revision: u64,
+    pub(super) song_views: RefCell<Option<(u64, usize, Rc<Vec<SearchSong>>)>>,
+    pub(super) album_views: RefCell<Option<(u64, usize, usize, Rc<Vec<SearchAlbumView>>)>>,
+    pub(super) search_task: gpui::Task<()>,
+    pub(super) song_more_task: gpui::Task<()>,
+    pub(super) album_more_task: gpui::Task<()>,
+    pub(super) queue_task: gpui::Task<()>,
+}
+
+impl SearchState {
+    /// 账号切换：只推进 revision，让旧响应失效；不清当前结果与查询词。
+    pub(super) fn reset(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+}
+
+/// 主导航位置、历史栈与详情页身份。
+///
+/// 账号失效不重置导航历史；只清空“当前打开的歌单/专辑”身份。
+pub(super) struct NavigationState {
+    pub(super) nav: NavPage,
+    pub(super) selected_song_id: Option<u64>,
+    pub(super) playlist_name: String,
+    /// 详情页按 ID 取数据；歌单与专辑共用这一页面。
+    pub(super) playlist_id: Option<u64>,
+    pub(super) playlist_kind: CollectionKind,
+    pub(super) playlist_cover: String,
+    pub(super) view_history: Vec<ViewState>,
+    pub(super) history_index: usize,
+}
+
+impl NavigationState {
+    /// 丢掉当前详情页身份，但保留标题与浏览历史（与现有登出行为一致）。
+    pub(super) fn clear_collection(&mut self) {
+        self.playlist_id = None;
+        self.playlist_kind = CollectionKind::Playlist;
+        self.playlist_cover.clear();
+    }
+}
+
+/// 心动模式会话：开关状态、队列快照与换号失效标记。
+pub(super) struct HeartbeatSession {
+    /// 关闭 / 待切换 / 已开启。
+    pub(super) state: HeartbeatState,
+    /// 每次开关或账号切换递增；旧请求回来时据此丢弃。
+    pub(super) revision: u64,
+    /// 开启前的队列快照；关闭时用于恢复。
+    pub(super) saved_queue: Option<Vec<u64>>,
+    /// 本次写入控制器的队列；用于识别队列是否被外部整条替换。
+    pub(super) queue: Option<Vec<u64>>,
+    /// 当前账号「我喜欢的音乐」歌单 ID，首次成功获取后在会话内缓存。
+    pub(super) playlist_id: Option<u64>,
+    pub(super) task: gpui::Task<()>,
+}
+
+impl HeartbeatSession {
+    pub(super) fn reset(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.state = HeartbeatState::Off;
+        self.saved_queue = None;
+        self.queue = None;
+        self.playlist_id = None;
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SharedState {
     player: PlayerSnapshot,
@@ -706,9 +1140,7 @@ mod tests {
         // 因此 publish 不会 notify SharedState，也就不会重建根视图。
         let mut shared = SharedState::new();
         for volume in [0, 33, 100, 33] {
-            assert!(!shared.apply_playback_event(&PlayerControllerEvent::VolumeChanged {
-                volume,
-            }));
+            assert!(!shared.apply_playback_event(&PlayerControllerEvent::VolumeChanged { volume }));
         }
         assert_eq!(shared.player().song_id(), None);
         assert_eq!(shared.player().track(), None);
@@ -717,18 +1149,20 @@ mod tests {
     #[test]
     fn repeated_low_frequency_events_report_no_change() {
         let mut shared = SharedState::new();
-        assert!(shared.apply_playback_event(&PlayerControllerEvent::StateChanged {
-            state: PlaybackState::Paused,
-        }));
-        assert!(!shared.apply_playback_event(&PlayerControllerEvent::StateChanged {
-            state: PlaybackState::Paused,
-        }));
-        assert!(shared.apply_playback_event(&PlayerControllerEvent::CurrentSongChanged {
-            song_id: Some(7),
-        }));
-        assert!(!shared.apply_playback_event(&PlayerControllerEvent::CurrentSongChanged {
-            song_id: Some(7),
-        }));
+        assert!(
+            shared.apply_playback_event(&PlayerControllerEvent::StateChanged {
+                state: PlaybackState::Paused,
+            })
+        );
+        assert!(
+            !shared.apply_playback_event(&PlayerControllerEvent::StateChanged {
+                state: PlaybackState::Paused,
+            })
+        );
+        assert!(shared
+            .apply_playback_event(&PlayerControllerEvent::CurrentSongChanged { song_id: Some(7) }));
+        assert!(!shared
+            .apply_playback_event(&PlayerControllerEvent::CurrentSongChanged { song_id: Some(7) }));
     }
 
     #[test]

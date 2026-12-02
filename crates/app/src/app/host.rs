@@ -402,8 +402,8 @@ fn spawn_close_dialog(
             let view = host.active_view.lock().ok().and_then(|guard| guard.clone());
             if let Some(view) = view {
                 let _ = view.update_in(cx, |view, window, cx| {
-                    view.close_preference = preference;
-                    view.close_action_select.update(cx, |state, cx| {
+                    view.settings_ui.close_preference = preference;
+                    view.settings_ui.close_action_select.update(cx, |state, cx| {
                         state.set_selected_value(&preference, window, cx)
                     });
                 });

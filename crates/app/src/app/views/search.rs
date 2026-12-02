@@ -44,45 +44,49 @@ impl AppView {
     ) -> impl IntoElement {
         let small = layout.small;
         // 视图模型只在搜索结果变化时转换一次；翻页后已加载数量变化也会失效。
-        let mut cache = self.search_song_views.borrow_mut();
+        let mut cache = self.search.song_views.borrow_mut();
         let songs = match cache.as_ref() {
             Some((revision, len, data))
-                if *revision == self.search_revision && *len == self.search_songs.len() =>
+                if *revision == self.search.revision && *len == self.search.songs.len() =>
             {
                 data.clone()
             }
             _ => {
                 let data = Rc::new(
-                    self.search_songs
+                    self.search.songs
                         .iter()
                         .map(search_song_view)
                         .collect::<Vec<_>>(),
                 );
-                *cache = Some((self.search_revision, self.search_songs.len(), data.clone()));
+                *cache = Some((self.search.revision, self.search.songs.len(), data.clone()));
                 data
             }
         };
         drop(cache);
-        let song_total = self.song_count as usize;
-        let album_total = self.album_count as usize;
+        let song_total = self.search.song_count as usize;
+        let album_total = self.search.album_count as usize;
 
         let tab = |cx: &mut Context<Self>,
                    window: &mut Window,
                    id: &'static str,
                    label: &str,
                    filter: SearchFilter| {
-            pill_button(cx, window, id, label, self.search_filter == filter)
+            pill_button(cx, window, id, label, self.search.filter == filter)
                 .px(px(12.0))
                 .text_size(m::text_px(11.0))
                 .on_click(cx.listener(move |this, _, _window, cx| {
-                    if this.search_filter == filter {
+                    if this.search.filter == filter {
                         return;
                     }
-                    this.search_filter = filter;
+                    this.search.filter = filter;
                     // 切换结果区后旧的“已到底”提示不再适用。
-                    this.search_song_end_notice = false;
-                    this.search_album_end_notice = false;
-                    if let Some(view) = this.view_history.get_mut(this.history_index) {
+                    this.search.song_end_notice = false;
+                    this.search.album_end_notice = false;
+                    if let Some(view) = this
+                        .navigation
+                        .view_history
+                        .get_mut(this.navigation.history_index)
+                    {
                         if view.nav == NavPage::Search {
                             view.filter = filter;
                         }
@@ -135,7 +139,7 @@ impl AppView {
                     )),
             );
 
-        if matches!(self.search_status, SearchStatus::Loading) {
+        if matches!(self.search.status, SearchStatus::Loading) {
             return body.child(content_skeleton(
                 cx,
                 ContentSkeleton::Songs { rows: 5, small },
@@ -143,17 +147,17 @@ impl AppView {
             ));
         }
 
-        if let SearchStatus::Failed(error) = &self.search_status {
+        if let SearchStatus::Failed(error) = &self.search.status {
             let retry = link_button(cx, "search-retry", &t!("common.retry"))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    let query = this.search_query.clone();
+                    let query = this.search.query.clone();
                     this.start_search(query, cx);
                 }))
                 .into_any_element();
             return body.child(content_error_state(cx, error, Some(retry)));
         }
 
-        if songs.is_empty() && self.search_albums.is_empty() {
+        if songs.is_empty() && self.search.albums.is_empty() {
             return body.child(content_empty_state(
                 cx,
                 "⌕",
@@ -163,9 +167,9 @@ impl AppView {
             ));
         }
 
-        if matches!(self.search_filter, SearchFilter::All | SearchFilter::Songs) {
-            let limit = self.search_song_cursor;
-            let scroll = self.search_song_scroll.clone();
+        if matches!(self.search.filter, SearchFilter::All | SearchFilter::Songs) {
+            let limit = self.search.song_cursor;
+            let scroll = self.scroll.search_song_scroll.clone();
             let songs_for_rows = songs.clone();
             let rows = virtual_rows(
                 cx,
@@ -180,7 +184,7 @@ impl AppView {
                     height: px(song_row_height(small) * limit.max(1) as f32),
                 },
                 move |this, visible_range: Range<usize>, window, cx| {
-                    let limit = this.search_song_cursor.min(songs_for_rows.len());
+                    let limit = this.search.song_cursor.min(songs_for_rows.len());
                     songs_for_rows
                         .iter()
                         .take(limit)
@@ -193,7 +197,7 @@ impl AppView {
                         .collect()
                 },
             );
-            let show_song_end = self.search_song_end_notice && !songs.is_empty();
+            let show_song_end = self.search.song_end_notice && !songs.is_empty();
             let song_section = div()
                 .mb(px(28.0))
                 .v_flex()
@@ -213,7 +217,7 @@ impl AppView {
                                 cx,
                                 window,
                                 "search-songs-load-more",
-                                self.search_song_more_loading,
+                                self.search.song_more_loading,
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.load_more_search(SearchFilter::Songs, cx)
@@ -224,29 +228,29 @@ impl AppView {
             body = body.child(song_section);
         }
 
-        if matches!(self.search_filter, SearchFilter::All | SearchFilter::Albums) {
+        if matches!(self.search.filter, SearchFilter::All | SearchFilter::Albums) {
             // 只转换当前游标截断后的专辑；缓存键含 revision/展示数量/已加载数量。
-            let album_loaded = self.search_albums.len();
-            let album_visible_count = self.search_album_cursor.min(album_loaded);
+            let album_loaded = self.search.albums.len();
+            let album_visible_count = self.search.album_cursor.min(album_loaded);
             let album_views = {
-                let mut cache = self.search_album_views.borrow_mut();
+                let mut cache = self.search.album_views.borrow_mut();
                 match cached_search_album_views(
                     &*cache,
-                    self.search_revision,
+                    self.search.revision,
                     album_visible_count,
                     album_loaded,
                 ) {
                     Some(views) => views,
                     None => {
                         let views = Rc::new(
-                            self.search_albums
+                            self.search.albums
                                 .iter()
                                 .take(album_visible_count)
                                 .map(search_album_view)
                                 .collect::<Vec<_>>(),
                         );
                         *cache = Some((
-                            self.search_revision,
+                            self.search.revision,
                             album_visible_count,
                             album_loaded,
                             views.clone(),
@@ -255,7 +259,7 @@ impl AppView {
                     }
                 }
             };
-            let show_album_end = self.search_album_end_notice && !self.search_albums.is_empty();
+            let show_album_end = self.search.album_end_notice && !self.search.albums.is_empty();
             let album_section = div()
                 .mb(px(28.0))
                 .v_flex()
@@ -267,7 +271,7 @@ impl AppView {
                     layout.album_columns,
                     layout.card_width(),
                     album_views,
-                    self.search_album_scroll.clone(),
+                    self.scroll.search_album_scroll.clone(),
                 ))
                 .when(show_album_end, |el| {
                     el.child(load_more_end_row(&t!("load_more.end")))
@@ -282,7 +286,7 @@ impl AppView {
                                 cx,
                                 window,
                                 "search-albums-load-more",
-                                self.search_album_more_loading,
+                                self.search.album_more_loading,
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.load_more_search(SearchFilter::Albums, cx)

@@ -273,7 +273,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let restoring = self.auth_state == AuthState::Restoring;
+        let restoring = self.auth.auth_state == AuthState::Restoring;
         let explore = soft_button(cx, window, "home-guest-explore", &t!("home.explore_music"))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.go_to_view(NavPage::Discover, None, cx);
@@ -379,20 +379,20 @@ impl AppView {
             }),
         );
 
-        let welcome_title = match (&self.home_user, &self.home_user_state) {
+        let welcome_title = match (&self.home.user, &self.home.user_state) {
             (Some(profile), HomeLoadState::Ready | HomeLoadState::Loading) => {
                 t!("home.welcome_back_name", name = profile.nickname).to_string()
             }
             _ => t!("home.welcome_back").to_string(),
         };
-        let welcome_detail = match &self.home_user_state {
+        let welcome_detail = match &self.home.user_state {
             HomeLoadState::Failed(error) => error.clone(),
-            HomeLoadState::Ready if self.home_user.is_none() => {
+            HomeLoadState::Ready if self.home.user.is_none() => {
                 t!("home.personalize_hint").to_string()
             }
             _ => t!("home.pick_up_hint").to_string(),
         };
-        let avatar: AnyElement = match &self.home_user {
+        let avatar: AnyElement = match &self.home.user {
             Some(profile) if !profile.avatar_url.is_empty() => {
                 let mark = cover_mark(&profile.nickname, '♪');
                 img(crate::app::image_url::avatar(&profile.avatar_url))
@@ -410,9 +410,9 @@ impl AppView {
 
         // 网格按行虚拟化：接口数据即使超量，也只为可见行创建卡片元素。
         let recent_columns = layout.quick_columns.max(1);
-        let recent_rows = (self.home_recent.len() + recent_columns - 1) / recent_columns;
+        let recent_rows = (self.home.recent.len() + recent_columns - 1) / recent_columns;
         let recent_row_height = px(64.0 + 14.0);
-        let recent_scroll = self.home_recent_scroll.clone();
+        let recent_scroll = self.scroll.home_recent_scroll.clone();
         let recent_grid = virtual_rows(
             cx,
             &self.smooth_scroll,
@@ -427,7 +427,7 @@ impl AppView {
             move |this, visible_range: Range<usize>, window, cx| {
                 let images = &this.images;
                 let rows = &this.song_row_cache;
-                this.home_recent
+                this.home.recent
                     .chunks(recent_columns)
                     .enumerate()
                     .filter(|(index, _)| visible_range.contains(index))
@@ -447,7 +447,7 @@ impl AppView {
         );
         let recent_content = home_section_content(
             cx,
-            &self.home_recent_state,
+            &self.home.recent_state,
             &t!("common.loading_recent"),
             ContentEmpty {
                 glyph: "♪",
@@ -466,9 +466,9 @@ impl AppView {
 
         let album_columns = layout.album_columns.max(1);
         let card_width = layout.card_width();
-        let album_rows = (self.home_albums.len() + album_columns - 1) / album_columns;
+        let album_rows = (self.home.albums.len() + album_columns - 1) / album_columns;
         let album_row_height = px(card_width + 46.0 + 19.0);
-        let album_scroll = self.home_album_scroll.clone();
+        let album_scroll = self.scroll.home_album_scroll.clone();
         let album_grid = virtual_rows(
             cx,
             &self.smooth_scroll,
@@ -481,7 +481,7 @@ impl AppView {
                 height: virtual_grid_height(window, album_rows, album_row_height),
             },
             move |this, visible_range: Range<usize>, window, cx| {
-                this.home_albums
+                this.home.albums
                     .chunks(album_columns)
                     .enumerate()
                     .filter(|(index, _)| visible_range.contains(index))
@@ -499,7 +499,7 @@ impl AppView {
         );
         let album_content = home_section_content(
             cx,
-            &self.home_albums_state,
+            &self.home.albums_state,
             &t!("home.loading_albums"),
             ContentEmpty {
                 glyph: "◉",

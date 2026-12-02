@@ -30,8 +30,8 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let signed_in = self.auth_state.is_signed_in();
-        let filter = self.library_filter;
+        let signed_in = self.auth.auth_state.is_signed_in();
+        let filter = self.library.filter;
 
         // 按当前筛选选择数据源：喜欢列表走 liked 接口，其余走最近播放接口。
         let retry: fn(&mut AppView, &mut Context<AppView>) = if filter == LibraryFilter::Liked {
@@ -52,20 +52,20 @@ impl AppView {
         };
         let (songs, state, retry_id, loading) = match filter {
             LibraryFilter::All => (
-                self.library_songs.as_slice(),
-                &self.library_songs_state,
+                self.library.songs.as_slice(),
+                &self.library.songs_state,
                 "songs-retry-library",
                 t!("common.loading_songs").to_string(),
             ),
             LibraryFilter::Recent => (
-                &self.library_songs[..self.library_songs.len().min(20)],
-                &self.library_songs_state,
+                &self.library.songs[..self.library.songs.len().min(20)],
+                &self.library.songs_state,
                 "songs-retry-library",
                 t!("common.loading_songs").to_string(),
             ),
             LibraryFilter::Liked => (
-                self.liked_songs.as_slice(),
-                &self.liked_state,
+                self.liked.songs.as_slice(),
+                &self.liked.state,
                 "songs-retry-likes",
                 t!("common.loading_liked_songs").to_string(),
             ),
@@ -74,33 +74,33 @@ impl AppView {
             (
                 "songs-liked-virtual",
                 SongListSource::Liked,
-                self.liked_visible,
-                &self.liked_song_scroll,
+                self.liked.visible,
+                &self.scroll.liked_song_scroll,
             )
         } else {
             (
                 "songs-library-virtual",
                 SongListSource::Library,
                 if filter == LibraryFilter::Recent {
-                    20.min(self.library_visible)
+                    20.min(self.library.visible)
                 } else {
-                    self.library_visible
+                    self.library.visible
                 },
-                &self.library_song_scroll,
+                &self.scroll.library_song_scroll,
             )
         };
 
         let has_more = if filter == LibraryFilter::Liked {
-            self.liked_visible < self.liked_songs.len()
-                || self.liked_song_cursor < self.liked_song_ids.len()
+            self.liked.visible < self.liked.songs.len()
+                || self.liked.song_cursor < self.liked.song_ids.len()
         } else {
-            filter == LibraryFilter::All && self.library_visible < self.library_songs.len()
+            filter == LibraryFilter::All && self.library.visible < self.library.songs.len()
         };
-        let busy = filter == LibraryFilter::Liked && self.liked_more_loading;
+        let busy = filter == LibraryFilter::Liked && self.liked.more_loading;
         let end_notice = if filter == LibraryFilter::Liked {
-            self.liked_end_notice
+            self.liked.end_notice
         } else {
-            self.library_end_notice
+            self.library.end_notice
         };
         let show_end = end_notice && !songs.is_empty();
 
@@ -188,11 +188,11 @@ impl AppView {
                                 )
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
-                                        if this.library_filter != LibraryFilter::All {
-                                            this.library_end_notice = false;
-                                            this.liked_end_notice = false;
+                                        if this.library.filter != LibraryFilter::All {
+                                            this.library.end_notice = false;
+                                            this.liked.end_notice = false;
                                         }
-                                        this.library_filter = LibraryFilter::All;
+                                        this.library.filter = LibraryFilter::All;
                                         cx.notify();
                                     },
                                 )),
@@ -207,11 +207,11 @@ impl AppView {
                                 )
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
-                                        if this.library_filter != LibraryFilter::Recent {
-                                            this.library_end_notice = false;
-                                            this.liked_end_notice = false;
+                                        if this.library.filter != LibraryFilter::Recent {
+                                            this.library.end_notice = false;
+                                            this.liked.end_notice = false;
                                         }
-                                        this.library_filter = LibraryFilter::Recent;
+                                        this.library.filter = LibraryFilter::Recent;
                                         cx.notify();
                                     },
                                 )),
@@ -226,11 +226,11 @@ impl AppView {
                                 )
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
-                                        if this.library_filter != LibraryFilter::Liked {
-                                            this.library_end_notice = false;
-                                            this.liked_end_notice = false;
+                                        if this.library.filter != LibraryFilter::Liked {
+                                            this.library.end_notice = false;
+                                            this.liked.end_notice = false;
                                         }
-                                        this.library_filter = LibraryFilter::Liked;
+                                        this.library.filter = LibraryFilter::Liked;
                                         cx.notify();
                                     },
                                 )),

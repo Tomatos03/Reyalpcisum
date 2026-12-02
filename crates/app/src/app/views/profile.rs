@@ -56,27 +56,28 @@ impl AppView {
         )
         .into_any_element();
 
-        let theme_select = Select::new(&self.theme_select)
+        let theme_select = Select::new(&self.settings_ui.theme_select)
             .id("settings-theme-select")
             .w(px(150.0))
             .into_any_element();
-        let tray_theme_select = Select::new(&self.tray_theme_select)
+        let tray_theme_select = Select::new(&self.settings_ui.tray_theme_select)
             .id("settings-tray-theme-select")
             .w(px(150.0))
             .into_any_element();
-        let close_action_select = Select::new(&self.close_action_select)
+        let close_action_select = Select::new(&self.settings_ui.close_action_select)
             .id("settings-close-action-select")
             .w(px(170.0))
             .into_any_element();
-        let language_select = Select::new(&self.locale_select)
+        let language_select = Select::new(&self.settings_ui.locale_select)
             .id("settings-language-select")
             .w(px(170.0))
             .into_any_element();
 
         let device_tooltip = self
+            .settings_ui
             .audio_devices
             .iter()
-            .find(|device| device.id == self.output_device)
+            .find(|device| device.id == self.settings_ui.output_device)
             .map(|device| device.description.clone())
             .unwrap_or_else(|| t!("device.system_default").to_string());
         let tooltip_text = device_tooltip.clone();
@@ -84,7 +85,7 @@ impl AppView {
             .id("settings-output-device-select-tooltip")
             .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
             .child(
-                Select::new(&self.output_device_select)
+                Select::new(&self.settings_ui.output_device_select)
                     .id("settings-output-device-select")
                     .w(px(240.0))
                     .menu_width(px(320.0))
@@ -92,7 +93,7 @@ impl AppView {
             )
             .into_any_element();
 
-        let load_more = Select::new(&self.load_more_select)
+        let load_more = Select::new(&self.settings_ui.load_more_select)
             .id("settings-load-more-select")
             .w(px(150.0))
             .into_any_element();
@@ -122,9 +123,9 @@ impl AppView {
             .hover(logout_bg)
             .active(m::destructive_soft_active())
             .shadow(false);
-        let signed_in = self.auth_state.is_signed_in();
+        let signed_in = self.auth.auth_state.is_signed_in();
         let user_name = if signed_in {
-            self.home_user
+            self.home.user
                 .as_ref()
                 .filter(|profile| !profile.nickname.is_empty())
                 .map(|profile| profile.nickname.clone())
@@ -135,7 +136,7 @@ impl AppView {
 
         let user_avatar: AnyElement = if signed_in {
             match self
-                .home_user
+                .home.user
                 .as_ref()
                 .filter(|profile| !profile.avatar_url.is_empty())
             {
@@ -310,10 +311,10 @@ impl AppView {
                 appearance_rows(
                     cx,
                     window,
-                    &self.transparency_slider,
-                    &self.lyrics_theme_select,
-                    &self.base_color_picker,
-                    &self.active_color_picker,
+                    &self.settings_ui.transparency_slider,
+                    &self.settings_ui.lyrics_theme_select,
+                    &self.settings_ui.base_color_picker,
+                    &self.settings_ui.active_color_picker,
                 ),
             ))
             .child(settings_group(&t!("settings.about"), about_rows))

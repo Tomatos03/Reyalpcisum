@@ -182,7 +182,7 @@ pub(super) fn windowed_rows(
     render: impl Fn(&AppView, Range<usize>, &mut Window, &mut Context<AppView>) -> Vec<AnyElement>,
 ) -> AnyElement {
     let row_height = spec.row_height.as_f32().max(1.0);
-    let page = &view.content_scroll;
+    let page = &view.scroll.content_scroll;
     let viewport = page.bounds();
     let has_viewport = viewport.size.height.as_f32() > 1.0;
     let viewport_top = if has_viewport {
@@ -311,9 +311,9 @@ pub(super) fn song_virtual_table(
         },
         move |this, visible_range: Range<usize>, window, cx| {
             let songs = match source {
-                SongListSource::Library => &this.library_songs,
-                SongListSource::Liked => &this.liked_songs,
-                SongListSource::Playlist => &this.playlist_songs,
+                SongListSource::Library => &this.library.songs,
+                SongListSource::Liked => &this.liked.songs,
+                SongListSource::Playlist => &this.playlist_detail.songs,
             };
             visible_range
                 .filter_map(|index| songs.get(index))
@@ -743,7 +743,7 @@ pub(super) fn virtual_album_grid(
         move |this, visible_range: Range<usize>, window, cx| {
             let albums: &[CatalogAlbum] = match source {
                 VirtualAlbumSource::Library => &this.library_albums,
-                VirtualAlbumSource::Discover => &this.discover_albums,
+                VirtualAlbumSource::Discover => &this.discover.albums,
             };
             albums
                 .chunks(columns)
@@ -795,7 +795,7 @@ pub(super) fn virtual_discover_playlist_grid(
             height: virtual_grid_height(window, rows, row_height),
         },
         move |this, visible_range: Range<usize>, window, cx| {
-            this.discover_playlists
+            this.discover.playlists
                 .chunks(columns)
                 .enumerate()
                 .filter(|(index, _)| visible_range.contains(index))

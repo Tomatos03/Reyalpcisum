@@ -129,7 +129,7 @@ fn queue_visible_range(
     if rows == 0 {
         return 0..0;
     }
-    let page = &view.content_scroll;
+    let page = &view.scroll.content_scroll;
     let viewport = page.bounds();
     let has_viewport = viewport.size.height.as_f32() > 1.0;
     let viewport_top = if has_viewport {
@@ -142,7 +142,7 @@ fn queue_visible_range(
     } else {
         window.viewport_size().height.as_f32() - m::scaled(160.0)
     };
-    let anchor = view.queue_song_scroll.base_handle().bounds();
+    let anchor = view.scroll.queue_song_scroll.base_handle().bounds();
     let previous_scroll = view.smooth_scroll.read(cx).previous_page_scroll_y.as_f32();
     let current_scroll = page.offset().y.as_f32();
     let (anchor_top, scroll_delta) = if anchor.size.height.as_f32() > 0.0 {
@@ -338,7 +338,7 @@ impl AppView {
                     window,
                     WindowedListSpec {
                         id: "queue-upcoming-windowed",
-                        scroll: self.queue_song_scroll.clone(),
+                        scroll: self.scroll.queue_song_scroll.clone(),
                         row_height: px(row_height),
                         rows: total,
                     },

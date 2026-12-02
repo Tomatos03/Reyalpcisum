@@ -132,13 +132,13 @@ impl AppView {
                 window,
                 layout.album_columns,
                 layout.card_width(),
-                self.discover_playlist_scroll.clone(),
-                self.discover_playlists.len(),
+                self.scroll.discover_playlist_scroll.clone(),
+                self.discover.playlists.len(),
             ),
         ));
         content_list_state(
             cx,
-            &self.discover_state,
+            &self.discover.state,
             &t!("common.loading_recommendations"),
             ContentEmpty {
                 glyph: "◇",
@@ -148,7 +148,7 @@ impl AppView {
             },
             "discover-playlists-retry",
             AppView::load_discover,
-            self.discover_playlists.is_empty(),
+            self.discover.playlists.is_empty(),
             ContentSkeleton::Grid {
                 cards: 6,
                 columns: layout.album_columns,
@@ -174,14 +174,14 @@ impl AppView {
                 source: VirtualAlbumSource::Discover,
                 columns: layout.album_columns,
                 max_width: layout.card_width(),
-                scroll: self.discover_album_scroll.clone(),
+                scroll: self.scroll.discover_album_scroll.clone(),
             },
-            self.discover_albums.len(),
+            self.discover.albums.len(),
         );
         let content = div().mb(px(37.0)).v_flex().child(grid).into_any_element();
         content_list_state(
             cx,
-            &self.discover_state,
+            &self.discover.state,
             &t!("common.loading_releases"),
             ContentEmpty {
                 glyph: "◉",
@@ -191,7 +191,7 @@ impl AppView {
             },
             "discover-albums-retry",
             AppView::load_discover,
-            self.discover_albums.is_empty(),
+            self.discover.albums.is_empty(),
             ContentSkeleton::Grid {
                 cards: 6,
                 columns: layout.album_columns,
@@ -209,7 +209,8 @@ impl AppView {
     ) -> AnyElement {
         let columns = layout.quick_columns.max(1);
         let categories: Vec<(usize, &str)> = self
-            .discover_categories
+            .discover
+            .categories
             .iter()
             .take(columns)
             .enumerate()
@@ -227,7 +228,7 @@ impl AppView {
             .collect();
         content_list_state(
             cx,
-            &self.discover_state,
+            &self.discover.state,
             &t!("common.loading_categories"),
             ContentEmpty {
                 glyph: "⋯",
@@ -237,7 +238,7 @@ impl AppView {
             },
             "discover-categories-retry",
             AppView::load_discover,
-            self.discover_categories.is_empty(),
+            self.discover.categories.is_empty(),
             ContentSkeleton::Grid {
                 cards: 6,
                 columns: layout.quick_columns,
@@ -257,7 +258,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let tab = self.discover_tab;
+        let tab = self.discover.tab;
         let for_you = pill_button(
             cx,
             window,
@@ -266,7 +267,7 @@ impl AppView {
             tab == DiscoverTab::ForYou,
         )
         .on_click(cx.listener(|this, _, _, cx| {
-            this.discover_tab = DiscoverTab::ForYou;
+            this.discover.tab = DiscoverTab::ForYou;
             cx.notify();
         }));
         let new_releases = pill_button(
@@ -277,7 +278,7 @@ impl AppView {
             tab == DiscoverTab::NewReleases,
         )
         .on_click(cx.listener(|this, _, _, cx| {
-            this.discover_tab = DiscoverTab::NewReleases;
+            this.discover.tab = DiscoverTab::NewReleases;
             cx.notify();
         }));
         let essentials = pill_button(
@@ -288,7 +289,7 @@ impl AppView {
             tab == DiscoverTab::Essentials,
         )
         .on_click(cx.listener(|this, _, _, cx| {
-            this.discover_tab = DiscoverTab::Essentials;
+            this.discover.tab = DiscoverTab::Essentials;
             cx.notify();
         }));
 

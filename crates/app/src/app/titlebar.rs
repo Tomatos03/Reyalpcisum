@@ -101,7 +101,7 @@ impl AppView {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
                     let enabled = !this.setting_enabled("settings-sidebar-collapsed");
-                    this.settings.insert("settings-sidebar-collapsed", enabled);
+                    this.settings_ui.settings.insert("settings-sidebar-collapsed", enabled);
                     this.save_settings();
                     cx.notify();
                 }))
@@ -166,10 +166,10 @@ impl AppView {
         };
 
         let has_value = !self.query.read(cx).value().is_empty();
-        let user_menu_open = self.user_menu_open;
-        let signed_in = self.auth_state.is_signed_in();
+        let user_menu_open = self.auth.user_menu_open;
+        let signed_in = self.auth.auth_state.is_signed_in();
         let user_name = if signed_in {
-            self.home_user
+            self.home.user
                 .as_ref()
                 .filter(|profile| !profile.nickname.is_empty())
                 .map(|profile| profile.nickname.clone())
@@ -300,7 +300,7 @@ impl AppView {
             .to_string();
         let titlebar_avatar: AnyElement = if signed_in {
             match self
-                .home_user
+                .home.user
                 .as_ref()
                 .filter(|profile| !profile.avatar_url.is_empty())
             {
@@ -701,7 +701,7 @@ impl AppView {
         layout: &m::Layout,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let signed_in = self.auth_state.is_signed_in();
+        let signed_in = self.auth.auth_state.is_signed_in();
         let auth_label = if signed_in {
             t!("auth.sign_out")
         } else {
@@ -747,7 +747,7 @@ impl AppView {
                     .active(|style| style.bg(m::active_black()))
                     .on_click(cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
-                        if this.auth_state.is_signed_in() {
+                        if this.auth.auth_state.is_signed_in() {
                             this.open_logout_confirm(cx);
                         } else {
                             this.open_sign_in(cx);

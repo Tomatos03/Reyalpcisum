@@ -30,12 +30,13 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let small = layout.small;
-        let count = self.liked_song_ids.len();
+        let count = self.liked.song_ids.len();
         let first_id = self
-            .liked_song_ids
+            .liked
+            .song_ids
             .first()
             .copied()
-            .or_else(|| self.liked_songs.first().map(|song| song.id()));
+            .or_else(|| self.liked.songs.first().map(|song| song.id()));
         // 点播放把整份喜欢列表设为队列，并从第一首开始。
         let play = primary_button(cx, window, "favorites-play", &t!("player.play")).on_click(
             cx.listener(move |this, _, _, cx| {
@@ -48,7 +49,7 @@ impl AppView {
             }),
         );
 
-        let show_end = self.liked_end_notice && !self.liked_songs.is_empty();
+        let show_end = self.liked.end_notice && !self.liked.songs.is_empty();
 
         let content = div()
             .v_flex()
@@ -64,10 +65,10 @@ impl AppView {
                     id_prefix: "favorites",
                     small,
                     source: SongListSource::Liked,
-                    limit: self.liked_visible,
+                    limit: self.liked.visible,
                     play: AppView::play_liked_song,
-                    scroll: self.liked_song_scroll.clone(),
-                    rows: self.liked_songs.len(),
+                    scroll: self.scroll.liked_song_scroll.clone(),
+                    rows: self.liked.songs.len(),
                 },
             ))
             .when(show_end, |el| {
@@ -76,15 +77,15 @@ impl AppView {
             .when(
                 !show_end
                     && self.use_button_load()
-                    && (self.liked_visible < self.liked_songs.len()
-                        || self.liked_song_cursor < self.liked_song_ids.len()),
+                    && (self.liked.visible < self.liked.songs.len()
+                        || self.liked.song_cursor < self.liked.song_ids.len()),
                 |el| {
                     el.child(load_more_row(
                         load_more_button(
                             cx,
                             window,
                             "favorites-load-more",
-                            self.liked_more_loading,
+                            self.liked.more_loading,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.load_more_current(cx))),
                     ))
@@ -104,10 +105,10 @@ impl AppView {
             Some(sign_in_action),
         );
 
-        let list = if self.auth_state.is_signed_in() {
+        let list = if self.auth.auth_state.is_signed_in() {
             content_list_state(
                 cx,
-                &self.liked_state,
+                &self.liked.state,
                 &t!("common.loading_liked_songs"),
                 ContentEmpty {
                     glyph: "♥",
@@ -117,7 +118,7 @@ impl AppView {
                 },
                 "favorites-retry",
                 AppView::load_likes,
-                self.liked_songs.is_empty(),
+                self.liked.songs.is_empty(),
                 ContentSkeleton::Songs { rows: 5, small },
                 content,
             )

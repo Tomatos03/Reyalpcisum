@@ -1436,7 +1436,7 @@ impl super::AppView {
             // 窄窗口内容比视口高时整页可滚动（对齐参考稿 `overflow: auto`）。
             .when(narrow, |el| {
                 el.overflow_y_scroll()
-                    .track_scroll(&self.fullscreen_overlay_scroll)
+                    .track_scroll(&self.scroll.fullscreen_overlay_scroll)
             })
             .when(!narrow, |el| el.overflow_hidden())
             // 对齐 HTML `.now-playing-overlay` 的水平内边距；里面的 1160 区块自己居中。

@@ -336,7 +336,7 @@ pub(super) fn toggle(
         .on_change(move |next, _, _, cx| {
             if let Some(view) = view.upgrade() {
                 view.update(cx, |this, cx| {
-                    this.settings.insert(id, next);
+                    this.settings_ui.settings.insert(id, next);
                     this.save_settings();
                     cx.notify();
                 });

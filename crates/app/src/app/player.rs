@@ -815,8 +815,8 @@ impl super::AppView {
         let expand_t = hover_progress("player-expand", 260, window, cx);
         let favorite_t = hover_progress("player-favorite", 220, window, cx);
         let heartbeat_t = hover_progress("player-heartbeat", 260, window, cx);
-        let heartbeat_active = self.heartbeat_state == HeartbeatState::On;
-        let heartbeat_pending = self.heartbeat_state == HeartbeatState::Pending;
+        let heartbeat_active = self.heartbeat.state == HeartbeatState::On;
+        let heartbeat_pending = self.heartbeat.state == HeartbeatState::Pending;
         let heartbeat_base_fg = if heartbeat_active || heartbeat_pending {
             metrics::blue()
         } else {
@@ -844,7 +844,7 @@ impl super::AppView {
         } else {
             heartbeat_icon.into_any_element()
         };
-        let heartbeat_label = match self.heartbeat_state {
+        let heartbeat_label = match self.heartbeat.state {
             HeartbeatState::Off => t!("player.heartbeat_enable"),
             HeartbeatState::Pending => t!("player.heartbeat_pending"),
             HeartbeatState::On => t!("player.heartbeat_disable"),

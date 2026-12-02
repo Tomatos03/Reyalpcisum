@@ -148,7 +148,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let count = self.library_albums.len();
-        let signed_in = self.auth_state.is_signed_in();
+        let signed_in = self.auth.auth_state.is_signed_in();
         let note = note_text(cx, &t!("common.count_albums", count = count)).into_any_element();
 
         let grid = virtual_album_grid(
@@ -161,7 +161,7 @@ impl AppView {
                 source: VirtualAlbumSource::Library,
                 columns: layout.album_columns,
                 max_width: layout.card_width(),
-                scroll: self.library_album_scroll.clone(),
+                scroll: self.scroll.library_album_scroll.clone(),
             },
             self.library_albums.len(),
         );
@@ -220,17 +220,17 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let small = layout.small;
-        let id = self.playlist_id.unwrap_or(0);
-        let name = self.playlist_name.clone();
-        let artist = self.album_artist(id, &self.playlist_songs);
-        let track_count = self.playlist_song_ids.len();
-        let cover_url = Some(self.playlist_cover.clone())
+        let id = self.navigation.playlist_id.unwrap_or(0);
+        let name = self.navigation.playlist_name.clone();
+        let artist = self.album_artist(id, &self.playlist_detail.songs);
+        let track_count = self.playlist_detail.song_ids.len();
+        let cover_url = Some(self.navigation.playlist_cover.clone())
             .filter(|url| !url.is_empty())
             .or_else(|| {
                 self.library_albums
                     .iter()
-                    .chain(self.home_albums.iter())
-                    .chain(self.discover_albums.iter())
+                    .chain(self.home.albums.iter())
+                    .chain(self.discover.albums.iter())
                     .find(|album| album.id == id)
                     .map(|album| album.cover_url.clone())
                     .filter(|url| !url.is_empty())
@@ -254,10 +254,11 @@ impl AppView {
         };
 
         let first_id = self
-            .playlist_song_ids
+            .playlist_detail
+            .song_ids
             .first()
             .copied()
-            .or_else(|| self.playlist_songs.first().map(|song| song.id()));
+            .or_else(|| self.playlist_detail.songs.first().map(|song| song.id()));
         let play = album_action_button(cx, "album-play", &t!("album.play"), true)
             .icon(Icon::new(IconName::Play).w(px(11.0)).h(px(11.0)))
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -269,15 +270,15 @@ impl AppView {
         let shuffle = album_action_button(cx, "album-shuffle", &t!("player.shuffle"), false)
             .icon(Icon::new(IconName::Shuffle).w(px(13.0)).h(px(13.0)))
             .on_click(cx.listener(move |this, _, _, cx| {
-                if this.playlist_songs.is_empty() {
+                if this.playlist_detail.songs.is_empty() {
                     return;
                 }
                 let elapsed = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_nanos();
-                let index = (elapsed % this.playlist_songs.len() as u128) as usize;
-                let song_id = this.playlist_songs[index].id();
+                let index = (elapsed % this.playlist_detail.songs.len() as u128) as usize;
+                let song_id = this.playlist_detail.songs[index].id();
                 this.play_playlist_song(song_id, cx);
                 cx.notify();
             }));
@@ -301,21 +302,21 @@ impl AppView {
 
         // 只展示接口能证明的元数据；缺少的段落直接省略而不是补演示文案。
         let mut meta_parts = Vec::new();
-        if let Some(year) = self.album_meta.publish_year {
+        if let Some(year) = self.album_detail.meta.publish_year {
             meta_parts.push(year.to_string());
         }
         if track_count > 0 {
             meta_parts.push(t!("common.count_tracks", count = track_count).to_string());
         }
-        if self.album_meta.duration_secs > 0 {
-            let minutes = ((self.album_meta.duration_secs + 30) / 60).max(1);
+        if self.album_detail.meta.duration_secs > 0 {
+            let minutes = ((self.album_detail.meta.duration_secs + 30) / 60).max(1);
             meta_parts.push(t!("common.minutes", count = minutes).to_string());
         }
-        if !self.album_meta.sub_type.is_empty() {
-            meta_parts.push(self.album_meta.sub_type.clone());
+        if !self.album_detail.meta.sub_type.is_empty() {
+            meta_parts.push(self.album_detail.meta.sub_type.clone());
         }
         let meta = meta_parts.join(" · ");
-        let stats: AnyElement = match self.album_dynamic {
+        let stats: AnyElement = match self.album_detail.dynamic {
             Some(dynamic) => h_flex()
                 .mt(px(10.0))
                 .gap(px(18.0))
@@ -329,7 +330,7 @@ impl AppView {
                 .into_any_element(),
             None => div().into_any_element(),
         };
-        let full_description = self.album_meta.description.as_str();
+        let full_description = self.album_detail.meta.description.as_str();
         let description_truncated = full_description.chars().count() > 120
             || full_description.lines().count() > DESCRIPTION_MAX_LINES;
         let description = if full_description.is_empty() {
@@ -421,29 +422,29 @@ impl AppView {
                 window,
                 layout,
                 id,
-                self.playlist_song_scroll.clone(),
-                self.playlist_songs.len().min(self.playlist_visible),
+                self.scroll.playlist_song_scroll.clone(),
+                self.playlist_detail.songs.len().min(self.playlist_detail.visible),
             ))
             .when(
-                self.playlist_end_notice && !self.playlist_songs.is_empty(),
+                self.playlist_detail.end_notice && !self.playlist_detail.songs.is_empty(),
                 |el| el.child(load_more_end_row(&t!("load_more.end"))),
             )
             .when(
-                !self.playlist_end_notice
+                !self.playlist_detail.end_notice
                     && self.use_button_load()
-                    && (self.playlist_visible < self.playlist_songs.len()
-                        || self.playlist_song_cursor < self.playlist_song_ids.len()),
+                    && (self.playlist_detail.visible < self.playlist_detail.songs.len()
+                        || self.playlist_detail.song_cursor < self.playlist_detail.song_ids.len()),
                 |el| {
                     el.child(load_more_row(
-                        load_more_button(cx, window, "album-load-more", self.playlist_more_loading)
+                        load_more_button(cx, window, "album-load-more", self.playlist_detail.more_loading)
                             .on_click(cx.listener(|this, _, _, cx| this.load_more_current(cx))),
                     ))
                 },
             );
-        let track_list = if self.auth_state.is_signed_in() {
+        let track_list = if self.auth.auth_state.is_signed_in() {
             content_list_state(
                 cx,
-                &self.playlist_detail_state,
+                &self.playlist_detail.detail_state,
                 "",
                 ContentEmpty {
                     glyph: "♪",
@@ -453,7 +454,7 @@ impl AppView {
                 },
                 "album-retry",
                 retry_album,
-                self.playlist_songs.is_empty(),
+                self.playlist_detail.songs.is_empty(),
                 ContentSkeleton::Songs { rows: 6, small },
                 tracks.into_any_element(),
             )
@@ -479,7 +480,8 @@ impl AppView {
 
         // 优先使用 artist_album 接口的真实推荐；失败时用已缓存目录兜底。
         let mut related: Vec<CatalogAlbum> = self
-            .album_similar
+            .album_detail
+            .similar
             .iter()
             .filter(|album| album.id != id)
             .cloned()
@@ -519,13 +521,13 @@ impl AppView {
     ) -> String {
         self.library_albums
             .iter()
-            .chain(self.home_albums.iter())
-            .chain(self.discover_albums.iter())
+            .chain(self.home.albums.iter())
+            .chain(self.discover.albums.iter())
             .find(|album| album.id == id)
             .map(|album| album.artist.clone())
             .filter(|artist| !artist.is_empty())
             .or_else(|| {
-                self.search_albums
+                self.search.albums
                     .iter()
                     .find(|album| album.id == id)
                     .map(|album| album.artist.name.clone())
@@ -556,13 +558,13 @@ impl AppView {
         for album in &self.library_albums {
             push(album.clone());
         }
-        for album in &self.discover_albums {
+        for album in &self.discover.albums {
             push(album.clone());
         }
-        for album in &self.home_albums {
+        for album in &self.home.albums {
             push(album.clone());
         }
-        for album in &self.search_albums {
+        for album in &self.search.albums {
             push(CatalogAlbum {
                 id: album.id,
                 name: album.name.clone(),
@@ -626,7 +628,7 @@ fn album_tracks(
         move |this, visible_range: Range<usize>, _window, cx| {
             let start = visible_range.start;
             visible_range
-                .filter_map(|index| this.playlist_songs.get(index))
+                .filter_map(|index| this.playlist_detail.songs.get(index))
                 .enumerate()
                 .map(|(offset, song)| {
                     let index = start + offset;

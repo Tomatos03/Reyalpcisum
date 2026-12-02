@@ -1,7 +1,7 @@
 //! 歌单页视图：标题、封面与曲目全部来自接口。
 //!
-//! 歌单元信息取用户歌单接口（`self.playlists`），曲目取歌单详情 + 批量歌曲接口
-//! （`self.playlist_songs`，按游标逐页补齐），副标题昵称取 `home_user`，不再使用静态演示数据。
+//! 歌单元信息取用户歌单接口（`self.catalog.playlists`），曲目取歌单详情 + 批量歌曲接口
+//! （`self.playlist_detail.songs`，按游标逐页补齐），副标题昵称取 `home_user`，不再使用静态演示数据。
 
 use rust_i18n::t;
 
@@ -38,30 +38,31 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let small = layout.small;
-        let signed_in = self.auth_state.is_signed_in();
+        let signed_in = self.auth.auth_state.is_signed_in();
         let options = soft_button(cx, window, "playlist-options", "···");
-        let name = self.playlist_name.clone();
+        let name = self.navigation.playlist_name.clone();
 
         // 昵称与曲目数：数量优先取用户歌单接口的 track_count，缺失时用详情接口加载的条数兜底。
         let user_name = self
-            .home_user
+            .home.user
             .as_ref()
             .filter(|user| !user.nickname.is_empty())
             .map(|user| user.nickname.clone())
             .unwrap_or_else(|| t!("account.music_user").to_string());
         let current = self
+            .navigation
             .playlist_id
-            .and_then(|id| self.playlists.iter().find(|item| item.id == id));
+            .and_then(|id| self.catalog.playlists.iter().find(|item| item.id == id));
         let track_count = current
             .map(|item| item.track_count)
-            .unwrap_or(self.playlist_song_ids.len() as u64);
+            .unwrap_or(self.playlist_detail.song_ids.len() as u64);
 
         let cover_size = if small { 75.0 } else { 108.0 };
         let cover_url = current
             .map(|item| item.cover_url.clone())
             .filter(|url| !url.is_empty())
-            .unwrap_or_else(|| self.playlist_cover.clone());
-        let cover_id = self.playlist_id.unwrap_or(0);
+            .unwrap_or_else(|| self.navigation.playlist_cover.clone());
+        let cover_id = self.navigation.playlist_id.unwrap_or(0);
         let cover: AnyElement = if cover_url.is_empty() {
             symbol_square(cover_size, "♫").into_any_element()
         } else {
@@ -79,10 +80,11 @@ impl AppView {
 
         // 播放整份歌单：从完整 ID 列表的第一首开始，队列包含全部曲目。
         let first_id = self
-            .playlist_song_ids
+            .playlist_detail
+            .song_ids
             .first()
             .copied()
-            .or_else(|| self.playlist_songs.first().map(|song| song.id()));
+            .or_else(|| self.playlist_detail.songs.first().map(|song| song.id()));
         let play = primary_button(cx, window, "playlist-play", "▶ Play").on_click(cx.listener(
             move |this, _, _, cx| {
                 if let Some(song_id) = first_id {
@@ -104,7 +106,7 @@ impl AppView {
             }),
         );
 
-        let show_end = self.playlist_end_notice && !self.playlist_songs.is_empty();
+        let show_end = self.playlist_detail.end_notice && !self.playlist_detail.songs.is_empty();
 
         let content = div()
             .v_flex()
@@ -120,10 +122,10 @@ impl AppView {
                     id_prefix: "playlist",
                     small,
                     source: SongListSource::Playlist,
-                    limit: self.playlist_visible,
+                    limit: self.playlist_detail.visible,
                     play: AppView::play_playlist_song,
-                    scroll: self.playlist_song_scroll.clone(),
-                    rows: self.playlist_songs.len(),
+                    scroll: self.scroll.playlist_song_scroll.clone(),
+                    rows: self.playlist_detail.songs.len(),
                 },
             ))
             .when(show_end, |el| {
@@ -132,15 +134,15 @@ impl AppView {
             .when(
                 !show_end
                     && self.use_button_load()
-                    && (self.playlist_visible < self.playlist_songs.len()
-                        || self.playlist_song_cursor < self.playlist_song_ids.len()),
+                    && (self.playlist_detail.visible < self.playlist_detail.songs.len()
+                        || self.playlist_detail.song_cursor < self.playlist_detail.song_ids.len()),
                 |el| {
                     el.child(load_more_row(
                         load_more_button(
                             cx,
                             window,
                             "playlist-load-more",
-                            self.playlist_more_loading,
+                            self.playlist_detail.more_loading,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.load_more_current(cx))),
                     ))
@@ -162,7 +164,7 @@ impl AppView {
         } else {
             content_list_state(
                 cx,
-                &self.playlist_detail_state,
+                &self.playlist_detail.detail_state,
                 "",
                 ContentEmpty {
                     glyph: "♫",
@@ -172,7 +174,7 @@ impl AppView {
                 },
                 "playlist-retry",
                 retry_playlist,
-                self.playlist_songs.is_empty(),
+                self.playlist_detail.songs.is_empty(),
                 ContentSkeleton::Songs { rows: 6, small },
                 content,
             )

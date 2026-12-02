@@ -33,9 +33,9 @@ impl AppView {
     ) -> AnyElement {
         let layout = m::Layout::from_window(window);
 
-        let body: AnyElement = match self.nav {
+        let body: AnyElement = match self.navigation.nav {
             NavPage::Home => {
-                if self.auth_state.is_signed_in() {
+                if self.auth.auth_state.is_signed_in() {
                     self.render_home_page(&layout, window, cx)
                         .into_any_element()
                 } else {
@@ -68,7 +68,7 @@ impl AppView {
                 .render_profile_page(&layout, window, cx)
                 .into_any_element(),
             NavPage::Playlist => {
-                if self.playlist_kind == CollectionKind::Album {
+                if self.navigation.playlist_kind == CollectionKind::Album {
                     self.render_album_detail_page(&layout, window, cx)
                         .into_any_element()
                 } else {

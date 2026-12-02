@@ -1,7 +1,7 @@
 //! 左侧导航栏：Library / Explore / Playlists 三组入口与新建歌单。
 //!
 //! 三个计数分别来自最近播放、收藏专辑与喜欢列表接口；
-//! 歌单列表来自用户歌单接口（`self.playlists`）。
+//! 歌单列表来自用户歌单接口（`self.catalog.playlists`）。
 
 use std::time::Duration;
 
@@ -62,7 +62,7 @@ impl AppView {
         let compact = layout.sidebar_width <= m::SIDEBAR_COMPACT_WIDTH;
         // 专辑详情借用了 Playlist 视图状态，侧边栏仍然属于 Albums。
         let showing_album =
-            self.nav == NavPage::Playlist && self.playlist_kind == CollectionKind::Album;
+            self.navigation.nav == NavPage::Playlist && self.navigation.playlist_kind == CollectionKind::Album;
         // 导航项可用宽度：侧栏内边距之外的整行宽度，文字测量与截断判断共用。
         let nav_content_width = layout.sidebar_width - 2.0 * (9.0 + 5.0 * expanded);
         let library = div()
@@ -77,7 +77,7 @@ impl AppView {
                 t!("nav.home").to_string(),
                 IconName::House,
                 None,
-                self.nav == NavPage::Home,
+                self.navigation.nav == NavPage::Home,
                 crate::app::motion::hovered_page("sidebar-home"),
                 NavPage::Home,
                 None,
@@ -91,8 +91,8 @@ impl AppView {
                 "sidebar-songs".to_string(),
                 t!("nav.songs").to_string(),
                 IconName::Music2,
-                count_badge(self.library_songs.len()),
-                self.nav == NavPage::Songs,
+                count_badge(self.library.songs.len()),
+                self.navigation.nav == NavPage::Songs,
                 crate::app::motion::hovered_page("sidebar-songs"),
                 NavPage::Songs,
                 None,
@@ -106,8 +106,8 @@ impl AppView {
                 "sidebar-recent".to_string(),
                 t!("nav.recent").to_string(),
                 IconName::ListMusic,
-                count_badge(self.library_songs.len()),
-                self.nav == NavPage::RecentlyPlayed,
+                count_badge(self.library.songs.len()),
+                self.navigation.nav == NavPage::RecentlyPlayed,
                 crate::app::motion::hovered_page("sidebar-recent"),
                 NavPage::RecentlyPlayed,
                 None,
@@ -122,7 +122,7 @@ impl AppView {
                 t!("nav.albums").to_string(),
                 IconName::Disc3,
                 count_badge(self.library_albums.len()),
-                self.nav == NavPage::Albums || showing_album,
+                self.navigation.nav == NavPage::Albums || showing_album,
                 crate::app::motion::hovered_page("sidebar-albums"),
                 NavPage::Albums,
                 None,
@@ -136,8 +136,8 @@ impl AppView {
                 "sidebar-favorites".to_string(),
                 t!("nav.favorites").to_string(),
                 IconName::Heart,
-                count_badge(self.liked_song_ids.len()),
-                self.nav == NavPage::Favorites,
+                count_badge(self.liked.song_ids.len()),
+                self.navigation.nav == NavPage::Favorites,
                 crate::app::motion::hovered_page("sidebar-favorites"),
                 NavPage::Favorites,
                 None,
@@ -158,7 +158,7 @@ impl AppView {
                 t!("nav.discover").to_string(),
                 IconName::Compass,
                 None,
-                self.nav == NavPage::Discover,
+                self.navigation.nav == NavPage::Discover,
                 crate::app::motion::hovered_page("sidebar-discover"),
                 NavPage::Discover,
                 None,
@@ -177,17 +177,17 @@ impl AppView {
             .justify_between()
             .when(!compact, |el| {
                 el.child(section_label("playlists", t!("nav.playlists"), expanded))
-                    .when(self.auth_state.is_signed_in(), |el| {
+                    .when(self.auth.auth_state.is_signed_in(), |el| {
                         el.child(create_playlist_button(window, cx, create_playlist_hovered))
                     })
             });
         let mut playlists = div().v_flex();
         // 歌单项完全由用户歌单接口提供；详情按 ID 请求，名字只用于展示。
-        for playlist in &self.playlists {
+        for playlist in &self.catalog.playlists {
             let name = &playlist.name;
             let active = !showing_album
-                && self.nav == NavPage::Playlist
-                && self.playlist_id == Some(playlist.id);
+                && self.navigation.nav == NavPage::Playlist
+                && self.navigation.playlist_id == Some(playlist.id);
             let icon = match name.as_str() {
                 "Recently Played" => IconName::ListMusic,
                 "Chill" => IconName::Disc,

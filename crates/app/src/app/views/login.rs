@@ -25,8 +25,8 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let tab = self.login_tab;
-        let error: AnyElement = match self.login_error.as_deref() {
+        let tab = self.auth.login_tab;
+        let error: AnyElement = match self.auth.login_error.as_deref() {
             Some(message) => div()
                 .w_full()
                 .mt(px(12.0))
@@ -106,7 +106,7 @@ impl AppView {
     }
 
     fn render_qr_sign_in(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let prompt = match &self.qr_status {
+        let prompt = match &self.auth.qr_status {
             QrStatus::Idle => t!("login.choose_method").to_string(),
             QrStatus::Loading => t!("login.preparing").to_string(),
             QrStatus::Refreshing => t!("login.refreshing").to_string(),
@@ -137,7 +137,7 @@ impl AppView {
                             .rounded(px(10.0))
                             .bg(m::color(0xFFFFFF))
                             .child(self.render_qr_image())
-                            .when(self.qr_status == QrStatus::Scanned, |this| {
+                            .when(self.auth.qr_status == QrStatus::Scanned, |this| {
                                 this.child(
                                     div()
                                         .absolute()
@@ -189,9 +189,9 @@ impl AppView {
                             .active(m::blue_soft_active())
                             .shadow(false),
                     )
-                    .label(if self.qr_status == QrStatus::Loading {
+                    .label(if self.auth.qr_status == QrStatus::Loading {
                         "Preparing…".to_string()
-                    } else if self.qr_status == QrStatus::Refreshing {
+                    } else if self.auth.qr_status == QrStatus::Refreshing {
                         "Refreshing…".to_string()
                     } else {
                         t!("login.refresh_code").to_string()
@@ -200,8 +200,8 @@ impl AppView {
                     .text_size(m::text_px(11.0))
                     .font_weight(FontWeight(600.0))
                     .disabled(
-                        self.qr_status == QrStatus::Loading
-                            || self.qr_status == QrStatus::Refreshing,
+                        self.auth.qr_status == QrStatus::Loading
+                            || self.auth.qr_status == QrStatus::Refreshing,
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.start_qr_login(cx))),
             )
@@ -209,7 +209,7 @@ impl AppView {
 
     /// 只渲染服务返回的真实二维码；请求中没有图片时不画任何假码。
     fn render_qr_image(&self) -> AnyElement {
-        match &self.qr_image {
+        match &self.auth.qr_image {
             Some(image) => img(image.clone())
                 .object_fit(ObjectFit::Contain)
                 .rounded(px(10.0))
@@ -222,7 +222,7 @@ impl AppView {
                 .justify_center()
                 .text_size(m::text_px(11.0))
                 .text_color(m::color(0x6E6E73))
-                .child(if self.qr_status == QrStatus::Loading {
+                .child(if self.auth.qr_status == QrStatus::Loading {
                     t!("login.loading_code")
                 } else {
                     t!("login.code_unavailable")
@@ -241,12 +241,12 @@ impl AppView {
             LoginTab::Email => t!("login.email_address").to_string(),
             _ => t!("login.phone_number").to_string(),
         };
-        let submit_label = if self.login_busy {
+        let submit_label = if self.auth.login_busy {
             t!("login.signing_in").to_string()
         } else {
             t!("auth.sign_in").to_string()
         };
-        let use_code = tab == LoginTab::Phone && self.phone_code_mode;
+        let use_code = tab == LoginTab::Phone && self.auth.phone_code_mode;
         let password_label = if use_code {
             t!("login.verification_code")
         } else {
@@ -267,21 +267,21 @@ impl AppView {
                         .child(self.auth_method_link(
                             "login-method-password",
                             &t!("login.password"),
-                            !self.phone_code_mode,
+                            !self.auth.phone_code_mode,
                             cx,
                         ))
                         .child(div().text_color(m::muted()).child("·"))
                         .child(self.auth_method_link(
                             "login-method-code",
                             &t!("login.verification_code"),
-                            self.phone_code_mode,
+                            self.auth.phone_code_mode,
                             cx,
                         )),
                 )
             })
             .child(field_label(&account_label, cx.theme().muted_foreground))
             .child(text_field(
-                &self.login_account,
+                &self.auth.login_account,
                 "login-account",
                 &account_label,
                 false,
@@ -300,7 +300,7 @@ impl AppView {
                     .border_color(m::border_black())
                     .bg(m::surface_raised())
                     .child(
-                        Input::new(&self.login_code)
+                        Input::new(&self.auth.login_code)
                             .id("login-code")
                             .aria_label(t!("login.verification_code"))
                             .appearance(false)
@@ -322,22 +322,22 @@ impl AppView {
                                     .active(m::blue_soft_active())
                                     .shadow(false),
                             )
-                            .label(if self.captcha_sending {
+                            .label(if self.auth.captcha_sending {
                                 "Sending…".to_string()
-                            } else if self.captcha_sent {
+                            } else if self.auth.captcha_sent {
                                 t!("login.code_sent").to_string()
                             } else {
                                 t!("login.send_code").to_string()
                             })
                             .text_size(m::text_px(11.0))
                             .font_weight(FontWeight(600.0))
-                            .disabled(self.login_busy || self.captcha_sending || self.captcha_sent)
+                            .disabled(self.auth.login_busy || self.auth.captcha_sending || self.auth.captcha_sent)
                             .on_click(cx.listener(|this, _, _, cx| this.send_login_captcha(cx))),
                     )
                     .into_any_element()
             } else {
                 text_field(
-                    &self.login_password,
+                    &self.auth.login_password,
                     "login-password",
                     &t!("login.password"),
                     true,
@@ -352,7 +352,7 @@ impl AppView {
                     .mt(px(8.0))
                     .rounded(px(10.0))
                     .text_size(m::text_px(13.0))
-                    .disabled(self.login_busy || self.captcha_sending)
+                    .disabled(self.auth.login_busy || self.auth.captcha_sending)
                     .on_click(cx.listener(|this, _, _, cx| this.submit_login(cx))),
             )
     }

@@ -105,13 +105,13 @@ impl AppView {
             self.invalidate_session();
             return;
         }
-        if !self.session_refreshable {
+        if !self.auth.session_refreshable {
             self.load_home(cx);
             return;
         }
 
-        let revision = self.login_revision + 1;
-        self.login_revision = revision;
+        let revision = self.auth.login_revision + 1;
+        self.auth.login_revision = revision;
         let service = self.service.clone();
         let (sender, receiver) = tokio::sync::oneshot::channel();
         runtime::handle().spawn(async move {
@@ -119,15 +119,15 @@ impl AppView {
             let _ = sender.send(result);
         });
 
-        self.restore_task = cx.spawn(async move |this, cx| {
+        self.auth.restore_task = cx.spawn(async move |this, cx| {
             match receiver.await {
                 Ok(Ok(cookie)) => {
                     let _ = this.update(cx, |view, cx| {
-                        if view.login_revision == revision {
+                        if view.auth.login_revision == revision {
                             if let Err(error) = view.service.apply_cookie(cookie) {
                                 eprintln!("Applying refreshed cookie failed: {error}");
                             } else {
-                                view.session_refreshable = true;
+                                view.auth.session_refreshable = true;
                             }
                             cx.notify();
                         }
@@ -137,7 +137,7 @@ impl AppView {
                 Err(_) => eprintln!("{}", t!("auth.refresh_cancelled")),
             }
             let _ = this.update(cx, |view, cx| {
-                if view.login_revision == revision {
+                if view.auth.login_revision == revision {
                     view.load_home(cx);
                 }
             });
@@ -146,20 +146,20 @@ impl AppView {
 
     /// 切换登录方式会停止旧的二维码轮询、账号请求和验证码冷却。
     pub(super) fn set_login_tab(&mut self, tab: LoginTab, cx: &mut Context<Self>) {
-        if tab == self.login_tab {
+        if tab == self.auth.login_tab {
             return;
         }
         self.invalidate_login_tasks();
 
-        self.login_tab = tab;
-        self.phone_code_mode = false;
-        self.captcha_sent = false;
-        self.captcha_sending = false;
-        self.login_busy = false;
-        self.login_error = None;
-        self.qr_status = QrStatus::Idle;
-        self.qr_key.clear();
-        self.qr_image = None;
+        self.auth.login_tab = tab;
+        self.auth.phone_code_mode = false;
+        self.auth.captcha_sent = false;
+        self.auth.captcha_sending = false;
+        self.auth.login_busy = false;
+        self.auth.login_error = None;
+        self.auth.qr_status = QrStatus::Idle;
+        self.auth.qr_key.clear();
+        self.auth.qr_image = None;
         cx.notify();
 
         if tab == LoginTab::Qr {
@@ -169,41 +169,41 @@ impl AppView {
 
     /// 切换手机号登录的「密码 / 验证码」方式。
     pub(super) fn set_phone_code_mode(&mut self, use_code: bool, cx: &mut Context<Self>) {
-        if self.phone_code_mode == use_code {
+        if self.auth.phone_code_mode == use_code {
             return;
         }
         self.invalidate_login_tasks();
 
-        self.phone_code_mode = use_code;
-        self.captcha_sent = false;
-        self.captcha_sending = false;
-        self.login_busy = false;
-        self.login_error = None;
+        self.auth.phone_code_mode = use_code;
+        self.auth.captcha_sent = false;
+        self.auth.captcha_sending = false;
+        self.auth.login_busy = false;
+        self.auth.login_error = None;
         cx.notify();
     }
 
     /// 申请新的二维码：key 来自 API，二维码由返回的 `qrurl` 本地生成。
     pub(super) fn start_qr_login(&mut self, cx: &mut Context<Self>) {
         self.invalidate_login_tasks();
-        let revision = self.login_revision;
+        let revision = self.auth.login_revision;
 
-        self.qr_status = QrStatus::Loading;
-        self.qr_key.clear();
-        self.qr_image = None;
-        self.login_error = None;
+        self.auth.qr_status = QrStatus::Loading;
+        self.auth.qr_key.clear();
+        self.auth.qr_image = None;
+        self.auth.login_error = None;
         cx.notify();
 
         let poll_service = self.service.clone();
         let receiver = spawn_qr_request(&self.service);
 
-        self.qr_task = cx.spawn(async move |this, cx| {
+        self.auth.qr_task = cx.spawn(async move |this, cx| {
             let (mut key, mut qr_image) = match receiver.await {
                 Ok(Ok(value)) => value,
                 Ok(Err(error)) => {
                     let message = describe_auth_error(&error);
                     let _ = this.update(cx, |view, cx| {
-                        if view.login_revision == revision {
-                            view.qr_status = QrStatus::Failed(message);
+                        if view.auth.login_revision == revision {
+                            view.auth.qr_status = QrStatus::Failed(message);
                             cx.notify();
                         }
                     });
@@ -211,8 +211,8 @@ impl AppView {
                 }
                 Err(_) => {
                     let _ = this.update(cx, |view, cx| {
-                        if view.login_revision == revision {
-                            view.qr_status =
+                        if view.auth.login_revision == revision {
+                            view.auth.qr_status =
                                 QrStatus::Failed(t!("auth.code_request_cancelled").to_string());
                             cx.notify();
                         }
@@ -222,10 +222,10 @@ impl AppView {
             };
 
             let _ = this.update(cx, |view, cx| {
-                if view.login_revision == revision {
-                    view.qr_key = key.clone();
-                    view.qr_image = Some(qr_image.clone());
-                    view.qr_status = QrStatus::Waiting;
+                if view.auth.login_revision == revision {
+                    view.auth.qr_key = key.clone();
+                    view.auth.qr_image = Some(qr_image.clone());
+                    view.auth.qr_status = QrStatus::Waiting;
                     cx.notify();
                 }
             });
@@ -247,8 +247,8 @@ impl AppView {
                     Ok(Err(error)) => {
                         let message = describe_auth_error(&error);
                         let _ = this.update(cx, |view, cx| {
-                            if view.login_revision == revision {
-                                view.qr_status = QrStatus::Failed(message);
+                            if view.auth.login_revision == revision {
+                                view.auth.qr_status = QrStatus::Failed(message);
                                 cx.notify();
                             }
                         });
@@ -260,33 +260,33 @@ impl AppView {
                 match status {
                     QrLoginStatus::WaitingScan => {
                         let _ = this.update(cx, |view, cx| {
-                            if view.login_revision == revision
-                                && view.qr_status != QrStatus::Waiting
+                            if view.auth.login_revision == revision
+                                && view.auth.qr_status != QrStatus::Waiting
                             {
-                                view.qr_status = QrStatus::Waiting;
+                                view.auth.qr_status = QrStatus::Waiting;
                                 cx.notify();
                             }
                         });
                     }
                     QrLoginStatus::WaitingConfirm => {
                         let _ = this.update(cx, |view, cx| {
-                            if view.login_revision == revision
-                                && view.qr_status != QrStatus::Scanned
+                            if view.auth.login_revision == revision
+                                && view.auth.qr_status != QrStatus::Scanned
                             {
-                                view.qr_status = QrStatus::Scanned;
+                                view.auth.qr_status = QrStatus::Scanned;
                                 cx.notify();
                             }
                         });
                     }
                     QrLoginStatus::Success { cookie } => {
                         let _ = this.update(cx, |view, cx| {
-                            if view.login_revision != revision {
+                            if view.auth.login_revision != revision {
                                 return;
                             }
                             match cookie {
                                 Some(cookie) => view.finish_login(Some(cookie), false, cx),
                                 None => {
-                                    view.qr_status =
+                                    view.auth.qr_status =
                                         QrStatus::Failed(t!("auth.no_session").to_string());
                                     cx.notify();
                                 }
@@ -297,9 +297,9 @@ impl AppView {
                     QrLoginStatus::Expired => {
                         if refreshes >= MAX_AUTOMATIC_QR_REFRESHES {
                             let _ = this.update(cx, |view, cx| {
-                                if view.login_revision == revision {
-                                    view.qr_status = QrStatus::Expired;
-                                    view.login_error =
+                                if view.auth.login_revision == revision {
+                                    view.auth.qr_status = QrStatus::Expired;
+                                    view.auth.login_error =
                                         Some(t!("auth.code_refresh_failed").to_string());
                                     cx.notify();
                                 }
@@ -308,18 +308,18 @@ impl AppView {
                         }
                         refreshes += 1;
                         let _ = this.update(cx, |view, cx| {
-                            if view.login_revision == revision {
-                                view.qr_status = QrStatus::Refreshing;
-                                view.qr_key.clear();
-                                view.qr_image = None;
-                                view.login_error = None;
+                            if view.auth.login_revision == revision {
+                                view.auth.qr_status = QrStatus::Refreshing;
+                                view.auth.qr_key.clear();
+                                view.auth.qr_image = None;
+                                view.auth.login_error = None;
                                 cx.notify();
                             }
                         });
 
                         cx.background_executor().timer(QR_REFRESH_DELAY).await;
                         let still_active = this
-                            .read_with(cx, |view, _| view.login_revision == revision)
+                            .read_with(cx, |view, _| view.auth.login_revision == revision)
                             .unwrap_or(false);
                         if !still_active {
                             return;
@@ -331,10 +331,10 @@ impl AppView {
                                 key = new_key;
                                 qr_image = new_image;
                                 let _ = this.update(cx, |view, cx| {
-                                    if view.login_revision == revision {
-                                        view.qr_key = key.clone();
-                                        view.qr_image = Some(qr_image.clone());
-                                        view.qr_status = QrStatus::Waiting;
+                                    if view.auth.login_revision == revision {
+                                        view.auth.qr_key = key.clone();
+                                        view.auth.qr_image = Some(qr_image.clone());
+                                        view.auth.qr_status = QrStatus::Waiting;
                                         cx.notify();
                                     }
                                 });
@@ -342,8 +342,8 @@ impl AppView {
                             Ok(Err(error)) => {
                                 let message = describe_auth_error(&error);
                                 let _ = this.update(cx, |view, cx| {
-                                    if view.login_revision == revision {
-                                        view.qr_status = QrStatus::Failed(message);
+                                    if view.auth.login_revision == revision {
+                                        view.auth.qr_status = QrStatus::Failed(message);
                                         cx.notify();
                                     }
                                 });
@@ -351,8 +351,8 @@ impl AppView {
                             }
                             Err(_) => {
                                 let _ = this.update(cx, |view, cx| {
-                                    if view.login_revision == revision {
-                                        view.qr_status = QrStatus::Failed(
+                                    if view.auth.login_revision == revision {
+                                        view.auth.qr_status = QrStatus::Failed(
                                             t!("auth.code_refresh_cancelled").to_string(),
                                         );
                                         cx.notify();
@@ -364,8 +364,8 @@ impl AppView {
                     }
                     QrLoginStatus::Unexpected { code, message } => {
                         let _ = this.update(cx, |view, cx| {
-                            if view.login_revision == revision {
-                                view.qr_status = QrStatus::Failed(format!(
+                            if view.auth.login_revision == revision {
+                                view.auth.qr_status = QrStatus::Failed(format!(
                                     "Unexpected scan status {code}: {message}"
                                 ));
                                 cx.notify();
@@ -377,7 +377,7 @@ impl AppView {
 
                 cx.background_executor().timer(QR_POLL_INTERVAL).await;
                 let still_active = this
-                    .read_with(cx, |view, _| view.login_revision == revision)
+                    .read_with(cx, |view, _| view.auth.login_revision == revision)
                     .unwrap_or(false);
                 if !still_active {
                     return;
@@ -388,14 +388,14 @@ impl AppView {
 
     /// 邮箱或手机号登录；手机号可选短信验证码。
     pub(super) fn submit_login(&mut self, cx: &mut Context<Self>) {
-        if self.login_busy || self.captcha_sending || self.login_tab == LoginTab::Qr {
+        if self.auth.login_busy || self.auth.captcha_sending || self.auth.login_tab == LoginTab::Qr {
             return;
         }
-        let tab = self.login_tab;
-        let account = self.login_account.read(cx).value().trim().to_string();
-        let password = self.login_password.read(cx).value().to_string();
-        let code = self.login_code.read(cx).value().trim().to_string();
-        let use_code = tab == LoginTab::Phone && self.phone_code_mode;
+        let tab = self.auth.login_tab;
+        let account = self.auth.login_account.read(cx).value().trim().to_string();
+        let password = self.auth.login_password.read(cx).value().to_string();
+        let code = self.auth.login_code.read(cx).value().trim().to_string();
+        let use_code = tab == LoginTab::Phone && self.auth.phone_code_mode;
 
         let invalid = if use_code {
             account.is_empty() || code.is_empty()
@@ -403,7 +403,7 @@ impl AppView {
             account.is_empty() || password.is_empty()
         };
         if invalid {
-            self.login_error = Some(if use_code {
+            self.auth.login_error = Some(if use_code {
                 t!("auth.enter_phone_code").to_string()
             } else {
                 t!("auth.enter_account").to_string()
@@ -413,10 +413,10 @@ impl AppView {
         }
 
         // 注意这里只推进 login_revision：验证码冷却使用独立 revision，不能被登录打断。
-        self.login_revision += 1;
-        let revision = self.login_revision;
-        self.login_busy = true;
-        self.login_error = None;
+        self.auth.login_revision += 1;
+        let revision = self.auth.login_revision;
+        self.auth.login_busy = true;
+        self.auth.login_error = None;
         cx.notify();
 
         let service = self.service.clone();
@@ -431,7 +431,7 @@ impl AppView {
             let _ = sender.send(result);
         });
 
-        self.login_task = cx.spawn(async move |this, cx| {
+        self.auth.login_task = cx.spawn(async move |this, cx| {
             let result = match receiver.await {
                 Ok(result) => result,
                 Err(_) => Err(ServiceError::Request(
@@ -439,14 +439,14 @@ impl AppView {
                 )),
             };
             let _ = this.update(cx, |view, cx| {
-                if view.login_revision != revision {
+                if view.auth.login_revision != revision {
                     return;
                 }
-                view.login_busy = false;
+                view.auth.login_busy = false;
                 match result {
                     Ok(cookie) => view.finish_login(Some(cookie), true, cx),
                     Err(error) => {
-                        view.login_error = Some(describe_auth_error(&error));
+                        view.auth.login_error = Some(describe_auth_error(&error));
                         cx.notify();
                     }
                 }
@@ -456,25 +456,25 @@ impl AppView {
 
     /// 发送短信验证码，并在冷却结束前禁用重发。
     pub(super) fn send_login_captcha(&mut self, cx: &mut Context<Self>) {
-        if self.login_busy
-            || self.captcha_sending
-            || self.captcha_sent
-            || self.login_tab != LoginTab::Phone
+        if self.auth.login_busy
+            || self.auth.captcha_sending
+            || self.auth.captcha_sent
+            || self.auth.login_tab != LoginTab::Phone
         {
             return;
         }
-        let phone = self.login_account.read(cx).value().trim().to_string();
+        let phone = self.auth.login_account.read(cx).value().trim().to_string();
         if phone.is_empty() {
-            self.login_error = Some(t!("auth.enter_phone_first").to_string());
+            self.auth.login_error = Some(t!("auth.enter_phone_first").to_string());
             cx.notify();
             return;
         }
 
-        self.captcha_revision += 1;
-        let revision = self.captcha_revision;
-        self.captcha_sending = true;
-        self.captcha_sent = false;
-        self.login_error = None;
+        self.auth.captcha_revision += 1;
+        let revision = self.auth.captcha_revision;
+        self.auth.captcha_sending = true;
+        self.auth.captcha_sent = false;
+        self.auth.login_error = None;
         cx.notify();
 
         let service = self.service.clone();
@@ -484,7 +484,7 @@ impl AppView {
             let _ = sender.send(result);
         });
 
-        self.captcha_task = cx.spawn(async move |this, cx| {
+        self.auth.captcha_task = cx.spawn(async move |this, cx| {
             let result = match receiver.await {
                 Ok(result) => result,
                 Err(_) => Err(ServiceError::Request(
@@ -494,9 +494,9 @@ impl AppView {
             let sent = match result {
                 Ok(()) => {
                     let _ = this.update(cx, |view, cx| {
-                        if view.captcha_revision == revision {
-                            view.captcha_sending = false;
-                            view.captcha_sent = true;
+                        if view.auth.captcha_revision == revision {
+                            view.auth.captcha_sending = false;
+                            view.auth.captcha_sent = true;
                             view.show_preview_toast(t!("login.code_sent").to_string(), cx);
                             cx.notify();
                         }
@@ -506,9 +506,9 @@ impl AppView {
                 Err(error) => {
                     let message = describe_auth_error(&error);
                     let _ = this.update(cx, |view, cx| {
-                        if view.captcha_revision == revision {
-                            view.captcha_sending = false;
-                            view.login_error = Some(message);
+                        if view.auth.captcha_revision == revision {
+                            view.auth.captcha_sending = false;
+                            view.auth.login_error = Some(message);
                             cx.notify();
                         }
                     });
@@ -520,8 +520,8 @@ impl AppView {
             }
             cx.background_executor().timer(CAPTCHA_COOLDOWN).await;
             let _ = this.update(cx, |view, cx| {
-                if view.captcha_revision == revision {
-                    view.captcha_sent = false;
+                if view.auth.captcha_revision == revision {
+                    view.auth.captcha_sent = false;
                     cx.notify();
                 }
             });
@@ -530,14 +530,14 @@ impl AppView {
 
     /// 本地会话立即失效；服务端登出失败也不该把用户卡在已登录状态。
     pub(super) fn perform_logout(&mut self, cx: &mut Context<Self>) {
-        self.logout_confirm_open = false;
+        self.auth.logout_confirm_open = false;
         self.invalidate_login_tasks();
-        self.login_busy = false;
-        self.captcha_sending = false;
-        self.captcha_sent = false;
-        self.login_error = None;
-        self.qr_status = QrStatus::Idle;
-        self.qr_image = None;
+        self.auth.login_busy = false;
+        self.auth.captcha_sending = false;
+        self.auth.captcha_sent = false;
+        self.auth.login_error = None;
+        self.auth.qr_status = QrStatus::Idle;
+        self.auth.qr_image = None;
 
         // 在清 cookie 前克隆，保证服务端 logout 请求仍带旧会话。
         let mut service = self.service.clone();
@@ -555,32 +555,32 @@ impl AppView {
     fn finish_login(&mut self, cookie: Option<String>, refreshable: bool, cx: &mut Context<Self>) {
         if let Some(cookie) = cookie {
             if let Err(error) = self.service.apply_cookie(cookie) {
-                self.login_error = Some(t!("auth.save_failed", error = error).to_string());
+                self.auth.login_error = Some(t!("auth.save_failed", error = error).to_string());
                 cx.notify();
                 return;
             }
         }
         self.invalidate_login_tasks();
         // 新账号不能沿用上一个账号的缓存资料。
-        if let Some(store) = &self.profile_store {
+        if let Some(store) = &self.auth.profile_store {
             if let Err(error) = store.clear() {
                 eprintln!("Clearing previous session cache failed: {error}");
             }
         }
-        self.home_user = None;
+        self.home.user = None;
         // 新会话不能沿用上一账号的歌曲行展示缓存。
         self.song_row_cache.clear();
         // 红心歌单与心动队列属于上一账号/上一会话。
-        self.reset_heartbeat();
-        self.home_user_state = super::HomeLoadState::Loading;
-        self.session_refreshable = refreshable;
-        self.auth_state = AuthState::SignedIn;
-        self.login_busy = false;
-        self.login_error = None;
-        self.captcha_sending = false;
-        self.captcha_sent = false;
-        self.qr_status = QrStatus::Idle;
-        self.qr_image = None;
+        self.heartbeat.reset();
+        self.home.user_state = super::HomeLoadState::Loading;
+        self.auth.session_refreshable = refreshable;
+        self.auth.auth_state = AuthState::SignedIn;
+        self.auth.login_busy = false;
+        self.auth.login_error = None;
+        self.auth.captcha_sending = false;
+        self.auth.captcha_sent = false;
+        self.auth.qr_status = QrStatus::Idle;
+        self.auth.qr_image = None;
         self.go_to_view(NavPage::Home, None, cx);
         self.load_home(cx);
         self.show_preview_toast(t!("auth.signed_in").to_string(), cx);
@@ -588,11 +588,11 @@ impl AppView {
 
     /// 让旧的异步回写失效；已经发出的 HTTP 请求不在此处强制 abort。
     fn invalidate_login_tasks(&mut self) {
-        self.login_revision += 1;
-        self.captcha_revision += 1;
-        self.qr_task = Task::ready(());
-        self.login_task = Task::ready(());
-        self.captcha_task = Task::ready(());
+        self.auth.login_revision += 1;
+        self.auth.captcha_revision += 1;
+        self.auth.qr_task = Task::ready(());
+        self.auth.login_task = Task::ready(());
+        self.auth.captcha_task = Task::ready(());
     }
 }
 
