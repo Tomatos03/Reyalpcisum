@@ -2610,6 +2610,10 @@ impl AppView {
         cx.notify();
     }
 
+    pub(super) fn show_no_track_hint(&mut self, cx: &mut Context<Self>) {
+        self.show_preview_toast(t!("player.select_song_first").to_string(), cx);
+    }
+
     /// 共享快照已由播放任务写入；这里只同步当前主窗口自己的选择状态。
     /// 返回本地状态是否变化；调用方还需在 SharedState 变化时重绘根视图，
     /// 因为播放条/沉浸页在 render 中直接读取共享快照。
@@ -3158,8 +3162,8 @@ impl AppView {
 
     /// 不在 UI 侧判断该发 Pause 还是 Resume；交给控制器按权威状态决定。
     fn toggle_playback(&mut self, cx: &mut Context<Self>) {
-        let has_track = self.shared.read(cx).player().track().is_some();
-        if !has_track {
+        let has_song = self.shared.read(cx).player().song_id().is_some();
+        if !has_song {
             return;
         }
         self.send_command(PlayerControllerCommand::TogglePlayPause);

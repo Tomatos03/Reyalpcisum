@@ -324,6 +324,9 @@ player.repeat:
 player.no_track_to_like:
   en: No track to like
   zh-CN: 没有可收藏的歌曲
+player.select_song_first:
+  en: Pick a song to play first
+  zh-CN: 请先选择一首歌曲播放
 player.remove_liked:
   en: Remove from Liked
   zh-CN: 从喜欢的音乐中移除

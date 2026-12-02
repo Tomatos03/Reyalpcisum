@@ -1210,29 +1210,31 @@ impl super::AppView {
                                         .flex_shrink_0(),
                                 ),
                             )
-                            .child(immersive_icon_button(
-                                "immersive-favorite",
-                                if favorite {
-                                    Icon::new(IconName::Heart)
-                                        .data(super::player::FILLED_HEART_SVG)
-                                } else {
-                                    Icon::new(IconName::Heart)
-                                },
-                                19.0 * s,
-                                36.0 * s,
-                                if favorite {
-                                    m::immersive_text()
-                                } else {
-                                    m::alpha(0xFFFFFFC2)
-                                },
-                                false,
-                                favorite_tooltip,
-                                |this, _, cx| {
-                                    this.toggle_like(cx);
-                                },
-                                window,
-                                cx,
-                            ))
+                            .when(has_song, |group| {
+                                group.child(immersive_icon_button(
+                                    "immersive-favorite",
+                                    if favorite {
+                                        Icon::new(IconName::Heart)
+                                            .data(super::player::FILLED_HEART_SVG)
+                                    } else {
+                                        Icon::new(IconName::Heart)
+                                    },
+                                    19.0 * s,
+                                    36.0 * s,
+                                    if favorite {
+                                        m::immersive_text()
+                                    } else {
+                                        m::alpha(0xFFFFFFC2)
+                                    },
+                                    false,
+                                    favorite_tooltip,
+                                    |this, _, cx| {
+                                        this.toggle_like(cx);
+                                    },
+                                    window,
+                                    cx,
+                                ))
+                            })
                             .child(immersive_icon_button(
                                 "immersive-add-to-queue",
                                 Icon::new(IconName::ListPlus),

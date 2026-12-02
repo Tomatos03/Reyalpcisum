@@ -8,7 +8,7 @@ use std::time::Duration;
 use rust_i18n::t;
 
 use gpui::assets::IconName;
-use gpui::base::{h_flex, transition, Disableable as _, Easing, StyledExt as _, Transition};
+use gpui::base::{h_flex, transition, Easing, StyledExt as _, Transition};
 use gpui::component::{
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     Icon, Sizable as _,
@@ -706,8 +706,9 @@ impl super::AppView {
     ) -> impl IntoElement {
         let player = self.shared.read(cx).player().clone();
         let has_track = player.track().is_some();
+        let has_song = player.song_id().is_some();
         let playing = has_track && player.state().is_playing();
-        let favorite = has_track && self.shared.read(cx).favorite();
+        let favorite = has_song && self.shared.read(cx).favorite();
         let shuffle = player.shuffle();
         let repeat = player.repeat();
 
@@ -1028,45 +1029,44 @@ impl super::AppView {
                                                 })),
                                         )
                                     })
-                                    .child(
-                                        Button::new("player-favorite")
-                                            .custom(hover_variant(
-                                                favorite_t,
-                                                metrics::surface_control(),
-                                                metrics::surface_hover(),
-                                                favorite_base_fg,
-                                                metrics::blue(),
-                                                metrics::active_black(),
-                                                cx,
-                                            ))
-                                            .icon(
-                                                favorite_icon
-                                                    .with_size(px(15.0))
-                                                    .text_color(favorite_fg),
-                                            )
-                                            .tooltip(if !has_track {
-                                                t!("player.no_track_to_like")
-                                            } else if favorite {
-                                                t!("player.remove_liked")
-                                            } else {
-                                                t!("player.add_liked")
-                                            })
-                                            .accessibility_label(if has_track {
-                                                t!("player.add_liked")
-                                            } else {
-                                                t!("player.no_track_to_like")
-                                            })
-                                            .disabled(!has_track)
-                                            .with_size(px(20.0))
-                                            .w(px(29.0))
-                                            .h(px(29.0))
-                                            .min_w(px(29.0))
-                                            .p(px(0.0))
-                                            .rounded(px(8.0))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_like(cx);
-                                            })),
-                                    ),
+                                    .when(has_song, |group| {
+                                        group.child(
+                                            Button::new("player-favorite")
+                                                .custom(hover_variant(
+                                                    favorite_t,
+                                                    metrics::surface_control(),
+                                                    metrics::surface_hover(),
+                                                    favorite_base_fg,
+                                                    metrics::blue(),
+                                                    metrics::active_black(),
+                                                    cx,
+                                                ))
+                                                .icon(
+                                                    favorite_icon
+                                                        .with_size(px(15.0))
+                                                        .text_color(favorite_fg),
+                                                )
+                                                .tooltip(if favorite {
+                                                    t!("player.remove_liked")
+                                                } else {
+                                                    t!("player.add_liked")
+                                                })
+                                                .accessibility_label(if favorite {
+                                                    t!("player.remove_liked")
+                                                } else {
+                                                    t!("player.add_liked")
+                                                })
+                                                .with_size(px(20.0))
+                                                .w(px(29.0))
+                                                .h(px(29.0))
+                                                .min_w(px(29.0))
+                                                .p(px(0.0))
+                                                .rounded(px(8.0))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_like(cx);
+                                                })),
+                                        )
+                                    }),
                             )
                     }),
             )
@@ -1142,17 +1142,20 @@ impl super::AppView {
                             .h(px(control_height))
                             .min_w(px(transport_seek_width))
                             .p(px(0.0))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if has_track {
-                                    let target = this
-                                        .progress
-                                        .read(cx)
-                                        .position()
-                                        .saturating_sub(TRANSPORT_SEEK_STEP);
-                                    this.send_command(PlayerControllerCommand::Seek {
-                                        position: target,
-                                    });
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let has_song = this.shared.read(cx).player().song_id().is_some();
+                                if !has_song {
+                                    this.show_no_track_hint(cx);
+                                    return;
                                 }
+                                let target = this
+                                    .progress
+                                    .read(cx)
+                                    .position()
+                                    .saturating_sub(TRANSPORT_SEEK_STEP);
+                                this.send_command(PlayerControllerCommand::Seek {
+                                    position: target,
+                                });
                             })),
                     )
                     .child(
@@ -1173,10 +1176,13 @@ impl super::AppView {
                             .h(px(control_height))
                             .min_w(px(transport_side_width))
                             .p(px(0.0))
-                            .on_click(cx.listener(move |this, _, _, _| {
-                                if has_track {
-                                    this.send_command(PlayerControllerCommand::Previous);
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let has_song = this.shared.read(cx).player().song_id().is_some();
+                                if !has_song {
+                                    this.show_no_track_hint(cx);
+                                    return;
                                 }
+                                this.send_command(PlayerControllerCommand::Previous);
                             })),
                     )
                     .child(
@@ -1213,10 +1219,13 @@ impl super::AppView {
                             .h(px(control_height))
                             .min_w(px(transport_play_width))
                             .p(px(0.0))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if has_track {
-                                    this.toggle_playback(cx);
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let has_song = this.shared.read(cx).player().song_id().is_some();
+                                if !has_song {
+                                    this.show_no_track_hint(cx);
+                                    return;
                                 }
+                                this.toggle_playback(cx);
                             })),
                     )
                     .child(
@@ -1237,10 +1246,13 @@ impl super::AppView {
                             .h(px(control_height))
                             .min_w(px(transport_side_width))
                             .p(px(0.0))
-                            .on_click(cx.listener(move |this, _, _, _| {
-                                if has_track {
-                                    this.send_command(PlayerControllerCommand::Next);
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let has_song = this.shared.read(cx).player().song_id().is_some();
+                                if !has_song {
+                                    this.show_no_track_hint(cx);
+                                    return;
                                 }
+                                this.send_command(PlayerControllerCommand::Next);
                             })),
                     )
                     .child(
@@ -1261,25 +1273,26 @@ impl super::AppView {
                             .h(px(control_height))
                             .min_w(px(transport_seek_width))
                             .p(px(0.0))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if has_track {
-                                    let target = {
-                                        let progress = this.progress.read(cx);
-                                        let position = progress.position();
-                                        let duration = progress.duration();
-                                        if duration.is_zero() {
-                                            None
-                                        } else {
-                                            Some(
-                                                (position + TRANSPORT_SEEK_STEP).min(duration),
-                                            )
-                                        }
-                                    };
-                                    if let Some(target) = target {
-                                        this.send_command(PlayerControllerCommand::Seek {
-                                            position: target,
-                                        });
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let has_song = this.shared.read(cx).player().song_id().is_some();
+                                if !has_song {
+                                    this.show_no_track_hint(cx);
+                                    return;
+                                }
+                                let target = {
+                                    let progress = this.progress.read(cx);
+                                    let position = progress.position();
+                                    let duration = progress.duration();
+                                    if duration.is_zero() {
+                                        None
+                                    } else {
+                                        Some((position + TRANSPORT_SEEK_STEP).min(duration))
                                     }
+                                };
+                                if let Some(target) = target {
+                                    this.send_command(PlayerControllerCommand::Seek {
+                                        position: target,
+                                    });
                                 }
                             })),
                     ),
