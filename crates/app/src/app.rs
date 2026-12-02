@@ -4725,8 +4725,15 @@ impl Render for AppView {
         // 沉浸页完全展开后，把背后的常规界面透明化：覆盖层圆角的抗锯齿
         // 不再叠在浅色标题栏/播放条上，四角就不会出现白边。
         let immersive_open = lyrics_open >= 0.999;
+        // 背景取当前封面主色，并按明暗主题收敛到对应的暗部；展开、收起过渡
+        // 期间保持同一颜色，避免覆盖层与背后根视图出现色差。
+        let immersive_background = if lyrics_open > 0.0 {
+            presentation::immersive_tint(self.cover_tint(cx))
+        } else {
+            metrics::immersive_background()
+        };
         let root_background = if immersive_open {
-            presentation::immersive_tint(self.shared.read(cx).player().track())
+            immersive_background
         } else {
             metrics::surface()
         };
@@ -4823,7 +4830,12 @@ impl Render for AppView {
                 el.child(self.render_user_menu(&layout, cx))
             })
             .when(lyrics_open > 0.0, |el| {
-                el.child(self.render_fullscreen_lyrics(window, cx, lyrics_open))
+                el.child(self.render_fullscreen_lyrics(
+                    window,
+                    cx,
+                    lyrics_open,
+                    immersive_background,
+                ))
             })
             .when(self.create_playlist_open, |el| {
                 el.child(self.render_create_playlist_dialog(cx))

@@ -943,11 +943,33 @@ impl gpui::Render for ImmersiveVolumeView {
 }
 
 impl super::AppView {
+    /// 当前曲目封面主色。优先使用播放条/卡片已经解码的缩略图，避免沉浸页
+    /// 大图尚未加载时背景退回纯中性色；大图作为最后的兜底。
+    pub(super) fn cover_tint(&mut self, cx: &mut Context<Self>) -> Option<Hsla> {
+        let art_url = {
+            let shared = self.shared.read(cx);
+            shared
+                .player()
+                .track()
+                .and_then(|track| track.art_url())
+                .map(str::to_owned)
+        }?;
+        let candidates = [
+            super::image_url::row(&art_url),
+            super::image_url::card(&art_url),
+            super::image_url::hero(&art_url),
+        ];
+        self.images.update(cx, |cache, _| {
+            candidates.iter().find_map(|url| cache.cover_tint(url))
+        })
+    }
+
     pub(super) fn render_fullscreen_lyrics(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
         open_progress: f32,
+        background: Hsla,
     ) -> impl IntoElement {
         // 全屏/缩放时整体等比放大缩小（基准稿 1480×940）。
         let s = m::ui_scale(window);
@@ -1448,7 +1470,7 @@ impl super::AppView {
             .px(px(
                 (window.viewport_size().width.as_f32() * 0.05).clamp(22.0 * s, 68.0 * s)
             ))
-            .bg(super::presentation::immersive_tint(player.track()))
+            .bg(background)
             .text_color(m::immersive_text())
             // 遮住标题栏/侧边栏/内容/播放条，避免点击穿透到背后。
             .occlude()

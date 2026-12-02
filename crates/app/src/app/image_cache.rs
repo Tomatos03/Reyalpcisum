@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    hash, App, AppContext as _, Entity, ImageCache, ImageCacheError, ImageCacheItem, RenderImage,
-    Resource, Window,
+    hash, App, AppContext as _, Entity, Hsla, ImageCache, ImageCacheError, ImageCacheItem,
+    RenderImage, Resource, Window,
 };
 
 /// 条目数上限。超过时只淘汰已经离开视口足够久的条目。
@@ -37,6 +37,9 @@ struct Entry {
     last_used: Instant,
     /// 加载失败时记录失败时间与该 URL 的连续失败次数。
     failed: Option<(Instant, u32)>,
+    /// 封面主色提取结果；`None` 表示尚未提取，`Some(None)` 表示
+    /// 已确认没有可用的彩色主色（例如灰度封面）。
+    tint: Option<Option<Hsla>>,
 }
 
 impl Entry {
@@ -99,6 +102,18 @@ impl BoundedImageCache {
         if let Some(pos) = self.lru.iter().position(|&k| k == key) {
             self.lru.remove(pos);
         }
+    }
+
+    /// 已解码封面的主色。图片尚未加载完成时返回 `None`；提取结果按资源
+    /// 记忆，同一封面只遍历一次像素。
+    pub(crate) fn cover_tint(&mut self, url: &str) -> Option<Hsla> {
+        let resource = Resource::Uri(url.to_owned().into());
+        let entry = self.entries.get_mut(&hash(&resource))?;
+        if entry.tint.is_none() {
+            let image = entry.item.get()?.ok()?;
+            entry.tint = Some(super::presentation::dominant_color(&image));
+        }
+        entry.tint.flatten()
     }
 
     /// 超限时淘汰「已完成、已离开视口、且不在失败退避中」的最旧条目。
@@ -171,6 +186,7 @@ impl ImageCache for BoundedImageCache {
                 bytes: 0,
                 last_used: now,
                 failed: None,
+                tint: None,
             },
         );
         self.lru.push_back(key);
