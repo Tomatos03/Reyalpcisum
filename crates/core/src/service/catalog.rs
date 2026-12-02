@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::library::model::Song;
 
-use super::dto::{PlaylistDetailRequest, SearchSong, SongDetailsRequest};
+use super::dto::{PlaylistDetailRequest, SearchSong, SongDetailsRequest, StyleListResponse};
 use super::music::{check_response, decode, query_from, MusicService, ServiceError};
 
 /// 用户资料：设置页与标题栏头像使用，同时作为本地缓存的最小字段。
@@ -29,8 +29,18 @@ pub struct CatalogPlaylist {
     pub name: String,
     pub cover_url: String,
     pub track_count: u64,
+    /// 精品歌单分页参数 `before` 取上一页最后一条的 `updateTime`；其他接口可能为 0。
+    pub update_time: u64,
     /// 服务端用 `specialType == 5` 标记「我喜欢的音乐」。
     pub is_liked: bool,
+}
+
+/// 分页接口结果：`next_cursor` 是服务端游标或偏移量，`has_more` 用于判断末页。
+#[derive(Clone, Debug)]
+pub struct CatalogPage<T> {
+    pub items: Vec<T>,
+    pub next_cursor: u64,
+    pub has_more: bool,
 }
 
 /// 列表页中的专辑摘要。
@@ -40,6 +50,8 @@ pub struct CatalogAlbum {
     pub name: String,
     pub artist: String,
     pub cover_url: String,
+    /// 曲目数；`0` 表示接口未提供，不代表专辑为空。
+    pub track_count: u64,
 }
 
 /// 用户 ID 请求，用于 `user_detail` / `user_playlist` / `likelist` / `user_record`。
@@ -217,6 +229,27 @@ impl From<&PageRequest> for Query {
     }
 }
 
+/// 相似歌曲请求；以歌曲 ID 为种子，默认取一屏 20 首。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SimiSongRequest {
+    id: u64,
+    limit: u32,
+}
+
+impl SimiSongRequest {
+    pub fn new(id: u64) -> Self {
+        Self { id, limit: 20 }
+    }
+}
+
+impl From<&SimiSongRequest> for Query {
+    fn from(request: &SimiSongRequest) -> Self {
+        Query::new()
+            .param("id", &request.id.to_string())
+            .param("limit", &request.limit.to_string())
+    }
+}
+
 /// 单次歌曲详情请求的 ID 上限。
 const SONG_DETAILS_BATCH: usize = 50;
 /// 心动模式一次生成的推荐数量；`ncm-api-rs` 的缺省值是 1。
@@ -350,6 +383,16 @@ impl MusicService {
         Ok(ids.iter().filter_map(|id| by_id.remove(id)).collect())
     }
 
+    /// 相似歌曲：返回 `Song` 列表并保持服务端推荐顺序。
+    pub async fn similar_songs(
+        &self,
+        request: &SimiSongRequest,
+    ) -> Result<Vec<Song>, ServiceError> {
+        let response = Self::request(self.api().simi_song(&query_from(request))).await?;
+        check_response(&response.status, &response.body)?;
+        Ok(similar_songs_from(&decode(response.body)?))
+    }
+
     /// 最近播放的歌曲，来自 `record_recent_song`；首页只取前几条。
     pub async fn recently_played_songs(&self, limit: u32) -> Result<Vec<Song>, ServiceError> {
         let query = Query::new().param("limit", &limit.to_string());
@@ -396,17 +439,153 @@ impl MusicService {
         Ok(playlists_from(&decode(response.body)?, &["result"]))
     }
 
-    /// 每日推荐歌曲，用于 Discover 页。
-    pub async fn recommended_songs(&self) -> Result<Vec<SearchSong>, ServiceError> {
+    /// 每日推荐歌曲，用于 Discover 页的 Hero。
+    pub async fn recommended_songs(&self) -> Result<Vec<Song>, ServiceError> {
         let response = Self::request(self.api().recommend_songs(&Query::new())).await?;
         check_response(&response.status, &response.body)?;
+        Ok(daily_songs_from(&decode(response.body)?))
+    }
+
+    /// 推荐新音乐；游客态的 Discover Hero 使用它，不需要登录。
+    pub async fn recommended_new_songs(&self, limit: u32) -> Result<Vec<Song>, ServiceError> {
+        let query = Query::new().param("limit", &limit.to_string());
+        let response = Self::request(self.api().personalized_newsong(&query)).await?;
+        check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
-        let songs = body
-            .get("dailySongs")
+        let items = body
+            .get("result")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        Ok(decode_songs(&songs))
+        Ok(decode_songs(&items)
+            .into_iter()
+            .map(song_from_search)
+            .collect())
+    }
+
+    /// 曲风列表；返回 `(tagId, tagName)`，供场景 chip 与磁贴使用。
+    pub async fn style_tags(&self) -> Result<Vec<(u64, String)>, ServiceError> {
+        let response = Self::request(self.api().style_list(&Query::new())).await?;
+        check_response(&response.status, &response.body)?;
+        let payload: StyleListResponse = serde_json::from_value(decode(response.body)?)
+            .map_err(|error| ServiceError::MalformedResponse(error.to_string()))?;
+        let mut seen = std::collections::HashSet::new();
+        Ok(payload
+            .data
+            .into_iter()
+            .filter_map(|tag| {
+                let name = tag.name.trim();
+                if tag.tag_id == 0 || name.is_empty() || !seen.insert(tag.tag_id) {
+                    return None;
+                }
+                Some((tag.tag_id, name.to_string()))
+            })
+            .collect())
+    }
+
+    /// 曲风歌曲；`cursor` 是偏移量，下一页游标为 `cursor + 返回条数`。
+    pub async fn style_songs(
+        &self,
+        tag_id: u64,
+        size: u32,
+        cursor: u64,
+    ) -> Result<CatalogPage<Song>, ServiceError> {
+        let query = Query::new()
+            .param("tagId", &tag_id.to_string())
+            .param("size", &size.to_string())
+            .param("cursor", &cursor.to_string());
+        let response = Self::request(self.api().style_song(&query)).await?;
+        check_response(&response.status, &response.body)?;
+        let body: Value = decode(response.body)?;
+        let items = style_songs_from(&body);
+        let next_cursor = cursor.saturating_add(items.len() as u64);
+        Ok(CatalogPage {
+            has_more: page_has_more(&body, items.len(), size),
+            items,
+            next_cursor,
+        })
+    }
+
+    /// 曲风歌单；`cursor` 与歌曲列表同为偏移量。
+    pub async fn style_playlists(
+        &self,
+        tag_id: u64,
+        size: u32,
+        cursor: u64,
+    ) -> Result<CatalogPage<CatalogPlaylist>, ServiceError> {
+        let query = Query::new()
+            .param("tagId", &tag_id.to_string())
+            .param("size", &size.to_string())
+            .param("cursor", &cursor.to_string());
+        let response = Self::request(self.api().style_playlist(&query)).await?;
+        check_response(&response.status, &response.body)?;
+        let body: Value = decode(response.body)?;
+        let mut items = playlists_from(&body, &["data", "playlist"]);
+        if items.is_empty() {
+            items = playlists_from(&body, &["data", "playlists"]);
+        }
+        let next_cursor = cursor.saturating_add(items.len() as u64);
+        Ok(CatalogPage {
+            has_more: page_has_more(&body, items.len(), size),
+            items,
+            next_cursor,
+        })
+    }
+
+    /// 精品歌单；`before` 取上一页最后一条的 `updateTime`。
+    pub async fn highquality_playlists(
+        &self,
+        cat: &str,
+        before: u64,
+        limit: u32,
+    ) -> Result<CatalogPage<CatalogPlaylist>, ServiceError> {
+        let query = Query::new()
+            .param("cat", cat)
+            .param("before", &before.to_string())
+            .param("limit", &limit.to_string());
+        let response = Self::request(self.api().top_playlist_highquality(&query)).await?;
+        check_response(&response.status, &response.body)?;
+        let body: Value = decode(response.body)?;
+        let mut items = playlists_from(&body, &["playlists"]);
+        if items.is_empty() {
+            items = playlists_from(&body, &["data", "playlists"]);
+        }
+        let next_cursor = body
+            .get("lasttime")
+            .and_then(u64_value)
+            .or_else(|| items.last().map(|playlist| playlist.update_time))
+            .unwrap_or(before);
+        let has_more = body
+            .get("more")
+            .and_then(Value::as_bool)
+            .unwrap_or(items.len() as u32 >= limit);
+        let has_more = has_more && !items.is_empty();
+        Ok(CatalogPage {
+            items,
+            next_cursor,
+            has_more,
+        })
+    }
+
+    /// 全部新碟；`offset` 按已加载条数推进。
+    pub async fn new_albums(
+        &self,
+        area: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<CatalogAlbum>, ServiceError> {
+        let query = Query::new()
+            .param("area", area)
+            .param("limit", &limit.to_string())
+            .param("offset", &offset.to_string());
+        let response = Self::request(self.api().album_new(&query)).await?;
+        check_response(&response.status, &response.body)?;
+        let body: Value = decode(response.body)?;
+        let mut albums = albums_from(&body, &["albums"]);
+        if albums.is_empty() {
+            albums = albums_from(&body, &["data", "albums"]);
+        }
+        Ok(albums)
     }
 
     /// 专辑详情：接口给出标题、艺人与曲目 ID。
@@ -455,13 +634,6 @@ impl MusicService {
         Ok(albums_from(&decode(response.body)?, &["albums"]))
     }
 
-    /// 歌单分类名称，用于 Discover 的 Mood 磁贴。
-    pub async fn playlist_categories(&self) -> Result<Vec<String>, ServiceError> {
-        let response = Self::request(self.api().playlist_catlist(&Query::new())).await?;
-        check_response(&response.status, &response.body)?;
-        Ok(category_names_from(&decode(response.body)?))
-    }
-
     /// 新建歌单，返回新歌单 ID。
     pub async fn create_playlist(&self, name: impl AsRef<str>) -> Result<u64, ServiceError> {
         let query = Query::new().param("name", name.as_ref());
@@ -492,35 +664,61 @@ impl MusicService {
         check_response(&response.status, &response.body)?;
         Ok(())
     }
+
+    /// 关注或取消关注用户（歌手账号同为用户）。
+    pub async fn follow_user(&self, uid: u64, follow: bool) -> Result<(), ServiceError> {
+        let query = Query::new()
+            .param("id", &uid.to_string())
+            .param("t", if follow { "1" } else { "0" });
+        let response = Self::request(self.api().follow(&query)).await?;
+        check_response(&response.status, &response.body)?;
+        Ok(())
+    }
+
+    /// 收藏或取消收藏歌手。
+    pub async fn subscribe_artist(&self, id: u64, subscribe: bool) -> Result<(), ServiceError> {
+        let query = Query::new()
+            .param("id", &id.to_string())
+            .param("t", if subscribe { "1" } else { "0" });
+        let response = Self::request(self.api().artist_sub(&query)).await?;
+        check_response(&response.status, &response.body)?;
+        Ok(())
+    }
 }
 
-/// `categories` 是 `{"0":"语种",...}`：键是编码，值是展示名称。
-fn category_names_from(body: &Value) -> Vec<String> {
-    let mut names: Vec<String> = body
-        .get("categories")
-        .and_then(Value::as_object)
-        .map(|map| {
-            map.values()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
+/// 每日推荐：真实响应把 `dailySongs` 放在 `data` 下，兼容旧版顶层字段。
+fn daily_songs_from(body: &Value) -> Vec<Song> {
+    let songs = body
+        .pointer("/data/dailySongs")
+        .or_else(|| body.get("dailySongs"))
+        .and_then(Value::as_array)
+        .cloned()
         .unwrap_or_default();
-    if names.is_empty() {
-        names = body
-            .get("sub")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| item.get("name").and_then(Value::as_str))
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-    }
-    names.sort();
-    names
+    decode_songs(&songs)
+        .into_iter()
+        .map(song_from_search)
+        .collect()
+}
+
+/// 曲风歌曲：`data.songs[]` 使用与搜索相同的 `id/name/ar/al/dt` 字段。
+fn style_songs_from(body: &Value) -> Vec<Song> {
+    let songs = body
+        .pointer("/data/songs")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    decode_songs(&songs)
+        .into_iter()
+        .map(song_from_search)
+        .collect()
+}
+
+/// 曲风分页：优先读 `data.page.more`，缺失时用返回条数是否满页推断。
+fn page_has_more(body: &Value, returned: usize, requested: u32) -> bool {
+    body.pointer("/data/page/more")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| requested > 0 && returned as u32 >= requested)
+        && returned > 0
 }
 
 fn nested<'a>(value: &'a Value, path: &[&str]) -> Option<&'a Value> {
@@ -652,10 +850,11 @@ fn playlists_from(body: &Value, path: &[&str]) -> Vec<CatalogPlaylist> {
                 .map(|item| CatalogPlaylist {
                     id: id_at(item, "id"),
                     name: text_at(item, &["name"]),
-                    cover_url: text_at(item, &["coverImgUrl"]),
-                    track_count: item
-                        .get("trackCount")
-                        .and_then(Value::as_u64)
+                    cover_url: first_text(item, &[&["coverImgUrl"], &["cover"], &["picUrl"]]),
+                    track_count: first_u64(item, &[&["trackCount"], &["songCount"]]),
+                    update_time: item
+                        .get("updateTime")
+                        .and_then(u64_value)
                         .unwrap_or_default(),
                     is_liked: item.get("specialType").and_then(u64_value) == Some(5),
                 })
@@ -718,19 +917,28 @@ fn publish_year(millis: u64) -> Option<i32> {
 }
 
 /// 动态接口的计数字段可能在顶层，也可能被 `data` 包一层。
+///
+/// 真实接口里 `likedCount` 恒为 0，收藏数是 `subCount`、收藏状态是 `isSub`，
+/// 所以必须先读 `subCount` / `isSub`，旧的 `liked` / `likedCount` 只作回退，顺序不可颠倒。
 fn album_dynamic_from(body: &Value) -> AlbumDynamic {
     AlbumDynamic {
-        liked: nested(body, &["liked"])
-            .and_then(Value::as_bool)
-            .or_else(|| nested(body, &["data", "liked"]).and_then(Value::as_bool))
-            .unwrap_or(false),
+        liked: first_bool(
+            body,
+            &[
+                &["isSub"],
+                &["data", "isSub"],
+                &["liked"],
+                &["data", "liked"],
+            ],
+        )
+        .unwrap_or(false),
         liked_count: first_u64(
             body,
             &[
-                &["likedCount"],
-                &["data", "likedCount"],
                 &["subCount"],
                 &["data", "subCount"],
+                &["likedCount"],
+                &["data", "likedCount"],
             ],
         ),
         comment_count: first_u64(body, &[&["commentCount"], &["data", "commentCount"]]),
@@ -759,10 +967,17 @@ fn album_artist_name(item: &Value) -> String {
     item.get("album").map(album_artist_name).unwrap_or_default()
 }
 
+fn first_bool(value: &Value, paths: &[&[&str]]) -> Option<bool> {
+    paths
+        .iter()
+        .filter_map(|path| nested(value, path).and_then(Value::as_bool))
+        .next()
+}
+
 fn first_u64(value: &Value, paths: &[&[&str]]) -> u64 {
     paths
         .iter()
-        .filter_map(|path| nested(value, path).and_then(Value::as_u64))
+        .filter_map(|path| nested(value, path).and_then(u64_value))
         .next()
         .unwrap_or_default()
 }
@@ -801,6 +1016,7 @@ fn albums_from(body: &Value, path: &[&str]) -> Vec<CatalogAlbum> {
                     name: text_at(item, &["name"]),
                     artist: album_artist_name(item),
                     cover_url: text_at(item, &["picUrl"]),
+                    track_count: first_u64(item, &[&["size"], &["songCount"], &["trackCount"]]),
                 })
                 .collect()
         })
@@ -823,6 +1039,20 @@ fn recent_songs_from(body: &Value) -> Vec<Song> {
         .cloned()
         .unwrap_or_default();
     decode_songs(&items)
+        .into_iter()
+        .map(song_from_search)
+        .collect()
+}
+
+/// 相似歌曲列表可能在顶层 `songs`，也可能包在 `data.songs` 里。
+fn similar_songs_from(body: &Value) -> Vec<Song> {
+    let items = body
+        .get("songs")
+        .or_else(|| body.pointer("/data/songs"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    decode_songs(items)
         .into_iter()
         .map(song_from_search)
         .collect()
@@ -866,15 +1096,7 @@ fn decode_songs(items: &[Value]) -> Vec<SearchSong> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn playlist_categories_use_values_not_numeric_keys() {
-        let body: Value = serde_json::from_str(
-            r#"{"categories":{"0":"语种","3":"情感"},"sub":[{"name":"流行"}]}"#,
-        )
-        .unwrap();
-        assert_eq!(category_names_from(&body), vec!["情感", "语种"]);
-    }
+    use std::time::Duration;
 
     #[test]
     fn album_detail_accepts_wrapped_songs() {
@@ -899,6 +1121,40 @@ mod tests {
         assert_eq!(detail.description, "A record.");
         assert_eq!(detail.sub_type, "专辑");
         assert_eq!(detail.duration_secs, 300);
+    }
+
+    #[test]
+    fn album_dynamic_reads_sub_count_as_favorite_count() {
+        let body: Value = serde_json::from_str(
+            r#"{"likedCount":0,"subCount":12841,"isSub":true,"commentCount":3260,"shareCount":912}"#,
+        )
+        .unwrap();
+        let dynamic = album_dynamic_from(&body);
+        assert_eq!(dynamic.liked, true);
+        assert_eq!(dynamic.liked_count, 12_841);
+        assert_eq!(dynamic.comment_count, 3_260);
+        assert_eq!(dynamic.share_count, 912);
+    }
+
+    #[test]
+    fn album_dynamic_accepts_wrapped_subscription() {
+        let body: Value = serde_json::from_str(
+            r#"{"data":{"likedCount":0,"subCount":77715,"isSub":true,"commentCount":1981,"shareCount":10689}}"#,
+        )
+        .unwrap();
+        let dynamic = album_dynamic_from(&body);
+        assert_eq!(dynamic.liked, true);
+        assert_eq!(dynamic.liked_count, 77_715);
+    }
+
+    #[test]
+    fn album_dynamic_falls_back_to_liked_count() {
+        let body: Value =
+            serde_json::from_str(r#"{"likedCount":12841,"commentCount":3260,"shareCount":912}"#)
+                .unwrap();
+        let dynamic = album_dynamic_from(&body);
+        assert_eq!(dynamic.liked, false);
+        assert_eq!(dynamic.liked_count, 12_841);
     }
 
     #[test]
@@ -970,6 +1226,50 @@ mod tests {
         let albums = albums_from(&body, &["data"]);
         assert_eq!(albums[0].artist, "G.E.M.邓紫棋");
         assert_eq!(albums[1].artist, "郭顶");
+    }
+
+    #[test]
+    fn album_cards_read_track_count_from_size() {
+        let body = serde_json::json!({
+            "data": [{"id": 1, "name": "Blonde", "size": 17, "songCount": 99}]
+        });
+        let albums = albums_from(&body, &["data"]);
+        assert_eq!(albums[0].track_count, 17);
+    }
+
+    #[test]
+    fn album_cards_fall_back_to_song_count_and_track_count() {
+        let body = serde_json::json!({
+            "data": [
+                {"id": 1, "name": "Blonde", "songCount": 12},
+                {"id": 2, "name": "Channel ORANGE", "trackCount": 17},
+            ]
+        });
+        let albums = albums_from(&body, &["data"]);
+        assert_eq!(albums[0].track_count, 12);
+        assert_eq!(albums[1].track_count, 17);
+    }
+
+    #[test]
+    fn album_cards_accept_numeric_string_track_count() {
+        let body = serde_json::json!({
+            "data": [
+                {"id": 1, "name": "Blonde", "size": "9"},
+                {"id": 2, "name": "Endless", "songCount": "18"},
+            ]
+        });
+        let albums = albums_from(&body, &["data"]);
+        assert_eq!(albums[0].track_count, 9);
+        assert_eq!(albums[1].track_count, 18);
+    }
+
+    #[test]
+    fn album_cards_default_missing_track_count_to_zero() {
+        let body = serde_json::json!({
+            "data": [{"id": 1, "name": "Blonde", "picUrl": "https://art"}]
+        });
+        let albums = albums_from(&body, &["data"]);
+        assert_eq!(albums[0].track_count, 0);
     }
 
     #[test]
@@ -1152,6 +1452,72 @@ mod tests {
     }
 
     #[test]
+    fn style_tags_read_tag_id_and_tag_name() {
+        let body: Value = serde_json::json!({
+            "code": 200,
+            "data": [
+                {"tagId": 1000, "tagName": "流行", "enName": "Pop"},
+                {"tagId": 1001, "tagName": "电子"},
+                {"tagId": "1002", "tagName": "摇滚"},
+                {"tagId": 0, "tagName": "忽略"}
+            ]
+        });
+        let payload: StyleListResponse = serde_json::from_value(body).unwrap();
+        let tags: Vec<(u64, String)> = payload
+            .data
+            .into_iter()
+            .filter(|tag| tag.tag_id != 0 && !tag.name.is_empty())
+            .map(|tag| (tag.tag_id, tag.name))
+            .collect();
+        assert_eq!(
+            tags,
+            vec![
+                (1000, "流行".to_string()),
+                (1001, "电子".to_string()),
+                (1002, "摇滚".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn daily_songs_accept_nested_data_payload() {
+        let body: Value = serde_json::json!({
+            "code": 200,
+            "data": {
+                "dailySongs": [{
+                    "id": 5,
+                    "name": "Moon River",
+                    "ar": [{"name": "Frank Ocean"}],
+                    "al": {"name": "Blonde", "picUrl": "https://cover"},
+                    "dt": 180000
+                }]
+            }
+        });
+        let songs = daily_songs_from(&body);
+        assert_eq!(songs.len(), 1);
+        assert_eq!(songs[0].id(), 5);
+        assert_eq!(songs[0].artist(), "Frank Ocean");
+        assert_eq!(songs[0].duration(), Duration::from_secs(180));
+    }
+
+    #[test]
+    fn empty_album_new_payload_returns_no_albums() {
+        let body: Value = serde_json::json!({"code": 200, "albums": []});
+        assert!(albums_from(&body, &["albums"]).is_empty());
+    }
+
+    #[test]
+    fn style_page_more_uses_page_flag_or_full_page() {
+        let more = serde_json::json!({"data": {"page": {"more": true}}});
+        assert!(page_has_more(&more, 20, 20));
+        let end = serde_json::json!({"data": {"page": {"more": false}}});
+        assert!(!page_has_more(&end, 20, 20));
+        let inferred = serde_json::json!({});
+        assert!(page_has_more(&inferred, 20, 20));
+        assert!(!page_has_more(&inferred, 0, 20));
+    }
+
+    #[test]
     fn auth_errors_are_kept_for_the_session_layer() {
         assert!(is_auth_error(&ServiceError::AuthRequired("expired".into())));
         assert!(is_auth_error(&ServiceError::Api {
@@ -1163,5 +1529,56 @@ mod tests {
             code: 404,
             message: "missing".into()
         }));
+    }
+
+    #[test]
+    fn similar_songs_accept_top_level_songs_and_skip_broken_items() {
+        let body: Value = serde_json::json!({
+            "code": 200,
+            "songs": [
+                {"id": 5, "name": "Moon River", "ar": [{"name": "Frank Ocean"}], "al": {"name": "Blonde"}, "dt": 75000},
+                {"name": "missing id"},
+                {"id": 7, "name": "Solo", "ar": [{"name": "Frank Ocean"}], "al": {"name": "Blonde"}, "dt": 120000}
+            ]
+        });
+        let songs = similar_songs_from(&body);
+        assert_eq!(songs.iter().map(Song::id).collect::<Vec<_>>(), vec![5, 7]);
+    }
+
+    #[test]
+    fn similar_songs_accept_nested_data_songs() {
+        let body: Value = serde_json::json!({
+            "code": 200,
+            "data": {
+                "songs": [
+                    {"id": 11, "name": "Nights", "ar": [{"name": "Frank Ocean"}], "al": {"name": "Blonde"}, "dt": 307000},
+                    {"id": 13, "name": "Ivy", "ar": [{"name": "Frank Ocean"}], "al": {"name": "Blonde"}, "dt": 249000}
+                ]
+            }
+        });
+        let songs = similar_songs_from(&body);
+        assert_eq!(songs.iter().map(Song::id).collect::<Vec<_>>(), vec![11, 13]);
+        assert_eq!(songs[0].title(), "Nights");
+    }
+
+    #[test]
+    fn similar_songs_read_ar_al_dt_and_publish_time_aliases() {
+        let body: Value = serde_json::json!({
+            "songs": [{
+                "id": 5,
+                "name": "Moon River",
+                "ar": [{"name": "Frank Ocean"}],
+                "al": {"name": "Blonde", "picUrl": "https://cover"},
+                "dt": 180000,
+                "publishTime": 1476403200000_u64
+            }]
+        });
+        let songs = similar_songs_from(&body);
+        assert_eq!(songs.len(), 1);
+        assert_eq!(songs[0].artist(), "Frank Ocean");
+        assert_eq!(songs[0].album(), "Blonde");
+        assert_eq!(songs[0].cover_url(), Some("https://cover"));
+        assert_eq!(songs[0].duration(), Duration::from_secs(180));
+        assert_eq!(songs[0].publish_time_ms(), Some(1_476_403_200_000));
     }
 }

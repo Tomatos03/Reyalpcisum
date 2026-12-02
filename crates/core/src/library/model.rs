@@ -13,6 +13,8 @@ pub struct Song {
     cover_url: Option<String>,
     /// 搜索时一并取得的播放地址，点击播放时直接复用，避免再次请求。
     audio_url: Option<String>,
+    /// 上面的播放地址是否只是试听片段。
+    audio_trial: bool,
     /// 上架时间（Unix 毫秒），接口没有返回时为 `None`。
     publish_time_ms: Option<u64>,
 }
@@ -33,6 +35,7 @@ impl Song {
             album: String::new(),
             cover_url: None,
             audio_url: None,
+            audio_trial: false,
             publish_time_ms: None,
         }
     }
@@ -74,8 +77,9 @@ impl Song {
         self.cover_url.as_deref()
     }
 
-    pub fn with_audio_url(mut self, url: Option<String>) -> Self {
+    pub fn with_audio_url(mut self, url: Option<String>, trial: bool) -> Self {
         self.audio_url = url;
+        self.audio_trial = trial;
         self
     }
 
@@ -83,9 +87,60 @@ impl Song {
         self.audio_url.as_deref()
     }
 
+    pub fn audio_trial(&self) -> bool {
+        self.audio_trial
+    }
+
     pub fn publish_time_ms(&self) -> Option<u64> {
         self.publish_time_ms
     }
+}
+
+/// 歌单相关的用户摘要：创建者与最近收藏者共用。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlaylistUser {
+    id: u64,
+    nickname: String,
+    avatar_url: Option<String>,
+}
+
+impl PlaylistUser {
+    pub fn new(id: u64, nickname: impl Into<String>, avatar_url: Option<String>) -> Self {
+        Self {
+            id,
+            nickname: nickname.into(),
+            avatar_url,
+        }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn nickname(&self) -> &str {
+        &self.nickname
+    }
+
+    pub fn avatar_url(&self) -> Option<&str> {
+        self.avatar_url.as_deref()
+    }
+}
+
+/// 歌单详情头部需要的展示元数据。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlaylistMeta {
+    pub cover_url: Option<String>,
+    pub description: String,
+    pub tags: Vec<String>,
+    pub creator: Option<PlaylistUser>,
+    pub subscribers: Vec<PlaylistUser>,
+    pub play_count: u64,
+    pub subscribed_count: u64,
+    pub comment_count: u64,
+    pub share_count: u64,
+    pub track_count: u64,
+    pub create_time_ms: u64,
+    pub update_time_ms: u64,
 }
 
 /// 歌单用歌曲 ID 保存曲目引用，避免复制完整的 `Song` 数据。
@@ -94,6 +149,7 @@ pub struct Playlist {
     id: u64,
     name: String,
     song_ids: Vec<u64>,
+    meta: PlaylistMeta,
 }
 
 impl Playlist {
@@ -102,7 +158,14 @@ impl Playlist {
             id,
             name: name.into(),
             song_ids: Vec::new(),
+            meta: PlaylistMeta::default(),
         }
+    }
+
+    /// 附加详情接口返回的头部元数据。
+    pub fn with_meta(mut self, meta: PlaylistMeta) -> Self {
+        self.meta = meta;
+        self
     }
 
     pub fn id(&self) -> u64 {
@@ -115,6 +178,10 @@ impl Playlist {
 
     pub fn song_ids(&self) -> &[u64] {
         &self.song_ids
+    }
+
+    pub fn meta(&self) -> &PlaylistMeta {
+        &self.meta
     }
 
     /// 按添加顺序记录一首歌。
@@ -201,6 +268,7 @@ mod tests {
         assert_eq!(song.title(), "晴天");
         assert_eq!(song.artist(), "周杰伦");
         assert_eq!(song.duration(), Duration::from_secs(269));
+        assert!(!song.audio_trial());
     }
 
     #[test]

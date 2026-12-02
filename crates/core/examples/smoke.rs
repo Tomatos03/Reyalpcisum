@@ -36,7 +36,12 @@ async fn main() {
 
     let song = &songs[0];
     match service.song_url(&SongUrlRequest::new(song.id())).await {
-        Ok(url) => println!("《{}》播放地址：{url}", song.title()),
+        Ok(source) => println!(
+            "《{}》播放地址：{}{}",
+            song.title(),
+            source.url,
+            if source.trial { "（试听）" } else { "" }
+        ),
         Err(error) => eprintln!("获取播放地址失败：{error}"),
     }
 

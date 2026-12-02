@@ -4,7 +4,8 @@
 //! 其余字段由 `serde` 忽略，避免把不稳定的完整接口结构写死。
 
 use ncm_api_rs::Query;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 
 use crate::library::model::Song;
 
@@ -241,9 +242,12 @@ pub struct SearchSong {
     /// 批量补充的播放地址，不从 JSON 响应解析。
     #[serde(skip)]
     pub audio_url: Option<String>,
+    /// 批量播放地址响应是否只是试听片段，不从 JSON 响应解析。
+    #[serde(skip)]
+    pub audio_trial: bool,
 }
 
-/// 歌曲的作者信息，只取名字。
+/// 歌曲/搜索结果中的歌手信息。
 #[derive(Clone, Debug, Default, Deserialize)]
 #[non_exhaustive]
 pub struct Artist {
@@ -251,20 +255,78 @@ pub struct Artist {
     pub id: u64,
     #[serde(default)]
     pub name: String,
+    #[serde(default, rename = "picUrl")]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub followed: bool,
+    /// 头像的备选来源；归一化时仅当 `picUrl` 缺失才使用。
+    #[serde(default, rename = "img1v1Url")]
+    pub(crate) img1v1_url: Option<String>,
+}
+
+impl Artist {
+    /// 头像字段可能只出现其中一个；统一收敛到 `avatar_url`，优先 `picUrl`。
+    fn normalize_avatar(&mut self) {
+        if self.avatar_url.as_deref().is_none_or(str::is_empty) {
+            self.avatar_url = self.img1v1_url.take();
+        }
+    }
 }
 
 /// 搜索结果中的专辑摘要。
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct SearchAlbum {
-    #[serde(default)]
     pub id: u64,
-    #[serde(default)]
     pub name: String,
-    #[serde(default)]
     pub artist: Artist,
-    #[serde(default, rename = "picUrl")]
     pub cover_url: Option<String>,
+    /// 曲目数；`0` 表示接口未提供，不代表专辑为空。
+    pub track_count: u64,
+}
+
+impl<'de> Deserialize<'de> for SearchAlbum {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        // 三个字段可能同时出现；用原始值中转，避免 serde alias 把它们
+        // 映射到同一字段时直接报 duplicate field，导致整个搜索响应失败。
+        #[derive(Deserialize)]
+        struct RawSearchAlbum {
+            #[serde(default)]
+            id: u64,
+            #[serde(default)]
+            name: String,
+            #[serde(default)]
+            artist: Artist,
+            #[serde(default, rename = "picUrl")]
+            cover_url: Option<String>,
+            #[serde(default, rename = "songCount")]
+            song_count: Option<Value>,
+            #[serde(default)]
+            size: Option<Value>,
+            #[serde(default, rename = "trackCount")]
+            track_count: Option<Value>,
+        }
+
+        let raw = RawSearchAlbum::deserialize(deserializer)?;
+        let track_count = raw
+            .song_count
+            .as_ref()
+            .and_then(value_u64)
+            .or_else(|| raw.size.as_ref().and_then(value_u64))
+            .or_else(|| raw.track_count.as_ref().and_then(value_u64))
+            .unwrap_or_default();
+
+        Ok(Self {
+            id: raw.id,
+            name: raw.name,
+            artist: raw.artist,
+            cover_url: raw.cover_url,
+            track_count,
+        })
+    }
 }
 
 /// 搜索结果中的歌单摘要。
@@ -281,6 +343,44 @@ pub struct SearchPlaylist {
     pub track_count: u64,
 }
 
+/// 网易云的数值字段在部分响应里是字符串；统一容错成 `u64`。
+fn value_u64(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+}
+
+fn deserialize_u64_or_string<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(value_u64(&value).unwrap_or_default())
+}
+
+/// `/api/tag/list/get` 的曲风标签：只保留列表与请求都需要的两个字段。
+#[derive(Clone, Debug, Default, Deserialize)]
+#[non_exhaustive]
+pub struct StyleTag {
+    #[serde(
+        default,
+        rename = "tagId",
+        alias = "id",
+        deserialize_with = "deserialize_u64_or_string"
+    )]
+    pub tag_id: u64,
+    #[serde(default, rename = "tagName", alias = "name")]
+    pub name: String,
+}
+
+/// 曲风列表响应；`data` 缺失时按空列表处理。
+#[derive(Clone, Debug, Default, Deserialize)]
+#[non_exhaustive]
+pub struct StyleListResponse {
+    #[serde(default)]
+    pub data: Vec<StyleTag>,
+}
+
 /// 搜索结果中的用户摘要。
 #[derive(Clone, Debug, Default, Deserialize)]
 #[non_exhaustive]
@@ -291,6 +391,8 @@ pub struct SearchUser {
     pub nickname: String,
     #[serde(default, rename = "avatarUrl")]
     pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub followed: bool,
 }
 
 /// 服务内部解析用的原始搜索结果；UI 只接触 `SearchResult`。
@@ -375,11 +477,18 @@ impl From<RawSearchResult> for SearchResult {
                         std::time::Duration::from_millis(song.duration),
                     )
                     .with_meta(album_name, cover_url, publish_time)
-                    .with_audio_url(song.audio_url.clone())
+                    .with_audio_url(song.audio_url.clone(), song.audio_trial)
                 })
                 .collect(),
             albums: raw.albums,
-            artists: raw.artists,
+            artists: raw
+                .artists
+                .into_iter()
+                .map(|mut artist| {
+                    artist.normalize_avatar();
+                    artist
+                })
+                .collect(),
             playlists: raw.playlists,
             users: raw.users,
             song_count: raw.song_count,
@@ -423,6 +532,22 @@ pub struct SongDetailResponse {
     pub songs: Vec<SearchSong>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+#[non_exhaustive]
+pub struct FreeTrialInfo {
+    #[serde(default)]
+    pub start: u64,
+    #[serde(default)]
+    pub end: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[non_exhaustive]
+pub struct FreeTrialPrivilege {
+    #[serde(default, rename = "listenType")]
+    pub listen_type: Option<i64>,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[non_exhaustive]
 pub struct SongUrlData {
@@ -430,6 +555,45 @@ pub struct SongUrlData {
     pub id: Option<u64>,
     #[serde(default)]
     pub url: Option<String>,
+    #[serde(default, rename = "freeTrialInfo")]
+    pub free_trial_info: Option<FreeTrialInfo>,
+    #[serde(default, rename = "freeTrialPrivilege")]
+    pub free_trial_privilege: Option<FreeTrialPrivilege>,
+}
+
+impl SongUrlData {
+    /// 当前账号实际拿到的是否为试听片段。
+    ///
+    /// `freeTrialInfo` 非空且区间有效是主信号；部分响应只给
+    /// `freeTrialPrivilege.listenType == 1`，因此两者取或。
+    pub fn is_trial(&self) -> bool {
+        self.free_trial_info
+            .as_ref()
+            .is_some_and(|info| info.end > info.start)
+            || self
+                .free_trial_privilege
+                .as_ref()
+                .is_some_and(|privilege| privilege.listen_type == Some(1))
+    }
+
+    /// 归一化播放地址；缺失、空白 URL 视为不可播放。
+    pub fn resolved(&self) -> Option<ResolvedSongUrl> {
+        let url = self.url.as_deref()?.trim();
+        if url.is_empty() {
+            return None;
+        }
+        Some(ResolvedSongUrl {
+            url: url.to_string(),
+            trial: self.is_trial(),
+        })
+    }
+}
+
+/// 已解析的播放地址与试听标记；UI 已持有地址时一并传给控制器，避免漏判。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedSongUrl {
+    pub url: String,
+    pub trial: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -483,6 +647,18 @@ pub struct TrackId {
     pub id: u64,
 }
 
+/// 歌单创建者与最近收藏者共用同一份用户摘要。
+#[derive(Clone, Debug, Default, Deserialize)]
+#[non_exhaustive]
+pub struct PlaylistUser {
+    #[serde(default, rename = "userId")]
+    pub id: u64,
+    #[serde(default)]
+    pub nickname: String,
+    #[serde(default, rename = "avatarUrl")]
+    pub avatar_url: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[non_exhaustive]
 pub struct PlaylistDetail {
@@ -490,6 +666,30 @@ pub struct PlaylistDetail {
     pub name: String,
     #[serde(default, rename = "trackIds")]
     pub track_ids: Vec<TrackId>,
+    #[serde(default, rename = "coverImgUrl")]
+    pub cover_url: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub creator: Option<PlaylistUser>,
+    #[serde(default)]
+    pub subscribers: Vec<PlaylistUser>,
+    #[serde(default, rename = "playCount")]
+    pub play_count: u64,
+    #[serde(default, rename = "subscribedCount")]
+    pub subscribed_count: u64,
+    #[serde(default, rename = "commentCount")]
+    pub comment_count: u64,
+    #[serde(default, rename = "shareCount")]
+    pub share_count: u64,
+    #[serde(default, rename = "trackCount")]
+    pub track_count: u64,
+    #[serde(default, rename = "createTime")]
+    pub create_time: u64,
+    #[serde(default, rename = "updateTime")]
+    pub update_time: u64,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -774,5 +974,181 @@ mod tests {
         let query = Query::from(&QrCreateRequest::new("qr-key"));
         assert_eq!(query.get("key"), Some("qr-key"));
         assert_eq!(query.get("qrimg"), Some("true"));
+    }
+
+    #[test]
+    fn search_album_reads_song_count() {
+        let album: SearchAlbum =
+            serde_json::from_str(r#"{"id":1,"name":"Blonde","songCount":17}"#).unwrap();
+        assert_eq!(album.track_count, 17);
+    }
+
+    #[test]
+    fn search_album_track_count_falls_back_to_size() {
+        let album: SearchAlbum =
+            serde_json::from_str(r#"{"id":1,"name":"Blonde","size":12}"#).unwrap();
+        assert_eq!(album.track_count, 12);
+    }
+
+    #[test]
+    fn search_album_track_count_accepts_numeric_string() {
+        let album: SearchAlbum =
+            serde_json::from_str(r#"{"id":1,"name":"Blonde","songCount":"9"}"#).unwrap();
+        assert_eq!(album.track_count, 9);
+    }
+
+    #[test]
+    fn search_album_prefers_song_count_when_multiple_keys_exist() {
+        let album: SearchAlbum = serde_json::from_str(
+            r#"{"id":1,"name":"Blonde","songCount":17,"size":12,"trackCount":9}"#,
+        )
+        .unwrap();
+        assert_eq!(album.track_count, 17);
+    }
+
+    fn search_result(json: &str) -> SearchResult {
+        let response: SearchResponse = serde_json::from_str(json).unwrap();
+        response.result.into()
+    }
+
+    #[test]
+    fn artist_search_prefers_pic_url_over_img1v1_url() {
+        let result = search_result(
+            r#"{"result":{"artists":[{"id":6452,"name":"周杰伦","picUrl":"https://p1/pic.jpg","img1v1Url":"https://p2/img1.jpg"}]}}"#,
+        );
+        assert_eq!(
+            result.artists[0].avatar_url.as_deref(),
+            Some("https://p1/pic.jpg")
+        );
+    }
+
+    #[test]
+    fn artist_search_falls_back_to_img1v1_url() {
+        let result = search_result(
+            r#"{"result":{"artists":[{"id":6452,"name":"周杰伦","img1v1Url":"https://p2/img1.jpg"}]}}"#,
+        );
+        assert_eq!(
+            result.artists[0].avatar_url.as_deref(),
+            Some("https://p2/img1.jpg")
+        );
+    }
+
+    #[test]
+    fn artist_search_treats_empty_pic_url_as_missing() {
+        let result = search_result(
+            r#"{"result":{"artists":[{"id":6452,"name":"周杰伦","picUrl":"","img1v1Url":"https://p2/img1.jpg"}]}}"#,
+        );
+        assert_eq!(
+            result.artists[0].avatar_url.as_deref(),
+            Some("https://p2/img1.jpg")
+        );
+    }
+
+    #[test]
+    fn artist_followed_defaults_to_false_and_parses_when_present() {
+        let result = search_result(
+            r#"{"result":{"artists":[{"id":1,"name":"A"},{"id":2,"name":"B","followed":true}]}}"#,
+        );
+        assert!(!result.artists[0].followed);
+        assert!(result.artists[1].followed);
+    }
+
+    #[test]
+    fn search_user_followed_defaults_to_false_and_parses_when_present() {
+        let result = search_result(
+            r#"{"result":{"users":[{"userId":1,"nickname":"a"},{"userId":2,"nickname":"b","followed":true}]}}"#,
+        );
+        assert!(!result.users[0].followed);
+        assert!(result.users[1].followed);
+    }
+
+    #[test]
+    fn song_url_data_detects_free_trial_info() {
+        let data: SongUrlData = serde_json::from_str(
+            r#"{"id":1,"url":"https://example.invalid/a.mp3","freeTrialInfo":{"start":0,"end":30}}"#,
+        )
+        .unwrap();
+        assert!(data.is_trial());
+    }
+
+    #[test]
+    fn song_url_data_detects_listen_type() {
+        let data: SongUrlData = serde_json::from_str(
+            r#"{"id":1,"url":"https://example.invalid/a.mp3","freeTrialPrivilege":{"listenType":1}}"#,
+        )
+        .unwrap();
+        assert!(data.is_trial());
+    }
+
+    #[test]
+    fn song_url_data_ignores_normal_privilege_object() {
+        let data: SongUrlData = serde_json::from_str(
+            r#"{"id":1,"url":"https://example.invalid/a.mp3","freeTrialInfo":null,"freeTrialPrivilege":{"listenType":null,"cannotListenReason":null}}"#,
+        )
+        .unwrap();
+        assert!(!data.is_trial());
+    }
+
+    #[test]
+    fn song_url_data_without_url_is_not_trial() {
+        let data: SongUrlData =
+            serde_json::from_str(r#"{"id":1,"url":null,"freeTrialInfo":null}"#).unwrap();
+        assert!(!data.is_trial());
+        assert!(data.resolved().is_none());
+    }
+
+    #[test]
+    fn song_url_data_resolves_trimmed_url_and_trial_flag() {
+        let data: SongUrlData = serde_json::from_str(
+            r#"{"id":1,"url":"  https://example.invalid/a.mp3  ","freeTrialInfo":{"start":0,"end":30}}"#,
+        )
+        .unwrap();
+        let resolved = data.resolved().unwrap();
+        assert_eq!(resolved.url, "https://example.invalid/a.mp3");
+        assert!(resolved.trial);
+
+        let blank: SongUrlData = serde_json::from_str(r#"{"id":1,"url":"   "}"#).unwrap();
+        assert!(blank.resolved().is_none());
+    }
+
+    #[test]
+    fn playlist_detail_keeps_header_metadata() {
+        let response: PlaylistDetailResponse = serde_json::from_str(
+            r#"{
+                "playlist": {
+                    "id": 24381616,
+                    "name": "binaryify喜欢的音乐",
+                    "coverImgUrl": "https://cover",
+                    "description": "描述",
+                    "tags": ["欧美"],
+                    "playCount": 23497,
+                    "subscribedCount": 13,
+                    "commentCount": 0,
+                    "shareCount": 6,
+                    "trackCount": 1276,
+                    "createTime": 1407747901072,
+                    "updateTime": 1796174564867,
+                    "creator": {"userId": 32953014, "nickname": "binaryify", "avatarUrl": "https://avatar"},
+                    "subscribers": [{"userId": 131758421, "nickname": "大唐江流儿"}],
+                    "trackIds": [{"id": 2755668811}]
+                }
+            }"#,
+        )
+        .unwrap();
+        let playlist = response.playlist;
+        assert_eq!(playlist.cover_url.as_deref(), Some("https://cover"));
+        assert_eq!(playlist.description.as_deref(), Some("描述"));
+        assert_eq!(playlist.tags, ["欧美"]);
+        assert_eq!(playlist.play_count, 23497);
+        assert_eq!(playlist.subscribed_count, 13);
+        assert_eq!(playlist.track_count, 1276);
+        assert_eq!(playlist.create_time, 1407747901072);
+        assert_eq!(playlist.update_time, 1796174564867);
+        let creator = playlist.creator.unwrap();
+        assert_eq!(creator.id, 32953014);
+        assert_eq!(creator.nickname, "binaryify");
+        assert_eq!(creator.avatar_url.as_deref(), Some("https://avatar"));
+        assert_eq!(playlist.subscribers[0].nickname, "大唐江流儿");
+        assert_eq!(playlist.track_ids[0].id, 2755668811);
     }
 }

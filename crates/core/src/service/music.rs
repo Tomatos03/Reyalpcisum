@@ -6,7 +6,7 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ncm_api_rs::create_client;
 use ncm_api_rs::error::NcmError;
@@ -14,14 +14,15 @@ use ncm_api_rs::request::ApiResponse;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::library::model::{Lyric, LyricLine, Playlist};
+use crate::library::model::{Lyric, LyricLine, Playlist, PlaylistMeta, PlaylistUser};
 use crate::service::cookie::CookieStore;
 use crate::service::dto::{
     CaptchaSentRequest, EmailLoginRequest, LikeRequest, LyricRequest, LyricResponse,
     PhoneLoginRequest, PlaylistDetailRequest, PlaylistDetailResponse, QrCheckRequest, QrCreateData,
     QrCreateRequest, QrCreateResponse, QrKeyRequest, QrKeyResponse, QrLoginStatus,
-    RefreshLoginRequest, SearchRequest, SearchResponse, SearchResult, SongDetailRequest,
-    SongDetailResponse, SongDetailsRequest, SongUrlRequest, SongUrlResponse, SongUrlsRequest,
+    RefreshLoginRequest, ResolvedSongUrl, SearchRequest, SearchResponse, SearchResult,
+    SongDetailRequest, SongDetailResponse, SongDetailsRequest, SongUrlRequest, SongUrlResponse,
+    SongUrlsRequest,
 };
 
 /// UI 可直接显示的服务错误；不 panic，也不泄漏 SDK 内部类型。
@@ -39,7 +40,20 @@ pub enum ServiceError {
         code: i64,
         message: String,
     },
+    /// 网易云 405/429（操作频繁）或本地搜索节流。
+    RateLimited(String),
     MalformedResponse(String),
+}
+
+impl ServiceError {
+    /// 是否属于限流/风控类错误，UI 可据此提示稍后重试。
+    pub fn is_rate_limited(&self) -> bool {
+        match self {
+            Self::RateLimited(_) => true,
+            Self::Api { code, .. } => matches!(code, 405 | 429),
+            _ => false,
+        }
+    }
 }
 
 impl fmt::Display for ServiceError {
@@ -51,6 +65,7 @@ impl fmt::Display for ServiceError {
             Self::Redirect { code, message } => {
                 write!(f, "请求被重定向（{code}）：{message}")
             }
+            Self::RateLimited(message) => write!(f, "操作频繁，请稍候重试：{message}"),
             Self::MalformedResponse(message) => write!(f, "返回数据无法解析：{message}"),
         }
     }
@@ -69,6 +84,11 @@ impl From<NcmError> for ServiceError {
             NcmError::Api { code, msg } if (300..400).contains(&code) => {
                 Self::Redirect { code, message: msg }
             }
+            NcmError::Api {
+                code: 405 | 429,
+                msg,
+            } => Self::RateLimited(msg),
+            NcmError::RateLimited(message) => Self::RateLimited(message),
             NcmError::Api { code, msg } => Self::Api { code, message: msg },
             other => Self::Request(other.to_string()),
         }
@@ -80,6 +100,8 @@ impl From<NcmError> for ServiceError {
 pub struct MusicService {
     pub(super) client: Arc<StdMutex<ncm_api_rs::request::ApiClient>>,
     pub(super) cookie_store: Option<CookieStore>,
+    /// 搜索节流闸门：所有克隆共享下一次允许发起搜索的时间点。
+    search_gate: Arc<tokio::sync::Mutex<Instant>>,
 }
 
 impl MusicService {
@@ -87,6 +109,7 @@ impl MusicService {
         Self {
             client: Arc::new(StdMutex::new(create_client(cookie))),
             cookie_store: None,
+            search_gate: Arc::new(tokio::sync::Mutex::new(Instant::now())),
         }
     }
 
@@ -96,11 +119,28 @@ impl MusicService {
         Ok(Self {
             client: Arc::new(StdMutex::new(create_client(cookie))),
             cookie_store: Some(store),
+            search_gate: Arc::new(tokio::sync::Mutex::new(Instant::now())),
         })
     }
 
     /// 单次 API 请求的上限；reqwest 默认无总超时，网络挂起时会一直卡住界面。
     pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+    /// 两次搜索之间的最小间隔，避免连打触发服务端按 IP 限流。
+    const SEARCH_MIN_INTERVAL: Duration = Duration::from_millis(400);
+
+    /// 预约一个搜索时间片；锁内只推进闸门，锁外再等待，避免持锁睡眠。
+    async fn reserve_search_slot(&self) {
+        let wait = {
+            let mut next = self.search_gate.lock().await;
+            let wait = next.saturating_duration_since(Instant::now());
+            *next = Instant::now().max(*next) + Self::SEARCH_MIN_INTERVAL;
+            wait
+        };
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+    }
 
     /// 给所有 API 调用套上统一超时，挂起时转成可显示的服务错误。
     pub(super) async fn request<F, T>(future: F) -> Result<T, ServiceError>
@@ -223,8 +263,11 @@ impl MusicService {
 
     /// 按请求搜索，返回单曲、专辑、歌手、歌单、用户等全部命中分类。
     pub async fn search(&self, request: &SearchRequest) -> Result<SearchResult, ServiceError> {
-        let response = Self::request(self.api().search(&query_from(request))).await?;
+        self.reserve_search_slot().await;
+        let query = search_query(request);
+        let response = Self::request(self.api().search(&query)).await?;
         check_response(&response.status, &response.body)?;
+        reject_soft_limited_search(&response.body)?;
 
         let payload: SearchResponse = decode(response.body)?;
         let mut raw = payload.result;
@@ -285,8 +328,9 @@ impl MusicService {
                     song.publish_time = detail.publish_time;
                 }
             }
-            if let Some(url) = urls.get(&song.id) {
-                song.audio_url = Some(url.clone());
+            if let Some(source) = urls.get(&song.id) {
+                song.audio_url = Some(source.url.clone());
+                song.audio_trial = source.trial;
             }
         }
     }
@@ -295,7 +339,7 @@ impl MusicService {
     pub async fn song_urls(
         &self,
         request: &SongUrlsRequest,
-    ) -> Result<std::collections::HashMap<u64, String>, ServiceError> {
+    ) -> Result<std::collections::HashMap<u64, ResolvedSongUrl>, ServiceError> {
         let response = Self::request(self.api().song_url(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
         let payload: SongUrlResponse = decode(response.body)?;
@@ -303,9 +347,8 @@ impl MusicService {
             .data
             .into_iter()
             .filter_map(|item| {
-                let url = item.url?;
                 let id = item.id?;
-                Some((id, url))
+                Some((id, item.resolved()?))
             })
             .collect())
     }
@@ -321,7 +364,10 @@ impl MusicService {
     }
 
     /// 获取歌曲播放地址。空 URL（版权/会员限制）转成可显示错误。
-    pub async fn song_url(&self, request: &SongUrlRequest) -> Result<String, ServiceError> {
+    pub async fn song_url(
+        &self,
+        request: &SongUrlRequest,
+    ) -> Result<ResolvedSongUrl, ServiceError> {
         let response = Self::request(self.api().song_url(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
 
@@ -329,11 +375,8 @@ impl MusicService {
         payload
             .data
             .first()
-            .and_then(|song| song.url.clone())
-            .ok_or(ServiceError::Api {
-                code: 404,
-                message: "该歌曲暂无可用播放地址".into(),
-            })
+            .and_then(|song| song.resolved())
+            .ok_or_else(no_playable_url)
     }
 
     /// 获取单首歌曲详情，供播放器展示元数据。
@@ -363,7 +406,7 @@ impl MusicService {
         Ok(Lyric::new(parse_lrc(&payload.lrc.lyric)))
     }
 
-    /// 获取歌单详情，按 `trackIds` 映射为领域 `Playlist`。
+    /// 获取歌单详情，按 `trackIds` 映射为领域 `Playlist`，并保留头部元数据。
     pub async fn playlist_detail(
         &self,
         request: &PlaylistDetailRequest,
@@ -372,11 +415,7 @@ impl MusicService {
         check_response(&response.status, &response.body)?;
 
         let payload: PlaylistDetailResponse = decode(response.body)?;
-        let mut playlist = Playlist::new(payload.playlist.id, payload.playlist.name);
-        for track in payload.playlist.track_ids {
-            playlist.push_song(track.id);
-        }
-        Ok(playlist)
+        Ok(playlist_from_detail(payload.playlist))
     }
 
     /// 生成二维码登录用的 key。
@@ -436,6 +475,44 @@ impl MusicService {
 
 pub(super) fn query_from(request: impl Into<ncm_api_rs::Query>) -> ncm_api_rs::Query {
     request.into()
+}
+
+fn no_playable_url() -> ServiceError {
+    ServiceError::Api {
+        code: 404,
+        message: "该歌曲暂无可用播放地址".into(),
+    }
+}
+
+fn playlist_from_detail(raw: crate::service::dto::PlaylistDetail) -> Playlist {
+    let meta = PlaylistMeta {
+        cover_url: raw.cover_url.filter(|url| !url.is_empty()),
+        description: raw.description.unwrap_or_default(),
+        tags: raw.tags,
+        creator: raw.creator.map(playlist_user),
+        subscribers: raw.subscribers.into_iter().map(playlist_user).collect(),
+        play_count: raw.play_count,
+        subscribed_count: raw.subscribed_count,
+        comment_count: raw.comment_count,
+        share_count: raw.share_count,
+        track_count: raw.track_count,
+        create_time_ms: raw.create_time,
+        update_time_ms: raw.update_time,
+    };
+    let mut playlist = Playlist::new(raw.id, raw.name).with_meta(meta);
+    for track in raw.track_ids {
+        playlist.push_song(track.id);
+    }
+    playlist
+}
+
+fn playlist_user(raw: crate::service::dto::PlaylistUser) -> PlaylistUser {
+    PlaylistUser::new(raw.id, raw.nickname, raw.avatar_url)
+}
+
+/// 搜索是公开接口；账号 Cookie 会触发按账号限流，因此显式覆盖为空 Cookie。
+fn search_query(request: &SearchRequest) -> ncm_api_rs::Query {
+    query_from(request).cookie("")
 }
 
 /// Set-Cookie 属性不是 cookie 本身，持久化时要丢弃。
@@ -557,6 +634,7 @@ pub(super) fn check_response(status: &i64, body: &Value) -> Result<(), ServiceEr
                 code: *status,
                 message: api_message(body, "请求被重定向"),
             },
+            429 => ServiceError::RateLimited(api_message(body, "操作频繁，请稍候再试")),
             _ => ServiceError::Request(format!("HTTP 状态 {status}")),
         });
     }
@@ -572,7 +650,21 @@ fn check_api_code(body: &Value) -> Result<(), ServiceError> {
     match code {
         301 => Err(ServiceError::AuthRequired(message)),
         300..=399 => Err(ServiceError::Redirect { code, message }),
+        405 | 429 => Err(ServiceError::RateLimited(message)),
         _ => Err(ServiceError::Api { code, message }),
+    }
+}
+
+/// 搜索可能以 HTTP 200 返回风控占位结果；提前识别，避免把垃圾数据当成结果。
+fn reject_soft_limited_search(body: &Value) -> Result<(), ServiceError> {
+    if body.get("abroad").and_then(Value::as_bool) == Some(true) {
+        return Err(ServiceError::RateLimited("搜索返回海外加密结果".into()));
+    }
+    match body.get("result") {
+        Some(Value::String(_) | Value::Array(_) | Value::Null) => {
+            Err(ServiceError::RateLimited("搜索返回疑似被风控".into()))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -695,6 +787,47 @@ mod tests {
     }
 
     #[test]
+    fn playlist_detail_maps_header_metadata_and_order() {
+        let payload: PlaylistDetailResponse = decode(serde_json::json!({
+            "playlist": {
+                "id": 24381616,
+                "name": "binaryify喜欢的音乐",
+                "coverImgUrl": "https://cover",
+                "description": "描述",
+                "tags": ["欧美"],
+                "playCount": 23497,
+                "subscribedCount": 13,
+                "commentCount": 2,
+                "shareCount": 6,
+                "trackCount": 1276,
+                "createTime": 1407747901072u64,
+                "updateTime": 1796174564867u64,
+                "creator": {"userId": 32953014, "nickname": "binaryify", "avatarUrl": "https://avatar"},
+                "subscribers": [{"userId": 131758421, "nickname": "大唐江流儿"}],
+                "trackIds": [{"id": 3}, {"id": 1}, {"id": 2}]
+            }
+        }))
+        .unwrap();
+
+        let playlist = playlist_from_detail(payload.playlist);
+        assert_eq!(playlist.song_ids(), &[3, 1, 2]);
+        let meta = playlist.meta();
+        assert_eq!(meta.cover_url.as_deref(), Some("https://cover"));
+        assert_eq!(meta.description, "描述");
+        assert_eq!(meta.tags, ["欧美"]);
+        assert_eq!(meta.play_count, 23497);
+        assert_eq!(meta.subscribed_count, 13);
+        assert_eq!(meta.comment_count, 2);
+        assert_eq!(meta.share_count, 6);
+        assert_eq!(meta.track_count, 1276);
+        assert_eq!(meta.create_time_ms, 1407747901072);
+        assert_eq!(meta.update_time_ms, 1796174564867);
+        let creator = meta.creator.as_ref().unwrap();
+        assert_eq!(creator.nickname(), "binaryify");
+        assert_eq!(meta.subscribers[0].nickname(), "大唐江流儿");
+    }
+
+    #[test]
     fn search_response_reads_user_count_alias() {
         let payload: SearchResponse = decode(serde_json::json!({
             "result": {
@@ -783,6 +916,70 @@ mod tests {
                 message: "moved".into(),
             }
         );
+    }
+
+    #[test]
+    fn rate_limited_codes_map_to_rate_limited() {
+        assert!(matches!(
+            check_api_code(&serde_json::json!({"code": 405, "msg": "操作频繁"})),
+            Err(ServiceError::RateLimited(message)) if message == "操作频繁"
+        ));
+        assert!(matches!(
+            check_api_code(&serde_json::json!({"code": 429})),
+            Err(ServiceError::RateLimited(_))
+        ));
+        assert_eq!(
+            check_api_code(&serde_json::json!({"code": 301, "msg": "need login"})),
+            Err(ServiceError::AuthRequired("need login".into()))
+        );
+    }
+
+    #[test]
+    fn rate_limited_errors_report_as_rate_limited() {
+        let error = check_response(&429, &serde_json::json!({})).unwrap_err();
+        assert!(error.is_rate_limited());
+        assert!(matches!(error, ServiceError::RateLimited(_)));
+
+        let error = ServiceError::from(NcmError::Api {
+            code: 405,
+            msg: "操作频繁，请稍候再试".into(),
+        });
+        assert!(
+            matches!(&error, ServiceError::RateLimited(message) if message == "操作频繁，请稍候再试")
+        );
+        assert!(error.is_rate_limited());
+
+        let error = ServiceError::from(NcmError::Api {
+            code: 429,
+            msg: "too many".into(),
+        });
+        assert!(matches!(error, ServiceError::RateLimited(_)));
+
+        assert_eq!(
+            ServiceError::from(NcmError::RateLimited("slow down".into())),
+            ServiceError::RateLimited("slow down".into())
+        );
+    }
+
+    #[test]
+    fn rejects_soft_limited_search_bodies() {
+        assert_eq!(
+            reject_soft_limited_search(&serde_json::json!({"code": 200, "result": "deadbeef"})),
+            Err(ServiceError::RateLimited("搜索返回疑似被风控".into()))
+        );
+        assert_eq!(
+            reject_soft_limited_search(&serde_json::json!({"abroad": true, "result": "x"})),
+            Err(ServiceError::RateLimited("搜索返回海外加密结果".into()))
+        );
+        assert!(reject_soft_limited_search(&serde_json::json!({"result": {"songs": []}})).is_ok());
+        // result 缺失交给 decode 报解析错误。
+        assert!(reject_soft_limited_search(&serde_json::json!({"code": 200})).is_ok());
+    }
+
+    #[test]
+    fn search_query_clears_account_cookie() {
+        let query = search_query(&SearchRequest::new("x"));
+        assert_eq!(query.cookie.as_deref(), Some(""));
     }
 
     fn api_response(body: Value, cookie: &[&str]) -> ApiResponse {
