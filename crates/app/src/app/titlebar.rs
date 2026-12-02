@@ -179,23 +179,25 @@ impl AppView {
         };
 
         let focused = self.query.read(cx).focus_handle(cx).is_focused(window);
-        let icon_color = if focused || has_value {
-            m::blue()
-        } else {
-            m::muted()
-        };
-        // 参考稿 .global-search / .global-search-clear 均为 300ms。
+        // 聚焦只驱动焦点环的淡入淡出，背景保持 `surface_raised` 不变。
         let search_t = transition(
             "titlebar-search-focus",
             if focused { 1.0_f32 } else { 0.0 },
-            motion(300),
+            motion(180),
             window,
             cx,
         );
+        // 图标颜色跟随聚焦进度；已有输入时直接保持强调蓝，避免清空/失焦时跳色。
+        let icon_t = if has_value { 1.0 } else { search_t };
+        let icon_color = m::mix(m::muted(), m::blue(), icon_t);
         let clear_hovered = crate::app::motion::hovered_page("titlebar-search-clear");
         let clear_t = transition(
             "titlebar-search-clear-hover",
-            if clear_hovered { 1.0_f32 } else { 0.0 },
+            if clear_hovered && has_value {
+                1.0_f32
+            } else {
+                0.0
+            },
             motion(300),
             window,
             cx,
@@ -213,6 +215,10 @@ impl AppView {
             .rounded_full()
             .bg(m::mix(m::search_clear(), m::search_clear_hover(), clear_t))
             .active(|style| style.bg(m::color(0x7F7F85)))
+            // 固定 17px 占位：元素始终存在，只在无输入时隐去可见内容与交互，
+            // 输入首字时不会挤动文字或改变搜索框宽度。
+            .opacity(if has_value { 1.0 } else { 0.0 })
+            .when(!has_value, |el| el.occlude())
             .child(
                 Icon::new(IconName::Close)
                     .w(px(10.0))
@@ -245,7 +251,8 @@ impl AppView {
             .rounded(px(10.0))
             .border_1()
             .border_color(m::mix(m::alpha(0x00000000), m::focus_ring(), search_t))
-            .bg(m::mix(m::hover_black(), m::surface_raised(), search_t))
+            // 聚焦不改变背景材质：始终使用同一层级表面，避免“材质跳变”。
+            .bg(m::surface_raised())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -277,7 +284,7 @@ impl AppView {
                     .pl(px(0.0))
                     .pr(px(0.0)),
             )
-            .when(has_value, |el| el.child(clear_button))
+            .child(clear_button)
             .into_any_element();
 
         // 参考稿 .user-button 背景 300ms。

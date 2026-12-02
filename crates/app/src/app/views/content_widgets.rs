@@ -510,7 +510,8 @@ fn cover_card(
     on_click: Option<Box<dyn Fn(&mut AppView, &mut Context<AppView>) + 'static>>,
 ) -> AnyElement {
     let key = format!("{prefix}-{id}");
-    let t = page_hover_t(&key, window, cx, 300);
+    let t = page_hover_t(&key, window, cx, 240);
+    let clickable = on_click.is_some();
     let _view = cx.entity();
     let mark = cover_mark(name, fallback);
     let color = cover_color(id);
@@ -567,16 +568,22 @@ fn cover_card(
         .flex()
         .flex_col()
         .rounded(px(14.0))
-        // 只过渡背景色，不改布局 offset；之前的 1px 上移会让整行卡片轻微抖动。
-        .bg(m::mix(m::surface_group(), m::hover_black(), t * 0.7))
+        // 只过渡背景色，不改布局 offset；使用不透明的主题 hover 表面，
+        // 避免半透明叠色在大面积区域发亮、圆角处露出接缝。
+        .bg(m::mix(m::surface_group(), m::surface_hover(), t))
+        .when(clickable, |el| {
+            el.cursor_pointer()
+                // 与项目其它控件一致：按下时轻微回落，抬手恢复。
+                .active(|style| style.opacity(0.92))
+        })
         .on_hover(page_hover(&key))
         .child(
             div()
                 .w_full()
                 .h(px(112.0))
                 .flex_shrink_0()
+                // 保持裁剪：竖版封面在 `h_full` 下仍会按自身比例溢出。
                 .overflow_hidden()
-                .rounded(px(11.0))
                 .child(cover),
         )
         .child(

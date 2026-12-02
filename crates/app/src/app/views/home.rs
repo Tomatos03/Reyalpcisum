@@ -173,7 +173,7 @@ fn home_album_card(
     let album_name = album.name.clone();
     let album_cover = album.cover_url.clone();
     let key = format!("home-album-{}", album.id);
-    let t = page_hover_t(&key, window, cx, 450);
+    let t = page_hover_t(&key, window, cx, 240);
     let _view = cx.entity();
     let foreground = cx.theme().foreground;
     let muted = cx.theme().muted_foreground;
@@ -185,7 +185,6 @@ fn home_album_card(
             div()
                 .w_full()
                 .h_full()
-                .rounded(px(13.0))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -197,7 +196,7 @@ fn home_album_card(
                 .into_any_element()
         }
     };
-    // 封面作为普通子节点参与布局，圆角裁剪由外层 overflow_hidden 统一完成。
+    // 封面自身不设圆角；容器只负责裁剪竖版图片的溢出。
     let artwork: AnyElement = match album.cover_url.as_str() {
         "" => fallback(),
         url => img(crate::app::image_url::card(url))
@@ -205,22 +204,21 @@ fn home_album_card(
             .id(("home-album-cover", album.id))
             .w_full()
             .h_full()
-            .rounded(px(13.0))
             .object_fit(ObjectFit::Cover)
+            .with_loading(move || div().w_full().h_full().bg(color).into_any_element())
             .with_fallback(fallback)
             .into_any_element(),
     };
 
     div()
         .id(ElementId::NamedInteger("home-album".into(), album.id))
-        .mt(px(-2.0 * t))
-        .opacity(1.0 - 0.1 * t)
         .flex_1()
         .min_w_0()
         .max_w(px(max_width))
         .v_flex()
         .cursor_pointer()
-        .active(|style| style.opacity(0.78))
+        // 按下只做轻微回落；悬浮不移动卡片，也不降低文字亮度。
+        .active(|style| style.opacity(0.92))
         .on_hover(page_hover(&key))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.go_to_view(
@@ -239,9 +237,17 @@ fn home_album_card(
                 .w_full()
                 .aspect_ratio(1.0)
                 .overflow_hidden()
-                .rounded(px(13.0))
-                .bg(color)
-                .child(artwork),
+                // 封面在本体内轻微放大，由容器裁切；方形封面不会出现
+                // 圆角错位、白边，卡片与文字也完全不动。
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(-3.0 * t))
+                        .top(px(-3.0 * t))
+                        .right(px(-3.0 * t))
+                        .bottom(px(-3.0 * t))
+                        .child(artwork),
+                ),
         )
         .child(
             div()
