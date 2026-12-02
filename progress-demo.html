@@ -1,0 +1,733 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="color-scheme" content="light" />
+<title>进度条交互演示</title>
+<style>
+  :root {
+    --bg: #f5f5f7;
+    --card: #ffffff;
+    --ink: #1d1d1f;
+    --muted: #6e6e73;
+    --line: #d2d2d7;
+    --player: #1c1c1e;
+    --control: #2c2c2e;
+    --played: #3a3a3c;
+    --played-hover: #46464a;
+    --remaining: #17181d;
+    --blue: #0071e3;
+    --ease: cubic-bezier(0.25, 0.1, 0.25, 1);
+    --bar-height: 64px;
+    --bar-radius: 15px;
+    --pad: 13px;
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+  }
+
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text",
+      "Helvetica Neue", Arial, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    color: var(--ink);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  .page {
+    max-width: 760px;
+    margin: 0 auto;
+    padding: 88px 24px 72px;
+  }
+
+  .intro {
+    text-align: center;
+    margin-bottom: 44px;
+  }
+
+  .intro h1 {
+    margin: 0;
+    font-size: 40px;
+    line-height: 1.1;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+  }
+
+  .intro p {
+    margin: 14px 0 0;
+    font-size: 15px;
+    color: var(--muted);
+  }
+
+  .player {
+    background: var(--player);
+    border-radius: 24px;
+    padding: 26px 26px 24px;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
+  }
+
+  .now-playing {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    margin-bottom: 20px;
+  }
+
+  .artwork {
+    flex: none;
+    width: 52px;
+    height: 52px;
+    border-radius: 12px;
+    background: var(--control);
+    color: #d1d1d6;
+    display: grid;
+    place-items: center;
+    overflow: hidden;
+  }
+
+  .artwork svg { width: 22px; height: 22px; transition: transform 500ms var(--ease); }
+  .now-playing:hover .artwork svg { transform: scale(1.08); }
+
+  .meta { min-width: 0; flex: 1; }
+
+  .meta .title {
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: #f5f5f7;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .meta .artist {
+    margin-top: 3px;
+    font-size: 12px;
+    color: #98989d;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .icon-button {
+    flex: none;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border: 0;
+    border-radius: 9999px;
+    background: transparent;
+    color: #98989d;
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    transition: background-color 500ms var(--ease), color 500ms var(--ease),
+      transform 500ms var(--ease);
+  }
+
+  .icon-button:hover { background: var(--control); color: #f5f5f7; }
+  .icon-button:active { transform: scale(0.94); }
+  .icon-button.is-liked { color: var(--blue); }
+
+  .progress-wrap {
+    position: relative;
+    padding-top: 34px;
+  }
+
+  .bar-area {
+    position: relative;
+    height: var(--bar-height);
+  }
+
+  .progress {
+    position: relative;
+    height: 100%;
+    border-radius: var(--bar-radius);
+    background: var(--played);
+    cursor: pointer;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+    outline: none;
+    transition: background-color 500ms var(--ease);
+  }
+
+  .progress:hover { background: var(--played-hover); }
+
+  .progress:focus-visible {
+    box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.45);
+  }
+
+  .progress canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    pointer-events: none;
+  }
+
+  .labels {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 var(--pad);
+    pointer-events: none;
+    color: #f5f5f7;
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    transition: opacity 260ms var(--ease);
+  }
+
+  .progress.dragging .labels { opacity: 0.4; }
+
+  .labels .total {
+    pointer-events: auto;
+    cursor: pointer;
+    padding: 4px 2px;
+    border-radius: 6px;
+    transition: opacity 300ms var(--ease);
+  }
+
+  .labels .total:hover { opacity: 0.65; }
+
+  .bubble {
+    position: absolute;
+    top: 0;
+    left: 0;
+    height: 26px;
+    padding: 0 10px;
+    display: flex;
+    align-items: center;
+    border-radius: 9999px;
+    background: #ffffff;
+    color: var(--ink);
+    font-size: 12px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    pointer-events: none;
+    opacity: 0;
+    transform: translateX(-50%) translateY(4px) scale(0.96);
+    transition: opacity 180ms var(--ease), transform 260ms var(--ease);
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12);
+  }
+
+  .bubble::after {
+    content: "";
+    position: absolute;
+    top: 100%;
+    left: 50%;
+    width: 8px;
+    height: 8px;
+    background: #ffffff;
+    border-radius: 1px;
+    transform: translate(-50%, -4px) rotate(45deg);
+  }
+
+  .bubble.visible {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0) scale(1);
+  }
+
+  .transport {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    margin-top: 22px;
+  }
+
+  .round-button {
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    border: 0;
+    border-radius: 9999px;
+    background: var(--control);
+    color: #f5f5f7;
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    transition: background-color 500ms var(--ease), transform 500ms var(--ease);
+  }
+
+  .round-button:hover { background: #3a3a3c; }
+  .round-button:active { transform: scale(0.94); }
+
+  .round-button.play {
+    width: 42px;
+    height: 42px;
+    background: #f5f5f7;
+    color: var(--ink);
+  }
+
+  .round-button.play:hover { background: #ffffff; }
+
+  .round-button svg { width: 16px; height: 16px; }
+  .round-button.play svg { width: 17px; height: 17px; }
+
+  #playButton .icon-play { display: none; }
+  #playButton.is-playing .icon-play { display: none; }
+  #playButton.is-playing .icon-pause { display: block; }
+  #playButton:not(.is-playing) .icon-play { display: block; }
+  #playButton:not(.is-playing) .icon-pause { display: none; }
+
+  .tips {
+    max-width: 620px;
+    margin: 30px auto 0;
+    padding: 0;
+    list-style: none;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.9;
+  }
+
+  .tips li {
+    position: relative;
+    padding-left: 16px;
+  }
+
+  .tips li::before {
+    content: "";
+    position: absolute;
+    left: 2px;
+    top: 12px;
+    width: 4px;
+    height: 4px;
+    border-radius: 50%;
+    background: var(--line);
+  }
+
+  .tips b { color: var(--ink); font-weight: 600; }
+
+  @media (max-width: 560px) {
+    .page { padding-top: 56px; }
+    .intro h1 { font-size: 32px; }
+    .player { padding: 20px 18px; border-radius: 20px; }
+    :root { --bar-height: 56px; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { transition-duration: 0.01ms !important; animation: none !important; }
+  }
+</style>
+</head>
+<body>
+  <main class="page">
+    <header class="intro">
+      <h1>进度条交互演示</h1>
+      <p>等宽数字 · 悬停预览 · 拖动气泡 · tick 插值</p>
+    </header>
+
+    <section class="player">
+      <div class="now-playing">
+        <div class="artwork" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"
+            stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9 18V5l12-2v13" />
+            <circle cx="6" cy="18" r="3" />
+            <circle cx="18" cy="16" r="3" />
+          </svg>
+        </div>
+        <div class="meta">
+          <div class="title">Midnight City</div>
+          <div class="artist">M83 · Hurry Up, We're Dreaming</div>
+        </div>
+        <button class="icon-button" id="likeButton" type="button" aria-label="喜欢">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.6l-1-1a5.5 5.5 0 0 0-7.8 7.8l1 1L12 21l7.8-7.6 1-1a5.5 5.5 0 0 0 0-7.8Z" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="progress-wrap">
+        <div class="bubble" id="bubble" role="status" aria-live="polite">0:45</div>
+        <div class="bar-area">
+          <div class="progress" id="progress" tabindex="0" role="slider"
+            aria-label="播放进度" aria-valuemin="0" aria-valuemax="197" aria-valuenow="45">
+            <canvas id="fill"></canvas>
+            <div class="labels">
+              <span id="elapsed">0:45</span>
+              <span id="total" class="total" title="切换总时长 / 剩余时间">3:17</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="transport">
+        <button class="round-button" id="prevButton" type="button" aria-label="后退 15 秒">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+            stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="19 20 9 12 19 4 19 20" />
+            <line x1="5" y1="19" x2="5" y2="5" />
+          </svg>
+        </button>
+        <button class="round-button play is-playing" id="playButton" type="button"
+          aria-label="暂停" aria-pressed="true">
+          <svg class="icon-pause" viewBox="0 0 24 24" fill="currentColor">
+            <rect x="6" y="4" width="4" height="16" rx="1.2" />
+            <rect x="14" y="4" width="4" height="16" rx="1.2" />
+          </svg>
+          <svg class="icon-play" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M7 4.5v15a1 1 0 0 0 1.5.9l12-7.5a1 1 0 0 0 0-1.7l-12-7.5A1 1 0 0 0 7 4.5Z" />
+          </svg>
+        </button>
+        <button class="round-button" id="nextButton" type="button" aria-label="前进 15 秒">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+            stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="5 4 15 12 5 20 5 4" />
+            <line x1="19" y1="5" x2="19" y2="19" />
+          </svg>
+        </button>
+      </div>
+    </section>
+
+    <ul class="tips">
+      <li><b>悬停</b>：显示时间预览气泡。</li>
+      <li><b>按住拖动</b>：气泡锚定在指针，两端时间淡出；松手后瞬时跳转到目标位置。</li>
+      <li><b>点击右侧时间</b>：在总时长与剩余时间之间切换。</li>
+      <li><b>聚焦进度条</b>：← / → 每次 ±5 秒，Shift 为 ±30 秒，Home / End 跳到两端。</li>
+      <li><b>播放位置</b>按 48ms tick 插值追赶，拖动时零延迟跟手。</li>
+      <li>seek 与循环跳变瞬时生效，不做滚动过渡。</li>
+    </ul>
+  </main>
+
+  <script>
+    (() => {
+      "use strict";
+
+      const DURATION = 197;
+      const RADIUS = 15;
+      const TICK_MS = 48;
+      const REMAINING = "#17181d";
+      const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+      const progress = document.getElementById("progress");
+      const canvas = document.getElementById("fill");
+      const ctx = canvas.getContext("2d");
+      const elapsedEl = document.getElementById("elapsed");
+      const totalEl = document.getElementById("total");
+      const bubbleEl = document.getElementById("bubble");
+      const playButton = document.getElementById("playButton");
+      const likeButton = document.getElementById("likeButton");
+
+      const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+
+      const state = {
+        target: 45,
+        displayed: 45,
+        dragging: false,
+        playing: true,
+        showRemaining: false,
+        hovering: false,
+        hoverFraction: null,
+        tickAccumulator: 0,
+        peekFraction: 0,
+        peekUntil: 0,
+      };
+
+      let barW = 1;
+      let barH = 1;
+      let dpr = 1;
+
+      function fmt(seconds) {
+        const total = Math.max(0, Math.floor(seconds));
+        const minutes = Math.floor(total / 60);
+        const rest = total % 60;
+        return minutes + ":" + String(rest).padStart(2, "0");
+      }
+
+      function resizeCanvas() {
+        const rect = progress.getBoundingClientRect();
+        barW = Math.max(1, rect.width);
+        barH = Math.max(1, rect.height);
+        dpr = window.devicePixelRatio || 1;
+        canvas.width = Math.round(barW * dpr);
+        canvas.height = Math.round(barH * dpr);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        draw();
+      }
+
+      // 与 PlayerProgressView 的 progress_remaining_path 相同的切片算法：
+      // 剩余段是整条圆角矩形的右侧切片，切边落在圆角内时按圆弧交点内缩。
+      function draw() {
+        if (!barW || !barH) return;
+        ctx.clearRect(0, 0, barW, barH);
+
+        const fraction = clamp(state.displayed / DURATION, 0, 1);
+        const x = barW * fraction;
+        if (x >= barW - 0.01) return;
+
+        ctx.fillStyle = REMAINING;
+        if (x <= 0.01) {
+          ctx.beginPath();
+          ctx.roundRect(0, 0, barW, barH, RADIUS);
+          ctx.fill();
+          return;
+        }
+
+        const r = Math.min(RADIUS, barH / 2, barW / 2);
+        const inset = (distance) => {
+          if (distance >= r) return 0;
+          const offset = r - distance;
+          return r - Math.sqrt(Math.max(0, r * r - offset * offset));
+        };
+
+        const leftInset = inset(x);
+        const rightInset = inset(barW - x);
+        const border = Math.max(leftInset, rightInset);
+        const top = border;
+        const bottom = barH - border;
+        const leftArc = leftInset > 0;
+        const rightArc = rightInset > 0;
+
+        ctx.beginPath();
+        ctx.moveTo(x, top);
+
+        if (rightArc) {
+          const cx = barW - r;
+          const cy = r;
+          ctx.arc(cx, cy, r, Math.atan2(top - cy, x - cx), 0, false);
+        } else {
+          if (leftArc) {
+            const cx = r;
+            const cy = r;
+            ctx.arc(cx, cy, r, Math.atan2(top - cy, x - cx), -Math.PI / 2, false);
+          }
+          ctx.lineTo(barW - r, 0);
+          ctx.arc(barW - r, r, r, -Math.PI / 2, 0, false);
+        }
+
+        ctx.lineTo(barW, barH - r);
+
+        if (rightArc) {
+          const cx = barW - r;
+          const cy = barH - r;
+          ctx.arc(cx, cy, r, 0, Math.atan2(bottom - cy, x - cx), false);
+        } else {
+          ctx.arc(barW - r, barH - r, r, 0, Math.PI / 2, false);
+          if (leftArc) {
+            ctx.lineTo(r, barH);
+            const cx = r;
+            const cy = barH - r;
+            ctx.arc(cx, cy, r, Math.PI / 2, Math.atan2(bottom - cy, x - cx), false);
+          } else {
+            ctx.lineTo(x, barH);
+          }
+        }
+
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      function render() {
+        const fraction = clamp(state.displayed / DURATION, 0, 1);
+        draw();
+
+        elapsedEl.textContent = fmt(state.displayed);
+        totalEl.textContent = state.showRemaining
+          ? "-" + fmt(Math.max(0, DURATION - state.displayed))
+          : fmt(DURATION);
+
+        progress.setAttribute("aria-valuenow", String(Math.floor(state.displayed)));
+        progress.setAttribute(
+          "aria-valuetext",
+          fmt(state.displayed) + " / " + fmt(DURATION)
+        );
+      }
+
+      function showBubble(fraction, seconds) {
+        bubbleEl.textContent = fmt(seconds);
+        const half = bubbleEl.offsetWidth / 2;
+        const pad = 10;
+        const max = Math.max(half + pad, barW - half - pad);
+        const x = clamp(fraction * barW, half + pad, max);
+        bubbleEl.style.left = x + "px";
+        bubbleEl.classList.add("visible");
+      }
+
+      function syncBubble() {
+        if (state.dragging) {
+          showBubble(state.target / DURATION, state.target);
+          return;
+        }
+        if (state.peekUntil > performance.now()) {
+          showBubble(state.peekFraction, state.peekFraction * DURATION);
+          return;
+        }
+        if (state.hovering && state.hoverFraction !== null) {
+          showBubble(state.hoverFraction, state.hoverFraction * DURATION);
+          return;
+        }
+        bubbleEl.classList.remove("visible");
+      }
+
+      function seekTo(seconds, peek) {
+        state.target = clamp(seconds, 0, DURATION);
+        state.displayed = state.target;
+        state.tickAccumulator = 0;
+        if (peek) {
+          state.peekFraction = state.target / DURATION;
+          state.peekUntil = performance.now() + 900;
+        }
+        render();
+        syncBubble();
+      }
+
+      function fractionFromEvent(event) {
+        const rect = progress.getBoundingClientRect();
+        return clamp((event.clientX - rect.left) / rect.width, 0, 1);
+      }
+
+      function endDrag(event) {
+        if (!state.dragging) return;
+        state.dragging = false;
+        state.tickAccumulator = 0;
+        progress.classList.remove("dragging");
+        state.peekFraction = state.target / DURATION;
+        state.peekUntil = performance.now() + 650;
+        if (event && event.pointerId !== undefined && progress.hasPointerCapture(event.pointerId)) {
+          progress.releasePointerCapture(event.pointerId);
+        }
+        render();
+        syncBubble();
+      }
+
+      progress.addEventListener("pointerenter", () => {
+        state.hovering = true;
+      });
+
+      progress.addEventListener("pointerleave", () => {
+        state.hovering = false;
+        state.hoverFraction = null;
+      });
+
+      progress.addEventListener("pointermove", (event) => {
+        const fraction = fractionFromEvent(event);
+        state.hoverFraction = fraction;
+
+        if (state.dragging) {
+          state.target = fraction * DURATION;
+          state.displayed = state.target;
+          render();
+        }
+        syncBubble();
+      });
+
+      progress.addEventListener("pointerdown", (event) => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        progress.focus({ preventScroll: true });
+        progress.setPointerCapture(event.pointerId);
+        state.dragging = true;
+        state.peekUntil = 0;
+        state.hoverFraction = fractionFromEvent(event);
+        state.target = state.hoverFraction * DURATION;
+        state.displayed = state.target;
+        progress.classList.add("dragging");
+        render();
+        syncBubble();
+      });
+
+      progress.addEventListener("pointerup", endDrag);
+      progress.addEventListener("pointercancel", endDrag);
+
+      progress.addEventListener("keydown", (event) => {
+        const step = event.shiftKey ? 30 : 5;
+        let next = null;
+        if (event.key === "ArrowLeft") next = state.target - step;
+        else if (event.key === "ArrowRight") next = state.target + step;
+        else if (event.key === "Home") next = 0;
+        else if (event.key === "End") next = DURATION;
+        if (next === null) return;
+
+        event.preventDefault();
+        seekTo(next, true);
+      });
+
+      totalEl.addEventListener("pointerdown", (event) => {
+        event.stopPropagation();
+      });
+
+      totalEl.addEventListener("click", (event) => {
+        event.stopPropagation();
+        state.showRemaining = !state.showRemaining;
+        render();
+      });
+
+      playButton.addEventListener("click", () => {
+        state.playing = !state.playing;
+        state.tickAccumulator = 0;
+        playButton.classList.toggle("is-playing", state.playing);
+        playButton.setAttribute("aria-label", state.playing ? "暂停" : "播放");
+        playButton.setAttribute("aria-pressed", String(state.playing));
+      });
+
+      likeButton.addEventListener("click", () => {
+        likeButton.classList.toggle("is-liked");
+      });
+
+      document.getElementById("prevButton").addEventListener("click", () => {
+        seekTo(state.target - 15, true);
+      });
+
+      document.getElementById("nextButton").addEventListener("click", () => {
+        seekTo(state.target + 15, true);
+      });
+
+      const resizeObserver = new ResizeObserver(resizeCanvas);
+      resizeObserver.observe(progress);
+      resizeCanvas();
+
+      let lastFrame = performance.now();
+      function frame(now) {
+        const dt = Math.min(0.1, (now - lastFrame) / 1000);
+        lastFrame = now;
+
+        if (state.playing && !state.dragging) {
+          state.tickAccumulator += dt;
+          const tick = TICK_MS / 1000;
+          while (state.tickAccumulator >= tick) {
+            state.tickAccumulator -= tick;
+            state.target += tick;
+            if (state.target >= DURATION) {
+              state.target = 0;
+              state.displayed = 0;
+              state.tickAccumulator = 0;
+              break;
+            }
+          }
+        }
+
+        if (!state.dragging) {
+          if (reduceMotion) {
+            state.displayed = state.target;
+          } else {
+            const k = Math.min(1, 1 - Math.exp(-dt / (TICK_MS / 1000)));
+            state.displayed += (state.target - state.displayed) * k;
+            if (Math.abs(state.target - state.displayed) < 0.001) {
+              state.displayed = state.target;
+            }
+          }
+        }
+
+        render();
+        syncBubble();
+        requestAnimationFrame(frame);
+      }
+
+      requestAnimationFrame(frame);
+    })();
+  </script>
+</body>
+</html>

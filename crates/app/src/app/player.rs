@@ -2,6 +2,7 @@
 //!
 //! 视觉 token 全部来自 `metrics`，交互只读取共享状态并向播放控制器发送命令。
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use rust_i18n::t;
@@ -15,11 +16,12 @@ use gpui::component::{
 use gpui::prelude::FluentBuilder as _;
 
 use gpui::{
-    canvas, div, img, point, relative, Animation, AnimationExt as _, AnyElement, Bounds, Context,
-    DispatchPhase, Entity, FontWeight, Hitbox, HitboxBehavior, Hsla, InteractiveElement as _,
-    IntoElement, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, ParentElement as _, Path, PathBuilder, Pixels, StyleRefinement, Styled as _,
-    StyledImage as _, Subscription, WeakEntity, Window,
+    canvas, div, img, point, relative, Animation, AnimationExt as _, AnyElement, Bounds, BoxShadow,
+    Context, DispatchPhase, Entity, FontFeatures, FontWeight, Hitbox, HitboxBehavior, Hsla,
+    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseExitEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _, Path, PathBuilder, Pixels,
+    StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledImage as _, Subscription,
+    WeakEntity, Window,
 };
 use reyalpcisum_core::library::queue::RepeatMode;
 use reyalpcisum_core::player::controller::PlayerControllerCommand;
@@ -54,6 +56,17 @@ pub(super) fn clock(duration: Duration) -> String {
         .to_string()
 }
 
+/// 播放条左右跳转按钮的步长。
+const TRANSPORT_SEEK_STEP: Duration = Duration::from_secs(10);
+
+/// 时间文本使用等宽数字，避免 `1:09 → 1:10` 时整行抖动。
+fn tabular_figures() -> FontFeatures {
+    static FEATURES: std::sync::OnceLock<FontFeatures> = std::sync::OnceLock::new();
+    FEATURES
+        .get_or_init(|| FontFeatures(Arc::new(vec![("tnum".to_string(), 1)])))
+        .clone()
+}
+
 /// 播放条进度条与时间：单独 Entity，让 20Hz 进度只重绘这一小块。
 /// 父视图只传入布局尺寸，不在自己的 render 里读取进度。
 pub(super) struct PlayerProgressView {
@@ -66,6 +79,14 @@ pub(super) struct PlayerProgressView {
     time_width: f32,
     time_padding: f32,
     time_font_size: f32,
+    /// 指针悬停在进度条上的连续比例；`None` 表示不在条上。
+    hover: Option<f32>,
+    /// 右端时间在“总时长 / 剩余时间”之间切换。
+    show_remaining: bool,
+    /// 沉浸页展开时播放条透明，不注册悬停监听。
+    immersive: bool,
+    /// 上一次渲染的进度目标；用于识别 seek / 循环这类大跳变。
+    last_target_ratio: f32,
 }
 
 impl PlayerProgressView {
@@ -85,6 +106,10 @@ impl PlayerProgressView {
             time_width: 34.0,
             time_padding: 0.0,
             time_font_size: 10.0,
+            hover: None,
+            show_remaining: false,
+            immersive: false,
+            last_target_ratio: 0.0,
         }
     }
 
@@ -101,17 +126,34 @@ impl PlayerProgressView {
         self.time_padding = time_padding;
         self.time_font_size = time_font_size;
     }
+
+    /// 沉浸页展开时播放条整体透明，悬停气泡也一并停用。
+    pub(super) fn set_immersive(&mut self, immersive: bool, cx: &mut Context<Self>) {
+        if self.immersive == immersive {
+            return;
+        }
+        self.immersive = immersive;
+        self.hover = None;
+        cx.notify();
+    }
 }
 
 /// 进度条容器的圆角；剩余段路径与容器共用同一个半径，切出的圆角才能完全重合。
 const PLAYER_PROGRESS_RADIUS: f32 = 15.0;
 
 impl gpui::Render for PlayerProgressView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let progress_state = self.progress.read(cx);
-        let scrub = self.shared.read(cx).scrub_preview();
-        let duration = progress_state.duration();
-        let position = progress_state.position();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 集中取值后立即释放 Entity 的读锁，后面 transition 需要可变 cx。
+        let (position, duration, scrub, scrub_dragging) = {
+            let progress = self.progress.read(cx);
+            let shared = self.shared.read(cx);
+            (
+                progress.position(),
+                progress.duration(),
+                shared.scrub_preview(),
+                shared.scrub_dragging(),
+            )
+        };
         let progress = match scrub {
             Some((fraction, _)) => fraction as f64,
             None if duration.is_zero() => 0.0_f64,
@@ -119,6 +161,47 @@ impl gpui::Render for PlayerProgressView {
         };
         let shown_position = scrub.map(|(_, target)| target).unwrap_or(position);
         let progress_ratio = progress as f32;
+
+        // 与 20Hz 进度 tick 对齐的插值：拖动时零延迟；seek / 循环这种大跳变直接跳，
+        // 否则 48ms 的反向扫动会比跳变本身更显眼。
+        let jumped = (progress_ratio - self.last_target_ratio).abs() > 0.08;
+        self.last_target_ratio = progress_ratio;
+        let fill_motion = if scrub_dragging || jumped {
+            Transition::new(Duration::ZERO)
+        } else {
+            Transition::new(Duration::from_millis(48)).easing(Easing::CubicBezier {
+                x1: 0.25,
+                y1: 0.1,
+                x2: 0.25,
+                y2: 1.0,
+            })
+        };
+        let fill_ratio = transition(
+            ("player-progress", "fill"),
+            progress_ratio,
+            fill_motion,
+            window,
+            cx,
+        );
+
+        let hover_entity = cx.entity().downgrade();
+        let immersive = self.immersive;
+        let bubble = if immersive || duration.is_zero() {
+            None
+        } else if scrub_dragging {
+            scrub.map(|(fraction, target)| (fraction, target))
+        } else {
+            self.hover
+                .map(|fraction| (fraction, duration.mul_f32(fraction)))
+        };
+        let total_label = if self.show_remaining {
+            format!("-{}", clock(duration.saturating_sub(shown_position)))
+        } else {
+            clock(duration)
+        };
+        let time_width = self.time_width;
+        let time_padding = self.time_padding;
+        let time_font_size = metrics::text_px(self.time_font_size);
 
         div()
             .absolute()
@@ -129,12 +212,10 @@ impl gpui::Render for PlayerProgressView {
                 canvas(
                     move |_, _, _| {},
                     move |bounds, _, window, _| {
-                        paint_player_progress(
-                            window,
-                            bounds,
-                            progress_ratio,
-                            PLAYER_PROGRESS_RADIUS,
-                        );
+                        paint_player_progress(window, bounds, fill_ratio, PLAYER_PROGRESS_RADIUS);
+                        if !immersive {
+                            register_progress_hover(window, &hover_entity, bounds);
+                        }
                     },
                 )
                 .absolute()
@@ -146,29 +227,71 @@ impl gpui::Render for PlayerProgressView {
                     .inset_0()
                     .flex()
                     .items_center()
+                    .font_features(tabular_figures())
+                    .when(scrub_dragging, |el| el.opacity(0.4))
                     .child(
                         div()
                             .relative()
-                            .w(px(self.time_width))
+                            .w(px(time_width))
                             .flex_shrink_0()
-                            .pl(px(self.time_padding))
-                            .text_size(metrics::text_px(self.time_font_size))
+                            .pl(px(time_padding))
+                            .text_size(time_font_size)
                             .text_color(metrics::text())
                             .child(clock(shown_position)),
                     )
                     .child(
                         div()
-                            .relative()
                             .ml_auto()
-                            .w(px(self.time_width))
+                            .w(px(time_width))
                             .flex_shrink_0()
-                            .pr(px(self.time_padding))
-                            .text_right()
-                            .text_size(metrics::text_px(self.time_font_size))
+                            .pr(px(time_padding))
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .text_size(time_font_size)
                             .text_color(metrics::text())
-                            .child(clock(duration)),
+                            .child(
+                                div()
+                                    .id("player-progress-total")
+                                    .cursor_pointer()
+                                    // 只让时间文本吞掉鼠标命中，保留其余区域可拖动。
+                                    .occlude()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_remaining = !this.show_remaining;
+                                        cx.notify();
+                                    }))
+                                    .child(total_label),
+                            ),
                     ),
             )
+            .when_some(bubble, |el, (fraction, target)| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(-28.0))
+                        .left(relative(fraction))
+                        .ml(px(-26.0))
+                        .w(px(52.0))
+                        .h(px(22.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(999.0))
+                        .bg(metrics::cover_white())
+                        .shadow(vec![BoxShadow {
+                            color: metrics::alpha(0x00000024),
+                            offset: point(px(0.0), px(4.0)),
+                            blur_radius: px(12.0),
+                            spread_radius: px(0.0),
+                            inset: false,
+                        }])
+                        .text_size(metrics::text_px(11.0))
+                        .font_weight(FontWeight(600.0))
+                        .font_features(tabular_figures())
+                        .text_color(metrics::color(0x1D1D1F))
+                        .child(clock(target)),
+                )
+            })
     }
 }
 
@@ -681,8 +804,10 @@ impl super::AppView {
         // 收藏当前歌曲 220ms；每个按钮按自己的 id 读取独立悬停进度。
         let transparent = metrics::alpha(0x00000000);
         let prev_t = hover_progress("player-previous", 180, window, cx);
+        let seek_back_t = hover_progress("player-seek-back", 180, window, cx);
         let play_t = hover_progress("player-play", 180, window, cx);
         let next_t = hover_progress("player-next", 180, window, cx);
+        let seek_forward_t = hover_progress("player-seek-forward", 180, window, cx);
         let play_mode_t = hover_progress("player-play-mode", 260, window, cx);
         let queue_t = hover_progress("player-queue", 260, window, cx);
         let desktop_lyrics_t = hover_progress("player-desktop-lyrics", 260, window, cx);
@@ -746,9 +871,18 @@ impl super::AppView {
         self.volume_control.update(cx, |view, cx| {
             view.set_layout(icon_width, control_height, immersive, cx);
         });
-        // 上一首 / 播放 / 下一首是一个整体，宽度按 1 : 2 : 1 分配。
-        let transport_side_width = if player_width <= 650.0 { 24.0 } else { 36.0 };
-        let transport_play_width = transport_side_width * 2.0;
+        // 播放控制组 5 个按钮的宽度比：1 : 2 : 3 : 2 : 1。
+        // 中宽度时收窄基础宽度，避免挤压进度条。
+        let transport_unit = if compact_player {
+            18.0
+        } else if player_width <= 900.0 {
+            20.0
+        } else {
+            24.0
+        };
+        let transport_seek_width = transport_unit;
+        let transport_side_width = transport_unit * 2.0;
+        let transport_play_width = transport_unit * 3.0;
         let transport_surface = |width: f32, background: Hsla, button: Button| -> AnyElement {
             div()
                 .w(px(width))
@@ -781,8 +915,9 @@ impl super::AppView {
             13.0
         };
         let time_font_size = if compact_player { 9.0 } else { 10.0 };
-        self.player_progress.update(cx, |view, _| {
+        self.player_progress.update(cx, |view, cx| {
             view.set_metrics(control_height, time_width, time_padding, time_font_size);
+            view.set_immersive(immersive, cx);
         });
 
         div()
@@ -940,6 +1075,7 @@ impl super::AppView {
                 div()
                     .id("player-progress")
                     .relative()
+                    .cursor_pointer()
                     .flex_basis(relative(0.0))
                     .flex_grow(2.0)
                     .flex_shrink(1.0)
@@ -947,14 +1083,13 @@ impl super::AppView {
                     .h(px(control_height))
                     .flex()
                     .items_center()
-                    .overflow_hidden()
                     .rounded(px(PLAYER_PROGRESS_RADIUS))
                     .bg(metrics::surface_control())
                     .when(has_track, |el| {
                         el.hover(|style| style.bg(metrics::surface_hover()))
                     })
-                    // 进度填充与时间交给独立 Entity；父视图不读取 ProgressState。
-                    .child(self.player_progress.clone())
+                    // 拖动热区先绘制：时间标签的命中区域才能盖在它上面，
+                    // 点击右端时间只切换总时长 / 剩余时间，不会误触发 seek。
                     // 没有歌曲时不注册进度拖动热区，只显示空进度。
                     .when(has_track, |el| {
                         let view = cx.entity();
@@ -974,7 +1109,9 @@ impl super::AppView {
                             .absolute()
                             .inset_0(),
                         )
-                    }),
+                    })
+                    // 进度填充、时间与悬停气泡交给独立 Entity；父视图不读取 ProgressState。
+                    .child(self.player_progress.clone()),
             )
             .child(
                 div()
@@ -987,6 +1124,37 @@ impl super::AppView {
                     .px(px(4.0))
                     .rounded(px(15.0))
                     .bg(metrics::surface_control())
+                    .child(
+                        Button::new("player-seek-back")
+                            .custom(hover_variant(
+                                seek_back_t,
+                                transparent,
+                                metrics::surface_hover(),
+                                metrics::player_control(),
+                                metrics::text(),
+                                metrics::active_black(),
+                                cx,
+                            ))
+                            .icon(Icon::new(IconName::Rewind).with_size(px(15.0)))
+                            .tooltip(t!("player.seek_back"))
+                            .accessibility_label(t!("player.seek_back"))
+                            .w(px(transport_seek_width))
+                            .h(px(control_height))
+                            .min_w(px(transport_seek_width))
+                            .p(px(0.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if has_track {
+                                    let target = this
+                                        .progress
+                                        .read(cx)
+                                        .position()
+                                        .saturating_sub(TRANSPORT_SEEK_STEP);
+                                    this.send_command(PlayerControllerCommand::Seek {
+                                        position: target,
+                                    });
+                                }
+                            })),
+                    )
                     .child(
                         Button::new("player-previous")
                             .custom(hover_variant(
@@ -1072,6 +1240,46 @@ impl super::AppView {
                             .on_click(cx.listener(move |this, _, _, _| {
                                 if has_track {
                                     this.send_command(PlayerControllerCommand::Next);
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("player-seek-forward")
+                            .custom(hover_variant(
+                                seek_forward_t,
+                                transparent,
+                                metrics::surface_hover(),
+                                metrics::player_control(),
+                                metrics::text(),
+                                metrics::active_black(),
+                                cx,
+                            ))
+                            .icon(Icon::new(IconName::FastForward).with_size(px(15.0)))
+                            .tooltip(t!("player.seek_forward"))
+                            .accessibility_label(t!("player.seek_forward"))
+                            .w(px(transport_seek_width))
+                            .h(px(control_height))
+                            .min_w(px(transport_seek_width))
+                            .p(px(0.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if has_track {
+                                    let target = {
+                                        let progress = this.progress.read(cx);
+                                        let position = progress.position();
+                                        let duration = progress.duration();
+                                        if duration.is_zero() {
+                                            None
+                                        } else {
+                                            Some(
+                                                (position + TRANSPORT_SEEK_STEP).min(duration),
+                                            )
+                                        }
+                                    };
+                                    if let Some(target) = target {
+                                        this.send_command(PlayerControllerCommand::Seek {
+                                            position: target,
+                                        });
+                                    }
                                 }
                             })),
                     ),
@@ -1568,6 +1776,53 @@ fn paint_player_progress(window: &mut Window, bounds: Bounds<Pixels>, progress: 
     if let Some(remaining) = progress_remaining_path(bounds, x_cut, radius) {
         window.paint_path(remaining, metrics::player_progress_remaining());
     }
+}
+
+/// 悬停预览：只更新进度视图自己的 hover 比例，不写回 `SharedState`。
+/// 监听随每帧重注册，指针离开窗口时也会清空。
+fn register_progress_hover(
+    window: &mut Window,
+    view: &WeakEntity<PlayerProgressView>,
+    bounds: Bounds<Pixels>,
+) {
+    let left = bounds.left().as_f32();
+    let top = bounds.top().as_f32();
+    let width = bounds.size.width.as_f32().max(1.0);
+    let bottom = bounds.bottom().as_f32();
+
+    let move_view = view.clone();
+    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+        if phase != DispatchPhase::Bubble {
+            return;
+        }
+        let x = event.position.x.as_f32();
+        let y = event.position.y.as_f32();
+        let inside = x >= left && x < left + width && y >= top && y < bottom;
+        let next = inside.then(|| ((x - left) / width).clamp(0.0, 1.0));
+        let _ = move_view.update(cx, |this, cx| {
+            let changed = match (this.hover, next) {
+                (Some(a), Some(b)) => (a - b).abs() > f32::EPSILON,
+                (None, None) => false,
+                _ => true,
+            };
+            if changed {
+                this.hover = next;
+                cx.notify();
+            }
+        });
+    });
+
+    let exit_view = view.clone();
+    window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+        if phase != DispatchPhase::Bubble {
+            return;
+        }
+        let _ = exit_view.update(cx, |this, cx| {
+            if this.hover.take().is_some() {
+                cx.notify();
+            }
+        });
+    });
 }
 
 /// 与 HTML 的 `setPointerCapture` 等价：按下时开始拖拽，之后窗口里任何位置的

@@ -372,6 +372,12 @@ player.play:
 player.next:
   en: Next
   zh-CN: 下一首
+player.seek_back:
+  en: Back 10 seconds
+  zh-CN: 后退 10 秒
+player.seek_forward:
+  en: Forward 10 seconds
+  zh-CN: 前进 10 秒
 player.shuffle:
   en: Shuffle
   zh-CN: 随机播放
