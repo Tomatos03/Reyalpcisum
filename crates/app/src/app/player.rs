@@ -864,7 +864,7 @@ impl super::AppView {
             Icon::new(IconName::Heart)
         };
 
-        let bar_height = if compact_player { 76.0 } else { 84.0 };
+        // 播放条高度与内容区底部留白共用 `layout.player_bar_height`。
         let control_height = if compact_player { 58.0 } else { 64.0 };
         // 音量杯的展开动画与指针/键盘监听都在 VolumeControlView 内部；
         // 父视图只同步布局尺寸与低频的沉浸页开关。
@@ -922,7 +922,7 @@ impl super::AppView {
 
         div()
             .w_full()
-            .h(px(bar_height))
+            .h(px(layout.player_bar_height))
             .absolute()
             .left_0()
             .right_0()

@@ -25,7 +25,10 @@ pub struct Layout {
     pub titlebar_height: f32,
     pub content_padding_x: f32,
     pub content_padding_top: f32,
+    /// 内容区底部留白 = 播放条当前高度 + `PLAYER_BOTTOM_GAP`。
     pub content_padding_bottom: f32,
+    /// 悬浮播放条的当前高度（参考稿单位），内容留白由它派生。
+    pub player_bar_height: f32,
     pub album_columns: usize,
     pub quick_columns: usize,
     /// 窄窗口（≤650）时切到单列/精简版式，对齐参考稿的媒体查询。
@@ -50,6 +53,7 @@ impl Layout {
         let compact_sidebar = viewport_width <= 900.0;
         let small_window = viewport_width <= 650.0;
         let scale = scale_for_width(viewport_width);
+        let player_bar_height = player_bar_height(viewport_width);
 
         Self {
             fullscreen,
@@ -81,7 +85,9 @@ impl Layout {
             } else {
                 39.0
             },
-            content_padding_bottom: 60.0,
+            // 底部留白永远跟着播放条走，避免悬浮条盖住最后一行内容。
+            content_padding_bottom: player_bar_height + PLAYER_BOTTOM_GAP,
+            player_bar_height,
             album_columns: if small_window {
                 2
             } else if compact_sidebar {
@@ -94,6 +100,18 @@ impl Layout {
             quick_columns: if small_window { 2 } else { 3 },
             small: small_window,
         }
+    }
+}
+
+/// 播放条与内容区底部之间的固定安全间距（参考稿单位）。
+pub const PLAYER_BOTTOM_GAP: f32 = 12.0;
+
+/// 悬浮播放条的高度（参考稿单位）；渲染与内容底部留白共用这一个来源。
+pub fn player_bar_height(viewport_width: f32) -> f32 {
+    if viewport_width <= 650.0 {
+        76.0
+    } else {
+        84.0
     }
 }
 
@@ -492,6 +510,21 @@ mod tests {
         assert_eq!(small.titlebar_height, 50.0);
         assert_eq!(small.content_padding_x, 18.0);
         assert!(small.small);
+    }
+
+    #[test]
+    fn content_padding_bottom_tracks_player_bar_height() {
+        // 宽窗口：84 高播放条 + 12 安全间距。
+        assert_eq!(player_bar_height(1480.0), 84.0);
+        let wide = layout(1480.0);
+        assert_eq!(wide.player_bar_height, 84.0);
+        assert_eq!(wide.content_padding_bottom, 96.0);
+
+        // 紧凑窗口：76 高播放条 + 12 安全间距。
+        assert_eq!(player_bar_height(640.0), 76.0);
+        let small = layout(640.0);
+        assert_eq!(small.player_bar_height, 76.0);
+        assert_eq!(small.content_padding_bottom, 88.0);
     }
 
     #[test]
