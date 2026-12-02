@@ -12,7 +12,7 @@ use gpui::assets::IconName;
 use gpui::base::{
     h_flex, transition, v_virtual_list, Easing, StyledExt as _, Transition, VirtualListScrollHandle,
 };
-use gpui::component::Icon;
+use gpui::component::{tooltip::Tooltip, Icon};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     canvas, div, img, point, px, relative, size, AnyElement, BoxShadow, Context, DispatchPhase,
@@ -21,7 +21,6 @@ use gpui::{
     ObjectFit, ParentElement as _, Size, StatefulInteractiveElement as _, StyleRefinement,
     Styled as _, StyledImage as _, Subscription, Window,
 };
-use reyalpcisum_core::library::queue::RepeatMode;
 use reyalpcisum_core::player::controller::PlayerControllerCommand;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -33,7 +32,7 @@ use super::state::{lyric_segments, ProgressState, SharedState};
 
 /// 沉浸页辅助按钮的背景/前景色过渡时长（HTML `.overlay-icon-button` 等 180ms）。
 const ICON_MOTION_MS: u64 = 180;
-use super::player::volume_icon;
+use super::player::{volume_icon, PlaybackMode, TRANSPORT_SEEK_STEP};
 use super::volume::{ratio_from_y, VolumeDragSource, VolumeState};
 
 /// 竖向音量条的高度（HTML `.volume-range-control`）。
@@ -721,6 +720,7 @@ fn immersive_icon_button<V, F>(
     side: f32,
     color: Hsla,
     dim: bool,
+    tooltip: String,
     action: F,
     window: &mut Window,
     cx: &mut Context<V>,
@@ -755,6 +755,7 @@ where
         .when(dim, |el| el.opacity(0.42))
         .bg(bg)
         .active(move |style| style.bg(m::alpha(0xFFFFFF30)).opacity(pressed_opacity))
+        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
         .on_hover(move |hovered, _, cx| set_hovered(cx, id, *hovered))
         .on_click(cx.listener(move |this, _, window, cx| action(this, window, cx)))
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -830,6 +831,7 @@ impl gpui::Render for ImmersiveVolumeView {
             36.0 * s,
             m::alpha(0xFFFFFFC2),
             false,
+            t!("player.volume", volume = percent).to_string(),
             |this: &mut ImmersiveVolumeView, _, cx| {
                 let open = !this.shared.read(cx).immersive_volume_open();
                 this.shared.update(cx, |shared, cx| {
@@ -955,6 +957,11 @@ impl super::AppView {
         let text = move |value: f32| px(value * s + 3.0);
         // 参考稿 650px 断点：沉浸页从左右双栏改为上下堆叠。
         let narrow = window.viewport_size().width.as_f32() <= 650.0;
+        let fullscreen_tooltip = if window.is_fullscreen() {
+            t!("immersive.exit_fullscreen").to_string()
+        } else {
+            t!("immersive.enter_fullscreen").to_string()
+        };
         // 歌词、进度与音量浮层都由独立子 Entity 渲染；这里不读取音量值。
         let (player, favorite) = {
             let shared = self.shared.read(cx);
@@ -962,8 +969,9 @@ impl super::AppView {
         };
         let has_song = player.song_id().is_some();
         let playing = player.state().is_playing();
-        let repeat = player.repeat();
-        let shuffle = player.shuffle();
+        // 三态与图标完全复用底部条；默认（repeat=All, shuffle=false）为列表循环。
+        let playback_mode = PlaybackMode::from_state(player.shuffle(), player.repeat());
+        let mode_tooltip = playback_mode.label();
 
         let title = player
             .track()
@@ -1068,20 +1076,20 @@ impl super::AppView {
                 .into_any_element(),
         };
 
-        let next_repeat = match repeat {
-            RepeatMode::None => RepeatMode::All,
-            RepeatMode::All => RepeatMode::One,
-            RepeatMode::One => RepeatMode::None,
-        };
-        let repeat_icon = if repeat == RepeatMode::One {
-            IconName::Repeat1
-        } else {
-            IconName::Repeat
-        };
         let play_icon = if playing {
             IconName::Pause
         } else {
             IconName::Play
+        };
+        let play_tooltip = if playing {
+            t!("player.pause").to_string()
+        } else {
+            t!("player.play").to_string()
+        };
+        let favorite_tooltip = if favorite {
+            t!("player.remove_liked").to_string()
+        } else {
+            t!("player.add_liked").to_string()
         };
 
         let top_bar = div()
@@ -1100,7 +1108,11 @@ impl super::AppView {
                 38.0 * s,
                 m::alpha(0xFFFFFFB8),
                 false,
-                |_, window, _| window.toggle_fullscreen(),
+                fullscreen_tooltip,
+                |_, window, cx| {
+                    window.toggle_fullscreen();
+                    cx.notify();
+                },
                 window,
                 cx,
             ))
@@ -1111,6 +1123,7 @@ impl super::AppView {
                 38.0 * s,
                 m::alpha(0xFFFFFFB8),
                 false,
+                t!("immersive.collapse").to_string(),
                 |this, _, cx| {
                     this.shared.update(cx, |shared, cx| {
                         shared.set_show_lyrics(false);
@@ -1168,6 +1181,27 @@ impl super::AppView {
                         h_flex()
                             .items_center()
                             .gap(scaled(3.0))
+                            .child(immersive_icon_button(
+                                "immersive-play-mode",
+                                Icon::new(playback_mode.icon()),
+                                19.0 * s,
+                                36.0 * s,
+                                m::alpha(0xFFFFFFC2),
+                                false,
+                                mode_tooltip,
+                                move |this, _, _| {
+                                    // 顺序固定：先同步 shuffle，再同步 repeat，避免中间态被外部观察。
+                                    let (shuffle, repeat) = playback_mode.next().commands();
+                                    this.send_command(PlayerControllerCommand::SetShuffle {
+                                        enabled: shuffle,
+                                    });
+                                    this.send_command(PlayerControllerCommand::SetRepeat {
+                                        mode: repeat,
+                                    });
+                                },
+                                window,
+                                cx,
+                            ))
                             .child(
                                 self.immersive_volume.clone().cached(
                                     StyleRefinement::default()
@@ -1192,6 +1226,7 @@ impl super::AppView {
                                     m::alpha(0xFFFFFFC2)
                                 },
                                 false,
+                                favorite_tooltip,
                                 |this, _, cx| {
                                     this.toggle_like(cx);
                                 },
@@ -1205,6 +1240,7 @@ impl super::AppView {
                                 36.0 * s,
                                 m::alpha(0xFFFFFFC2),
                                 !has_song,
+                                t!("immersive.add_to_queue").to_string(),
                                 |this, _, cx| {
                                     let Some(song_id) = this.shared.read(cx).player().song_id()
                                     else {
@@ -1239,20 +1275,23 @@ impl super::AppView {
                     .justify_center()
                     .gap(scaled(10.0))
                     .child(immersive_icon_button(
-                        "immersive-repeat",
-                        Icon::new(repeat_icon),
+                        "immersive-seek-back",
+                        Icon::new(IconName::Rewind),
                         19.0 * s,
                         36.0 * s,
-                        if repeat == RepeatMode::None {
-                            m::alpha(0xFFFFFFA3)
-                        } else {
-                            m::immersive_text()
-                        },
-                        false,
-                        move |this, _, _| {
-                            this.send_command(PlayerControllerCommand::SetRepeat {
-                                mode: next_repeat,
-                            });
+                        m::alpha(0xFFFFFFA3),
+                        !has_song,
+                        t!("player.seek_back").to_string(),
+                        move |this, _, cx| {
+                            if has_song {
+                                let target = {
+                                    let progress = this.progress.read(cx);
+                                    progress.position().saturating_sub(TRANSPORT_SEEK_STEP)
+                                };
+                                this.send_command(PlayerControllerCommand::Seek {
+                                    position: target,
+                                });
+                            }
                         },
                         window,
                         cx,
@@ -1264,6 +1303,7 @@ impl super::AppView {
                         36.0 * s,
                         m::alpha(0xFFFFFFA3),
                         !has_song,
+                        t!("player.previous").to_string(),
                         move |this, _, _| {
                             if has_song {
                                 this.send_command(PlayerControllerCommand::Previous);
@@ -1279,6 +1319,7 @@ impl super::AppView {
                         52.0 * s,
                         m::immersive_text(),
                         !has_song,
+                        play_tooltip,
                         move |this, _, cx| {
                             if has_song {
                                 this.toggle_playback(cx);
@@ -1294,6 +1335,7 @@ impl super::AppView {
                         36.0 * s,
                         m::alpha(0xFFFFFFA3),
                         !has_song,
+                        t!("player.next").to_string(),
                         move |this, _, _| {
                             if has_song {
                                 this.send_command(PlayerControllerCommand::Next);
@@ -1303,20 +1345,31 @@ impl super::AppView {
                         cx,
                     ))
                     .child(immersive_icon_button(
-                        "immersive-shuffle",
-                        Icon::new(IconName::Shuffle),
+                        "immersive-seek-forward",
+                        Icon::new(IconName::FastForward),
                         19.0 * s,
                         36.0 * s,
-                        if shuffle {
-                            m::immersive_text()
-                        } else {
-                            m::alpha(0xFFFFFFA3)
-                        },
-                        false,
-                        move |this, _, _| {
-                            this.send_command(PlayerControllerCommand::SetShuffle {
-                                enabled: !shuffle,
-                            });
+                        m::alpha(0xFFFFFFA3),
+                        !has_song,
+                        t!("player.seek_forward").to_string(),
+                        move |this, _, cx| {
+                            if has_song {
+                                let target = {
+                                    let progress = this.progress.read(cx);
+                                    let position = progress.position();
+                                    let duration = progress.duration();
+                                    if duration.is_zero() {
+                                        None
+                                    } else {
+                                        Some((position + TRANSPORT_SEEK_STEP).min(duration))
+                                    }
+                                };
+                                if let Some(target) = target {
+                                    this.send_command(PlayerControllerCommand::Seek {
+                                        position: target,
+                                    });
+                                }
+                            }
                         },
                         window,
                         cx,

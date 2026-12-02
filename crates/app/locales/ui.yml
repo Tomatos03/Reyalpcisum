@@ -422,6 +422,18 @@ immersive.added_to_queue:
 immersive.choose_song:
   en: Choose a song from your library to start listening.
   zh-CN: 从音乐库中选择一首歌曲开始播放。
+immersive.enter_fullscreen:
+  en: Enter fullscreen
+  zh-CN: 进入全屏
+immersive.exit_fullscreen:
+  en: Exit fullscreen
+  zh-CN: 退出全屏
+immersive.collapse:
+  en: Collapse player
+  zh-CN: 收起播放器
+immersive.add_to_queue:
+  en: Add current song to queue
+  zh-CN: 将当前歌曲加入播放队列
 
 # Albums
 albums.sign_in_hint:

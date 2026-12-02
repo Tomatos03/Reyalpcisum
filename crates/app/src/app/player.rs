@@ -56,8 +56,8 @@ pub(super) fn clock(duration: Duration) -> String {
         .to_string()
 }
 
-/// 播放条左右跳转按钮的步长。
-const TRANSPORT_SEEK_STEP: Duration = Duration::from_secs(10);
+/// 播放条与沉浸页左右跳转按钮共用的步长。
+pub(super) const TRANSPORT_SEEK_STEP: Duration = Duration::from_secs(10);
 
 /// 时间文本使用等宽数字，避免 `1:09 → 1:10` 时整行抖动。
 fn tabular_figures() -> FontFeatures {
@@ -587,10 +587,10 @@ fn hover_progress<V>(
     )
 }
 
-/// 底部播放条的播放模式三态：列表循环 → 单曲循环 → 随机播放。
+/// 播放条与沉浸页共用的播放模式三态：列表循环 → 单曲循环 → 随机播放。
 /// 下一态总是由当前 `PlayerSnapshot` 推导，视图不保存本地副本。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PlaybackMode {
+pub(super) enum PlaybackMode {
     ListLoop,
     SingleLoop,
     Shuffle,
@@ -598,7 +598,7 @@ enum PlaybackMode {
 
 impl PlaybackMode {
     /// 随机优先于循环；`RepeatMode::None` 与 `All` 都显示为列表循环。
-    fn from_state(shuffle: bool, repeat: RepeatMode) -> Self {
+    pub(super) fn from_state(shuffle: bool, repeat: RepeatMode) -> Self {
         if shuffle {
             Self::Shuffle
         } else if repeat == RepeatMode::One {
@@ -608,7 +608,7 @@ impl PlaybackMode {
         }
     }
 
-    fn next(self) -> Self {
+    pub(super) fn next(self) -> Self {
         match self {
             Self::ListLoop => Self::SingleLoop,
             Self::SingleLoop => Self::Shuffle,
@@ -617,7 +617,7 @@ impl PlaybackMode {
     }
 
     /// 切换到该模式需要发送的 `(shuffle, repeat)`；调用方先发 shuffle 再发 repeat。
-    fn commands(self) -> (bool, RepeatMode) {
+    pub(super) fn commands(self) -> (bool, RepeatMode) {
         match self {
             Self::ListLoop => (false, RepeatMode::All),
             Self::SingleLoop => (false, RepeatMode::One),
@@ -625,7 +625,7 @@ impl PlaybackMode {
         }
     }
 
-    fn icon(self) -> IconName {
+    pub(super) fn icon(self) -> IconName {
         match self {
             Self::ListLoop => IconName::Repeat,
             Self::SingleLoop => IconName::Repeat1,
@@ -633,8 +633,8 @@ impl PlaybackMode {
         }
     }
 
-    /// tooltip 与 accessibility label 共用当前模式名。
-    fn label(self) -> String {
+    /// tooltip 与 accessibility label 共用当前模式名；沉浸页也复用这段文案。
+    pub(super) fn label(self) -> String {
         match self {
             Self::ListLoop => t!("player.mode_repeat_all").to_string(),
             Self::SingleLoop => t!("player.mode_repeat_one").to_string(),
