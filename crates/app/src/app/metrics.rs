@@ -375,19 +375,9 @@ pub fn button_subtle_foreground() -> Hsla {
     themed(secondary(), button_foreground())
 }
 
-/// 弱强调文字按钮前景：浅色保留次级文字色，深色为纯白。
-pub fn button_muted_foreground() -> Hsla {
-    themed(muted(), button_foreground())
-}
-
 /// 危险操作按钮前景：浅色保留原白字，深色同样为纯白。
 pub fn button_destructive_foreground() -> Hsla {
     themed(destructive(), button_foreground())
-}
-
-/// 封面上的按钮文字：浅色沿用封面白，深色为纯白。
-pub fn button_cover_foreground() -> Hsla {
-    themed(cover_white(), button_foreground())
 }
 
 /// 蓝色实心按钮上的前景色。
@@ -748,9 +738,7 @@ mod tests {
         assert_eq!(button_neutral_foreground_hover(), color(0xFFFFFF));
         assert_eq!(button_accent_foreground(), color(0xFFFFFF));
         assert_eq!(button_subtle_foreground(), color(0xFFFFFF));
-        assert_eq!(button_muted_foreground(), color(0xFFFFFF));
         assert_eq!(button_destructive_foreground(), color(0xFFFFFF));
-        assert_eq!(button_cover_foreground(), color(0xFFFFFF));
         assert_eq!(primary_foreground(), color(0xFFFFFF));
         assert_eq!(destructive_foreground(), color(0xFFFFFF));
         // hover 两端都必须是白色，否则过渡会出现灰字闪烁。
@@ -769,9 +757,7 @@ mod tests {
         assert_eq!(button_neutral_foreground_hover(), text());
         assert_eq!(button_accent_foreground(), blue());
         assert_eq!(button_subtle_foreground(), secondary());
-        assert_eq!(button_muted_foreground(), muted());
         assert_eq!(button_destructive_foreground(), destructive());
-        assert_eq!(button_cover_foreground(), cover_white());
     }
 
     #[test]

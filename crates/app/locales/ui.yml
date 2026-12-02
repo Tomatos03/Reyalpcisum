@@ -534,9 +534,6 @@ common.loading_recommendations:
 common.loading_releases:
   en: Loading new releases...
   zh-CN: 正在加载新发行…
-common.loading_categories:
-  en: Loading genres...
-  zh-CN: 正在加载曲风…
 
 # Discover
 discover.eyebrow:
@@ -558,20 +555,20 @@ discover.hero_desc_style:
   en: A rotating selection from this genre.
   zh-CN: 该曲风下轮换的歌曲。
 discover.hero_tag_daily:
-  en: "Daily picks · %{count} songs"
-  zh-CN: "每日精选 · %{count} 首"
+  en: Daily picks
+  zh-CN: 每日精选
 discover.hero_tag_guest:
-  en: "Recommendations · %{count} songs"
-  zh-CN: "推荐 · %{count} 首"
+  en: Recommendations
+  zh-CN: 推荐
 discover.hero_tag_style:
-  en: "%{name} · %{count} songs"
-  zh-CN: "%{name} · %{count} 首"
+  en: "%{name} · Daily picks"
+  zh-CN: "%{name} · 每日精选"
 discover.hero_meta:
   en: "%{count} songs · %{minutes} min"
   zh-CN: "%{count} 首 · %{minutes} 分钟"
-discover.hero_label:
-  en: TRACKLIST
-  zh-CN: 推荐曲目
+discover.genre_filter:
+  en: Genre
+  zh-CN: 曲风
 discover.play_all:
   en: Play all
   zh-CN: 播放全部
@@ -605,9 +602,7 @@ discover.tags_note:
 discover.all:
   en: All
   zh-CN: 全部
-discover.browse_genre:
-  en: View genre
-  zh-CN: 查看曲风
+
 discover.no_playlists:
   en: No playlists to show
   zh-CN: 暂无歌单
@@ -620,15 +615,6 @@ discover.no_releases:
 discover.no_releases_hint:
   en: Check back soon for fresh albums.
   zh-CN: 稍后再来查看新专辑。
-discover.no_categories:
-  en: No genres available
-  zh-CN: 暂无曲风
-discover.no_categories_hint:
-  en: The catalog did not return any genres.
-  zh-CN: 曲库未返回任何曲风。
-discover.explore_mood:
-  en: Explore by genre
-  zh-CN: 按曲风探索
 
 # Favorites
 favorites.nothing_to_play:
@@ -1028,9 +1014,7 @@ queue.move_down:
 queue.track_number:
   en: "Track %{id}"
   zh-CN: "第 %{id} 首"
-discover.browse_category:
-  en: "Browse %{category}"
-  zh-CN: "浏览 %{category}"
+
 discover.sign_in_hint:
   en: Sign in for personalized recommendations.
   zh-CN: 登录后获取个性化推荐。

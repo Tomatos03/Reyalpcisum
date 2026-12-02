@@ -30,6 +30,24 @@ use crate::app::component::*;
 /// 简介在头部最多占三行，超出部分通过全文弹窗阅读。
 const DESCRIPTION_MAX_LINES: usize = 3;
 
+/// 歌单封面在两种断点下的固定边长。桌面端按「所有元信息都在」的高度取值，
+/// 让右列能在封面高度内完整展示。
+const PLAYLIST_COVER_SIZE: f32 = 248.0;
+const PLAYLIST_COVER_SIZE_SMALL: f32 = 200.0;
+
+/// 右列各行的高度与间距（参考稿单位）。除简介外都按固定行高预算，
+/// 只有简介会在剩余高度里压缩，保证整列落在封面高度以内。
+const HERO_CREATOR_GAP: f32 = 6.0;
+const HERO_META_GAP: f32 = 8.0;
+const HERO_STATS_GAP: f32 = 8.0;
+const HERO_TAGS_GAP: f32 = 8.0;
+const HERO_DESCRIPTION_GAP: f32 = 8.0;
+const HERO_ACTIONS_GAP: f32 = 10.0;
+const HERO_ACTION_HEIGHT: f32 = 34.0;
+const HERO_CREATOR_AVATAR: f32 = 22.0;
+const HERO_STATS_ICON: f32 = 12.0;
+const HERO_TAG_PADDING_Y: f32 = 4.0;
+
 /// content_list_state 的 retry 只接受 fn 指针；当前歌单身份已存进视图状态。
 fn retry_playlist(this: &mut AppView, cx: &mut Context<AppView>) {
     this.load_playlist(cx);
@@ -107,7 +125,7 @@ fn avatar_circle(
 fn tag_chip(tag: &str) -> AnyElement {
     div()
         .px(px(10.0))
-        .py(px(4.0))
+        .py(px(HERO_TAG_PADDING_Y))
         .rounded_full()
         .bg(m::surface_control())
         .text_size(m::text_px(9.0))
@@ -143,7 +161,11 @@ impl AppView {
         };
         let track_count_label = format_count(track_count);
 
-        let cover_size = if small { 168.0 } else { 220.0 };
+        let cover_size = if small {
+            PLAYLIST_COVER_SIZE_SMALL
+        } else {
+            PLAYLIST_COVER_SIZE
+        };
         let cover_radius = if small {
             m::radius_lg().as_f32()
         } else {
@@ -189,34 +211,44 @@ impl AppView {
             .copied()
             .or_else(|| self.playlist_detail.songs.first().map(|song| song.id()));
 
-        let mut copy = div().min_w_0().flex_1().v_flex().child(
+        // 桌面端右列固定为封面高度，首尾对齐：信息齐全时靠行高预算正好了满，
+        // 缺少某些行时由 `justify_between` 把剩余空间均摊到行间，
+        // 保证标题顶住封面上缘、最后一个操作项压住封面下缘。
+        let mut copy = div().min_w_0().flex_1().v_flex();
+        if !small {
+            copy = copy.h(px(cover_size)).justify_between();
+        }
+        copy = copy.child(
             div()
+                .min_w_0()
                 .max_w(px(620.0))
-                .line_clamp(2)
-                .text_ellipsis()
-                .text_size(m::text_px(if small { 28.0 } else { 38.0 }))
-                .line_height(m::line_px(if small { 30.0 } else { 40.0 }))
-                .font_weight(FontWeight(680.0))
+                .truncate()
+                .text_size(m::text_px(if small { 22.0 } else { 34.0 }))
+                .line_height(m::line_px(if small { 24.0 } else { 37.0 }))
+                .font_weight(FontWeight(720.0))
+                .text_color(cx.theme().foreground)
                 .child(name.clone()),
         );
 
+        let has_creator = meta.creator.is_some();
         if let Some(creator) = meta.creator.as_ref() {
             copy = copy.child(
                 h_flex()
-                    .mt(px(12.0))
+                    .mt(px(HERO_CREATOR_GAP))
                     .items_center()
                     .gap(px(8.0))
                     .child(avatar_circle(
                         &self.images,
                         ("playlist-creator-avatar", creator.id()),
                         creator,
-                        22.0,
+                        HERO_CREATOR_AVATAR,
                     ))
                     .child(
                         div()
                             .min_w_0()
                             .truncate()
                             .text_size(m::text_px(12.0))
+                            .line_height(m::line_px(12.0))
                             .font_weight(FontWeight(600.0))
                             .child(creator.nickname().to_string()),
                     ),
@@ -234,10 +266,12 @@ impl AppView {
         if let Some(date) = format_date(meta.update_time_ms) {
             meta_parts.push(t!("playlist.updated_on", date = date).to_string());
         }
-        if !meta_parts.is_empty() {
+        let has_meta = !meta_parts.is_empty();
+        if has_meta {
             copy = copy.child(
                 div()
-                    .mt(px(8.0))
+                    .mt(px(HERO_META_GAP))
+                    .truncate()
                     .text_size(m::text_px(11.0))
                     .line_height(m::line_px(11.0))
                     .text_color(cx.theme().muted_foreground)
@@ -272,18 +306,55 @@ impl AppView {
             has_stats = true;
         }
         if has_stats {
-            copy = copy.child(stats.mt(px(10.0)));
+            copy = copy.child(stats.mt(px(HERO_STATS_GAP)));
         }
 
-        if !meta.tags.is_empty() {
+        let has_tags = !meta.tags.is_empty();
+        if has_tags {
             copy = copy.child(
                 h_flex()
-                    .mt(px(10.0))
+                    .mt(px(HERO_TAGS_GAP))
                     .flex_wrap()
                     .gap(px(6.0))
+                    .max_h(m::line_px(9.0) + px(HERO_TAG_PADDING_Y * 2.0))
+                    .overflow_hidden()
                     .children(meta.tags.iter().map(|tag| tag_chip(tag))),
             );
         }
+
+        // 右列必须整个压在封面高度以内：标题/作者/元信息/统计/标签/按钮都是固定
+        // 行高，剩下的高度全部留给简介，简介因此是唯一会被压缩的区块。
+        let title_line = m::line_px(if small { 24.0 } else { 37.0 }).as_f32();
+        let meta_line = m::line_px(11.0).as_f32();
+        let creator_line = px(HERO_CREATOR_AVATAR).as_f32();
+        let stats_line = meta_line.max(px(HERO_STATS_ICON).as_f32());
+        let tags_line = m::line_px(9.0).as_f32() + px(HERO_TAG_PADDING_Y * 2.0).as_f32();
+        let description_line = m::line_px(17.0).as_f32();
+        let cover_height = px(cover_size).as_f32();
+        let mut reserved = title_line;
+        if has_creator {
+            reserved += px(HERO_CREATOR_GAP).as_f32() + creator_line;
+        }
+        if has_meta {
+            reserved += px(HERO_META_GAP).as_f32() + meta_line;
+        }
+        if has_stats {
+            reserved += px(HERO_STATS_GAP).as_f32() + stats_line;
+        }
+        if has_tags {
+            reserved += px(HERO_TAGS_GAP).as_f32() + tags_line;
+        }
+        reserved += px(HERO_ACTIONS_GAP).as_f32() + px(HERO_ACTION_HEIGHT).as_f32();
+        // 堆叠布局下列宽不受封面限制，简介按上限展示。
+        let description_lines = if meta.description.is_empty() {
+            0
+        } else if small {
+            DESCRIPTION_MAX_LINES
+        } else {
+            let available = cover_height - reserved - px(HERO_DESCRIPTION_GAP).as_f32();
+            ((available / description_line).floor() as i32).clamp(1, DESCRIPTION_MAX_LINES as i32)
+                as usize
+        };
 
         // 简介宽度按 hero 的实际可用宽度估算，再用 clamp_description 预裁剪，
         // 修复 line_clamp 不跨显式换行限行的问题。
@@ -295,22 +366,22 @@ impl AppView {
         } else {
             (content_width - 2.0 * hero_padding - hero_gap - cover_size).max(0.0)
         };
-        let (description_text, description_truncated) = if meta.description.is_empty() {
+        let (description_text, description_truncated) = if description_lines == 0 {
             (String::new(), false)
         } else {
             clamp_description(
                 &meta.description,
                 copy_width.min(620.0),
                 11.0 + 3.0,
-                DESCRIPTION_MAX_LINES,
+                description_lines,
             )
         };
         if !description_text.is_empty() {
             copy = copy.child(
                 div()
-                    .mt(px(10.0))
+                    .mt(px(HERO_DESCRIPTION_GAP))
                     .max_w(px(620.0))
-                    .line_clamp(DESCRIPTION_MAX_LINES)
+                    .line_clamp(description_lines)
                     .text_ellipsis()
                     .text_size(m::text_px(11.0))
                     .line_height(m::line_px(17.0))
@@ -319,11 +390,15 @@ impl AppView {
             );
         }
 
-        let mut actions = h_flex().mt(px(14.0)).items_center().gap(px(9.0));
+        let mut actions = h_flex()
+            .mt(px(HERO_ACTIONS_GAP))
+            .items_center()
+            .gap(px(9.0));
         let mut has_actions = false;
         if let Some(first_id) = first_id {
             actions = actions.child(
                 detail_button(cx, window, "playlist-play", &t!("playlist.play"), true)
+                    .h(px(HERO_ACTION_HEIGHT))
                     .icon(Icon::new(IconName::Play).w(px(11.0)).h(px(11.0)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.play_playlist_song(first_id, cx);
@@ -333,12 +408,16 @@ impl AppView {
             has_actions = true;
         }
         if description_truncated {
+            // 实体按钮而不是纯链接：保留背景色，与播放按钮同一行高。
             actions = actions.child(
-                link_button(
+                detail_button(
                     cx,
+                    window,
                     "playlist-description-more",
                     &t!("common.view_description"),
+                    false,
                 )
+                .h(px(HERO_ACTION_HEIGHT))
                 .on_click(cx.listener(|this, _, _, cx| this.open_description(cx))),
             );
             has_actions = true;

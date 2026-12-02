@@ -1504,7 +1504,6 @@ impl AppView {
         self.discover.hero_state = HomeLoadState::Loading;
         self.discover.playlists_state = HomeLoadState::Loading;
         self.discover.albums_state = HomeLoadState::Loading;
-        self.discover.tags_state = HomeLoadState::Loading;
         self.discover.hero_cursor = 0;
         self.discover.hero_has_more = false;
         self.discover.playlist_cursor = 0;
@@ -1628,7 +1627,7 @@ impl AppView {
                         this.discover.albums_has_more = true;
                     }
 
-                    this.discover.tags_state = apply_discover_section(tags, signed_in, |tags| {
+                    apply_discover_section(tags, signed_in, |tags| {
                         this.discover.style_tags = tags;
                     });
                 }

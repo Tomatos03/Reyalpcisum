@@ -35,6 +35,13 @@ const COVER_TITLE_TEXT_SIZE: f32 = 12.0;
 const COVER_DETAIL_TEXT_SIZE: f32 = 10.0;
 const COVER_DETAIL_GAP: f32 = 4.0;
 
+/// 右下角播放徽标直径占方形封面边长的比例。
+const COVER_PLAY_BADGE_RATIO: f32 = 0.20;
+/// 播放/暂停图形在徽标内所占比例，徽标放大时图形同步缩放。
+const COVER_PLAY_GLYPH_RATIO: f32 = 0.38;
+/// 徽标到封面右边、底边的距离（参考稿单位）。
+const COVER_PLAY_BADGE_INSET: f32 = 16.0;
+
 /// 封面文字布局：标题与详情各自声明的行数。
 ///
 /// 行数是高度契约的唯一来源：卡片按它渲染，网格按同一个布局算行高，
@@ -291,10 +298,10 @@ impl RenderOnce for CoverCard {
         let mut badge = div()
             .id(ElementId::Name(format!("{prefix}-play-{id}").into()))
             .absolute()
-            .right(px(11.0))
-            .bottom(px(11.0))
-            .w(px(34.0))
-            .h(px(34.0))
+            .right(px(COVER_PLAY_BADGE_INSET))
+            .bottom(px(COVER_PLAY_BADGE_INSET))
+            .w(relative(COVER_PLAY_BADGE_RATIO))
+            .h(relative(COVER_PLAY_BADGE_RATIO))
             .rounded_full()
             .bg(m::cover_white())
             .flex()
@@ -316,8 +323,8 @@ impl RenderOnce for CoverCard {
                         }
                     },
                 )
-                .w(px(13.0))
-                .h(px(13.0)),
+                .w(relative(COVER_PLAY_GLYPH_RATIO))
+                .h(relative(COVER_PLAY_GLYPH_RATIO)),
             );
         // 只在徽标可见时挂监听：完全透明时不插入 hitbox，点击会落回卡片
         // 打开详情页，而不是被不可见按钮吞掉。

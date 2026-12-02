@@ -1,4 +1,4 @@
-//! Discover 页：问候、真实曲风场景、Hero 推荐、为你精选、新碟与按曲风探索。
+//! Discover 页：问候、真实曲风场景、Hero 推荐、为你精选与新碟。
 //!
 //! 数据来自 `docs/API.md` 中真实存在的 catalog 接口：
 //! - Hero：登录态 `recommend_songs`，游客态 `personalized_newsong`
@@ -10,27 +10,36 @@
 
 use rust_i18n::t;
 
+use gpui::assets::IconName;
 use gpui::base::{h_flex, Disableable as _, StyledExt as _};
 use gpui::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
-use gpui::component::ActiveTheme;
+use gpui::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui::component::{ActiveTheme, Icon};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, AnyElement, BoxShadow, Context, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window,
+    div, img, Anchor, AnyElement, BoxShadow, Context, FontWeight, InteractiveElement as _,
+    IntoElement, ObjectFit, ParentElement as _, Styled as _, StyledImage as _, Window,
 };
 use reyalpcisum_core::library::model::Song;
 
 // 参考稿像素在渲染时按窗口大小等比缩放。
 use super::super::metrics as m;
 use super::super::metrics::sp as px;
-use super::super::presentation::{cover_color, cover_mark};
-use super::super::state::{format_duration, DiscoverTab};
+
+use super::super::state::DiscoverTab;
 use super::super::{AppView, HomeLoadState};
 
 use crate::app::component::*;
 
 /// Discover 网格末尾到下一区块标题之间的留白（参考稿单位）。
 const DISCOVER_GRID_SECTION_GAP: f32 = 14.0;
+
+/// Hero 横幅高度上限：内容宽度的 23%，压矮横幅让下方「为你精选」露出首行网格。
+const DISCOVER_HERO_HEIGHT_RATIO: f32 = 0.23;
+/// Hero 横幅下限：宽度很窄时仍要放得下左侧文案。
+const DISCOVER_HERO_MIN_HEIGHT: f32 = 220.0;
+/// 曲风筛选菜单的最大高度（参考稿单位）：只露出少量选项，避免长列表铺满整屏。
+const DISCOVER_GENRE_MENU_MAX_HEIGHT: f32 = 180.0;
 
 fn discover_section_head(title: &str, trailing: Option<AnyElement>) -> AnyElement {
     h_flex()
@@ -58,221 +67,113 @@ fn discover_notice(cx: &mut Context<AppView>, text: &str) -> AnyElement {
         .into_any_element()
 }
 
-fn style_chip(
-    cx: &mut Context<AppView>,
-    window: &mut Window,
-    id: String,
-    label: &str,
-    active: bool,
-) -> Button {
-    let key = id.clone();
-    let t = page_hover_t(&key, window, cx, 250);
-    let _view = cx.entity();
-    let base = if active {
-        m::surface_raised()
-    } else {
-        m::soft_black()
-    };
-    let bg = m::mix(base, m::surface_hover(), t);
-    let foreground = if active {
-        m::button_neutral_foreground_hover()
-    } else {
-        m::button_muted_foreground()
-    };
-    let variant = ButtonCustomVariant::new(cx)
-        .color(bg)
-        .foreground(foreground)
-        .hover(bg)
-        .active(m::active_black())
-        .shadow(false);
-    Button::new(id)
-        .custom(variant)
-        .accessibility_label(label.to_string())
-        .label(label.to_string())
-        .h(px(29.0))
-        .px(px(13.0))
-        .rounded_full()
-        .text_size(m::text_px(10.0))
-        .font_weight(if active {
-            FontWeight(650.0)
-        } else {
-            FontWeight(500.0)
-        })
-        .on_hover(page_hover(&key))
-}
-
-fn style_tile(
-    cx: &mut Context<AppView>,
-    window: &mut Window,
-    tag_id: u64,
-    name: &str,
-    active: bool,
-) -> Button {
-    let id = format!("discover-style-{tag_id}");
-    let key = id.clone();
-    let t = page_hover_t(&key, window, cx, 300);
-    let _view = cx.entity();
-    let base = if active {
-        m::blue_soft()
-    } else {
-        m::soft_black()
-    };
-    let bg = m::mix(base, m::hover_black(), t);
-    let variant = ButtonCustomVariant::new(cx)
-        .color(bg)
-        .foreground(m::button_neutral_foreground_hover())
-        .hover(bg)
-        .active(m::active_black())
-        .shadow(false);
-    let color = cover_color(tag_id);
-    let mark = cover_mark(name, '♪');
-
-    Button::new(id)
-        .custom(variant)
-        .accessibility_label(t!("discover.browse_category", category = name))
-        .flex_1()
-        .min_w_0()
-        .h(px(64.0))
-        .p(px(11.0))
-        .rounded(m::radius_md())
-        .on_hover(page_hover(&key))
-        .child(
-            h_flex()
-                .w_full()
-                .items_center()
-                .gap(px(12.0))
-                .child(
-                    div()
-                        .w(px(42.0))
-                        .h(px(42.0))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(m::radius_sm())
-                        .bg(color)
-                        .text_size(m::text_px(15.0))
-                        .font_weight(FontWeight(700.0))
-                        .text_color(m::cover_white())
-                        .child(mark),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .child(
-                            div()
-                                .w_full()
-                                .truncate()
-                                .text_size(m::text_px(11.0))
-                                .font_weight(FontWeight(650.0))
-                                .child(name.to_string()),
-                        )
-                        .child(
-                            div()
-                                .mt(px(4.0))
-                                .w_full()
-                                .truncate()
-                                .text_size(m::text_px(10.0))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(t!("discover.browse_genre").to_string()),
-                        ),
-                ),
-        )
-}
-
-fn hero_track_row(
-    cx: &mut Context<AppView>,
-    window: &mut Window,
-    index: usize,
-    song: &Song,
-) -> Button {
-    let song_id = song.id();
-    let id = format!("discover-hero-track-{song_id}");
-    let key = id.clone();
-    let t = page_hover_t(&key, window, cx, 240);
-    let hovered = crate::app::motion::hovered_page(&key);
-    let bg = m::mix(m::alpha(0xFFFFFF00), m::alpha(0xFFFFFF12), t);
-    let variant = ButtonCustomVariant::new(cx)
-        .color(bg)
-        .foreground(m::button_cover_foreground())
-        .hover(bg)
-        .active(m::alpha(0xFFFFFF20))
-        .shadow(false);
-    let title = if song.title().is_empty() {
-        t!("common.unknown_title").to_string()
-    } else {
-        song.title().to_string()
-    };
-    let artist = if song.artist().is_empty() {
-        t!("common.unknown_artist").to_string()
-    } else {
-        song.artist().to_string()
-    };
-    let duration = format_duration(song.duration());
-    let marker = if hovered {
-        "▶".to_string()
-    } else {
-        (index + 1).to_string()
-    };
-
-    Button::new(id)
-        .custom(variant)
-        .accessibility_label(t!("common.play_title", title = &title))
+/// 无封面时的整卡背景：深色实心层，保证遮罩上的白字始终可读。
+fn hero_backdrop_placeholder() -> AnyElement {
+    div()
         .w_full()
-        .h(px(34.0))
-        .px(px(6.0))
-        .rounded(m::radius_sm())
-        .on_hover(page_hover(&key))
-        .child(
-            h_flex()
-                .w_full()
-                .items_center()
-                .gap(px(9.0))
-                .child(
-                    div()
-                        .w(px(18.0))
-                        .flex_shrink_0()
-                        .text_size(m::text_px(9.0))
-                        .text_color(m::alpha(0xFFFFFF66))
-                        .child(marker),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .truncate()
-                        .text_size(m::text_px(11.0))
-                        .font_weight(FontWeight(500.0))
-                        .text_color(m::cover_white())
-                        .child(title.clone()),
-                )
-                .child(
-                    div()
-                        .max_w(px(110.0))
-                        .flex_shrink_0()
-                        .truncate()
-                        .text_size(m::text_px(10.0))
-                        .text_color(m::alpha(0xFFFFFF80))
-                        .child(artist),
-                )
-                .child(
-                    div()
-                        .w(px(34.0))
-                        .flex_shrink_0()
-                        .text_right()
-                        .text_size(m::text_px(9.0))
-                        .text_color(m::alpha(0xFFFFFF5C))
-                        .child(duration),
-                ),
-        )
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.play_discover_song(song_id, cx);
-            cx.notify();
-        }))
+        .h_full()
+        .rounded(m::radius_2xl())
+        .bg(m::immersive_background())
+        .into_any_element()
+}
+
+fn hero_play_button(cx: &mut Context<AppView>, window: &mut Window) -> Button {
+    let key = "discover-hero-play";
+    let t = page_hover_t(key, window, cx, 300);
+    let bg = m::mix(
+        m::button_accent_background(),
+        m::button_accent_background_hover(),
+        t,
+    );
+    let variant = ButtonCustomVariant::new(cx)
+        .color(bg)
+        .foreground(m::button_foreground())
+        .hover(bg)
+        .active(m::button_accent_background_active())
+        .shadow(false);
+    Button::new(key)
+        .custom(variant)
+        .accessibility_label(t!("discover.play_all").to_string())
+        .icon(Icon::new(IconName::Play).w(px(20.0)).h(px(20.0)))
+        .w(px(54.0))
+        .h(px(54.0))
+        .rounded_full()
+        .on_hover(page_hover(key))
 }
 
 impl AppView {
+    fn discover_genre_filter(&self, cx: &mut Context<Self>) -> AnyElement {
+        let key = "discover-genre-filter";
+        // 静态实色胶囊：分得出卡片边界，压在封面上也保证文字对比。
+        // 选项控件不跟随指针变色：悬停保持同一底色。
+        let variant = ButtonCustomVariant::new(cx)
+            .color(m::button_neutral())
+            .foreground(m::button_neutral_foreground_hover())
+            .hover(m::button_neutral())
+            .active(m::button_neutral_active())
+            .shadow(false);
+        let label = match &self.discover.tab {
+            DiscoverTab::Daily => t!("discover.all").to_string(),
+            DiscoverTab::Style { name, .. } => name.clone(),
+        };
+
+        let view = cx.entity();
+        let tags = self.discover.style_tags.clone();
+        let tab = self.discover.tab.clone();
+        let daily_active = matches!(tab, DiscoverTab::Daily);
+
+        Button::new(key)
+            .custom(variant)
+            .accessibility_label(t!("discover.genre_filter").to_string())
+            .label(label)
+            .h(px(29.0))
+            .px(px(13.0))
+            .rounded_full()
+            .text_size(m::text_px(10.0))
+            .font_weight(FontWeight(600.0))
+            .dropdown_caret(true)
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                let mut menu = menu
+                    .scrollable(true)
+                    .max_h(px(DISCOVER_GENRE_MENU_MAX_HEIGHT))
+                    .item(
+                        PopupMenuItem::new(t!("discover.all").to_string())
+                            .checked(daily_active)
+                            .on_click({
+                                let view = view.clone();
+                                move |_, _, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.select_discover_tab(DiscoverTab::Daily, cx);
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                    );
+                for (tag_id, name) in tags.clone() {
+                    let active = matches!(
+                        &tab,
+                        DiscoverTab::Style { tag_id: id, .. } if *id == tag_id
+                    );
+                    let next = DiscoverTab::Style {
+                        tag_id,
+                        name: name.clone(),
+                    };
+                    menu = menu.item(PopupMenuItem::new(name).checked(active).on_click({
+                        let view = view.clone();
+                        move |_, _, cx| {
+                            let next = next.clone();
+                            view.update(cx, move |this, cx| {
+                                this.select_discover_tab(next, cx);
+                                cx.notify();
+                            });
+                        }
+                    }));
+                }
+                menu
+            })
+            .into_any_element()
+    }
+
     fn discover_hero_content(
         &self,
         tab: DiscoverTab,
@@ -292,9 +193,9 @@ impl AppView {
         let (tag, title, desc) = match &tab {
             DiscoverTab::Daily => {
                 let tag = if self.auth.auth_state.is_signed_in() {
-                    t!("discover.hero_tag_daily", count = count).to_string()
+                    t!("discover.hero_tag_daily").to_string()
                 } else {
-                    t!("discover.hero_tag_guest", count = count).to_string()
+                    t!("discover.hero_tag_guest").to_string()
                 };
                 (
                     tag,
@@ -303,26 +204,19 @@ impl AppView {
                 )
             }
             DiscoverTab::Style { name, .. } => (
-                t!("discover.hero_tag_style", name = name, count = count).to_string(),
+                t!("discover.hero_tag_style", name = name).to_string(),
                 name.clone(),
                 t!("discover.hero_desc_style").to_string(),
             ),
         };
         let meta = t!("discover.hero_meta", count = count, minutes = minutes).to_string();
 
-        let play_button =
-            primary_button(cx, window, "discover-hero-play", &t!("discover.play_all"))
-                .rounded_full()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.play_all_discover(cx);
-                    cx.notify();
-                }));
-
-        let copy = div()
+        let mut copy = div()
             .flex_1()
             .min_w_0()
             .v_flex()
             .justify_center()
+            .when(!small, |el| el.pr(px(28.0)))
             .child(
                 div()
                     .h_flex()
@@ -330,12 +224,12 @@ impl AppView {
                     .self_start()
                     .flex_shrink_0()
                     .rounded_full()
-                    .bg(m::blue_soft())
+                    .bg(m::button_accent_background())
                     .px(px(10.0))
                     .h(px(24.0))
                     .text_size(m::text_px(10.0))
                     .font_weight(FontWeight(600.0))
-                    .text_color(m::blue())
+                    .text_color(m::button_foreground())
                     .child(tag),
             )
             .child(
@@ -345,6 +239,7 @@ impl AppView {
                     .text_size(m::text_px(if small { 30.0 } else { 38.0 }))
                     .line_height(m::line_px(if small { 30.0 } else { 38.0 }))
                     .font_weight(FontWeight(680.0))
+                    .text_color(m::cover_white())
                     .child(title),
             )
             .child(
@@ -353,76 +248,32 @@ impl AppView {
                     .max_w(px(360.0))
                     .text_size(m::text_px(12.0))
                     .line_height(m::line_px(19.0))
-                    .text_color(cx.theme().muted_foreground)
+                    .text_color(m::alpha(0xFFFFFFB3))
                     .child(desc),
-            )
-            .child(
-                div()
-                    .mt(px(24.0))
-                    .h_flex()
-                    .items_center()
-                    .gap(px(9.0))
-                    .child(play_button),
             )
             .child(
                 div()
                     .mt(px(18.0))
                     .text_size(m::text_px(10.0))
-                    .text_color(m::muted())
+                    .text_color(m::alpha(0xFFFFFF99))
                     .child(meta),
             );
 
-        let rows = songs
-            .iter()
-            .enumerate()
-            .map(|(index, song)| hero_track_row(cx, window, index, song).into_any_element())
-            .collect::<Vec<_>>();
-        let track_list = div()
-            .id("discover-hero-tracks")
-            .v_flex()
-            .w_full()
-            .flex_1()
-            .min_h(px(0.0))
-            .max_h(px(if small { 220.0 } else { 300.0 }))
-            .overflow_y_scroll()
-            .children(rows);
-
-        let art = div()
-            .min_h(px(300.0))
-            .p(px(20.0))
-            .rounded(m::radius_xl())
-            .bg(m::immersive_background())
-            .v_flex()
-            .when(!small, |el| el.w(px(330.0)).flex_shrink_0())
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_start()
-                    .justify_between()
-                    .gap(px(16.0))
-                    .child(
-                        div()
-                            .text_size(m::text_px(9.0))
-                            .text_color(m::alpha(0xFFFFFF8C))
-                            .child(t!("discover.hero_label").to_string()),
-                    )
-                    .child(
-                        div()
-                            .text_size(m::text_px(46.0))
-                            .line_height(m::line_px(46.0))
-                            .font_weight(FontWeight(600.0))
-                            .text_color(m::cover_white())
-                            .child(count.to_string()),
-                    ),
-            )
-            .child(track_list);
+        if small {
+            copy = copy.child(div().mt(px(20.0)).w_full().h_flex().justify_end().child(
+                hero_play_button(cx, window).on_click(cx.listener(|this, _, _, cx| {
+                    this.play_all_discover(cx);
+                    cx.notify();
+                })),
+            ));
+        }
 
         let root = if small {
-            div().w_full().v_flex().gap(px(20.0))
+            div().w_full().v_flex()
         } else {
-            div().w_full().h_flex().items_stretch().gap(px(32.0))
+            div().w_full().h_full().v_flex()
         };
-        root.child(copy).child(art).into_any_element()
+        root.child(copy).into_any_element()
     }
 
     fn discover_hero_section(
@@ -433,6 +284,8 @@ impl AppView {
     ) -> AnyElement {
         let small = layout.small;
         let state = self.discover.hero_state.clone();
+        let show_play =
+            matches!(&state, HomeLoadState::Ready) && !self.discover.hero_songs.is_empty();
         let inner: AnyElement = match state {
             HomeLoadState::Idle | HomeLoadState::Loading => content_skeleton(
                 cx,
@@ -460,17 +313,93 @@ impl AppView {
             }
         };
 
-        div()
+        let hero_height =
+            (layout.content_width() * DISCOVER_HERO_HEIGHT_RATIO).max(DISCOVER_HERO_MIN_HEIGHT);
+        let genre_filter = self.discover_genre_filter(cx);
+
+        let mut card = div()
+            .relative()
             .w_full()
-            .mb(px(48.0))
-            .p(px(if small { 20.0 } else { 28.0 }))
+            .mb(px(24.0))
             .rounded(m::radius_2xl())
             .bg(m::surface_raised())
             .shadow(vec![
                 BoxShadow::new(px(0.0), px(4.0), m::alpha(0x00000012)).blur_radius(px(14.0))
             ])
-            .child(inner)
-            .into_any_element()
+            .overflow_hidden();
+
+        if !small {
+            card = card.h(px(hero_height));
+        }
+
+        // 封面铺满整张卡片，再压一层实色遮罩，保证白字在任何封面颜色上都清晰。
+        if show_play {
+            let cover = self
+                .discover
+                .hero_songs
+                .first()
+                .and_then(Song::cover_url)
+                .filter(|url| !url.is_empty());
+            let backdrop = match cover {
+                Some(url) => img(crate::app::image_url::backdrop(url))
+                    .image_cache(&self.images)
+                    .id("discover-hero-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .w_full()
+                    .h_full()
+                    .object_fit(ObjectFit::Cover)
+                    .rounded(m::radius_2xl())
+                    .with_fallback(hero_backdrop_placeholder)
+                    .into_any_element(),
+                None => div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(m::radius_2xl())
+                    .child(hero_backdrop_placeholder())
+                    .into_any_element(),
+            };
+            card = card.child(backdrop).child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(m::radius_2xl())
+                    .bg(m::alpha(0x00000099)),
+            );
+        }
+
+        if small {
+            card = card.child(
+                div()
+                    .relative()
+                    .w_full()
+                    .v_flex()
+                    .gap(px(16.0))
+                    .p(px(20.0))
+                    .child(div().w_full().h_flex().justify_end().child(genre_filter))
+                    .child(inner),
+            );
+        } else {
+            card = card
+                .child(div().relative().w_full().h_full().p(px(20.0)).child(inner))
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(20.0))
+                        .right(px(20.0))
+                        .child(genre_filter),
+                );
+            if show_play {
+                card = card.child(div().absolute().bottom(px(20.0)).right(px(20.0)).child(
+                    hero_play_button(cx, window).on_click(cx.listener(|this, _, _, cx| {
+                        this.play_all_discover(cx);
+                        cx.notify();
+                    })),
+                ));
+            }
+        }
+
+        card.into_any_element()
     }
 
     fn discover_playlist_section(
@@ -633,84 +562,6 @@ impl AppView {
             .into_any_element()
     }
 
-    fn discover_genre_section(
-        &self,
-        layout: &m::Layout,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let columns = layout.quick_columns.max(1);
-        let limit = (columns * 2).max(2);
-        let tags = self
-            .discover
-            .style_tags
-            .iter()
-            .take(limit)
-            .cloned()
-            .collect::<Vec<_>>();
-        let rows: Vec<AnyElement> = tags
-            .chunks(columns)
-            .map(|chunk| {
-                h_flex()
-                    .w_full()
-                    .gap(px(12.0))
-                    .children(chunk.iter().map(|(tag_id, name)| {
-                        let tag_id = *tag_id;
-                        let name = name.clone();
-                        let active = matches!(
-                            &self.discover.tab,
-                            DiscoverTab::Style { tag_id: id, .. } if *id == tag_id
-                        );
-                        style_tile(cx, window, tag_id, &name, active)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_discover_tab(
-                                    DiscoverTab::Style {
-                                        tag_id,
-                                        name: name.clone(),
-                                    },
-                                    cx,
-                                );
-                                cx.notify();
-                            }))
-                            .into_any_element()
-                    }))
-                    .into_any_element()
-            })
-            .collect();
-
-        let content = content_list_state(
-            cx,
-            &self.discover.tags_state,
-            &t!("common.loading_categories"),
-            ContentEmpty {
-                glyph: "⋯",
-                title: &t!("discover.no_categories"),
-                detail: &t!("discover.no_categories_hint"),
-                action: None,
-            },
-            "discover-tags-retry",
-            AppView::load_discover,
-            self.discover.style_tags.is_empty(),
-            ContentSkeleton::Grid {
-                cards: limit,
-                columns,
-            },
-            div()
-                .mb(px(37.0))
-                .v_flex()
-                .gap(px(12.0))
-                .children(rows)
-                .into_any_element(),
-        );
-
-        div()
-            .w_full()
-            .v_flex()
-            .child(discover_section_head(&t!("discover.explore_mood"), None))
-            .child(content)
-            .into_any_element()
-    }
-
     pub(super) fn render_discover_page(
         &self,
         layout: &m::Layout,
@@ -733,7 +584,7 @@ impl AppView {
         let head = div()
             .v_flex()
             .min_w_0()
-            .mb(px(24.0))
+            .mb(px(16.0))
             .child(
                 div()
                     .mb(px(8.0))
@@ -751,7 +602,7 @@ impl AppView {
             )
             .child(
                 div()
-                    .mt(px(10.0))
+                    .mt(px(4.0))
                     .max_w(px(520.0))
                     .text_size(m::text_px(12.0))
                     .line_height(m::line_px(18.0))
@@ -759,57 +610,12 @@ impl AppView {
                     .child(greeting),
             );
 
-        let daily_active = matches!(self.discover.tab, DiscoverTab::Daily);
-        let mut chips = h_flex()
-            .w_full()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.0))
-            .mb(px(26.0))
-            .child(
-                style_chip(
-                    cx,
-                    window,
-                    "discover-chip-all".to_string(),
-                    &t!("discover.all"),
-                    daily_active,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.select_discover_tab(DiscoverTab::Daily, cx);
-                    cx.notify();
-                })),
-            );
-        for (tag_id, name) in &self.discover.style_tags {
-            let tag_id = *tag_id;
-            let name = name.clone();
-            let active = matches!(
-                &self.discover.tab,
-                DiscoverTab::Style { tag_id: id, .. } if *id == tag_id
-            );
-            chips = chips.child(
-                style_chip(cx, window, format!("discover-chip-{tag_id}"), &name, active).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        this.select_discover_tab(
-                            DiscoverTab::Style {
-                                tag_id,
-                                name: name.clone(),
-                            },
-                            cx,
-                        );
-                        cx.notify();
-                    }),
-                ),
-            );
-        }
-
         div()
             .v_flex()
             .w_full()
             .child(head)
-            .child(chips)
             .child(self.discover_hero_section(layout, window, cx))
             .child(self.discover_playlist_section(layout, window, cx))
             .child(self.discover_album_section(layout, window, cx))
-            .child(self.discover_genre_section(layout, window, cx))
     }
 }

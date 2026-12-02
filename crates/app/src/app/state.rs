@@ -746,7 +746,6 @@ pub(super) struct DiscoverState {
     pub(super) hero_state: HomeLoadState,
     pub(super) playlists_state: HomeLoadState,
     pub(super) albums_state: HomeLoadState,
-    pub(super) tags_state: HomeLoadState,
     pub(super) revision: u64,
     /// 曲风标签与新碟的代际；切换场景不递增，避免取消仍在加载的辅助区块。
     pub(super) aux_revision: u64,
@@ -776,7 +775,6 @@ impl Default for DiscoverState {
             hero_state: HomeLoadState::Idle,
             playlists_state: HomeLoadState::Idle,
             albums_state: HomeLoadState::Idle,
-            tags_state: HomeLoadState::Idle,
             revision: 0,
             aux_revision: 0,
             tab: DiscoverTab::Daily,
@@ -807,7 +805,6 @@ impl DiscoverState {
         self.hero_state = HomeLoadState::Idle;
         self.playlists_state = HomeLoadState::Idle;
         self.albums_state = HomeLoadState::Idle;
-        self.tags_state = HomeLoadState::Idle;
         self.tab = DiscoverTab::Daily;
         self.hero_cursor = 0;
         self.hero_has_more = false;

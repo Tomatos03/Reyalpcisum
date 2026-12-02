@@ -8,6 +8,7 @@ const AVATAR_PX: u32 = 160;
 const ROW_PX: u32 = 120;
 const CARD_PX: u32 = 240;
 const HERO_PX: u32 = 500;
+const BACKDROP_PX: u32 = 1000;
 
 /// 头像（标题栏 29px、设置页 46px、首页 66px）。
 pub(crate) fn avatar(url: impl AsRef<str>) -> String {
@@ -27,6 +28,11 @@ pub(crate) fn card(url: impl AsRef<str>) -> String {
 /// 专辑/歌单详情与沉浸式播放页的大图（最大约 220–500px）。
 pub(crate) fn hero(url: impl AsRef<str>) -> String {
     thumbnail(url, HERO_PX)
+}
+
+/// 整卡背景/横幅底图：铺满约 980px 宽的内容区，按 2× 密度预留尺寸。
+pub(crate) fn backdrop(url: impl AsRef<str>) -> String {
+    thumbnail(url, BACKDROP_PX)
 }
 
 /// 给网易云图片 URL 设置 `param=px x px`；其它来源保持原样。
@@ -115,5 +121,6 @@ mod tests {
         assert_eq!(row(COVER), format!("{COVER}?param=120y120"));
         assert_eq!(card(COVER), format!("{COVER}?param=240y240"));
         assert_eq!(hero(COVER), format!("{COVER}?param=500y500"));
+        assert_eq!(backdrop(COVER), format!("{COVER}?param=1000y1000"));
     }
 }
