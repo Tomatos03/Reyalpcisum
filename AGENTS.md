@@ -14,6 +14,9 @@
 
 ## 必须遵守
 
+- 样式尺寸禁止魔法数字：圆角优先使用 `m::radius_xs()` / `radius_sm()` / `radius_md()` / `radius_lg()` / `radius_xl()` / `radius_2xl()`（胶囊形用 `.rounded_full()`）；需要新档位时先在 `crates/app/src/app/metrics.rs` 增加命名 token，不许在视图里直接写 `.rounded(px(10.0))` 之类的固定值。
+- 间距、内边距、字号、行高、容器尺寸用 `m::sp()`（各 view 中别名 `px()`）把参考稿像素换算成实际像素；不要直接用未缩放的像素字面量。
+- 全屏/沉浸页的缩放系数只能来自 `m::ui_scale(window)`。
 - 大量留白
 - Apple 灰背景 bg-[#f5f5f7]
 - Apple 蓝强调 text-[#0071e3], bg-[#0071e3]
@@ -59,3 +62,4 @@
 2. 配色克制（黑白灰 + 蓝色点缀）
 3. 没有渐变
 4. 整体感觉高端简约
+5. 圆角/尺寸没有硬编码：要么用 `metrics.rs` 的 token，要么用 `m::sp()` 换算

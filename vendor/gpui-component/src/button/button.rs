@@ -999,7 +999,8 @@ impl ButtonVariant {
                 cx.theme().tokens.info_active.background.opacity(0.4)
             }
             (Self::Ghost | Self::Link | Self::Text, _) => cx.theme().transparent.into(),
-            (Self::Custom(colors), _) => colors.color.mix_oklab(cx.theme().transparent, 0.2).into(),
+            // custom 背景色必须原样输出，不能与透明色混合，否则整体会被淡化到 20% 不透明度
+            (Self::Custom(colors), _) => colors.color.into(),
         }
     }
 
@@ -1017,7 +1018,8 @@ impl ButtonVariant {
             Self::Success => cx.theme().tokens.button_success.into(),
             Self::Info => cx.theme().tokens.button_info.into(),
             Self::Ghost | Self::Link | Self::Text => cx.theme().transparent.into(),
-            Self::Custom(colors) => colors.color.mix_oklab(cx.theme().transparent, 0.2).into(),
+            // custom 背景色必须原样输出，不能与透明色混合，否则整体会被淡化到 20% 不透明度
+            Self::Custom(colors) => colors.color.into(),
         }
     }
 
@@ -2068,6 +2070,25 @@ mod tests {
             assert_ne!(
                 ButtonVariant::Danger.disabled(true, cx).bg,
                 cx.theme().tokens.button_danger.background.opacity(0.15)
+            );
+        });
+    }
+
+    /// Custom 变体的背景色必须原样输出，alpha 保持 1.0，不再与透明色混成 20%。
+    #[gpui::test]
+    fn custom_variant_background_keeps_full_opacity(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::init);
+        let window = cx.add_empty_window();
+        window.update(|_, cx| {
+            let color = crate::try_parse_color("#0071e3").unwrap();
+            let custom = ButtonCustomVariant {
+                color,
+                ..ButtonCustomVariant::new(cx)
+            };
+            assert_eq!(
+                ButtonVariant::Custom(custom).normal(false, cx).bg,
+                Background::from(color),
+                "custom 背景色必须原样输出，不能被混成 20% 不透明度"
             );
         });
     }
