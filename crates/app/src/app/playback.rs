@@ -220,9 +220,7 @@ pub(super) async fn run(
         }
         let handled_command = !batch.is_empty();
         if handled_command {
-            runtime
-                .handle_commands(&mut controller, batch, cx)
-                .await;
+            runtime.handle_commands(&mut controller, batch, cx).await;
         }
 
         if ticked {
@@ -633,9 +631,7 @@ fn publish(
             })
         });
         if let Some(event) = event_desc {
-            eprintln!(
-                "[player-trace] publish event={event} volume_only=true accepted={accepted}"
-            );
+            eprintln!("[player-trace] publish event={event} volume_only=true accepted={accepted}");
         }
         return;
     }
@@ -921,10 +917,7 @@ mod tests {
             Some(start),
             start + MPRIS_VOLUME_INTERVAL - Duration::from_millis(1)
         ));
-        assert!(mpris_volume_due(
-            Some(start),
-            start + MPRIS_VOLUME_INTERVAL
-        ));
+        assert!(mpris_volume_due(Some(start), start + MPRIS_VOLUME_INTERVAL));
     }
 
     #[test]

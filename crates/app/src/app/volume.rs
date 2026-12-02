@@ -208,11 +208,7 @@ impl VolumeState {
         }
         let volume = volume.min(100);
         if let Some(expected) = self.awaiting {
-            if volume != expected
-                && self
-                    .awaiting_until
-                    .is_some_and(|deadline| now < deadline)
-            {
+            if volume != expected && self.awaiting_until.is_some_and(|deadline| now < deadline) {
                 // 松手后到达的旧回传：保留最终提交值，不来回抖动。
                 return false;
             }

@@ -83,6 +83,7 @@ impl MprisBridge {
                 self.player.set_shuffle(*enabled).await
             }
             PlayerControllerEvent::CurrentSongChanged { .. }
+            | PlayerControllerEvent::TrialChanged { .. }
             | PlayerControllerEvent::LyricChanged { .. }
             | PlayerControllerEvent::QueueChanged { .. }
             | PlayerControllerEvent::EndOfQueue

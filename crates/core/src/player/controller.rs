@@ -18,7 +18,9 @@ use crate::player::model::{
     LyricState, PlaybackState, PlayerCommand, PlayerError, PlayerEvent, TrackInfo,
 };
 use crate::player::trace_enabled;
-use crate::service::dto::{LyricRequest, SearchSong, SongDetailRequest, SongUrlRequest};
+use crate::service::dto::{
+    LyricRequest, ResolvedSongUrl, SearchSong, SongDetailRequest, SongUrlRequest,
+};
 use crate::service::music::{MusicService, ServiceError};
 
 /// UI 或服务层向播放控制器提出的意图。
@@ -29,11 +31,11 @@ pub enum PlayerControllerCommand {
         song_ids: Vec<u64>,
     },
     /// 替换队列并从指定歌曲开始播放，便于 UI 从搜索结果中部启动。
-    /// `start_url` 是 UI 搜索时已解析的播放地址，传入后不再重复请求。
+    /// `start_source` 是 UI 已解析的播放地址与试听标记，传入后不再重复请求。
     PlayQueueAt {
         song_ids: Vec<u64>,
         start_song_id: u64,
-        start_url: Option<String>,
+        start_source: Option<ResolvedSongUrl>,
     },
     /// 播放指定歌曲 ID。
     PlaySong {
@@ -46,7 +48,7 @@ pub enum PlayerControllerCommand {
     /// 从当前队列的实际播放顺序中截掉指定歌曲之前的项并立即播放该曲。
     JumpTo {
         song_id: u64,
-        start_url: Option<String>,
+        start_source: Option<ResolvedSongUrl>,
     },
     /// 按新顺序替换队列；当前曲目继续播放，不重新加载地址。
     ReorderQueue {
@@ -95,6 +97,8 @@ pub enum PlayerControllerEvent {
     DurationChanged { duration: Duration },
     /// 当前歌曲展示信息。
     TrackInfoChanged { track: Option<TrackInfo> },
+    /// 当前播放地址是否为试听片段。
+    TrialChanged { is_trial: bool },
     /// 当前歌曲歌词生命周期；切歌时先进入 `Loading`，结果到达后再切换。
     LyricChanged { state: LyricState },
     /// 音量百分比变化。
@@ -150,7 +154,7 @@ impl From<PlayerError> for ControllerError {
 enum LoadProgress {
     Url {
         generation: u64,
-        result: Result<String, ControllerError>,
+        result: Result<ResolvedSongUrl, ControllerError>,
     },
     Detail {
         generation: u64,
@@ -173,6 +177,8 @@ pub struct PlayerController<E: PlayerEngine = GstreamerPlayer> {
     /// 最近一次主动命令的目标状态。bus 旧事件与它冲突时只用于日志，不回写状态。
     pending_state: Option<PlaybackState>,
     current_track: Option<TrackInfo>,
+    /// 当前播放地址是否为试听片段；每次开始加载都会重新计算。
+    current_trial: bool,
     volume: u32,
     last_position: Option<Duration>,
     last_duration: Option<Duration>,
@@ -216,6 +222,7 @@ impl<E: PlayerEngine> PlayerController<E> {
                 state: PlaybackState::Idle,
                 pending_state: None,
                 current_track: None,
+                current_trial: false,
                 volume: 100,
                 last_position: None,
                 last_duration: None,
@@ -294,7 +301,7 @@ impl<E: PlayerEngine> PlayerController<E> {
             PlayerControllerCommand::PlayQueueAt {
                 song_ids,
                 start_song_id,
-                start_url,
+                start_source,
             } => {
                 let was_shuffled = self.queue.is_shuffled();
                 self.queue.replace_songs(song_ids);
@@ -306,7 +313,7 @@ impl<E: PlayerEngine> PlayerController<E> {
                     self.emit(PlayerControllerEvent::ShuffleChanged { enabled: false })?;
                 }
                 self.emit_queue_changed()?;
-                self.begin_load(start_url)?;
+                self.begin_load(start_source)?;
             }
             PlayerControllerCommand::PlaySong { song_id } => {
                 let was_shuffled = self.queue.is_shuffled();
@@ -325,7 +332,10 @@ impl<E: PlayerEngine> PlayerController<E> {
                     self.emit_queue_changed()?;
                 }
             }
-            PlayerControllerCommand::JumpTo { song_id, start_url } => {
+            PlayerControllerCommand::JumpTo {
+                song_id,
+                start_source,
+            } => {
                 let was_shuffled = self.queue.is_shuffled();
                 if self.queue.truncate_from(song_id).is_none() {
                     return Ok(());
@@ -334,7 +344,7 @@ impl<E: PlayerEngine> PlayerController<E> {
                     self.emit(PlayerControllerEvent::ShuffleChanged { enabled: false })?;
                 }
                 self.emit_queue_changed()?;
-                self.begin_load(start_url)?;
+                self.begin_load(start_source)?;
             }
             PlayerControllerCommand::ReorderQueue { song_ids } => {
                 let was_shuffled = self.queue.is_shuffled();
@@ -374,6 +384,7 @@ impl<E: PlayerEngine> PlayerController<E> {
                 self.abort_load_tasks();
                 self.load_generation = self.load_generation.wrapping_add(1);
                 self.url_ready = false;
+                self.set_trial(false)?;
                 self.player.handle(&PlayerCommand::Stop)?;
                 self.last_position = None;
                 self.last_duration = None;
@@ -432,12 +443,17 @@ impl<E: PlayerEngine> PlayerController<E> {
                     self.apply_bus_state(state)?;
                 }
                 PlayerEvent::Failed { message } => {
+                    // 播放引擎失败后不应继续显示「试听中」。
+                    self.set_trial(false)?;
                     self.emit(PlayerControllerEvent::Failed {
                         message: message.clone(),
                     })?;
                     self.force_state(PlaybackState::Failed(message))?;
                 }
                 PlayerEvent::EndOfStream => {
+                    // 试听片段播完后不再处于「试听中」；下一首若仍是试听，
+                    // begin_load 会重新设置。
+                    self.set_trial(false)?;
                     self.force_state(PlaybackState::Ended)?;
                     if self.queue.next().is_some() {
                         self.begin_load(None)?;
@@ -486,9 +502,9 @@ impl<E: PlayerEngine> PlayerController<E> {
 
     /// 开始加载当前队列歌曲：同步进入 Loading，网络请求全部转到后台任务。
     ///
-    /// 出声关键路径只等 `url_override`（已解析）或后台 URL 任务；歌曲详情与歌词
+    /// 出声关键路径只等 `start_source`（已解析）或后台 URL 任务；歌曲详情与歌词
     /// 各自并行获取，任何失败都不会阻止播放。
-    fn begin_load(&mut self, url_override: Option<String>) -> Result<(), ControllerError> {
+    fn begin_load(&mut self, start_source: Option<ResolvedSongUrl>) -> Result<(), ControllerError> {
         // 新的代际：旧任务全部取消，旧结果即使晚到也会因代际不符被丢弃。
         self.load_generation = self.load_generation.wrapping_add(1);
         self.abort_load_tasks();
@@ -496,6 +512,8 @@ impl<E: PlayerEngine> PlayerController<E> {
         self.pending_state = None;
         self.last_position = None;
         self.last_duration = None;
+        // 先清掉上一首的试听状态，URL 结果到达后再设置当前曲目的标记。
+        self.set_trial(false)?;
 
         let Some(song_id) = self.queue.current() else {
             self.player.handle(&PlayerCommand::Stop)?;
@@ -524,8 +542,10 @@ impl<E: PlayerEngine> PlayerController<E> {
 
         let generation = self.load_generation;
 
-        if let Some(url) = url_override {
-            self.player.handle(&PlayerCommand::Load { url })?;
+        if let Some(source) = start_source {
+            self.set_trial(source.trial)?;
+            self.player
+                .handle(&PlayerCommand::Load { url: source.url })?;
             self.url_ready = true;
         } else {
             let service = self.service.clone();
@@ -571,12 +591,15 @@ impl<E: PlayerEngine> PlayerController<E> {
                         continue;
                     }
                     match result {
-                        Ok(url) => {
-                            self.player.handle(&PlayerCommand::Load { url })?;
+                        Ok(source) => {
+                            self.set_trial(source.trial)?;
+                            self.player
+                                .handle(&PlayerCommand::Load { url: source.url })?;
                             self.url_ready = true;
                         }
                         Err(error) => {
                             self.url_ready = false;
+                            self.set_trial(false)?;
                             let message = error.to_string();
                             self.emit(PlayerControllerEvent::LyricChanged {
                                 state: LyricState::Empty,
@@ -621,6 +644,15 @@ impl<E: PlayerEngine> PlayerController<E> {
             task.abort();
         }
         while self.load_rx.try_recv().is_ok() {}
+    }
+
+    /// 更新试听标记；相同值不重复广播。
+    fn set_trial(&mut self, trial: bool) -> Result<(), ControllerError> {
+        if self.current_trial == trial {
+            return Ok(());
+        }
+        self.current_trial = trial;
+        self.emit(PlayerControllerEvent::TrialChanged { is_trial: trial })
     }
 
     fn emit(&self, event: PlayerControllerEvent) -> Result<(), ControllerError> {
@@ -877,6 +909,23 @@ mod tests {
         controller.player.commands.borrow().clone()
     }
 
+    fn source(url: &str, trial: bool) -> ResolvedSongUrl {
+        ResolvedSongUrl {
+            url: url.to_string(),
+            trial,
+        }
+    }
+
+    fn trial_events(events: &Receiver<PlayerControllerEvent>) -> Vec<bool> {
+        let mut values = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let PlayerControllerEvent::TrialChanged { is_trial } = event {
+                values.push(is_trial);
+            }
+        }
+        values
+    }
+
     fn queue_events(events: &Receiver<PlayerControllerEvent>) -> Vec<Vec<u64>> {
         let mut orders = Vec::new();
         while let Ok(event) = events.try_recv() {
@@ -924,7 +973,7 @@ mod tests {
             .handle(PlayerControllerCommand::PlayQueueAt {
                 song_ids: vec![1, 2, 2, 3, 4],
                 start_song_id: 3,
-                start_url: Some("https://example.invalid/3.mp3".to_string()),
+                start_source: Some(source("https://example.invalid/3.mp3", false)),
             })
             .await
             .unwrap();
@@ -942,7 +991,7 @@ mod tests {
             .handle(PlayerControllerCommand::PlayQueueAt {
                 song_ids: vec![5, 6, 5],
                 start_song_id: 9,
-                start_url: None,
+                start_source: None,
             })
             .await
             .unwrap();
@@ -962,7 +1011,7 @@ mod tests {
         controller
             .handle(PlayerControllerCommand::JumpTo {
                 song_id: 3,
-                start_url: Some("https://example.invalid/3.mp3".to_string()),
+                start_source: Some(source("https://example.invalid/3.mp3", false)),
             })
             .await
             .unwrap();
@@ -984,7 +1033,7 @@ mod tests {
         controller
             .handle(PlayerControllerCommand::JumpTo {
                 song_id: 9,
-                start_url: None,
+                start_source: None,
             })
             .await
             .unwrap();
@@ -1277,7 +1326,7 @@ mod tests {
             .load_tx
             .send(LoadProgress::Url {
                 generation: 2,
-                result: Ok("https://example.invalid/old.mp3".to_string()),
+                result: Ok(source("https://example.invalid/old.mp3", true)),
             })
             .unwrap();
         controller.poll_load().unwrap();
@@ -1293,6 +1342,149 @@ mod tests {
         controller.poll_load().unwrap();
         assert!(controller.current_track().is_none());
         assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn trial_url_emits_trial_changed() {
+        let (mut controller, events) = test_controller();
+        controller.load_generation = 1;
+
+        controller
+            .load_tx
+            .send(LoadProgress::Url {
+                generation: 1,
+                result: Ok(source("https://example.invalid/trial.mp3", true)),
+            })
+            .unwrap();
+        controller.poll_load().unwrap();
+
+        assert!(controller.current_trial);
+        assert_eq!(trial_events(&events), vec![true]);
+    }
+
+    #[tokio::test]
+    async fn normal_url_does_not_report_trial() {
+        let (mut controller, events) = test_controller();
+        controller.load_generation = 1;
+
+        controller
+            .load_tx
+            .send(LoadProgress::Url {
+                generation: 1,
+                result: Ok(source("https://example.invalid/free.mp3", false)),
+            })
+            .unwrap();
+        controller.poll_load().unwrap();
+
+        assert!(!controller.current_trial);
+        assert!(trial_events(&events).is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_trial_result_does_not_change_current_state() {
+        let (mut controller, events) = test_controller();
+        controller.load_generation = 2;
+        controller.current_trial = false;
+
+        controller
+            .load_tx
+            .send(LoadProgress::Url {
+                generation: 1,
+                result: Ok(source("https://example.invalid/old.mp3", true)),
+            })
+            .unwrap();
+        controller.poll_load().unwrap();
+
+        assert!(!controller.current_trial);
+        assert!(commands(&controller).is_empty());
+        assert!(trial_events(&events).is_empty());
+    }
+
+    #[tokio::test]
+    async fn start_source_carries_trial_into_play_queue_at() {
+        let (mut controller, events) = test_controller();
+
+        controller
+            .handle(PlayerControllerCommand::PlayQueueAt {
+                song_ids: vec![3, 4],
+                start_song_id: 3,
+                start_source: Some(source("https://example.invalid/trial.mp3", true)),
+            })
+            .await
+            .unwrap();
+
+        assert!(controller.current_trial);
+        assert_eq!(trial_events(&events), vec![true]);
+        assert_eq!(
+            commands(&controller),
+            vec![
+                PlayerCommand::Stop,
+                PlayerCommand::Load {
+                    url: "https://example.invalid/trial.mp3".to_string()
+                }
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn start_source_carries_trial_into_jump_to() {
+        let (mut controller, events) = test_controller();
+        controller.queue = PlaybackQueue::new(vec![1, 2, 3]);
+        controller.queue.start_at(1);
+
+        controller
+            .handle(PlayerControllerCommand::JumpTo {
+                song_id: 2,
+                start_source: Some(source("https://example.invalid/trial-2.mp3", true)),
+            })
+            .await
+            .unwrap();
+
+        assert!(controller.current_trial);
+        assert_eq!(trial_events(&events), vec![true]);
+    }
+
+    #[tokio::test]
+    async fn end_of_stream_clears_trial_when_queue_ends() {
+        let (player_events_tx, player_events) = mpsc::channel();
+        let (mut controller, events) = PlayerController::with_engine(
+            MusicService::new(None),
+            MockEngine::default(),
+            player_events,
+        );
+        controller.queue = PlaybackQueue::new(vec![7]);
+        controller.queue.set_repeat(RepeatMode::None);
+        controller.queue.start();
+        controller.current_trial = true;
+
+        player_events_tx.send(PlayerEvent::EndOfStream).unwrap();
+        controller.poll_events().await.unwrap();
+
+        assert!(!controller.current_trial);
+        assert_eq!(trial_events(&events), vec![false]);
+    }
+
+    #[tokio::test]
+    async fn playback_failure_clears_trial() {
+        let (player_events_tx, player_events) = mpsc::channel();
+        let (mut controller, events) = PlayerController::with_engine(
+            MusicService::new(None),
+            MockEngine::default(),
+            player_events,
+        );
+        controller.queue = PlaybackQueue::new(vec![7]);
+        controller.queue.start();
+        controller.current_trial = true;
+
+        player_events_tx
+            .send(PlayerEvent::Failed {
+                message: "boom".to_string(),
+            })
+            .unwrap();
+        controller.poll_events().await.unwrap();
+
+        assert!(!controller.current_trial);
+        assert_eq!(trial_events(&events), vec![false]);
     }
 
     #[tokio::test]
@@ -1312,6 +1504,7 @@ mod tests {
         controller.poll_load().unwrap();
 
         assert!(!controller.url_ready);
+        assert!(!controller.current_trial);
         assert!(matches!(controller.state(), PlaybackState::Failed(_)));
         assert!(matches!(
             lyric_states(&events).as_slice(),

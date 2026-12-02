@@ -26,12 +26,13 @@ use gpui::{
 use reyalpcisum_core::library::queue::RepeatMode;
 use reyalpcisum_core::player::controller::PlayerControllerCommand;
 
+use super::metrics as m;
 use super::metrics::sp as px;
 use super::motion::motion;
 use super::volume::{ratio_from_y, VolumeDragSource, VolumeState};
 use super::{
     metrics,
-    state::{format_duration, NavPage, ProgressState, SharedState},
+    state::{favorite_for, format_duration, NavPage, ProgressState, SharedState},
     window_rounding, HeartbeatState,
 };
 
@@ -276,7 +277,7 @@ impl gpui::Render for PlayerProgressView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(999.0))
+                        .rounded_full()
                         .bg(metrics::cover_white())
                         .shadow(vec![BoxShadow {
                             color: metrics::alpha(0x00000024),
@@ -379,13 +380,7 @@ impl gpui::Render for VolumeControlView {
         } else {
             Transition::new(Duration::from_millis(240)).easing(cup_ease)
         };
-        let fill_ratio = transition(
-            ("player-volume", "level"),
-            ratio,
-            level_motion,
-            window,
-            cx,
-        );
+        let fill_ratio = transition(("player-volume", "level"), ratio, level_motion, window, cx);
 
         let icon_size = 16.0;
         let icon_bottom = (self.control_height - icon_size) / 2.0;
@@ -423,20 +418,11 @@ impl gpui::Render for VolumeControlView {
                                     window.insert_hitbox(bounds, HitboxBehavior::Normal)
                                 },
                                 move |bounds, hitbox, window, _| {
-                                    paint_volume_cup(
-                                        window,
-                                        bounds,
-                                        fill_ratio,
-                                        cup_radius,
-                                    );
+                                    paint_volume_cup(window, bounds, fill_ratio, cup_radius);
                                     // 沉浸页展开时由按下处理拒绝开始拖拽；
                                     // 监听始终注册，避免中途展开时丢掉 MouseUp。
                                     register_volume_control_pointer(
-                                        window,
-                                        &transform,
-                                        &shared,
-                                        immersive,
-                                        &hitbox,
+                                        window, &transform, &shared, immersive, &hitbox,
                                     );
                                 },
                             )
@@ -507,61 +493,55 @@ impl gpui::Render for VolumeControlView {
                 .rounded(px(cup_radius))
                 // 展开后杯体高出播放条，需要自己遮挡背景内容。
                 .occlude()
-                .on_mouse_down_out(cx.listener(
-                    move |this, _: &gpui::MouseDownEvent, _, cx| {
-                        if !this.shared.read(cx).volume_expanded() {
-                            return;
+                .on_mouse_down_out(cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| {
+                    if !this.shared.read(cx).volume_expanded() {
+                        return;
+                    }
+                    this.shared.update(cx, |shared, cx| {
+                        shared.set_volume_expanded(false);
+                        cx.notify();
+                    });
+                }))
+                .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                    let step = if event.keystroke.modifiers.shift {
+                        10
+                    } else {
+                        2
+                    };
+                    match event.keystroke.key.as_str() {
+                        "enter" | "space" => {
+                            cx.stop_propagation();
+                            let expanded = this.shared.read(cx).volume_expanded();
+                            this.shared.update(cx, |shared, cx| {
+                                shared.set_volume_expanded(!expanded);
+                                cx.notify();
+                            });
                         }
-                        this.shared.update(cx, |shared, cx| {
-                            shared.set_volume_expanded(false);
-                            cx.notify();
-                        });
-                    },
-                ))
-                .on_key_down(cx.listener(
-                    move |this, event: &gpui::KeyDownEvent, _, cx| {
-                        let step = if event.keystroke.modifiers.shift {
-                            10
-                        } else {
-                            2
-                        };
-                        match event.keystroke.key.as_str() {
-                            "enter" | "space" => {
-                                cx.stop_propagation();
-                                let expanded = this.shared.read(cx).volume_expanded();
-                                this.shared.update(cx, |shared, cx| {
-                                    shared.set_volume_expanded(!expanded);
-                                    cx.notify();
-                                });
-                            }
-                            "up" | "right" => {
-                                cx.stop_propagation();
-                                let current = this.volume.read(cx).percent();
-                                this.volume.update(cx, |state, cx| {
-                                    state.adjust(current.saturating_add(step).min(100), cx)
-                                });
-                            }
-                            "down" | "left" => {
-                                cx.stop_propagation();
-                                let current = this.volume.read(cx).percent();
-                                this.volume.update(cx, |state, cx| {
-                                    state.adjust(current.saturating_sub(step), cx)
-                                });
-                            }
-                            "home" => {
-                                cx.stop_propagation();
-                                this.volume
-                                    .update(cx, |state, cx| state.adjust(0, cx));
-                            }
-                            "end" => {
-                                cx.stop_propagation();
-                                this.volume
-                                    .update(cx, |state, cx| state.adjust(100, cx));
-                            }
-                            _ => {}
+                        "up" | "right" => {
+                            cx.stop_propagation();
+                            let current = this.volume.read(cx).percent();
+                            this.volume.update(cx, |state, cx| {
+                                state.adjust(current.saturating_add(step).min(100), cx)
+                            });
                         }
-                    },
-                )),
+                        "down" | "left" => {
+                            cx.stop_propagation();
+                            let current = this.volume.read(cx).percent();
+                            this.volume.update(cx, |state, cx| {
+                                state.adjust(current.saturating_sub(step), cx)
+                            });
+                        }
+                        "home" => {
+                            cx.stop_propagation();
+                            this.volume.update(cx, |state, cx| state.adjust(0, cx));
+                        }
+                        "end" => {
+                            cx.stop_propagation();
+                            this.volume.update(cx, |state, cx| state.adjust(100, cx));
+                        }
+                        _ => {}
+                    }
+                })),
         )
     }
 }
@@ -571,12 +551,7 @@ impl gpui::Render for VolumeControlView {
 pub(super) const FILLED_HEART_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M2 9.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5c0 2.29-1.5 4-3 5.5l-5.492 5.313a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5" fill="currentColor"/></svg>"#;
 
 /// 播放条每个控件用自身 id 读取悬停进度，避免多个按钮共用同一状态。
-fn hover_progress<V>(
-    key: &str,
-    ms: u64,
-    window: &mut Window,
-    cx: &mut Context<V>,
-) -> f32 {
+fn hover_progress<V>(key: &str, ms: u64, window: &mut Window, cx: &mut Context<V>) -> f32 {
     let hovered = super::motion::hovered_page(key);
     transition(
         format!("player-hover-{key}"),
@@ -641,6 +616,16 @@ impl PlaybackMode {
             Self::Shuffle => t!("player.mode_shuffle").to_string(),
         }
     }
+}
+
+/// 试听文字：不铺容器背景，只用蓝色文字提示当前为试听片段。
+fn trial_badge(compact: bool) -> impl IntoElement {
+    div()
+        .flex_none()
+        .text_size(metrics::text_px(if compact { 8.0 } else { 9.0 }))
+        .font_weight(FontWeight(600.0))
+        .text_color(metrics::blue())
+        .child(t!("player.trial"))
 }
 
 /// ButtonCustomVariant 的 hover 层会覆盖 color，因此两层都写同一个插值结果。
@@ -708,7 +693,9 @@ impl super::AppView {
         let has_track = player.track().is_some();
         let has_song = player.song_id().is_some();
         let playing = has_track && player.state().is_playing();
-        let favorite = has_song && self.shared.read(cx).favorite();
+        let favorite = favorite_for(player.song_id(), &self.liked.song_ids);
+        // 切歌期间 `track` 会短暂保留上一首；详情未到前不要把旧曲目标成试听。
+        let trial = player.trial() && player.song_id() == player.track().map(|track| track.id());
         let shuffle = player.shuffle();
         let repeat = player.repeat();
 
@@ -753,13 +740,13 @@ impl super::AppView {
                 .id(("player-artwork", id))
                 .w(px(artwork_width))
                 .h(px(artwork_height))
-                .rounded(px(10.0))
+                .rounded(m::radius_md())
                 .object_fit(ObjectFit::Cover)
                 .with_fallback(move || {
                     div()
                         .w(px(artwork_width))
                         .h(px(artwork_height))
-                        .rounded(px(10.0))
+                        .rounded(m::radius_md())
                         .bg(metrics::dark_surface())
                         .flex()
                         .items_center()
@@ -775,7 +762,7 @@ impl super::AppView {
             None if has_track => div()
                 .w(px(artwork_width))
                 .h(px(artwork_height))
-                .rounded(px(10.0))
+                .rounded(m::radius_md())
                 .bg(metrics::dark_surface())
                 .flex()
                 .items_center()
@@ -788,7 +775,7 @@ impl super::AppView {
             None => div()
                 .w(px(artwork_width))
                 .h(px(artwork_height))
-                .rounded(px(10.0))
+                .rounded(m::radius_md())
                 .bg(metrics::dark_surface())
                 .flex()
                 .items_center()
@@ -888,7 +875,7 @@ impl super::AppView {
             div()
                 .w(px(width))
                 .h(px(control_height))
-                .rounded(px(15.0))
+                .rounded(m::radius_lg())
                 .bg(background)
                 .child(button)
                 .into_any_element()
@@ -968,10 +955,13 @@ impl super::AppView {
                     .pl(px(if compact_player { 6.0 } else { 7.0 }))
                     .pr(px(if compact_player { 6.0 } else { 9.0 }))
                     .py(px(if compact_player { 6.0 } else { 7.0 }))
-                    .rounded(px(15.0))
+                    .rounded(m::radius_lg())
                     .bg(metrics::surface_control())
                     .hover(|style| style.bg(metrics::surface_hover()))
                     .child(artwork)
+                    .when(compact_player && trial, |now_playing| {
+                        now_playing.child(div().flex_none().pl(px(5.0)).child(trial_badge(true)))
+                    })
                     .when(!compact_player, |now_playing| {
                         now_playing
                             .child(
@@ -997,6 +987,15 @@ impl super::AppView {
                                             .child(artist),
                                     ),
                             )
+                            .when(trial, |now_playing| {
+                                now_playing.child(
+                                    div()
+                                        .flex_none()
+                                        .ml(px(7.0))
+                                        .mr(px(4.0))
+                                        .child(trial_badge(false)),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex_none()
@@ -1023,7 +1022,7 @@ impl super::AppView {
                                                 .h(px(29.0))
                                                 .min_w(px(29.0))
                                                 .p(px(0.0))
-                                                .rounded(px(8.0))
+                                                .rounded(m::radius_sm())
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.toggle_heartbeat(cx);
                                                 })),
@@ -1061,7 +1060,7 @@ impl super::AppView {
                                                 .h(px(29.0))
                                                 .min_w(px(29.0))
                                                 .p(px(0.0))
-                                                .rounded(px(8.0))
+                                                .rounded(m::radius_sm())
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.toggle_like(cx);
                                                 })),
@@ -1122,7 +1121,7 @@ impl super::AppView {
                     .justify_center()
                     .gap(px(1.0))
                     .px(px(4.0))
-                    .rounded(px(15.0))
+                    .rounded(m::radius_lg())
                     .bg(metrics::surface_control())
                     .child(
                         Button::new("player-seek-back")
@@ -1317,7 +1316,7 @@ impl super::AppView {
                     .h(px(control_height))
                     .min_w(px(icon_width))
                     .p(px(0.0))
-                    .rounded(px(15.0))
+                    .rounded(m::radius_lg())
                     .on_click(cx.listener(move |this, _, _, _| {
                         // 顺序固定：先同步 shuffle，再同步 repeat，避免中间态被外部观察。
                         let (shuffle, repeat) = playback_mode.next().commands();
@@ -1379,7 +1378,7 @@ impl super::AppView {
                     .h(px(control_height))
                     .min_w(px(lyrics_switch_width))
                     .p(px(0.0))
-                    .rounded(px(15.0))
+                    .rounded(m::radius_lg())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.host.toggle_desktop_lyrics(cx);
                     })),
@@ -1392,14 +1391,12 @@ impl super::AppView {
                     .gap(px(8.0))
                     .when(!compact_player, |right| {
                         right.child(
-                            self.volume_control
-                                .clone()
-                                .cached(
-                                    StyleRefinement::default()
-                                        .w(px(icon_width))
-                                        .h(px(control_height))
-                                        .flex_shrink_0(),
-                                ),
+                            self.volume_control.clone().cached(
+                                StyleRefinement::default()
+                                    .w(px(icon_width))
+                                    .h(px(control_height))
+                                    .flex_shrink_0(),
+                            ),
                         )
                     })
                     .when(player_width > 900.0, |right| {
@@ -1423,7 +1420,7 @@ impl super::AppView {
                                 .h(px(control_height))
                                 .min_w(px(icon_width))
                                 .p(px(0.0))
-                                .rounded(px(15.0))
+                                .rounded(m::radius_lg())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.go_to_view(NavPage::Queue, None, cx);
                                 })),
@@ -1449,7 +1446,7 @@ impl super::AppView {
                             .h(px(control_height))
                             .min_w(px(icon_width))
                             .p(px(0.0))
-                            .rounded(px(15.0))
+                            .rounded(m::radius_lg())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.shared.update(cx, |shared, cx| {
                                     shared.set_show_lyrics(true);
@@ -1740,14 +1737,32 @@ fn progress_remaining_path(
     path.move_to(point(px(x_cut), px(y_top)));
     if right_arc {
         // 切边已在右侧圆角内：沿右上圆弧直接走到右边缘。
-        path.arc_to(corner, px(0.0), false, true, point(px(right), px(top + radius)));
+        path.arc_to(
+            corner,
+            px(0.0),
+            false,
+            true,
+            point(px(right), px(top + radius)),
+        );
     } else {
         if left_arc {
             // 左侧切边在圆角内：先沿左上圆弧补到顶边。
-            path.arc_to(corner, px(0.0), false, true, point(px(left + radius), px(top)));
+            path.arc_to(
+                corner,
+                px(0.0),
+                false,
+                true,
+                point(px(left + radius), px(top)),
+            );
         }
         path.line_to(point(px(right - radius), px(top)));
-        path.arc_to(corner, px(0.0), false, true, point(px(right), px(top + radius)));
+        path.arc_to(
+            corner,
+            px(0.0),
+            false,
+            true,
+            point(px(right), px(top + radius)),
+        );
     }
     path.line_to(point(px(right), px(bottom - radius)));
     if right_arc {
@@ -1770,7 +1785,10 @@ fn progress_remaining_path(
         }
     }
     path.close();
-    Some(path.build().expect("player progress remaining path is valid"))
+    Some(
+        path.build()
+            .expect("player progress remaining path is valid"),
+    )
 }
 
 /// 切边距离某侧边缘 `distance` 时，顶/底边需要的内缩量；不在圆角区返回 0。
@@ -1956,7 +1974,9 @@ fn register_volume_control_pointer(
         }
         // 拖动中丢失按下状态（焦点切换、窗口外松开）时立即收尾并提交。
         if event.pressed_button != Some(MouseButton::Left) {
-            move_volume.update(cx, |state, cx| state.end_drag(VolumeDragSource::PlayerBar, cx));
+            move_volume.update(cx, |state, cx| {
+                state.end_drag(VolumeDragSource::PlayerBar, cx)
+            });
             return;
         }
         let ratio = ratio_from_y(event.position.y.as_f32(), top, bottom);
@@ -1997,9 +2017,7 @@ mod tests {
 
     use reyalpcisum_core::library::queue::RepeatMode;
 
-    use super::{
-        cup_air_path, cup_water_edges, cup_water_path, volume_icon, PlaybackMode,
-    };
+    use super::{cup_air_path, cup_water_edges, cup_water_path, volume_icon, PlaybackMode};
     use crate::app::volume::ratio_from_y;
 
     #[test]

@@ -28,7 +28,7 @@ use super::host::ActiveView;
 use super::metrics as m;
 use super::motion::{motion, set_hovered};
 use super::smooth_scroll::SmoothScroll;
-use super::state::{lyric_segments, ProgressState, SharedState};
+use super::state::{favorite_for, lyric_segments, ProgressState, SharedState};
 
 /// 沉浸页辅助按钮的背景/前景色过渡时长（HTML `.overlay-icon-button` 等 180ms）。
 const ICON_MOTION_MS: u64 = 180;
@@ -453,7 +453,7 @@ impl gpui::Render for ImmersiveLyricsView {
                                         .w_full()
                                         .py(scaled(2.0))
                                         .pl(px(shift))
-                                        .rounded(scaled(9.0))
+                                        .rounded(px(m::radius_sm().as_f32() * s))
                                         .text_size(px(size + 3.0))
                                         .line_height(px(size * 1.5))
                                         .font_weight(FontWeight(weight))
@@ -464,9 +464,9 @@ impl gpui::Render for ImmersiveLyricsView {
                                             cx.stop_propagation()
                                         })
                                         .on_click(move |_, _, _| {
-                                            let _ = commands.send(
-                                                PlayerControllerCommand::Seek { position: seek },
-                                            );
+                                            let _ = commands.send(PlayerControllerCommand::Seek {
+                                                position: seek,
+                                            });
                                         })
                                         .child(text_element),
                                 ),
@@ -563,13 +563,13 @@ impl gpui::Render for ImmersiveProgressView {
                             .right_0()
                             .top(scaled(6.0))
                             .h(scaled(4.0))
-                            .rounded(px(999.0))
+                            .rounded_full()
                             .bg(m::alpha(0xFFFFFF30))
                             .child(
                                 div()
                                     .h_full()
                                     .w(relative(progress_ratio))
-                                    .rounded(px(999.0))
+                                    .rounded_full()
                                     .bg(m::alpha(0xFFFFFFE6)),
                             ),
                     )
@@ -636,7 +636,9 @@ fn register_immersive_volume_pointer(
         }
         // 拖动中丢失按下状态时立即提交最终值。
         if event.pressed_button != Some(MouseButton::Left) {
-            move_volume.update(cx, |state, cx| state.end_drag(VolumeDragSource::Immersive, cx));
+            move_volume.update(cx, |state, cx| {
+                state.end_drag(VolumeDragSource::Immersive, cx)
+            });
             return;
         }
         let ratio = ratio_from_y(event.position.y.as_f32(), top, bottom);
@@ -683,7 +685,7 @@ fn immersive_empty_state(title: &str, detail: &str, s: f32) -> AnyElement {
             div()
                 .w(px(68.0 * s))
                 .h(px(68.0 * s))
-                .rounded(px(20.0 * s))
+                .rounded(px(m::radius_xl().as_f32() * s))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -867,7 +869,7 @@ impl gpui::Render for ImmersiveVolumeView {
                         .p(scaled(8.0))
                         .pt(scaled(12.0))
                         .pb(scaled(9.0))
-                        .rounded(scaled(15.0))
+                        .rounded(px(m::radius_lg().as_f32() * s))
                         .bg(m::color(0x2C2C2E))
                         .shadow_xs()
                         .opacity(popover_progress)
@@ -893,7 +895,7 @@ impl gpui::Render for ImmersiveVolumeView {
                                         .left(px(7.0 * s))
                                         .w(px(4.0 * s))
                                         .h_full()
-                                        .rounded(px(999.0))
+                                        .rounded_full()
                                         .bg(m::alpha(0xFFFFFF38)),
                                 )
                                 .child(
@@ -903,7 +905,7 @@ impl gpui::Render for ImmersiveVolumeView {
                                         .left(px(7.0 * s))
                                         .w(px(4.0 * s))
                                         .h(px(VOLUME_TRACK_HEIGHT * s * volume_fraction))
-                                        .rounded(px(999.0))
+                                        .rounded_full()
                                         .bg(m::immersive_text()),
                                 )
                                 .child(
@@ -912,7 +914,7 @@ impl gpui::Render for ImmersiveVolumeView {
                                         .absolute()
                                         .left(px(3.0 * s))
                                         .bottom(px(
-                                            VOLUME_TRACK_HEIGHT * s * volume_fraction - 6.0 * s,
+                                            VOLUME_TRACK_HEIGHT * s * volume_fraction - 6.0 * s
                                         ))
                                         .w(px(12.0 * s))
                                         .h(px(12.0 * s))
@@ -923,10 +925,7 @@ impl gpui::Render for ImmersiveVolumeView {
                                     let volume = pointer.clone();
                                     canvas(
                                         move |bounds, window, _| {
-                                            window.insert_hitbox(
-                                                bounds,
-                                                HitboxBehavior::Normal,
-                                            )
+                                            window.insert_hitbox(bounds, HitboxBehavior::Normal)
                                         },
                                         move |_, hitbox, window, _| {
                                             register_immersive_volume_pointer(
@@ -963,11 +962,12 @@ impl super::AppView {
             t!("immersive.enter_fullscreen").to_string()
         };
         // 歌词、进度与音量浮层都由独立子 Entity 渲染；这里不读取音量值。
-        let (player, favorite) = {
+        let player = {
             let shared = self.shared.read(cx);
-            (shared.player().clone(), shared.favorite())
+            shared.player().clone()
         };
         let has_song = player.song_id().is_some();
+        let favorite = favorite_for(player.song_id(), &self.liked.song_ids);
         let playing = player.state().is_playing();
         // 三态与图标完全复用底部条；默认（repeat=All, shuffle=false）为列表循环。
         let playback_mode = PlaybackMode::from_state(player.shuffle(), player.repeat());
@@ -1004,7 +1004,7 @@ impl super::AppView {
                 .top(relative((1.0 - fraction) / 2.0))
                 .w(relative(fraction))
                 .h(relative(fraction))
-                .rounded(px(999.0))
+                .rounded_full()
                 .border(scaled(2.0))
                 .border_color(m::alpha(opacity))
                 .into_any_element()
@@ -1246,7 +1246,10 @@ impl super::AppView {
                                 |this, _, cx| {
                                     let Some(song_id) = this.shared.read(cx).player().song_id()
                                     else {
-                                        this.show_preview_toast(t!("immersive.no_song").to_string(), cx);
+                                        this.show_preview_toast(
+                                            t!("immersive.no_song").to_string(),
+                                            cx,
+                                        );
                                         return;
                                     };
                                     this.send_command(PlayerControllerCommand::Enqueue {
