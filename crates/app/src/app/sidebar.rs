@@ -9,11 +9,13 @@ use rust_i18n::t;
 
 use gpui::assets::IconName;
 use gpui::base::{h_flex, transition, Easing, StyledExt as _, Transition};
+use gpui::component::tooltip::Tooltip;
 use gpui::component::{ActiveTheme, Icon};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, Context, ElementId, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    div, Context, ElementId, Font, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, TextRun,
+    Window,
 };
 
 use super::metrics as m;
@@ -25,6 +27,10 @@ use super::AppView;
 
 /// 参考 HTML `.nav-item`：背景 / 文字色 320ms 缓动。
 const NAV_MOTION: Duration = Duration::from_millis(320);
+
+/// Home 按钮的文字与图标尺寸，所有导航页按钮共用这一基准。
+const NAV_TEXT_SIZE: f32 = 13.0;
+const NAV_ICON_SIZE: f32 = 16.0;
 
 fn nav_ease() -> Easing {
     Easing::CubicBezier {
@@ -52,11 +58,13 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        // 动画结束时宽度才到 76，此时才真正移除文字节点；过渡期间靠透明度淡化。
-        let compact = layout.sidebar_width <= 76.0;
+        // 动画结束时宽度才到折叠档，此时才真正移除文字节点；过渡期间靠透明度淡化。
+        let compact = layout.sidebar_width <= m::SIDEBAR_COMPACT_WIDTH;
         // 专辑详情借用了 Playlist 视图状态，侧边栏仍然属于 Albums。
         let showing_album =
             self.nav == NavPage::Playlist && self.playlist_kind == CollectionKind::Album;
+        // 导航项可用宽度：侧栏内边距之外的整行宽度，文字测量与截断判断共用。
+        let nav_content_width = layout.sidebar_width - 2.0 * (9.0 + 5.0 * expanded);
         let library = div()
             .v_flex()
             .when(!compact, |el| {
@@ -75,6 +83,7 @@ impl AppView {
                 None,
                 compact,
                 expanded,
+                nav_content_width,
             ))
             .child(nav_item(
                 cx,
@@ -89,6 +98,7 @@ impl AppView {
                 None,
                 compact,
                 expanded,
+                nav_content_width,
             ))
             .child(nav_item(
                 cx,
@@ -103,6 +113,7 @@ impl AppView {
                 None,
                 compact,
                 expanded,
+                nav_content_width,
             ))
             .child(nav_item(
                 cx,
@@ -117,6 +128,7 @@ impl AppView {
                 None,
                 compact,
                 expanded,
+                nav_content_width,
             ))
             .child(nav_item(
                 cx,
@@ -131,6 +143,7 @@ impl AppView {
                 None,
                 compact,
                 expanded,
+                nav_content_width,
             ));
 
         let explore = div()
@@ -151,6 +164,7 @@ impl AppView {
                 None,
                 compact,
                 expanded,
+                nav_content_width,
             ));
 
         // 分组标题固定在滚动区上方，只有歌单条目参与滚动。
@@ -199,6 +213,7 @@ impl AppView {
                 )),
                 compact,
                 expanded,
+                nav_content_width,
             ));
         }
 
@@ -315,6 +330,33 @@ fn create_playlist_button(
         )
 }
 
+/// 按当前窗口字体实测文字宽度，用于判断是否真的被截断。
+fn text_width(
+    text: &str,
+    font_size: Pixels,
+    weight: FontWeight,
+    window: &Window,
+    cx: &Context<AppView>,
+) -> Pixels {
+    let style = window.text_style();
+    let run = TextRun {
+        len: text.len(),
+        font: Font {
+            family: style.font_family,
+            features: style.font_features,
+            fallbacks: style.font_fallbacks,
+            weight,
+            style: style.font_style,
+        },
+        color: cx.theme().foreground,
+        ..Default::default()
+    };
+    window
+        .text_system()
+        .layout_line(text, font_size, &[run], None)
+        .width
+}
+
 fn nav_item(
     cx: &mut Context<AppView>,
     window: &mut Window,
@@ -328,8 +370,34 @@ fn nav_item(
     playlist: Option<CollectionRef>,
     compact: bool,
     expanded: f32,
+    content_width: f32,
 ) -> impl IntoElement {
     let label = SharedString::from(label);
+    let nav_weight = if active {
+        FontWeight(700.0)
+    } else {
+        FontWeight::NORMAL
+    };
+    // 与 `.truncate()` 的真实可用宽度对齐：图标、间距和徽标都会占位。
+    let label_width = text_width(
+        label.as_ref(),
+        m::text_px(NAV_TEXT_SIZE),
+        nav_weight,
+        window,
+        cx,
+    );
+    let badge_width = count
+        .as_deref()
+        .map(|value| text_width(value, m::text_px(10.0), nav_weight, window, cx))
+        .unwrap_or(px(0.0));
+    let badge_gap = if count.is_some() { px(11.0) } else { px(0.0) };
+    let available_width = px(content_width)
+        - px(24.0)
+        - px(NAV_ICON_SIZE)
+        - px(11.0)
+        - badge_gap
+        - badge_width;
+    let truncated = !compact && available_width > px(0.0) && label_width > available_width;
     let active_t = transition(
         format!("sidebar-nav-active-{key}"),
         if active { 1.0_f32 } else { 0.0 },
@@ -372,11 +440,11 @@ fn nav_item(
         .px(px(12.0))
         .rounded(px(10.0))
         .text_left()
-        .text_size(m::text_px(13.0))
-        .font_weight(if active {
-            FontWeight(700.0)
-        } else {
-            FontWeight::NORMAL
+        .text_size(m::text_px(NAV_TEXT_SIZE))
+        .font_weight(nav_weight)
+        .when(truncated, |el| {
+            let full_text = label.to_string();
+            el.tooltip(move |window, cx| Tooltip::new(full_text.clone()).build(window, cx))
         })
         .text_color(fg)
         .bg(bg)
@@ -399,14 +467,16 @@ fn nav_item(
                 .gap(px(11.0))
                 .child(
                     Icon::new(icon)
-                        .w(px(16.0))
-                        .h(px(16.0))
+                        .w(px(NAV_ICON_SIZE))
+                        .h(px(NAV_ICON_SIZE))
                         .flex_shrink_0()
                         .text_color(fg),
                 )
                 .when(!compact, |row| {
                     row.child(
                         div()
+                            .min_w_0()
+                            .flex_1()
                             .truncate()
                             .text_color(fg)
                             .opacity(expanded)
@@ -414,11 +484,14 @@ fn nav_item(
                     )
                 })
                 .when_some((!compact).then_some(count).flatten(), |row, value| {
-                    row.ml_auto()
-                        .text_size(m::text_px(10.0))
-                        .text_color(count_fg)
-                        .opacity(expanded)
-                        .child(value)
+                    // 徽标的字号只作用于徽标本身；设在整行上会连带缩小标签文字。
+                    row.ml_auto().child(
+                        div()
+                            .text_size(m::text_px(10.0))
+                            .text_color(count_fg)
+                            .opacity(expanded)
+                            .child(value),
+                    )
                 }),
         )
 }

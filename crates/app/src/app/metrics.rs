@@ -62,11 +62,11 @@ impl Layout {
             // 于是这里的 1480 宽仍然填满窗口，标题栏/播放条也按比例定位。
             width: viewport_width / scale,
             sidebar_width: if compact_sidebar {
-                76.0
+                SIDEBAR_COMPACT_WIDTH
             } else if viewport_width <= 1120.0 {
-                200.0
+                SIDEBAR_MEDIUM_WIDTH
             } else {
-                224.0
+                SIDEBAR_WIDE_WIDTH
             },
             titlebar_height: if small_window { 50.0 } else { 54.0 },
             content_padding_x: if small_window {
@@ -114,6 +114,11 @@ pub fn player_bar_height(viewport_width: f32) -> f32 {
         84.0
     }
 }
+
+/// 侧栏三档宽度（参考稿单位），比参考稿各宽 5。
+pub const SIDEBAR_COMPACT_WIDTH: f32 = 81.0;
+pub const SIDEBAR_MEDIUM_WIDTH: f32 = 205.0;
+pub const SIDEBAR_WIDE_WIDTH: f32 = 229.0;
 
 pub fn color(hex: u32) -> Hsla {
     Hsla::from(rgb(hex))
@@ -485,26 +490,26 @@ mod tests {
     #[test]
     fn layout_breakpoints_match_the_reference() {
         let wide = layout(1480.0);
-        assert_eq!(wide.sidebar_width, 224.0);
+        assert_eq!(wide.sidebar_width, 229.0);
         assert_eq!(wide.album_columns, 5);
         assert_eq!(wide.quick_columns, 3);
         assert!((wide.width - 1480.0).abs() < 0.01);
         assert!(!wide.small);
         // 满列时约 217 宽，少量专辑也应保持这个尺寸。
-        assert!((wide.card_width() - 216.8).abs() < 1.0);
+        assert!((wide.card_width() - 215.8).abs() < 0.01);
 
         let medium = layout(1000.0);
-        assert_eq!(medium.sidebar_width, 200.0);
+        assert_eq!(medium.sidebar_width, 205.0);
         assert_eq!(medium.album_columns, 4);
         assert_eq!(medium.content_padding_x, 34.0);
 
         let compact = layout(900.0);
-        assert_eq!(compact.sidebar_width, 76.0);
+        assert_eq!(compact.sidebar_width, 81.0);
         assert_eq!(compact.album_columns, 3);
         assert_eq!(compact.content_padding_x, 25.0);
 
         let small = layout(640.0);
-        assert_eq!(small.sidebar_width, 76.0);
+        assert_eq!(small.sidebar_width, 81.0);
         assert_eq!(small.album_columns, 2);
         assert_eq!(small.quick_columns, 2);
         assert_eq!(small.titlebar_height, 50.0);

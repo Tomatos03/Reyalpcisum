@@ -154,7 +154,7 @@ impl AppView {
         let compact = layout.titlebar_height <= 50.0;
         let search_width = if compact {
             (layout.width - 285.0).max(0.0)
-        } else if layout.sidebar_width <= 76.0 {
+        } else if layout.sidebar_width <= m::SIDEBAR_COMPACT_WIDTH {
             (layout.width * 0.4).min(300.0)
         } else {
             (layout.width * 0.34).min(340.0)
@@ -375,7 +375,7 @@ impl AppView {
             .pl(px(8.0))
             .pr(px(6.0))
             .py(px(3.0))
-            .gap(px(if layout.sidebar_width <= 76.0 {
+            .gap(px(if layout.sidebar_width <= m::SIDEBAR_COMPACT_WIDTH {
                 2.0
             } else {
                 8.0
