@@ -2,10 +2,12 @@
 //!
 //! UI 只依赖这里的接口，不直接访问 GStreamer。
 
+pub(crate) mod audio;
 pub mod controller;
 pub mod engine;
 pub mod model;
 pub mod mpris;
+pub mod video;
 
 use std::sync::OnceLock;
 

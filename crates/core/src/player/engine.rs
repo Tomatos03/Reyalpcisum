@@ -13,6 +13,7 @@ use gst::prelude::*;
 use gstreamer as gst;
 use tokio::sync::Notify;
 
+use crate::player::audio;
 use crate::player::model::{AudioDevice, PlaybackState, PlayerCommand, PlayerError, PlayerEvent};
 use crate::player::trace_enabled;
 
@@ -39,6 +40,11 @@ pub struct GstreamerPlayer {
     /// playbin 在进入 Paused/Playing 后会把 `uri` 属性读回 null；
     /// 自己记录加载过的地址，避免 Play 被误判为“尚未加载”。
     loaded_uri: Mutex<Option<String>>,
+    /// 目标音频设备 ID（或旧配置里的显示名）；`None` 表示系统默认。
+    /// 启动时只记录，首次 Load 才枚举设备。
+    audio_device: Mutex<Option<String>>,
+    /// playbin 的 audio-sink 是否已按 `audio_device` 配置。
+    audio_sink_ready: AtomicBool,
     suppress_state_events: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -75,6 +81,9 @@ impl GstreamerPlayer {
                 events,
                 events_notify,
                 loaded_uri: Mutex::new(None),
+                audio_device: Mutex::new(None),
+                // 未收到 SetAudioDevice 时 playbin 使用系统默认 sink。
+                audio_sink_ready: AtomicBool::new(true),
                 suppress_state_events,
                 stop,
                 worker: Some(worker),
@@ -91,6 +100,10 @@ impl GstreamerPlayer {
                 self.pipeline
                     .set_state(gst::State::Null)
                     .map_err(state_error)?;
+                // 输出设备也懒加载：首次 Load 时才枚举设备，避免启动阶段扫描。
+                if !self.audio_sink_ready.load(Ordering::Relaxed) {
+                    self.apply_audio_sink(true)?;
+                }
                 self.pipeline.set_property("uri", url.as_str());
                 *self
                     .loaded_uri
@@ -156,8 +169,21 @@ impl GstreamerPlayer {
                     .set_property("volume", f64::from(percent) / 100.0);
             }
             PlayerCommand::SetAudioDevice { device } => {
-                let sink = self.create_audio_sink(device.as_deref())?;
-                self.pipeline.set_property("audio-sink", sink);
+                *self
+                    .audio_device
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = device.clone();
+                self.audio_sink_ready.store(false, Ordering::Relaxed);
+                // 还没加载音频时只记录，等 Load 再枚举；正在播放则立即切换。
+                let loaded = self
+                    .loaded_uri
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .as_deref()
+                    .is_some_and(|uri| !uri.is_empty());
+                if loaded {
+                    self.apply_audio_sink(false)?;
+                }
             }
         }
         Ok(())
@@ -175,84 +201,26 @@ impl GstreamerPlayer {
         Some(Duration::from_millis(time.mseconds()))
     }
 
-    /// 让设备提供者自己创建 sink 元素，避免假设
-    /// `pulsesink device=<id>` 在所有平台上都成立。
-    fn create_audio_sink(&self, id: Option<&str>) -> Result<Option<gst::Element>, PlayerError> {
-        let Some(id) = id else {
-            return Ok(None);
-        };
-        let (_, device) = monitored_audio_devices()
-            .into_iter()
-            .find(|(device, _)| device.id == id)
-            .ok_or_else(|| PlayerError::Create(format!("音频设备已不可用：{id}")))?;
-        let sink = device
-            .create_element(None)
-            .map_err(|error| PlayerError::Create(format!("创建音频输出元素失败：{error}")))?;
-        Ok(Some(sink))
+    /// 按当前目标设备重建 audio-sink；`fallback` 为真时设备不可用就退回系统默认。
+    fn apply_audio_sink(&self, fallback: bool) -> Result<(), PlayerError> {
+        let device = self
+            .audio_device
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        audio::apply_audio_sink(&self.pipeline, device.as_deref(), fallback)?;
+        self.audio_sink_ready.store(true, Ordering::Relaxed);
+        Ok(())
     }
 }
 
 /// 枚举系统音频输出设备（Audio/Sink）。只保留 PulseAudio / PipeWire
 /// 提供的 sink，它们的 `node.name` 是可跨重启保存的稳定身份。
 pub fn list_audio_devices() -> Vec<AudioDevice> {
-    monitored_audio_devices()
+    audio::monitored_audio_devices()
         .into_iter()
         .map(|(device, _)| device)
         .collect()
-}
-
-/// 同时返回 GStreamer 设备对象，供 `create_element()` 使用。
-fn monitored_audio_devices() -> Vec<(AudioDevice, gst::Device)> {
-    if gst::init().is_err() {
-        return Vec::new();
-    }
-    let monitor = gst::DeviceMonitor::new();
-    // 这只是粗筛：Audio/Sink 祖先类。真正的 provider 校验在下面。
-    monitor.add_filter(Some("Audio/Sink"), None);
-    let mut devices: Vec<(AudioDevice, gst::Device)> = monitor
-        .devices()
-        .into_iter()
-        .filter_map(|device| {
-            let properties = device.properties()?;
-            match properties.name().as_str() {
-                "pulse-proplist" | "pipewire-proplist" => {}
-                _ => return None,
-            }
-            let id = properties.get::<String>("node.name").ok()?;
-            if id.is_empty() {
-                return None;
-            }
-            // 优先用 PulseAudio / PipeWire 的短别名，避免下拉框显示不下；
-            // 没有别名时才回退到完整描述。
-            let display_name = [
-                "node.nick",
-                "device.nick",
-                "node.description",
-                "device.description",
-            ]
-            .iter()
-            .find_map(|key| properties.get::<String>(*key).ok())
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| device.display_name().to_string());
-            let description = ["node.description", "device.description"]
-                .iter()
-                .find_map(|key| properties.get::<String>(*key).ok())
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| display_name.clone());
-            Some((
-                AudioDevice {
-                    id,
-                    display_name,
-                    description,
-                },
-                device,
-            ))
-        })
-        .collect();
-    devices.sort_by(|a, b| a.0.id.cmp(&b.0.id));
-    devices.dedup_by(|a, b| a.0.id == b.0.id);
-    devices.sort_by(|a, b| a.0.display_name.cmp(&b.0.display_name));
-    devices
 }
 
 impl PlayerEngine for GstreamerPlayer {

@@ -2,17 +2,18 @@
 //!
 //! UI 只发送 `PlayerControllerCommand` 并消费 `PlayerControllerEvent`，不直接调用服务层或 GStreamer。
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
-use crate::library::model::Lyric;
-use crate::library::queue::{PlaybackQueue, RepeatMode};
+use crate::library::model::{Lyric, Song};
+use crate::library::queue::{PlaybackQueue, QueueSnapshot, RepeatMode};
 use crate::player::engine::{GstreamerPlayer, PlayerEngine};
 use crate::player::model::{
     LyricState, PlaybackState, PlayerCommand, PlayerError, PlayerEvent, TrackInfo,
@@ -32,10 +33,13 @@ pub enum PlayerControllerCommand {
     },
     /// 替换队列并从指定歌曲开始播放，便于 UI 从搜索结果中部启动。
     /// `start_source` 是 UI 已解析的播放地址与试听标记，传入后不再重复请求。
+    /// `shuffle` 为真时保留全部歌曲并洗牌，`start_song_id` 作为播放顺序第一首。
     PlayQueueAt {
         song_ids: Vec<u64>,
         start_song_id: u64,
         start_source: Option<ResolvedSongUrl>,
+        start_track: Option<TrackInfo>,
+        shuffle: bool,
     },
     /// 播放指定歌曲 ID。
     PlaySong {
@@ -49,6 +53,7 @@ pub enum PlayerControllerCommand {
     JumpTo {
         song_id: u64,
         start_source: Option<ResolvedSongUrl>,
+        start_track: Option<TrackInfo>,
     },
     /// 按新顺序替换队列；当前曲目继续播放，不重新加载地址。
     ReorderQueue {
@@ -61,6 +66,8 @@ pub enum PlayerControllerCommand {
     /// 媒体键常用：根据当前状态在播放与暂停之间切换。
     TogglePlayPause,
     Stop,
+    /// 清空仅属于当前账号的详情 / 歌词缓存。
+    ClearAccountCaches,
     Seek {
         position: Duration,
     },
@@ -166,6 +173,14 @@ enum LoadProgress {
     },
 }
 
+const DETAIL_CACHE_CAP: usize = 32;
+const DETAIL_CACHE_TTL: Duration = Duration::from_secs(300);
+
+struct CachedDetail {
+    track: TrackInfo,
+    fetched_at: Instant,
+}
+
 /// 播放控制器。持有队列、服务层、播放引擎与事件通道。
 pub struct PlayerController<E: PlayerEngine = GstreamerPlayer> {
     queue: PlaybackQueue,
@@ -177,6 +192,7 @@ pub struct PlayerController<E: PlayerEngine = GstreamerPlayer> {
     /// 最近一次主动命令的目标状态。bus 旧事件与它冲突时只用于日志，不回写状态。
     pending_state: Option<PlaybackState>,
     current_track: Option<TrackInfo>,
+    detail_cache: HashMap<u64, CachedDetail>,
     /// 当前播放地址是否为试听片段；每次开始加载都会重新计算。
     current_trial: bool,
     volume: u32,
@@ -222,6 +238,7 @@ impl<E: PlayerEngine> PlayerController<E> {
                 state: PlaybackState::Idle,
                 pending_state: None,
                 current_track: None,
+                detail_cache: HashMap::new(),
                 current_trial: false,
                 volume: 100,
                 last_position: None,
@@ -253,6 +270,40 @@ impl<E: PlayerEngine> PlayerController<E> {
         self.current_track.as_ref()
     }
 
+    fn cached_detail(&mut self, song_id: u64) -> Option<TrackInfo> {
+        let entry = self.detail_cache.get(&song_id)?;
+        if entry.fetched_at.elapsed() > DETAIL_CACHE_TTL {
+            self.detail_cache.remove(&song_id);
+            return None;
+        }
+        Some(entry.track.clone())
+    }
+
+    fn remember_detail(&mut self, track: TrackInfo) {
+        if track.id() == 0 {
+            return;
+        }
+        if self.detail_cache.len() >= DETAIL_CACHE_CAP
+            && !self.detail_cache.contains_key(&track.id())
+        {
+            if let Some(oldest) = self
+                .detail_cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.fetched_at)
+                .map(|(id, _)| *id)
+            {
+                self.detail_cache.remove(&oldest);
+            }
+        }
+        self.detail_cache.insert(
+            track.id(),
+            CachedDetail {
+                track,
+                fetched_at: Instant::now(),
+            },
+        );
+    }
+
     pub fn volume(&self) -> u32 {
         self.volume
     }
@@ -264,6 +315,35 @@ impl<E: PlayerEngine> PlayerController<E> {
 
     pub fn is_shuffled(&self) -> bool {
         self.queue.is_shuffled()
+    }
+
+    /// 用持久化快照恢复队列；保持 Idle，不自动播放。
+    ///
+    /// 只在启动阶段调用，初始事件快照由 app 层统一发布。这里仅预取当前曲目
+    /// 详情，不请求音频 URL 或歌词。
+    pub fn restore_queue(&mut self, snapshot: QueueSnapshot) {
+        self.queue = PlaybackQueue::restore(snapshot);
+        self.load_generation = self.load_generation.wrapping_add(1);
+        self.abort_load_tasks();
+        self.url_ready = false;
+        self.current_track = None;
+        self.current_trial = false;
+        self.last_position = None;
+        self.last_duration = None;
+
+        let Some(song_id) = self.queue.current() else {
+            return;
+        };
+
+        let service = self.service.clone();
+        let tx = self.load_tx.clone();
+        let notify = Arc::clone(&self.load_notify);
+        let generation = self.load_generation;
+        self.load_tasks.push(tokio::spawn(async move {
+            let result = service.song_detail(&SongDetailRequest::new(song_id)).await;
+            let _ = tx.send(LoadProgress::Detail { generation, result });
+            notify.notify_one();
+        }));
     }
 
     /// 后台加载结果到达时触发；播放循环用它替代 `poll_load` 的定时轮询。
@@ -296,24 +376,35 @@ impl<E: PlayerEngine> PlayerController<E> {
                     self.emit(PlayerControllerEvent::ShuffleChanged { enabled: false })?;
                 }
                 self.emit_queue_changed()?;
-                self.begin_load(None)?;
+                self.begin_load(None, None)?;
             }
             PlayerControllerCommand::PlayQueueAt {
                 song_ids,
                 start_song_id,
                 start_source,
+                start_track,
+                shuffle,
             } => {
                 let was_shuffled = self.queue.is_shuffled();
                 self.queue.replace_songs(song_ids);
-                // 即使调用方传入了点击曲之前的项，也在控制器侧截掉。
-                if self.queue.truncate_from(start_song_id).is_none() {
+                if shuffle {
+                    // 随机开启时保留整张列表，只把起点提到播放顺序最前。
+                    let order = shuffled_order_starting_with(
+                        self.queue.song_ids(),
+                        current_seed(),
+                        start_song_id,
+                    );
+                    self.queue.enable_shuffle(order);
+                    self.queue.start_at(start_song_id);
+                } else if self.queue.truncate_from(start_song_id).is_none() {
+                    // 即使调用方传入了点击曲之前的项，也在控制器侧截掉。
                     self.queue.start();
                 }
-                if was_shuffled {
-                    self.emit(PlayerControllerEvent::ShuffleChanged { enabled: false })?;
+                if shuffle != was_shuffled {
+                    self.emit(PlayerControllerEvent::ShuffleChanged { enabled: shuffle })?;
                 }
                 self.emit_queue_changed()?;
-                self.begin_load(start_source)?;
+                self.begin_load(start_source, start_track)?;
             }
             PlayerControllerCommand::PlaySong { song_id } => {
                 let was_shuffled = self.queue.is_shuffled();
@@ -323,7 +414,7 @@ impl<E: PlayerEngine> PlayerController<E> {
                     self.emit(PlayerControllerEvent::ShuffleChanged { enabled: false })?;
                 }
                 self.emit_queue_changed()?;
-                self.begin_load(None)?;
+                self.begin_load(None, None)?;
             }
             PlayerControllerCommand::Enqueue { song_ids } => {
                 let before = self.queue.song_ids().len();
@@ -335,6 +426,7 @@ impl<E: PlayerEngine> PlayerController<E> {
             PlayerControllerCommand::JumpTo {
                 song_id,
                 start_source,
+                start_track,
             } => {
                 let was_shuffled = self.queue.is_shuffled();
                 if self.queue.truncate_from(song_id).is_none() {
@@ -344,7 +436,7 @@ impl<E: PlayerEngine> PlayerController<E> {
                     self.emit(PlayerControllerEvent::ShuffleChanged { enabled: false })?;
                 }
                 self.emit_queue_changed()?;
-                self.begin_load(start_source)?;
+                self.begin_load(start_source, start_track)?;
             }
             PlayerControllerCommand::ReorderQueue { song_ids } => {
                 let was_shuffled = self.queue.is_shuffled();
@@ -357,7 +449,7 @@ impl<E: PlayerEngine> PlayerController<E> {
             }
             PlayerControllerCommand::Next => {
                 if self.queue.next().is_some() {
-                    self.begin_load(None)?;
+                    self.begin_load(None, None)?;
                 } else {
                     self.emit(PlayerControllerEvent::EndOfQueue)?;
                     self.emit_command_state(PlaybackState::Ended)?;
@@ -371,7 +463,7 @@ impl<E: PlayerEngine> PlayerController<E> {
                 // 短按回到上一首；播放超过 3 秒则重播当前曲目。
                 // `||` 短路保证只有短按时才移动队列游标。
                 if played_long || self.queue.previous().is_some() {
-                    self.begin_load(None)?;
+                    self.begin_load(None, None)?;
                 } else {
                     self.emit(PlayerControllerEvent::EndOfQueue)?;
                 }
@@ -392,6 +484,9 @@ impl<E: PlayerEngine> PlayerController<E> {
                     state: LyricState::Empty,
                 })?;
                 self.emit_command_state(PlaybackState::Idle)?;
+            }
+            PlayerControllerCommand::ClearAccountCaches => {
+                self.detail_cache.clear();
             }
             PlayerControllerCommand::Seek { position } => {
                 self.player.handle(&PlayerCommand::Seek { position })?;
@@ -456,7 +551,7 @@ impl<E: PlayerEngine> PlayerController<E> {
                     self.set_trial(false)?;
                     self.force_state(PlaybackState::Ended)?;
                     if self.queue.next().is_some() {
-                        self.begin_load(None)?;
+                        self.begin_load(None, None)?;
                     } else {
                         self.emit(PlayerControllerEvent::EndOfQueue)?;
                     }
@@ -504,7 +599,11 @@ impl<E: PlayerEngine> PlayerController<E> {
     ///
     /// 出声关键路径只等 `start_source`（已解析）或后台 URL 任务；歌曲详情与歌词
     /// 各自并行获取，任何失败都不会阻止播放。
-    fn begin_load(&mut self, start_source: Option<ResolvedSongUrl>) -> Result<(), ControllerError> {
+    fn begin_load(
+        &mut self,
+        start_source: Option<ResolvedSongUrl>,
+        start_track: Option<TrackInfo>,
+    ) -> Result<(), ControllerError> {
         // 新的代际：旧任务全部取消，旧结果即使晚到也会因代际不符被丢弃。
         self.load_generation = self.load_generation.wrapping_add(1);
         self.abort_load_tasks();
@@ -541,6 +640,17 @@ impl<E: PlayerEngine> PlayerController<E> {
         // 切歌期间保留上一首曲目信息，等新详情到达再替换，避免播放条控件被禁用。
 
         let generation = self.load_generation;
+        let start_track = start_track.filter(|track| track.id() == song_id);
+        let cached_track = self.cached_detail(song_id);
+        let immediate_track = start_track.or(cached_track);
+        let skip_detail = if let Some(track) = immediate_track {
+            self.remember_detail(track.clone());
+            self.current_track = Some(track.clone());
+            self.emit(PlayerControllerEvent::TrackInfoChanged { track: Some(track) })?;
+            true
+        } else {
+            false
+        };
 
         if let Some(source) = start_source {
             self.set_trial(source.trial)?;
@@ -561,14 +671,16 @@ impl<E: PlayerEngine> PlayerController<E> {
             }));
         }
 
-        let service = self.service.clone();
-        let tx = self.load_tx.clone();
-        let notify = Arc::clone(&self.load_notify);
-        self.load_tasks.push(tokio::spawn(async move {
-            let result = service.song_detail(&SongDetailRequest::new(song_id)).await;
-            let _ = tx.send(LoadProgress::Detail { generation, result });
-            notify.notify_one();
-        }));
+        if !skip_detail {
+            let service = self.service.clone();
+            let tx = self.load_tx.clone();
+            let notify = Arc::clone(&self.load_notify);
+            self.load_tasks.push(tokio::spawn(async move {
+                let result = service.song_detail(&SongDetailRequest::new(song_id)).await;
+                let _ = tx.send(LoadProgress::Detail { generation, result });
+                notify.notify_one();
+            }));
+        }
 
         let service = self.service.clone();
         let tx = self.load_tx.clone();
@@ -617,9 +729,13 @@ impl<E: PlayerEngine> PlayerController<E> {
                     }
                     // 详情失败 / 为空时保持旧信息，不阻断播放，也不广播空标题。
                     if let Ok(Some(song)) = result {
-                        let track = track_info(song);
-                        self.current_track = Some(track.clone());
-                        self.emit(PlayerControllerEvent::TrackInfoChanged { track: Some(track) })?;
+                        if let Some(track) = track_info_from_search_song(&song) {
+                            self.remember_detail(track.clone());
+                            self.current_track = Some(track.clone());
+                            self.emit(PlayerControllerEvent::TrackInfoChanged {
+                                track: Some(track),
+                            })?;
+                        }
                     }
                 }
                 LoadProgress::Lyric { generation, result } => {
@@ -776,7 +892,12 @@ impl<E: PlayerEngine> PlayerController<E> {
                 self.emit_command_state(PlaybackState::Playing)
             }
             PlaybackState::Playing => Ok(()),
-            PlaybackState::Idle => Err(ControllerError::Player("当前没有可播放的歌曲".to_string())),
+            PlaybackState::Idle => {
+                if self.queue.current().is_some() {
+                    return self.begin_load(None, None);
+                }
+                Err(ControllerError::Player("当前没有可播放的歌曲".to_string()))
+            }
             PlaybackState::Failed(message) => Err(ControllerError::Player(format!(
                 "上次播放失败，无法继续：{message}"
             ))),
@@ -812,23 +933,47 @@ pub fn next_toggle_state(state: &PlaybackState, has_track: bool) -> Option<Playb
         PlaybackState::Paused | PlaybackState::Ended | PlaybackState::Loading => {
             Some(PlaybackState::Playing)
         }
-        PlaybackState::Idle | PlaybackState::Failed(_) => None,
+        PlaybackState::Idle => has_track.then_some(PlaybackState::Playing),
+        PlaybackState::Failed(_) => None,
     }
 }
 
-/// 把服务层返回的歌曲详情转换为播放条使用的展示信息。
-fn track_info(song: SearchSong) -> TrackInfo {
-    let artist = song
-        .artists
-        .first()
+/// 把服务层搜索结果转换为播放条展示信息；无有效歌曲身份时返回 `None`。
+pub fn track_info_from_search_song(song: &SearchSong) -> Option<TrackInfo> {
+    if song.id == 0 || song.name.trim().is_empty() {
+        return None;
+    }
+    let first_artist = song.artists.first();
+    let artist = first_artist
         .map(|artist| artist.name.clone())
         .unwrap_or_default();
-    TrackInfo::new(
-        song.id,
-        song.name,
-        artist,
-        Duration::from_millis(song.duration),
-        song.album.and_then(|album| album.pic_url),
+    let artist_id = first_artist.map(|artist| artist.id).filter(|id| *id != 0);
+    Some(
+        TrackInfo::new(
+            song.id,
+            song.name.clone(),
+            artist,
+            Duration::from_millis(song.duration),
+            song.album.as_ref().and_then(|album| album.pic_url.clone()),
+        )
+        .with_artist_id(artist_id),
+    )
+}
+
+/// 从 UI 已持有的领域歌曲构造播放条信息，避免重复复制字段逻辑。
+pub fn track_info_from_song(song: &Song) -> Option<TrackInfo> {
+    if song.id() == 0 || song.title().trim().is_empty() {
+        return None;
+    }
+    Some(
+        TrackInfo::new(
+            song.id(),
+            song.title(),
+            song.artist(),
+            song.duration(),
+            song.cover_url().map(str::to_owned),
+        )
+        .with_artist_id(song.artist_id()),
     )
 }
 
@@ -850,6 +995,16 @@ fn shuffled_order(ids: &[u64], seed: u64) -> Vec<u64> {
         state ^= state << 17;
         let swap = (state as usize) % (index + 1);
         order.swap(index, swap);
+    }
+    order
+}
+
+/// 洗牌后把起点曲移到最前；起点不在 `ids` 中时保持纯洗牌结果。
+fn shuffled_order_starting_with(ids: &[u64], seed: u64, start: u64) -> Vec<u64> {
+    let mut order = shuffled_order(ids, seed);
+    if let Some(index) = order.iter().position(|&id| id == start) {
+        order.remove(index);
+        order.insert(0, start);
     }
     order
 }
@@ -974,6 +1129,8 @@ mod tests {
                 song_ids: vec![1, 2, 2, 3, 4],
                 start_song_id: 3,
                 start_source: Some(source("https://example.invalid/3.mp3", false)),
+                start_track: None,
+                shuffle: false,
             })
             .await
             .unwrap();
@@ -992,6 +1149,8 @@ mod tests {
                 song_ids: vec![5, 6, 5],
                 start_song_id: 9,
                 start_source: None,
+                start_track: None,
+                shuffle: false,
             })
             .await
             .unwrap();
@@ -999,6 +1158,64 @@ mod tests {
         assert_eq!(controller.queue.play_order(), &[5u64, 6]);
         assert_eq!(controller.queue.current(), Some(5));
         assert_eq!(queue_events(&events), vec![vec![5, 6]]);
+    }
+
+    #[tokio::test]
+    async fn play_queue_at_with_shuffle_keeps_all_songs_and_starts_at_clicked() {
+        let (mut controller, events) = test_controller();
+
+        controller
+            .handle(PlayerControllerCommand::PlayQueueAt {
+                song_ids: vec![1, 2, 3, 4],
+                start_song_id: 3,
+                start_source: None,
+                start_track: None,
+                shuffle: true,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(controller.queue.song_ids(), &[1u64, 2, 3, 4]);
+        assert_eq!(controller.queue.play_order().len(), 4);
+        let mut ordered = controller.queue.play_order().to_vec();
+        ordered.sort_unstable();
+        assert_eq!(ordered, vec![1u64, 2, 3, 4]);
+        assert_eq!(controller.queue.play_order().first(), Some(&3));
+        assert_eq!(controller.queue.current(), Some(3));
+        assert!(controller.queue.is_shuffled());
+        let (shuffle, orders) = shuffle_and_queue_events(&events);
+        assert_eq!(shuffle, vec![true]);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].first(), Some(&3));
+    }
+
+    #[tokio::test]
+    async fn play_queue_at_with_shuffle_does_not_disable_shuffle() {
+        let (mut controller, events) = test_controller();
+        controller.queue = PlaybackQueue::new(vec![1, 2, 3, 4]);
+        controller.queue.enable_shuffle(vec![4, 3, 2, 1]);
+        assert!(controller.queue.is_shuffled());
+        while events.try_recv().is_ok() {}
+
+        controller
+            .handle(PlayerControllerCommand::PlayQueueAt {
+                song_ids: vec![1, 2, 3, 4],
+                start_song_id: 2,
+                start_source: None,
+                start_track: None,
+                shuffle: true,
+            })
+            .await
+            .unwrap();
+
+        let (shuffle, _) = shuffle_and_queue_events(&events);
+        assert!(
+            !shuffle.contains(&false),
+            "unexpected ShuffleChanged: {shuffle:?}"
+        );
+        assert!(controller.queue.is_shuffled());
+        assert_eq!(controller.queue.current(), Some(2));
+        assert_eq!(controller.queue.play_order().first(), Some(&2));
     }
 
     #[tokio::test]
@@ -1012,6 +1229,7 @@ mod tests {
             .handle(PlayerControllerCommand::JumpTo {
                 song_id: 3,
                 start_source: Some(source("https://example.invalid/3.mp3", false)),
+                start_track: None,
             })
             .await
             .unwrap();
@@ -1034,6 +1252,7 @@ mod tests {
             .handle(PlayerControllerCommand::JumpTo {
                 song_id: 9,
                 start_source: None,
+                start_track: None,
             })
             .await
             .unwrap();
@@ -1104,8 +1323,48 @@ mod tests {
             next_toggle_state(&PlaybackState::Ended, true),
             Some(PlaybackState::Playing)
         );
-        assert_eq!(next_toggle_state(&PlaybackState::Idle, true), None);
+        assert_eq!(
+            next_toggle_state(&PlaybackState::Idle, true),
+            Some(PlaybackState::Playing)
+        );
+        assert_eq!(next_toggle_state(&PlaybackState::Idle, false), None);
         assert_eq!(next_toggle_state(&PlaybackState::Playing, false), None);
+    }
+
+    #[test]
+    fn idle_toggle_state_starts_playing_only_with_a_track() {
+        assert_eq!(
+            next_toggle_state(&PlaybackState::Idle, true),
+            Some(PlaybackState::Playing)
+        );
+        assert_eq!(next_toggle_state(&PlaybackState::Idle, false), None);
+    }
+
+    #[tokio::test]
+    async fn restore_queue_matches_snapshot_and_stays_idle_without_loading() {
+        let (mut controller, events) = test_controller();
+
+        controller.restore_queue(QueueSnapshot {
+            song_ids: vec![1, 2, 3],
+            play_order: vec![3, 1, 2],
+            current_song: Some(3),
+            repeat: RepeatMode::All,
+            shuffle: true,
+        });
+
+        assert_eq!(controller.queue().song_ids(), &[1u64, 2, 3]);
+        assert_eq!(controller.queue().play_order(), &[3u64, 1, 2]);
+        assert_eq!(controller.current_song(), Some(3));
+        assert_eq!(controller.queue().repeat(), RepeatMode::All);
+        assert!(controller.is_shuffled());
+
+        assert_eq!(controller.state(), &PlaybackState::Idle);
+        // 恢复不自动播放：不得向引擎发送 Load。
+        assert!(!commands(&controller)
+            .iter()
+            .any(|command| matches!(command, PlayerCommand::Load { .. })));
+        // 也不主动发布队列/当前曲目事件（由 app 层统一发布）。
+        assert!(state_events(&events).is_empty());
     }
 
     #[tokio::test]
@@ -1409,6 +1668,8 @@ mod tests {
                 song_ids: vec![3, 4],
                 start_song_id: 3,
                 start_source: Some(source("https://example.invalid/trial.mp3", true)),
+                start_track: None,
+                shuffle: false,
             })
             .await
             .unwrap();
@@ -1436,12 +1697,101 @@ mod tests {
             .handle(PlayerControllerCommand::JumpTo {
                 song_id: 2,
                 start_source: Some(source("https://example.invalid/trial-2.mp3", true)),
+                start_track: None,
             })
             .await
             .unwrap();
 
         assert!(controller.current_trial);
         assert_eq!(trial_events(&events), vec![true]);
+    }
+
+    #[tokio::test]
+    async fn start_track_skips_detail_task_and_publishes_immediately() {
+        let (mut controller, _events) = test_controller();
+        let track = TrackInfo::new(
+            7,
+            "已知歌曲",
+            "已知歌手",
+            Duration::from_secs(4),
+            Some("https://example.invalid/cover.jpg".to_string()),
+        );
+
+        controller
+            .handle(PlayerControllerCommand::PlayQueueAt {
+                song_ids: vec![7],
+                start_song_id: 7,
+                start_source: None,
+                start_track: Some(track.clone()),
+                shuffle: false,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(controller.current_track(), Some(&track));
+        assert_eq!(controller.load_tasks.len(), 2, "URL + lyric，跳过一次详情");
+    }
+
+    #[tokio::test]
+    async fn cached_detail_skips_second_detail_task() {
+        let (mut controller, _events) = test_controller();
+        let track = TrackInfo::new(7, "缓存歌曲", "缓存歌手", Duration::from_secs(3), None);
+        controller.remember_detail(track.clone());
+
+        controller
+            .handle(PlayerControllerCommand::PlayQueueAt {
+                song_ids: vec![7],
+                start_song_id: 7,
+                start_source: Some(source("https://example.invalid/7.mp3", false)),
+                start_track: None,
+                shuffle: false,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(controller.current_track(), Some(&track));
+        assert_eq!(controller.load_tasks.len(), 1, "只保留歌词任务");
+    }
+
+    #[tokio::test]
+    async fn clear_account_caches_drops_detail_entries() {
+        let (mut controller, _events) = test_controller();
+        controller.remember_detail(TrackInfo::new(
+            7,
+            "账号歌曲",
+            "账号歌手",
+            Duration::from_secs(3),
+            None,
+        ));
+        assert!(!controller.detail_cache.is_empty());
+
+        controller
+            .handle(PlayerControllerCommand::ClearAccountCaches)
+            .await
+            .unwrap();
+        assert!(controller.detail_cache.is_empty());
+    }
+
+    #[test]
+    fn search_song_track_helper_keeps_metadata_and_rejects_unknown() {
+        let song: SearchSong = serde_json::from_value(serde_json::json!({
+            "id": 7,
+            "name": "歌曲",
+            "ar": [{"id": 42, "name": "歌手"}],
+            "dt": 4200,
+            "al": {"picUrl": "https://example.invalid/cover.jpg"}
+        }))
+        .unwrap();
+        let track = track_info_from_search_song(&song).unwrap();
+        assert_eq!(track.id(), 7);
+        assert_eq!(track.title(), "歌曲");
+        assert_eq!(track.artist(), "歌手");
+        assert_eq!(track.artist_id(), Some(42));
+        assert_eq!(track.duration(), Duration::from_millis(4200));
+        assert_eq!(track.art_url(), Some("https://example.invalid/cover.jpg"));
+
+        let unknown: SearchSong = serde_json::from_value(serde_json::json!({"id": 0})).unwrap();
+        assert!(track_info_from_search_song(&unknown).is_none());
     }
 
     #[tokio::test]

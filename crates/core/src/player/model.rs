@@ -38,6 +38,8 @@ pub struct TrackInfo {
     id: u64,
     title: String,
     artist: String,
+    /// 首位艺人的 ID；用于播放条点击作者名跳转艺人页。
+    artist_id: Option<u64>,
     duration: Duration,
     art_url: Option<String>,
 }
@@ -54,9 +56,16 @@ impl TrackInfo {
             id,
             title: title.into(),
             artist: artist.into(),
+            artist_id: None,
             duration,
             art_url,
         }
+    }
+
+    /// 0 视为未知，统一收敛为 `None`。
+    pub fn with_artist_id(mut self, artist_id: Option<u64>) -> Self {
+        self.artist_id = artist_id.filter(|id| *id != 0);
+        self
     }
 
     pub fn id(&self) -> u64 {
@@ -69,6 +78,10 @@ impl TrackInfo {
 
     pub fn artist(&self) -> &str {
         &self.artist
+    }
+
+    pub fn artist_id(&self) -> Option<u64> {
+        self.artist_id
     }
 
     pub fn duration(&self) -> Duration {
