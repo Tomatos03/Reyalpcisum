@@ -68,6 +68,25 @@ Apple 灰背景 + 黑/灰文字 + Apple 蓝强调；去掉主色渐变和频谱�
 
 `cargo run -p reyalpcisum-app --release`；用 `/usr/bin/time -v` 与 `smaps_rollup` 记录 RSS；压缩图片缓存与列表渲染后复测。
 
+### 9. MV 播放（MVP）
+
+艺人详情页的 MV 卡片不再打开系统浏览器，而是在主窗口内用独立覆盖层播放。
+视频与音频共用同一个 GStreamer `playbin`；视频分支为
+`videoconvert ! videoscale ! capsfilter(BGRA, ≤1920×1080) ! appsink`。默认自动
+选择 720p；用户主动选择 1080P 时管线会输出更大帧，内存会相应上升。应用侧的
+`appsink` 只保留 2 帧，Rust 帧通道容量也是 2，UI 最多同时持有
+current + retiring 两张 `RenderImage`，队列满时直接丢帧而不是阻塞解码。
+
+运行时 GStreamer 插件依赖（Debian/Ubuntu 包名）：
+
+- `gstreamer1.0-plugins-base`：`playbin`、`videoconvert`、`videoscale`、`appsink`
+- `gstreamer1.0-plugins-good`：常见容器/解码器
+- `gstreamer1.0-libav`、`gstreamer1.0-plugins-bad`：H.264/H.265 等 MV 编码
+
+可用 `gst-inspect-1.0 playbin` 与 `gst-inspect-1.0 appsink` 检查插件是否安装。
+MV 覆盖层关闭后会释放播放器与帧纹理；目标是在 720p 自动清晰度下 MV 相关额外
+RSS 控制在约 100 MiB 以内，且长时间播放不单调增长；主动选择 1080P 时内存会上升。
+
 ## 下一步从这里开始
 
 剩余：GPUI 按钮组件提供 active 按压状态，但当前框架没有通用的 `active:scale` 样式 API。封面已按显示尺寸通过 CDN `?param=` 取缩略图（`app/image_url.rs`）。下一步进入第 7 步：接入 `xdg-desktop-portal` 与托盘、设置页与快捷键、补 `.desktop` 文件。
