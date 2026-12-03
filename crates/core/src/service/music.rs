@@ -42,6 +42,8 @@ pub enum ServiceError {
     },
     /// 网易云 405/429（操作频繁）或本地搜索节流。
     RateLimited(String),
+    /// 用户隐私设置（网易云 400「用户隐私无权限查看」）导致内容不可见。
+    PrivateContent(String),
     MalformedResponse(String),
 }
 
@@ -66,6 +68,7 @@ impl fmt::Display for ServiceError {
                 write!(f, "请求被重定向（{code}）：{message}")
             }
             Self::RateLimited(message) => write!(f, "操作频繁，请稍候重试：{message}"),
+            Self::PrivateContent(message) => write!(f, "内容不可见：{message}"),
             Self::MalformedResponse(message) => write!(f, "返回数据无法解析：{message}"),
         }
     }
@@ -498,6 +501,7 @@ fn playlist_from_detail(raw: crate::service::dto::PlaylistDetail) -> Playlist {
         track_count: raw.track_count,
         create_time_ms: raw.create_time,
         update_time_ms: raw.update_time,
+        subscribed: raw.subscribed,
     };
     let mut playlist = Playlist::new(raw.id, raw.name).with_meta(meta);
     for track in raw.track_ids {
@@ -647,6 +651,10 @@ fn check_api_code(body: &Value) -> Result<(), ServiceError> {
         return Ok(());
     }
     let message = api_message(body, "接口返回错误");
+    // 粉丝/关注列表在用户设置隐私时返回 400 + 「用户隐私无权限查看」。
+    if code == 400 && message.contains("隐私") {
+        return Err(ServiceError::PrivateContent(message));
+    }
     match code {
         301 => Err(ServiceError::AuthRequired(message)),
         300..=399 => Err(ServiceError::Redirect { code, message }),
@@ -669,7 +677,9 @@ fn reject_soft_limited_search(body: &Value) -> Result<(), ServiceError> {
 }
 
 fn api_message(body: &Value, fallback: &str) -> String {
+    // 不同接口用 `msg` 或 `message` 承载错误说明，需要都识别。
     body.get("msg")
+        .or_else(|| body.get("message"))
         .and_then(Value::as_str)
         .filter(|message| !message.is_empty())
         .unwrap_or(fallback)
@@ -770,7 +780,7 @@ mod tests {
             "result": {
                 "songCount": 336,
                 "hasMore": true,
-                "songs": [{"id": 1, "name": "晴天", "ar": [{"name": "周杰伦"}], "dt": 269000}],
+                "songs": [{"id": 1, "name": "晴天", "ar": [{"id": 6452, "name": "周杰伦"}], "dt": 269000}],
                 "albums": [{"id": 2, "name": "叶惠美", "artist": {"name": "周杰伦"}, "picUrl": "https://cover"}],
                 "artists": [{"id": 3, "name": "周杰伦"}],
                 "playlists": [{"id": 4, "name": " Jay Chou", "coverImgUrl": "https://playlist", "trackCount": 10}],
@@ -779,11 +789,14 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(payload.result.songs[0].id, 1);
+        assert_eq!(payload.result.songs[0].artists[0].id, 6452);
         assert_eq!(payload.result.song_count, 336);
         assert_eq!(payload.result.has_more, Some(true));
         assert_eq!(payload.result.albums[0].artist.name, "周杰伦");
         assert_eq!(payload.result.playlists[0].track_count, 10);
         assert_eq!(payload.result.users[0].uid, 5);
+        let result: SearchResult = payload.result.into();
+        assert_eq!(result.songs[0].artist_id(), Some(6452));
     }
 
     #[test]
@@ -797,6 +810,7 @@ mod tests {
                 "tags": ["欧美"],
                 "playCount": 23497,
                 "subscribedCount": 13,
+                "subscribed": true,
                 "commentCount": 2,
                 "shareCount": 6,
                 "trackCount": 1276,
@@ -822,9 +836,25 @@ mod tests {
         assert_eq!(meta.track_count, 1276);
         assert_eq!(meta.create_time_ms, 1407747901072);
         assert_eq!(meta.update_time_ms, 1796174564867);
+        assert!(meta.subscribed);
         let creator = meta.creator.as_ref().unwrap();
         assert_eq!(creator.nickname(), "binaryify");
         assert_eq!(meta.subscribers[0].nickname(), "大唐江流儿");
+    }
+
+    #[test]
+    fn playlist_detail_defaults_subscribed_to_false_when_missing() {
+        let payload: PlaylistDetailResponse = decode(serde_json::json!({
+            "playlist": {
+                "id": 42,
+                "name": "没有 subscribed 字段",
+                "trackIds": []
+            }
+        }))
+        .unwrap();
+
+        let playlist = playlist_from_detail(payload.playlist);
+        assert!(!playlist.meta().subscribed);
     }
 
     #[test]
@@ -1106,6 +1136,24 @@ mod tests {
         assert_eq!(
             check_response(&500, &serde_json::json!({})),
             Err(ServiceError::Request("HTTP 状态 500".into()))
+        );
+    }
+
+    #[test]
+    fn check_response_maps_privacy_400_and_reads_message_field() {
+        let body = serde_json::json!({ "code": 400, "message": "用户隐私无权限查看" });
+        assert_eq!(
+            check_response(&200, &body),
+            Err(ServiceError::PrivateContent("用户隐私无权限查看".into()))
+        );
+
+        let body = serde_json::json!({ "code": 400, "message": "系统错误" });
+        assert_eq!(
+            check_response(&200, &body),
+            Err(ServiceError::Api {
+                code: 400,
+                message: "系统错误".into(),
+            })
         );
     }
 }

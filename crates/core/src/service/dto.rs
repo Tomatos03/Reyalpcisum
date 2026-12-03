@@ -449,12 +449,12 @@ impl From<RawSearchResult> for SearchResult {
                 .songs
                 .into_iter()
                 .map(|mut song| {
-                    let artist = song
-                        .artists
-                        .first()
+                    let first_artist = song.artists.first();
+                    let artist = first_artist
                         .map(|artist| artist.name.as_str())
                         .unwrap_or("未知歌手")
                         .to_string();
+                    let artist_id = first_artist.map(|artist| artist.id).filter(|id| *id != 0);
                     let album = song.album.take();
                     let publish_time = song
                         .publish_time
@@ -476,6 +476,7 @@ impl From<RawSearchResult> for SearchResult {
                         artist,
                         std::time::Duration::from_millis(song.duration),
                     )
+                    .with_artist_id(artist_id)
                     .with_meta(album_name, cover_url, publish_time)
                     .with_audio_url(song.audio_url.clone(), song.audio_trial)
                 })
@@ -680,6 +681,8 @@ pub struct PlaylistDetail {
     pub play_count: u64,
     #[serde(default, rename = "subscribedCount")]
     pub subscribed_count: u64,
+    #[serde(default, rename = "subscribed")]
+    pub subscribed: bool,
     #[serde(default, rename = "commentCount")]
     pub comment_count: u64,
     #[serde(default, rename = "shareCount")]
