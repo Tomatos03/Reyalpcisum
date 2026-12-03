@@ -39,8 +39,8 @@ use crate::{
     OsdHints, OsdMode, OsdSlot, TimelineLine, ANIMATION_INTERVAL,
 };
 use render::{
-    drag_handle_region, grip_hit_rect, peek_region, ui_region, OutgoingLine, PixelRect, Renderer,
-    ToolbarButton, CARD_Y, HEIGHT, MIN_WIDTH, WIDTH,
+    drag_handle_region, grip_hit_rect, peek_region, ui_region, OutgoingLine, PixelOrder, PixelRect,
+    Renderer, ToolbarButton, CARD_Y, HEIGHT, MIN_WIDTH, WIDTH,
 };
 use toolbar::{Reveal, ToolbarPlacement, ToolbarRenderer};
 
@@ -109,8 +109,14 @@ pub fn run(
             ((screen_height as i32 - HEIGHT as i32) / 4).max(16),
         ),
     };
-    // 先建 renderer 取得初始卡片高度，再推导工具栏选边与几何。
-    let mut renderer = Renderer::new(width, HEIGHT);
+    // 先解析 visual 字节序，再建 renderer，保证所有持久画布从一开始就是目标序。
+    let layout = ArgbLayout::new(visual.masks);
+    let pixel_order = layout.pixel_order();
+    let direct_upload = pixel_order.is_some();
+    let mut renderer = match pixel_order {
+        Some(order) => Renderer::with_pixel_order(width, HEIGHT, order),
+        None => Renderer::new(width, HEIGHT),
+    };
     let card_height = renderer.card_height();
     let placement = toolbar::choose_placement(
         y,
@@ -121,7 +127,6 @@ pub fn run(
     let (toolbar_x, target_y) =
         toolbar::geometry(x, y, width, card_height, screen_height as i32, placement);
     let hidden_y = toolbar::hidden_y(target_y, placement);
-    let layout = ArgbLayout::new(visual.masks);
 
     // 歌词窗口接收按键 / 拖拽 / Enter-Leave；工具栏窗口接收按键、Motion 与
     // Enter-Leave，按钮 hover 由 MotionNotify 的事件坐标驱动。
@@ -213,7 +218,12 @@ pub fn run(
         current_cursor: None,
         hovered_button: None,
         renderer,
-        lyrics_encoded: Vec::with_capacity(width as usize * HEIGHT as usize * 4),
+        direct_upload,
+        lyrics_encoded: if direct_upload {
+            Vec::new()
+        } else {
+            Vec::with_capacity(width as usize * HEIGHT as usize * 4)
+        },
         toolbar_renderer: ToolbarRenderer::new(),
         toolbar_encoded: Vec::with_capacity(
             toolbar::width() as usize * toolbar::window_height() as usize * 4,
@@ -879,6 +889,8 @@ struct WindowState {
     current_cursor: Option<Cursor>,
     hovered_button: Option<ToolbarButton>,
     renderer: Renderer,
+    /// visual 的字节序已被 Renderer 直接采用，画布可跳过 encode_into。
+    direct_upload: bool,
     lyrics_encoded: Vec<u8>,
     toolbar_renderer: ToolbarRenderer,
     toolbar_encoded: Vec<u8>,
@@ -1572,6 +1584,24 @@ impl WindowState {
             }
             _ => None,
         };
+        // 稳态普通歌词只重绘活跃行墨迹条带；上传切片仍沿用上面的 band。
+        // 单行模式没有上传半区，但同样满足“只有活跃行进度变化”，仍应部分重绘。
+        // 占位提示 / 滚动双行 / 转场动画继续完整渲染。
+        let only_active_changed = match (steady_key.as_ref(), self.last_paint.as_ref()) {
+            (Some(current), Some(previous)) if self.last_card_height == card_height => {
+                current.only_active_line_changed(previous)
+            }
+            _ => false,
+        };
+        let use_partial = only_active_changed
+            && !self.frame.centered_hint
+            && !(config::display_mode() == 0
+                && config::two_line_style() == config::TWO_LINE_STYLE_SCROLL);
+        let partial_band = if use_partial {
+            steady_key.as_ref().and_then(|key| key.active_ink_band())
+        } else {
+            None
+        };
         let render_start = Instant::now();
         let output = if let Some(transition) = crossfade {
             let elapsed = now.saturating_duration_since(transition.started_at);
@@ -1583,10 +1613,14 @@ impl WindowState {
                 &self.frame,
                 guide_hover,
                 toolbar::spring(raw),
+                transition.from_card_height,
             )
         } else if let Some(outgoing) = outgoing {
             self.renderer
                 .render_with_scroll(&self.frame, guide_hover, offset, Some(outgoing))
+        } else if use_partial {
+            self.renderer
+                .render_with_partial(&self.frame, guide_hover, partial_band)
         } else if offset.abs() > f32::EPSILON {
             self.renderer
                 .render_with_offset(&self.frame, guide_hover, offset)
@@ -1599,34 +1633,77 @@ impl WindowState {
         let render_elapsed = render_start.elapsed();
         // 逐字进度让歌词区域每 16ms 重绘一次，但卡片外的像素始终透明：
         // 只编码并上传歌词卡片所在的横向条带，避免每次整窗传输。
-        let (upload_y, upload_height) = match band {
+        let vertical_band = choose_upload_vertical_band(use_partial, partial_band, band);
+        let (upload_y, upload_height) = match vertical_band {
             Some((top, height)) => (CARD_Y + top, height),
             None => (CARD_Y, upload_height),
         };
+        let active_x = steady_key.as_ref().and_then(|key| key.active_upload_x());
+        let (upload_x, upload_width) =
+            horizontal_upload(self.direct_upload, use_partial, self.width, active_x)
+                .unwrap_or((0, self.width));
         let row_bytes = self.width as usize * 4;
         let start = upload_y as usize * row_bytes;
         let end = start + upload_height as usize * row_bytes;
         debug_assert!(end <= output.len());
+        debug_assert!(upload_x >= 0);
+        debug_assert!(upload_x + upload_width as i32 <= self.width as i32);
+        debug_assert!(upload_y >= 0);
+        debug_assert!(upload_y + upload_height <= HEIGHT as i32);
         let card = &output[start..end];
-        let uploaded_bytes = card.len() as u64;
-        let encode_start = Instant::now();
-        self.lyrics_encoded.resize(card.len(), 0);
-        self.layout.encode_into(card, &mut self.lyrics_encoded);
-        let encode_elapsed = encode_start.elapsed();
-        let upload_start = Instant::now();
-        self.conn.put_image(
-            ImageFormat::Z_PIXMAP,
-            self.lyrics.id,
-            self.lyrics.gc,
-            self.width,
-            upload_height as u16,
-            0,
-            upload_y as i16,
-            0,
-            self.visual.depth,
-            &self.lyrics_encoded,
-        )?;
-        let upload_elapsed = upload_start.elapsed();
+        let uploaded_bytes = upload_width as usize * upload_height as usize * 4;
+        let uploaded_bytes = uploaded_bytes as u64;
+        let (encode_elapsed, upload_elapsed) = if self.direct_upload {
+            let upload_start = Instant::now();
+            if upload_width != self.width {
+                pack_rows(
+                    output,
+                    self.width,
+                    upload_x,
+                    upload_y,
+                    upload_width,
+                    upload_height as u16,
+                    &mut self.lyrics_encoded,
+                );
+            }
+            let upload = if upload_width == self.width {
+                card
+            } else {
+                &self.lyrics_encoded
+            };
+            self.conn.put_image(
+                ImageFormat::Z_PIXMAP,
+                self.lyrics.id,
+                self.lyrics.gc,
+                upload_width,
+                upload_height as u16,
+                upload_x as i16,
+                upload_y as i16,
+                0,
+                self.visual.depth,
+                upload,
+            )?;
+            (Duration::ZERO, upload_start.elapsed())
+        } else {
+            let encode_start = Instant::now();
+            self.lyrics_encoded.resize(card.len(), 0);
+            self.layout.encode_into(card, &mut self.lyrics_encoded);
+            let encode_elapsed = encode_start.elapsed();
+            let upload_start = Instant::now();
+            self.conn.put_image(
+                ImageFormat::Z_PIXMAP,
+                self.lyrics.id,
+                self.lyrics.gc,
+                self.width,
+                upload_height as u16,
+                0,
+                upload_y as i16,
+                0,
+                self.visual.depth,
+                &self.lyrics_encoded,
+            )?;
+            (encode_elapsed, upload_start.elapsed())
+        };
         if transition_finished {
             // 已经按最大高度上传完成态；清除后下一帧回落到当前卡片高度。
             self.frame_transition = None;
@@ -2179,6 +2256,74 @@ fn find_argb_visual(screen: &x11rb::protocol::xproto::Screen) -> Option<VisualIn
     None
 }
 
+/// 把源画布中的子矩形按行紧密装箱到 `dst`。
+///
+/// 越界部分保持为 0，调用方仍应先 clamp 并 `debug_assert`；输出长度始终精确为
+/// `width * height * 4`。
+fn pack_rows(
+    src: &[u8],
+    src_width: u16,
+    x: i32,
+    y: i32,
+    width: u16,
+    height: u16,
+    dst: &mut Vec<u8>,
+) {
+    let dst_row_bytes = width as usize * 4;
+    dst.clear();
+    dst.resize(dst_row_bytes * height as usize, 0);
+    if width == 0 || height == 0 || src_width == 0 {
+        return;
+    }
+    let src_row_bytes = src_width as usize * 4;
+    let src_height = src.len() / src_row_bytes;
+    let (Ok(x), Ok(y)) = (usize::try_from(x), usize::try_from(y)) else {
+        return;
+    };
+    if x >= src_width as usize || y >= src_height {
+        return;
+    }
+    let copy_width = (src_width as usize - x).min(width as usize);
+    let copy_height = (src_height - y).min(height as usize);
+    for row in 0..copy_height {
+        let src_start = (y + row) * src_row_bytes + x * 4;
+        let dst_start = row * dst_row_bytes;
+        dst[dst_start..dst_start + copy_width * 4]
+            .copy_from_slice(&src[src_start..src_start + copy_width * 4]);
+    }
+}
+
+/// 计算 direct 部分重绘时的横向上传范围；其它场景保持整窗宽度。
+fn horizontal_upload(
+    direct_upload: bool,
+    use_partial: bool,
+    window_width: u16,
+    active_x: Option<(i32, i32)>,
+) -> Option<(i32, u16)> {
+    if !direct_upload || !use_partial {
+        return None;
+    }
+    let (left, right) = active_x?;
+    if left < 0 || right <= left || right > window_width as i32 {
+        return None;
+    }
+    let width = right - left;
+    (width < window_width as i32).then_some((left, width as u16))
+}
+
+/// P4b：部分重绘时纵向上传条带跟随 `active_ink_band`，其它场景保持 legacy band。
+fn choose_upload_vertical_band(
+    use_partial: bool,
+    partial_band: Option<(i32, i32)>,
+    legacy_band: Option<(i32, i32)>,
+) -> Option<(i32, i32)> {
+    if use_partial {
+        partial_band.or(legacy_band)
+    } else {
+        legacy_band
+    }
+}
+
 /// 预计算各通道位移 / 位数，避免每个像素再做循环与位宽计算。
 struct ArgbLayout {
     masks: [u32; 4],
@@ -2229,6 +2374,15 @@ impl ArgbLayout {
             layout.perm = Some(perm);
         }
         layout
+    }
+
+    /// `Renderer` 可直接输出的目标字节序；其它 visual 返回 `None` 并走编码回退。
+    pub(crate) fn pixel_order(&self) -> Option<PixelOrder> {
+        match self.perm? {
+            [0, 1, 2, 3] => Some(PixelOrder::Rgba),
+            [2, 1, 0, 3] => Some(PixelOrder::Bgra),
+            _ => None,
+        }
     }
 
     #[inline]
@@ -2572,10 +2726,128 @@ mod tests {
         // RGB565 + 无 alpha：不能走字节重排快路径。
         let layout = ArgbLayout::new([0x0000_F800, 0x0000_07E0, 0x0000_001F, 0]);
         assert!(layout.perm.is_none());
+        assert_eq!(layout.pixel_order(), None);
         let src = [255u8, 0, 0, 255];
         let mut dst = [0u8; 4];
         layout.encode_into(&src, &mut dst);
         assert_eq!(u32::from_ne_bytes(dst), 0x0000_F800);
+    }
+
+    #[test]
+    fn pixel_order_is_derived_from_the_actual_permutation() {
+        let typical = ArgbLayout::new([0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000]);
+        assert_eq!(
+            typical.pixel_order(),
+            match typical.perm {
+                Some([2, 1, 0, 3]) => Some(render::PixelOrder::Bgra),
+                Some([0, 1, 2, 3]) => Some(render::PixelOrder::Rgba),
+                _ => None,
+            }
+        );
+        if cfg!(target_endian = "little") {
+            assert_eq!(typical.pixel_order(), Some(render::PixelOrder::Bgra));
+            let identity = ArgbLayout::new([0x0000_00FF, 0x0000_FF00, 0x00FF_0000, 0xFF00_0000]);
+            assert_eq!(identity.pixel_order(), Some(render::PixelOrder::Rgba));
+        }
+
+        let packed = ArgbLayout::new([0x0000_F800, 0x0000_07E0, 0x0000_001F, 0]);
+        assert_eq!(packed.pixel_order(), None);
+    }
+
+    #[test]
+    fn direct_bgra_bytes_match_encode_into() {
+        let masks = if cfg!(target_endian = "little") {
+            [0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000]
+        } else {
+            [0x0000_FF00, 0x00FF_0000, 0xFF00_0000, 0x0000_00FF]
+        };
+        let layout = ArgbLayout::new(masks);
+        assert_eq!(layout.pixel_order(), Some(render::PixelOrder::Bgra));
+        let rgba: Vec<u8> = (0..4096).map(|index| (index % 251) as u8).collect();
+        let mut encoded = vec![0u8; rgba.len()];
+        layout.encode_into(&rgba, &mut encoded);
+        let mut direct = Vec::with_capacity(rgba.len());
+        let (pixels, _) = rgba.as_chunks::<4>();
+        for pixel in pixels {
+            direct.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+        }
+        assert_eq!(direct, encoded);
+    }
+
+    #[test]
+    fn pack_rows_matches_subrect_and_handles_bounds() {
+        let width = 5u16;
+        let height = 4u16;
+        let src: Vec<u8> = (0..width as usize * height as usize * 4)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        let mut dst = vec![0xEE; 128];
+
+        pack_rows(&src, width, 1, 1, 3, 2, &mut dst);
+        assert_eq!(dst.len(), 3 * 2 * 4);
+        let row_bytes = width as usize * 4;
+        let mut expected = Vec::new();
+        for row in 1..3 {
+            let start = row * row_bytes + 4;
+            expected.extend_from_slice(&src[start..start + 3 * 4]);
+        }
+        assert_eq!(dst, expected);
+
+        pack_rows(&src, width, 0, 0, width, height, &mut dst);
+        assert_eq!(dst, src, "整宽整高应逐字节拷贝");
+
+        pack_rows(&src, width, 4, 3, 1, 1, &mut dst);
+        assert_eq!(dst.len(), 4);
+        assert_eq!(dst, src[src.len() - 4..], "右下 1×1 像素");
+
+        pack_rows(&src, width, 0, 0, 0, 4, &mut dst);
+        assert!(dst.is_empty(), "零宽输出必须为空");
+
+        pack_rows(&src, width, -1, 0, 2, 2, &mut dst);
+        assert_eq!(dst, vec![0; 2 * 2 * 4], "负 x 不得越界访问");
+
+        pack_rows(&src, width, 10, 10, 2, 2, &mut dst);
+        assert_eq!(dst, vec![0; 2 * 2 * 4], "越界区域保持透明");
+    }
+
+    #[test]
+    fn horizontal_upload_only_narrows_direct_partial_frames() {
+        assert_eq!(
+            horizontal_upload(true, true, 940, Some((100, 220))),
+            Some((100, 120))
+        );
+        assert_eq!(horizontal_upload(false, true, 940, Some((100, 220))), None);
+        assert_eq!(horizontal_upload(true, false, 940, Some((100, 220))), None);
+        assert_eq!(horizontal_upload(true, true, 940, None), None);
+        assert_eq!(
+            horizontal_upload(true, true, 940, Some((0, 940))),
+            None,
+            "整宽不需要装箱"
+        );
+        assert_eq!(horizontal_upload(true, true, 940, Some((-1, 200))), None);
+        assert_eq!(horizontal_upload(true, true, 940, Some((900, 941))), None);
+    }
+
+    #[test]
+    fn partial_upload_prefers_active_ink_band() {
+        assert_eq!(
+            choose_upload_vertical_band(true, Some((10, 40)), Some((0, 74))),
+            Some((10, 40))
+        );
+        assert_eq!(
+            choose_upload_vertical_band(true, None, Some((0, 74))),
+            Some((0, 74)),
+            "partial 条带缺失时回退 legacy band"
+        );
+        assert_eq!(
+            choose_upload_vertical_band(false, Some((10, 40)), Some((0, 74))),
+            Some((0, 74)),
+            "非 partial 场景不得使用 active_ink_band"
+        );
+        assert_eq!(
+            choose_upload_vertical_band(false, Some((10, 40)), None),
+            None
+        );
     }
 
     /// 基准：完整歌词帧管线（指纹去重 → 渲染 → 半区编码），不含 X 上传。
@@ -2593,6 +2865,7 @@ mod tests {
             style: u8,
             font: u8,
             opacity: u8,
+            passthrough: bool,
         }
         impl Drop for Guard {
             fn drop(&mut self) {
@@ -2600,6 +2873,7 @@ mod tests {
                 config::set_two_line_style(self.style);
                 config::set_font_size(self.font);
                 config::set_opacity(self.opacity);
+                config::set_passthrough(self.passthrough);
             }
         }
 
@@ -2609,7 +2883,9 @@ mod tests {
             style: config::two_line_style(),
             font: config::font_size() as u8,
             opacity: config::opacity(),
+            passthrough: config::passthrough(),
         };
+        config::set_passthrough(false);
         let layout = ArgbLayout::new([0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000]);
         let chars: Vec<char> = "夜色渐浓灯火映出谁的侧脸".chars().collect();
         let frames_per_char = 60u32;
@@ -2642,6 +2918,9 @@ mod tests {
             let mut render_max = Duration::ZERO;
             let mut encode_total = Duration::ZERO;
             let mut encode_max = Duration::ZERO;
+            let mut partial_frames = 0u32;
+            let mut height_total = 0u32;
+            let mut legacy_height_total = 0u32;
             let start = Instant::now();
             for index in 0..total {
                 let progress = index as f32 / frames_per_char as f32;
@@ -2659,16 +2938,26 @@ mod tests {
                 if last.as_ref() == Some(&key) {
                     continue;
                 }
-                let half = match last.as_ref() {
-                    Some(previous) if key.only_active_line_changed(previous) => key.active_half(),
-                    _ => None,
+                let (partial_band, half) = match last.as_ref() {
+                    Some(previous) if key.only_active_line_changed(previous) => {
+                        (key.active_ink_band(), key.active_half())
+                    }
+                    _ => (None, None),
                 };
-                let (top, height) = match half {
+                let use_partial = partial_band.is_some();
+                let legacy_height = half.map_or(render::CARD_HEIGHT, |(_, height)| height);
+                let vertical = choose_upload_vertical_band(use_partial, partial_band, half);
+                let (top, height) = match vertical {
                     Some((top, height)) => (CARD_Y + top, height),
                     None => (CARD_Y, render::CARD_HEIGHT),
                 };
                 let render_start = Instant::now();
-                let pixels = renderer.render(&frame, false);
+                let pixels = if let Some(band) = partial_band {
+                    partial_frames += 1;
+                    renderer.render_with_partial(&frame, false, Some(band))
+                } else {
+                    renderer.render(&frame, false)
+                };
                 let render_elapsed = render_start.elapsed();
                 render_total += render_elapsed;
                 render_max = render_max.max(render_elapsed);
@@ -2686,11 +2975,13 @@ mod tests {
 
                 uploaded += 1;
                 uploaded_bytes += card.len() as u64;
+                height_total += height as u32;
+                legacy_height_total += legacy_height as u32;
                 last = Some(key);
             }
             let wall = start.elapsed();
             println!(
-                "pipeline font={font} opacity={opacity}: wall={:?}/total_frame, uploaded={uploaded}/{total}, render_avg={:?} render_max={:?}, encode_avg={:?} encode_max={:?}, upload_avg={}B/frame, upload_total={}B",
+                "pipeline font={font} opacity={opacity}: wall={:?}/total_frame, uploaded={uploaded}/{total}, partial={partial_frames}, render_avg={:?} render_max={:?}, encode_avg={:?} encode_max={:?}, upload_avg={}B/frame, upload_total={}B, height_avg={:.1}, legacy_height_avg={:.1}",
                 wall / total,
                 render_total / uploaded.max(1),
                 render_max,
@@ -2698,6 +2989,8 @@ mod tests {
                 encode_max,
                 uploaded_bytes / uploaded.max(1) as u64,
                 uploaded_bytes,
+                height_total as f64 / uploaded.max(1) as f64,
+                legacy_height_total as f64 / uploaded.max(1) as f64,
             );
             // 稳态（不再推进）必须全部命中原键，避免逐字修复带来空转重绘。
             let stable = renderer.paint_key(&frame, false);
@@ -2754,7 +3047,8 @@ mod tests {
                 scroll_two_line: None,
             };
             let cold_start = Instant::now();
-            renderer.render_crossfade(&from, &to, false, 0.0);
+            let from_card_height = renderer.card_height();
+            renderer.render_crossfade(&from, &to, false, 0.0, from_card_height);
             let cold = cold_start.elapsed();
             const ROUNDS: u32 = 120;
             let mut total_time = Duration::ZERO;
@@ -2762,7 +3056,7 @@ mod tests {
             for index in 0..ROUNDS {
                 let t = index as f32 / ROUNDS as f32;
                 let start = Instant::now();
-                renderer.render_crossfade(&from, &to, false, t);
+                renderer.render_crossfade(&from, &to, false, t, from_card_height);
                 let elapsed = start.elapsed();
                 total_time += elapsed;
                 max = max.max(elapsed);
@@ -2801,6 +3095,7 @@ mod tests {
             let mut band_uploads = 0u32;
             let mut render_total = Duration::ZERO;
             let mut encode_total = Duration::ZERO;
+            let mut partial_frames = 0u32;
             for index in 0..total {
                 let progress = index as f32 / frames_per_char as f32;
                 let filled = progress.floor().min(chars.len() as f32) as usize;
@@ -2829,7 +3124,17 @@ mod tests {
                     None => (CARD_Y, render::CARD_HEIGHT),
                 };
                 let render_start = Instant::now();
-                let pixels = renderer.render(&frame, false);
+                let pixels = if band.is_some() {
+                    match key.active_ink_band() {
+                        Some(clear_band) => {
+                            partial_frames += 1;
+                            renderer.render_with_partial(&frame, false, Some(clear_band))
+                        }
+                        None => renderer.render(&frame, false),
+                    }
+                } else {
+                    renderer.render(&frame, false)
+                };
                 render_total += render_start.elapsed();
 
                 let row_bytes = WIDTH as usize * 4;
@@ -2846,13 +3151,185 @@ mod tests {
                 last = Some(key);
             }
             println!(
-                "drag band font=48: uploaded={uploaded}/{total}, band_frames={band_uploads}, band_max={max_band}px (card={}px), upload_avg={}B/frame, full_card={}B, render_avg={:?}/uploaded, encode_avg={:?}/uploaded",
+                "drag band font=48: uploaded={uploaded}/{total}, partial={partial_frames}, band_frames={band_uploads}, band_max={max_band}px (card={}px), upload_avg={}B/frame, full_card={}B, render_avg={:?}/uploaded, encode_avg={:?}/uploaded",
                 render::CARD_HEIGHT,
                 uploaded_bytes / uploaded.max(1) as u64,
                 WIDTH as usize * render::CARD_HEIGHT as usize * 4,
                 render_total / uploaded.max(1),
                 encode_total / uploaded.max(1),
             );
+        }
+    }
+
+    /// 基准：RGBA 画布 + encode_into vs Bgra 画布直接上传。
+    #[test]
+    #[ignore = "performance benchmark"]
+    fn bench_direct_bgra_upload() {
+        struct Guard {
+            mode: u8,
+            style: u8,
+            font: u8,
+            opacity: u8,
+            passthrough: bool,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                config::set_display_mode(self.mode);
+                config::set_two_line_style(self.style);
+                config::set_font_size(self.font);
+                config::set_opacity(self.opacity);
+                config::set_passthrough(self.passthrough);
+            }
+        }
+
+        let _lock = config::display_mode_test_lock();
+        let _guard = Guard {
+            mode: config::display_mode(),
+            style: config::two_line_style(),
+            font: config::font_size() as u8,
+            opacity: config::opacity(),
+            passthrough: config::passthrough(),
+        };
+        config::set_two_line_style(config::TWO_LINE_STYLE_ALTERNATE);
+        config::set_font_size(48);
+        config::set_opacity(0);
+        config::set_passthrough(false);
+
+        let layout = ArgbLayout::new([0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000]);
+        assert_eq!(layout.pixel_order(), Some(render::PixelOrder::Bgra));
+        let chars: Vec<char> = "夜色渐浓".chars().collect();
+        let frames_per_char = 60u32;
+        let total = frames_per_char * chars.len() as u32;
+
+        for mode in [0u8, 1] {
+            config::set_display_mode(mode);
+            for direct in [false, true] {
+                let mut renderer = if direct {
+                    render::Renderer::with_pixel_order(WIDTH, HEIGHT, render::PixelOrder::Bgra)
+                } else {
+                    render::Renderer::new(WIDTH, HEIGHT)
+                };
+                let mut frame = OsdFrame {
+                    first: crate::OsdLine::default(),
+                    second: (mode == 0).then(|| crate::OsdLine {
+                        current: String::new(),
+                        pending: "下一行歌词内容".to_string(),
+                        partial: 0.0,
+                    }),
+                    active_slot: OsdSlot::First,
+                    playing: true,
+                    centered_hint: false,
+                    scroll_two_line: None,
+                };
+                let mut last: Option<render::PaintKey> = None;
+                let mut encoded = Vec::new();
+                let mut uploaded = 0u32;
+                let mut partial_frames = 0u32;
+                let mut uploaded_bytes = 0u64;
+                let mut full_width_bytes = 0u64;
+                let mut height_total = 0u32;
+                let mut legacy_height_total = 0u32;
+                let mut render_total = Duration::ZERO;
+                let mut encode_total = Duration::ZERO;
+                let mut pack_total = Duration::ZERO;
+
+                for index in 0..total {
+                    let progress = index as f32 / frames_per_char as f32;
+                    let filled = progress.floor().min(chars.len() as f32) as usize;
+                    let partial = if filled < chars.len() {
+                        progress - filled as f32
+                    } else {
+                        0.0
+                    };
+                    frame.first.current = chars[..filled].iter().collect();
+                    frame.first.pending = chars[filled..].iter().collect();
+                    frame.first.partial = partial;
+
+                    let key = renderer.paint_key(&frame, false);
+                    if last.as_ref() == Some(&key) {
+                        continue;
+                    }
+                    let changed = last
+                        .as_ref()
+                        .is_some_and(|previous| key.only_active_line_changed(previous));
+                    let clear_band = changed.then(|| key.active_ink_band()).flatten();
+                    let upload_half = changed.then(|| key.active_half()).flatten();
+                    let use_partial = clear_band.is_some();
+                    let legacy_height =
+                        upload_half.map_or(render::CARD_HEIGHT, |(_, height)| height);
+                    let vertical =
+                        choose_upload_vertical_band(use_partial, clear_band, upload_half);
+                    let (top, height) = match vertical {
+                        Some((top, height)) => (CARD_Y + top, height),
+                        None => (CARD_Y, render::CARD_HEIGHT),
+                    };
+                    let active_x = use_partial.then(|| key.active_upload_x()).flatten();
+                    let (upload_x, upload_width) =
+                        horizontal_upload(direct, use_partial, WIDTH, active_x)
+                            .unwrap_or((0, WIDTH));
+
+                    let render_start = Instant::now();
+                    let pixels = if let Some(band) = clear_band {
+                        partial_frames += 1;
+                        renderer.render_with_partial(&frame, false, Some(band))
+                    } else {
+                        renderer.render(&frame, false)
+                    };
+                    render_total += render_start.elapsed();
+
+                    let row_bytes = WIDTH as usize * 4;
+                    let start_offset = top as usize * row_bytes;
+                    let end = start_offset + height as usize * row_bytes;
+                    let card = &pixels[start_offset..end];
+                    let uploaded_len;
+                    if direct {
+                        let pack_start = Instant::now();
+                        if upload_width != WIDTH {
+                            pack_rows(
+                                pixels,
+                                WIDTH,
+                                upload_x,
+                                top,
+                                upload_width,
+                                height as u16,
+                                &mut encoded,
+                            );
+                            uploaded_len = encoded.len();
+                            std::hint::black_box(&encoded);
+                        } else {
+                            uploaded_len = card.len();
+                            std::hint::black_box(card);
+                        }
+                        pack_total += pack_start.elapsed();
+                    } else {
+                        let encode_start = Instant::now();
+                        encoded.resize(card.len(), 0);
+                        layout.encode_into(card, &mut encoded);
+                        encode_total += encode_start.elapsed();
+                        uploaded_len = encoded.len();
+                        std::hint::black_box(&encoded);
+                    }
+                    uploaded += 1;
+                    uploaded_bytes += uploaded_len as u64;
+                    full_width_bytes += WIDTH as u64 * legacy_height as u64 * 4;
+                    height_total += height as u32;
+                    legacy_height_total += legacy_height as u32;
+                    last = Some(key);
+                }
+
+                let label = if direct { "bgra direct" } else { "rgba encode" };
+                println!(
+                    "mode={mode} {label}: uploaded={uploaded}/{total}, partial={partial_frames}, render_avg={:?}, encode_avg={:?}, pack_avg={:?}, total_avg={:?}, upload_avg={}B, legacy_full_width_avg={}B, height_avg={:.1}, legacy_height_avg={:.1}",
+                    render_total / uploaded.max(1),
+                    encode_total / uploaded.max(1),
+                    pack_total / uploaded.max(1),
+                    (render_total + encode_total + pack_total) / uploaded.max(1),
+                    uploaded_bytes / uploaded.max(1) as u64,
+                    full_width_bytes / uploaded.max(1) as u64,
+                    height_total as f64 / uploaded.max(1) as f64,
+                    legacy_height_total as f64 / uploaded.max(1) as f64,
+                );
+            }
         }
     }
 

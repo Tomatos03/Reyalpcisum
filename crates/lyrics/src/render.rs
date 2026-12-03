@@ -63,6 +63,25 @@ const DASH_SAMPLE_STEP: f32 = 0.5;
 const LINE_HEIGHT: f32 = 38.0;
 const FONT_SIZE: f32 = 28.0;
 
+/// 画布的目标字节序，不是源颜色语义。
+///
+/// `Rgba`：内存字节为 R,G,B,A；`Bgra`：内存字节为 B,G,R,A。
+/// 两者都保持预乘 alpha，仅改变通道在字节流中的位置。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PixelOrder {
+    Rgba,
+    Bgra,
+}
+
+#[inline(always)]
+const fn order_from_bgra<const BGRA: bool>() -> PixelOrder {
+    if BGRA {
+        PixelOrder::Bgra
+    } else {
+        PixelOrder::Rgba
+    }
+}
+
 /// 长行自适应缩小的下限系数：不低于用户字号的 70%，且不低于 16px。
 const FIT_MIN_RATIO: f32 = 0.7;
 const FIT_MIN_FONT: f32 = 16.0;
@@ -75,6 +94,10 @@ const FIT_CACHE_CAP: usize = 64;
 const LAYOUT_CACHE_CAP: usize = 12;
 /// 拖动上传条带在活跃行墨迹上下预留的像素，覆盖投影与抗锯齿边缘。
 const DRAG_UPLOAD_PAD: i32 = 4;
+/// 横向上传范围在活跃行可见宽度两侧预留的 1em 安全边距。
+const UPLOAD_X_PAD_RATIO: f32 = 1.0;
+/// 安全边距的最小像素数。
+const UPLOAD_X_PAD_MIN: i32 = 1;
 /// 亚像素填充覆盖率的指纹量化级数（1/16 px）。
 const FILL_COVER_STEPS: f32 = 16.0;
 
@@ -255,6 +278,17 @@ fn card_clip(width: u16, card_height: i32) -> ClipRect {
         right: width as i32 - PADDING,
         bottom: CARD_Y + card_height,
     }
+}
+
+/// 把相对 `CARD_Y` 的条带规范化为卡片内有效的 `(top, height)`。
+///
+/// 空条带或完全落在卡片外时返回 `None`，调用方据此回退完整渲染。
+fn normalize_clear_band(top: i32, height: i32, card_height: i32) -> Option<(i32, i32)> {
+    if height <= 0 || top < 0 || top >= card_height {
+        return None;
+    }
+    let bottom = top.saturating_add(height).min(card_height);
+    (bottom > top).then_some((top, bottom - top))
 }
 
 /// 卡片内文字的水平内缩：小字号保底 12px，大字号最多 24px。
@@ -439,9 +473,18 @@ pub(crate) struct PaintKey {
     lines: [Option<LinePaint>; 2],
     offset_px: i32,
     hint_alpha: u8,
-    /// 活跃行墨迹的垂直范围（窗口坐标，含字体 ascent / descent）。
+    /// 活跃行墨迹范围（窗口坐标，含字体 ascent / descent）。
     /// 拖动时据此收窄上传条带；不参与绘制，只由已有输入推导得出。
-    active_ink: Option<(i32, i32)>,
+    active_ink: Option<InkRect>,
+}
+
+/// 活跃行墨迹在窗口坐标中的包围盒；`right` / `bottom` 为开区间。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InkRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
 }
 
 impl PaintKey {
@@ -496,17 +539,25 @@ impl PaintKey {
     }
 
     /// 活跃行墨迹条带：上下各留 `DRAG_UPLOAD_PAD`，并裁剪到卡片范围内。
-    fn active_ink_band(&self) -> Option<(i32, i32)> {
-        let (ink_top, ink_bottom) = self.active_ink?;
+    pub(crate) fn active_ink_band(&self) -> Option<(i32, i32)> {
+        let ink = self.active_ink?;
         let card_top = CARD_Y;
         let card_bottom = CARD_Y + self.base.5;
-        let top = ink_top
+        let top = ink
+            .top
             .saturating_sub(DRAG_UPLOAD_PAD)
             .clamp(card_top, card_bottom);
-        let bottom = ink_bottom
+        let bottom = ink
+            .bottom
             .saturating_add(DRAG_UPLOAD_PAD)
             .clamp(top, card_bottom);
         Some((top - card_top, bottom - top))
+    }
+
+    /// 活跃行的水平上传范围（窗口坐标，`right` 为开区间）。
+    pub(crate) fn active_upload_x(&self) -> Option<(i32, i32)> {
+        let ink = self.active_ink?;
+        (ink.right > ink.left).then_some((ink.left, ink.right))
     }
 
     /// 与上一帧相比，是否只有活跃行的逐字进度不同。
@@ -583,6 +634,8 @@ pub struct Renderer {
     buffer: Buffer,
     width: u16,
     height: u16,
+    /// 所有静态层与动态画布共用的目标字节序。
+    pixel_order: PixelOrder,
     /// 静态图层预先合成，渲染时只做一次 memcpy。
     base_idle: Vec<u8>,
     /// 虚线辅助层：仅在完全透明 + 辅助开启时有像素，其它组合与 `idle` 相同。
@@ -710,6 +763,11 @@ pub struct OutgoingLine<'a> {
 
 impl Renderer {
     pub fn new(width: u16, height: u16) -> Self {
+        Self::with_pixel_order(width, height, PixelOrder::Rgba)
+    }
+
+    /// 按 X11 visual 的目标字节序构造；所有持久画布与静态层都使用同一序。
+    pub fn with_pixel_order(width: u16, height: u16, pixel_order: PixelOrder) -> Self {
         let mut font_system = FontSystem::new();
         let mut buffer = Buffer::new(&mut font_system, Metrics::new(FONT_SIZE, LINE_HEIGHT));
         // 歌词行始终单行绘制；超宽部分由卡片裁剪区截断，避免自动换行后与另一槽位重叠。
@@ -720,6 +778,7 @@ impl Renderer {
             buffer,
             width,
             height,
+            pixel_order,
             base_idle: Vec::new(),
             base_guide: Vec::new(),
             base_key: (u8::MAX, false, false, 0, false, 0),
@@ -768,14 +827,28 @@ impl Renderer {
     fn rebuild_bases(&mut self) {
         let card_height = self.card_height();
         let key = card_base_key(card_height);
-        let (idle, guide) = card_bases(self.width, self.height, key);
+        let (idle, guide) = card_bases(self.width, self.height, key, self.pixel_order);
         self.base_idle = idle;
         self.base_guide = guide;
         self.base_key = key;
     }
 
     pub fn render(&mut self, frame: &super::OsdFrame, guide_hover: bool) -> &[u8] {
-        self.render_into_canvas(frame, guide_hover, 0.0, None, 1.0)
+        self.render_into_canvas(frame, guide_hover, 0.0, None, 1.0, None)
+    }
+
+    /// 只重绘卡片内 `clear_band` 指定的行区间（相对 `CARD_Y` 的
+    /// `(top, height)`），条带外保留上一帧像素。
+    ///
+    /// 只有稳态逐字推进才应使用；占位提示 / 滚动双行 / 换行偏移 / 滑出旧行
+    /// 以及无效条带都会自动回退到完整渲染。
+    pub fn render_with_partial(
+        &mut self,
+        frame: &super::OsdFrame,
+        guide_hover: bool,
+        clear_band: Option<(i32, i32)>,
+    ) -> &[u8] {
+        self.render_into_canvas(frame, guide_hover, 0.0, None, 1.0, clear_band)
     }
 
     /// 占位文字带呼吸透明度时的绘制入口。
@@ -785,7 +858,7 @@ impl Renderer {
         guide_hover: bool,
         hint_alpha: f32,
     ) -> &[u8] {
-        self.render_into_canvas(frame, guide_hover, 0.0, None, hint_alpha)
+        self.render_into_canvas(frame, guide_hover, 0.0, None, hint_alpha, None)
     }
 
     /// 滚动双行换行动画：只把绘制整体平移 `offset` 像素，不改裁剪区与输入区。
@@ -795,7 +868,7 @@ impl Renderer {
         guide_hover: bool,
         offset: f32,
     ) -> &[u8] {
-        self.render_into_canvas(frame, guide_hover, offset, None, 1.0)
+        self.render_into_canvas(frame, guide_hover, offset, None, 1.0, None)
     }
 
     /// 滚动双行换行动画 + 正在滑出的旧行。
@@ -806,25 +879,28 @@ impl Renderer {
         offset: f32,
         outgoing: Option<OutgoingLine<'_>>,
     ) -> &[u8] {
-        self.render_into_canvas(frame, guide_hover, offset, outgoing, 1.0)
+        self.render_into_canvas(frame, guide_hover, offset, outgoing, 1.0, None)
     }
 
-    /// 整帧 cross-fade：以同一画布与卡片底图分别渲染两帧，再按预乘 alpha
-    /// 逐通道线性混合。`t` 为 0 时等于 `from`，为 1 时等于 `to`。
+    /// 卡片条带 cross-fade：以同一画布与卡片底图分别渲染两帧，再在卡片
+    /// 条带内按预乘 alpha 逐通道整数混合。`t` 为 0 时条带内等于 `from`，
+    /// 为 1 时等于 `to`；条带外始终保留 `to` 的渲染结果。
     ///
     /// `from` 在转场期间是静态的：用 [`PaintKey`] 作为像素指纹缓存，键未变
     /// 时只渲染一次，避免拖动 / 换行瞬间每帧重复绘制整帧旧画面。
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     pub fn render_crossfade(
         &mut self,
         from: &super::OsdFrame,
         to: &super::OsdFrame,
         guide_hover: bool,
         t: f32,
+        from_card_height: i32,
     ) -> &[u8] {
         let from_key = self.paint_key(from, guide_hover);
         if self.crossfade_from_key.as_ref() != Some(&from_key) {
             let mut pixels = std::mem::take(&mut self.crossfade_from);
-            self.render_into(&mut pixels, from, guide_hover, 0.0, None, 1.0);
+            self.render_into(&mut pixels, from, guide_hover, 0.0, None, 1.0, None);
             self.crossfade_from = pixels;
             self.crossfade_from_key = Some(from_key);
             #[cfg(test)]
@@ -833,16 +909,28 @@ impl Renderer {
             }
         }
         let mut to_pixels = std::mem::take(&mut self.canvas);
-        self.render_into(&mut to_pixels, to, guide_hover, 0.0, None, 1.0);
+        self.render_into(&mut to_pixels, to, guide_hover, 0.0, None, 1.0, None);
         let t = t.clamp(0.0, 1.0);
-        let inverse = 1.0 - t;
-        for (dst, src) in to_pixels
-            .chunks_exact_mut(4)
-            .zip(self.crossfade_from.chunks_exact(4))
-        {
-            for channel in 0..4 {
-                dst[channel] =
-                    (dst[channel] as f32 * t + src[channel] as f32 * inverse).round() as u8;
+        let w_to = (t * 256.0).round() as u32;
+        let w_from = 256 - w_to;
+        let card_height = self.card_height();
+        let top = CARD_Y.clamp(0, self.height as i32) as usize;
+        let bottom = CARD_Y
+            .saturating_add(card_height.max(from_card_height))
+            .clamp(0, self.height as i32) as usize;
+        let row_bytes = self.width as usize * 4;
+        for row in top..bottom {
+            let start = row * row_bytes;
+            let end = start + row_bytes;
+            for (dst, src) in to_pixels[start..end]
+                .chunks_exact_mut(4)
+                .zip(self.crossfade_from[start..end].chunks_exact(4))
+            {
+                for channel in 0..4 {
+                    dst[channel] =
+                        ((dst[channel] as u32 * w_to + src[channel] as u32 * w_from + 128) >> 8)
+                            as u8;
+                }
             }
         }
         self.canvas = to_pixels;
@@ -930,33 +1018,26 @@ impl Renderer {
         font: f32,
         mode: u8,
         style: u8,
-    ) -> Option<(i32, i32)> {
+    ) -> Option<InkRect> {
         if frame.centered_hint {
-            let layout = self.layout_line(frame.active_line(), font);
-            let (ascent, descent, baseline) = match layout.as_ref() {
-                Some(layout) => (
-                    layout.ascent,
-                    layout.descent,
-                    single_line_origin(
-                        self.width,
-                        font,
-                        layout.width,
-                        layout.ascent,
-                        layout.descent,
-                        card_height,
-                    )
-                    .1,
-                ),
-                None => {
-                    let (ascent, descent, _) = self.stable_v_metrics(font);
-                    (
-                        ascent,
-                        descent,
-                        CARD_Y + (card_height - font.round() as i32).max(0) / 2,
-                    )
-                }
-            };
-            return Some(ink_bounds(baseline, ascent, descent));
+            let layout = self.layout_line(frame.active_line(), font)?;
+            let (origin_x, baseline) = single_line_origin(
+                self.width,
+                font,
+                layout.width,
+                layout.ascent,
+                layout.descent,
+                card_height,
+            );
+            return self.active_ink_rect(
+                origin_x,
+                layout.width,
+                baseline,
+                layout.ascent,
+                layout.descent,
+                font,
+                card_height,
+            );
         }
         // 滚动双行会整体平移多个行槽，无法用单条墨迹带安全覆盖。
         if mode == 0 && style == config::TWO_LINE_STYLE_SCROLL {
@@ -982,7 +1063,16 @@ impl Renderer {
                     )
                 }
             };
-            return Some(ink_bounds(baseline, ascent, descent));
+            let origin_x = single_line_x(self.width, fit.font, fit.total_width);
+            return self.active_ink_rect(
+                origin_x,
+                fit.total_width,
+                baseline,
+                ascent,
+                descent,
+                font,
+                card_height,
+            );
         }
 
         // 交错双行：按与绘制相同的方式推导两行基线，再取活跃槽位。
@@ -1026,7 +1116,54 @@ impl Renderer {
                 (ascent, descent)
             }
         };
-        Some(ink_bounds(baseline, ascent, descent))
+        let (active_fit, origin_x) = if first_active {
+            (&first_fit, slot_first_x(first_fit.font))
+        } else {
+            let fit = second_fit.as_ref()?;
+            (fit, slot_second_x(self.width, fit.total_width, fit.font))
+        };
+        self.active_ink_rect(
+            origin_x,
+            active_fit.total_width,
+            baseline,
+            ascent,
+            descent,
+            font,
+            card_height,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn active_ink_rect(
+        &self,
+        origin_x: i32,
+        width: f32,
+        baseline: i32,
+        ascent: f32,
+        descent: f32,
+        font: f32,
+        card_height: i32,
+    ) -> Option<InkRect> {
+        if !width.is_finite() || width <= 0.0 {
+            return None;
+        }
+        let margin = ((font * UPLOAD_X_PAD_RATIO).round() as i32).max(UPLOAD_X_PAD_MIN);
+        let clip = card_clip(self.width, card_height);
+        let left = origin_x.saturating_sub(margin).clamp(clip.left, clip.right);
+        let right = origin_x
+            .saturating_add(width.round() as i32)
+            .saturating_add(margin)
+            .clamp(left, clip.right);
+        if right <= left {
+            return None;
+        }
+        let (top, bottom) = ink_bounds(baseline, ascent, descent);
+        Some(InkRect {
+            left,
+            top,
+            right,
+            bottom,
+        })
     }
 
     /// 单行指纹：文本、最终字号、字重、分界字节与亚像素填充边界。
@@ -1121,6 +1258,7 @@ impl Renderer {
         offset: f32,
         outgoing: Option<OutgoingLine<'_>>,
         hint_alpha: f32,
+        partial: Option<(i32, i32)>,
     ) -> &[u8] {
         let mut canvas = std::mem::take(&mut self.canvas);
         self.render_into(
@@ -1130,6 +1268,7 @@ impl Renderer {
             offset,
             outgoing,
             hint_alpha,
+            partial,
         );
         self.canvas = canvas;
         &self.canvas
@@ -1144,11 +1283,38 @@ impl Renderer {
         offset: f32,
         outgoing: Option<OutgoingLine<'_>>,
         hint_alpha: f32,
+        partial: Option<(i32, i32)>,
     ) {
         let card_height = self.card_height();
         let key = card_base_key(card_height);
         if self.base_key != key {
             self.rebuild_bases();
+        }
+        // 条带只适用于稳态普通歌词；其余动画 / 占位 / 滚动场景一律完整渲染。
+        let mut partial = partial;
+        if frame.centered_hint
+            || (config::display_mode() == 0
+                && config::two_line_style() == config::TWO_LINE_STYLE_SCROLL)
+            || offset.abs() > f32::EPSILON
+            || outgoing.is_some()
+        {
+            partial = None;
+        }
+        let mut partial =
+            partial.and_then(|(top, height)| normalize_clear_band(top, height, card_height));
+        // 穿透把手不在条带内绘制：若条带覆盖把手，跳过绘制会擦掉上一帧的
+        // 把手像素，与完整渲染不一致，因此回退到完整渲染。
+        if partial.is_some() && config::passthrough() {
+            let grip = grip_rect(self.width, card_height, self.grip_at_bottom);
+            if let Some((top, height)) = partial {
+                let band_top = CARD_Y + top;
+                let band_bottom = band_top + height;
+                let grip_top = grip.y as i32;
+                let grip_bottom = grip_top + grip.height as i32;
+                if grip_top < band_bottom && grip_bottom > band_top {
+                    partial = None;
+                }
+            }
         }
         // 背景永远使用静态 idle 层；只有完全透明 + 辅助开启 + 指针位于
         // 歌词 UI 上时才切换为虚线层。hover 本身不再改变底色或描边。
@@ -1158,11 +1324,21 @@ impl Renderer {
             &self.base_idle
         };
         debug_assert_eq!(pixels.len(), base.len());
-        pixels.copy_from_slice(base);
+        match partial {
+            Some((top, height)) => {
+                let row_bytes = self.width as usize * 4;
+                let start = (CARD_Y as usize + top as usize) * row_bytes;
+                let end = start + height as usize * row_bytes;
+                debug_assert!(end <= base.len());
+                pixels[start..end].copy_from_slice(&base[start..end]);
+            }
+            None => pixels.copy_from_slice(base),
+        }
+        let pixel_order = self.pixel_order;
 
         // 穿透模式：卡片面向工具栏的一侧画一个细微把手，作为「悬停唤出工具栏」
         // 的可视提示。悬停歌词 UI 时略微加亮，提供类似按钮的触觉反馈。
-        if config::passthrough() {
+        if config::passthrough() && partial.is_none() {
             let grip = grip_rect(self.width, card_height, self.grip_at_bottom);
             let alpha = if guide_hover { 0x73 } else { 0x38 };
             fill_rounded_rect_aa(
@@ -1175,6 +1351,7 @@ impl Renderer {
                 grip.height as i32,
                 grip.height as i32 / 2,
                 grip_color(alpha),
+                pixel_order,
             );
         }
 
@@ -1183,7 +1360,11 @@ impl Renderer {
         let (br, bg, bb, ba) = config::base_color();
         let base = Color::rgba(br, bg, bb, ba);
         let font = config::font_size();
-        let clip = card_clip(self.width, card_height);
+        let mut clip = card_clip(self.width, card_height);
+        if let Some((top, height)) = partial {
+            clip.top = clip.top.max(CARD_Y + top);
+            clip.bottom = clip.bottom.min(CARD_Y + top + height);
+        }
         // 完全透明模式才自绘投影；阴影开关显式传给每一行，
         // 字符内叠加层可以单独关闭，避免重复叠加。
         let shadow = config::fully_transparent();
@@ -1223,6 +1404,7 @@ impl Renderer {
                     clip,
                     shadow,
                     alpha_scale,
+                    pixel_order,
                 );
             }
         } else if config::display_mode() == 0
@@ -1238,6 +1420,7 @@ impl Renderer {
                     base,
                     clip,
                     shadow,
+                    pixel_order,
                 );
             }
         } else if config::display_mode() == 1 {
@@ -1269,10 +1452,11 @@ impl Renderer {
                     base,
                     clip,
                     shadow,
+                    pixel_order,
                 );
             }
             if fit.ellipsis {
-                self.draw_ellipsis(pixels, &fit, x, y, active, clip, shadow);
+                self.draw_ellipsis(pixels, &fit, x, y, active, clip, shadow, pixel_order);
             }
         } else {
             // 双行交错：活跃行在左上/右下之间切换，另一槽展示下一行。
@@ -1296,6 +1480,10 @@ impl Renderer {
             };
             let metrics = merge_v_metrics(first_metrics, second_metrics);
             let first_x = slot_first_x(first_fit.font);
+            // 部分重绘只画活跃槽位；非活跃槽位的像素沿用上一帧，
+            // 但布局与垂直度量仍按完整渲染计算，保证活跃行位置一致。
+            let draw_first = partial.is_none() || first_active;
+            let draw_second = partial.is_none() || !first_active;
 
             if frame.second.is_none() {
                 // 只剩一行：不再贴顶，按单行规则垂直居中，水平保持左上对齐。
@@ -1303,23 +1491,35 @@ impl Renderer {
                     Some((ascent, descent, _)) => centered_baseline(ascent, descent, card_height),
                     None => slot_top_y(),
                 };
-                if let Some(layout) = first_layout.as_ref() {
-                    let (current_len, partial) = line_progress(&frame.first, &first_fit);
-                    self.draw_layout(
-                        pixels,
-                        layout,
-                        current_len,
-                        partial,
-                        first_x,
-                        y,
-                        first_current,
-                        base,
-                        clip,
-                        shadow,
-                    );
-                }
-                if first_fit.ellipsis {
-                    self.draw_ellipsis(pixels, &first_fit, first_x, y, first_current, clip, shadow);
+                if draw_first {
+                    if let Some(layout) = first_layout.as_ref() {
+                        let (current_len, partial) = line_progress(&frame.first, &first_fit);
+                        self.draw_layout(
+                            pixels,
+                            layout,
+                            current_len,
+                            partial,
+                            first_x,
+                            y,
+                            first_current,
+                            base,
+                            clip,
+                            shadow,
+                            pixel_order,
+                        );
+                    }
+                    if first_fit.ellipsis {
+                        self.draw_ellipsis(
+                            pixels,
+                            &first_fit,
+                            first_x,
+                            y,
+                            first_current,
+                            clip,
+                            shadow,
+                            pixel_order,
+                        );
+                    }
                 }
             } else {
                 let (first_y, second_y) = match metrics {
@@ -1327,55 +1527,71 @@ impl Renderer {
                     // 两行都没有可测量文本时不会绘制；沿用旧位置。
                     None => (slot_top_y(), slot_bottom_y(font)),
                 };
-                if let Some(layout) = first_layout.as_ref() {
-                    let (current_len, partial) = line_progress(&frame.first, &first_fit);
-                    self.draw_layout(
-                        pixels,
-                        layout,
-                        current_len,
-                        partial,
-                        first_x,
-                        first_y,
-                        first_current,
-                        base,
-                        clip,
-                        shadow,
-                    );
-                }
-                if first_fit.ellipsis {
-                    self.draw_ellipsis(
-                        pixels,
-                        &first_fit,
-                        first_x,
-                        first_y,
-                        first_current,
-                        clip,
-                        shadow,
-                    );
+                if draw_first {
+                    if let Some(layout) = first_layout.as_ref() {
+                        let (current_len, partial) = line_progress(&frame.first, &first_fit);
+                        self.draw_layout(
+                            pixels,
+                            layout,
+                            current_len,
+                            partial,
+                            first_x,
+                            first_y,
+                            first_current,
+                            base,
+                            clip,
+                            shadow,
+                            pixel_order,
+                        );
+                    }
+                    if first_fit.ellipsis {
+                        self.draw_ellipsis(
+                            pixels,
+                            &first_fit,
+                            first_x,
+                            first_y,
+                            first_current,
+                            clip,
+                            shadow,
+                            pixel_order,
+                        );
+                    }
                 }
 
-                if let (Some(second), Some(layout), Some(fit)) = (
-                    frame.second.as_ref(),
-                    second_layout.as_ref(),
-                    second_fit.as_ref(),
-                ) {
-                    let x = slot_second_x(self.width, fit.total_width, fit.font);
-                    let second_current = if first_active { base } else { active };
-                    let (current_len, partial) = line_progress(second, fit);
-                    self.draw_layout(
-                        pixels,
-                        layout,
-                        current_len,
-                        partial,
-                        x,
-                        second_y,
-                        second_current,
-                        base,
-                        clip,
-                        shadow,
-                    );
-                    if fit.ellipsis {
-                        self.draw_ellipsis(pixels, fit, x, second_y, second_current, clip, shadow);
+                if draw_second {
+                    if let (Some(second), Some(layout), Some(fit)) = (
+                        frame.second.as_ref(),
+                        second_layout.as_ref(),
+                        second_fit.as_ref(),
+                    ) {
+                        let x = slot_second_x(self.width, fit.total_width, fit.font);
+                        let second_current = if first_active { base } else { active };
+                        let (current_len, partial) = line_progress(second, fit);
+                        self.draw_layout(
+                            pixels,
+                            layout,
+                            current_len,
+                            partial,
+                            x,
+                            second_y,
+                            second_current,
+                            base,
+                            clip,
+                            shadow,
+                            pixel_order,
+                        );
+                        if fit.ellipsis {
+                            self.draw_ellipsis(
+                                pixels,
+                                fit,
+                                x,
+                                second_y,
+                                second_current,
+                                clip,
+                                shadow,
+                                pixel_order,
+                            );
+                        }
                     }
                 }
             }
@@ -1395,6 +1611,7 @@ impl Renderer {
         base: Color,
         clip: ClipRect,
         shadow: bool,
+        pixel_order: PixelOrder,
     ) {
         let active_font = config::font_size();
         let side_font = scroll_side_font(active_font);
@@ -1422,6 +1639,7 @@ impl Renderer {
                     clip,
                     shadow,
                     0xFF,
+                    pixel_order,
                 );
             }
         }
@@ -1441,6 +1659,7 @@ impl Renderer {
                 base,
                 clip,
                 shadow,
+                pixel_order,
             );
         }
 
@@ -1470,6 +1689,7 @@ impl Renderer {
                         clip,
                         false,
                         faded_alpha,
+                        pixel_order,
                     );
                 }
             }
@@ -1782,6 +2002,7 @@ impl Renderer {
         color: Color,
         clip: ClipRect,
         shadow: bool,
+        pixel_order: PixelOrder,
     ) {
         if let Some(layout) = self.layout_str_weighted(ELLIPSIS, fit.font, Weight::NORMAL) {
             let x = origin_x + fit.visible_width.round() as i32 + ELLIPSIS_GAP as i32;
@@ -1796,6 +2017,7 @@ impl Renderer {
                 color,
                 clip,
                 shadow,
+                pixel_order,
             );
         }
     }
@@ -1848,6 +2070,7 @@ impl Renderer {
         pending_color: Color,
         clip: ClipRect,
         shadow: bool,
+        pixel_order: PixelOrder,
     ) {
         self.draw_layout_alpha(
             pixels,
@@ -1861,6 +2084,7 @@ impl Renderer {
             clip,
             shadow,
             0xFF,
+            pixel_order,
         );
     }
 
@@ -1871,6 +2095,52 @@ impl Renderer {
     /// 颜色 RGB，忽略颜色 alpha，因此透明度必须在这里自行施加。
     #[allow(clippy::too_many_arguments)]
     fn draw_layout_alpha(
+        &mut self,
+        pixels: &mut [u8],
+        layout: &LineLayout,
+        current_len: usize,
+        partial: f32,
+        origin_x: i32,
+        origin_y: i32,
+        current_color: Color,
+        pending_color: Color,
+        clip: ClipRect,
+        shadow: bool,
+        alpha_scale: u8,
+        pixel_order: PixelOrder,
+    ) {
+        match pixel_order {
+            PixelOrder::Rgba => self.draw_layout_alpha_impl::<false>(
+                pixels,
+                layout,
+                current_len,
+                partial,
+                origin_x,
+                origin_y,
+                current_color,
+                pending_color,
+                clip,
+                shadow,
+                alpha_scale,
+            ),
+            PixelOrder::Bgra => self.draw_layout_alpha_impl::<true>(
+                pixels,
+                layout,
+                current_len,
+                partial,
+                origin_x,
+                origin_y,
+                current_color,
+                pending_color,
+                clip,
+                shadow,
+                alpha_scale,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_layout_alpha_impl<const BGRA: bool>(
         &mut self,
         pixels: &mut [u8],
         layout: &LineLayout,
@@ -1917,7 +2187,7 @@ impl Renderer {
                     color = current_color;
                 } else {
                     // 先按 pending 画整字（含阴影），再按亚像素覆盖叠加左侧。
-                    self.blit_glyph(
+                    self.blit_glyph_impl::<BGRA>(
                         pixels,
                         glyph,
                         pending_color,
@@ -1930,7 +2200,7 @@ impl Renderer {
                     );
                     let fill_x = origin_x.saturating_add(glyph.x) as f32 + glyph.advance * partial;
                     if fill_x > origin_x.saturating_add(glyph.x) as f32 {
-                        self.blit_glyph(
+                        self.blit_glyph_impl::<BGRA>(
                             pixels,
                             glyph,
                             current_color,
@@ -1946,7 +2216,7 @@ impl Renderer {
                 }
             }
 
-            self.blit_glyph(
+            self.blit_glyph_impl::<BGRA>(
                 pixels,
                 glyph,
                 color,
@@ -1968,8 +2238,49 @@ impl Renderer {
     /// 是整帧绘制里最贵的部分。
     /// `fill_x` 为亚像素填充边界（画布 x 坐标）：`Some` 时按列计算覆盖率，
     /// 边界左侧整列覆盖、边界所在列按像素中心部分覆盖，右侧不绘制。
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn blit_glyph(
+        &mut self,
+        pixels: &mut [u8],
+        glyph: &GlyphBox,
+        color: Color,
+        origin_x: i32,
+        origin_y: i32,
+        clip: ClipRect,
+        shadow: bool,
+        alpha_scale: u8,
+        fill_x: Option<f32>,
+        pixel_order: PixelOrder,
+    ) {
+        match pixel_order {
+            PixelOrder::Rgba => self.blit_glyph_impl::<false>(
+                pixels,
+                glyph,
+                color,
+                origin_x,
+                origin_y,
+                clip,
+                shadow,
+                alpha_scale,
+                fill_x,
+            ),
+            PixelOrder::Bgra => self.blit_glyph_impl::<true>(
+                pixels,
+                glyph,
+                color,
+                origin_x,
+                origin_y,
+                clip,
+                shadow,
+                alpha_scale,
+                fill_x,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn blit_glyph_impl<const BGRA: bool>(
         &mut self,
         pixels: &mut [u8],
         glyph: &GlyphBox,
@@ -2052,14 +2363,14 @@ impl Renderer {
                         let (full_src, rest_src) = source.split_at(full_cols);
                         let (full_dst, rest_dst) = dest_row.split_at_mut(full_cols * 4);
                         for (dst, &mask) in full_dst.chunks_exact_mut(4).zip(full_src) {
-                            blend_pixel(dst, r, g, b, alpha_lut[mask as usize]);
+                            blend_pixel::<BGRA>(dst, r, g, b, alpha_lut[mask as usize]);
                         }
                         if fill_cover > 0 && full_cols < cols {
                             // 边界列：覆盖率直接乘到查表 alpha 上，左右各列
                             // 仍保持各自的 mask 抗锯齿，不会出现 1px 硬竖线。
                             let mask = rest_src[0];
                             let alpha = (alpha_lut[mask as usize] as u32 * fill_cover + 127) / 255;
-                            blend_pixel(&mut rest_dst[..4], r, g, b, alpha as u8);
+                            blend_pixel::<BGRA>(&mut rest_dst[..4], r, g, b, alpha as u8);
                         }
                     }
                     SwashContent::Color => {
@@ -2068,13 +2379,25 @@ impl Renderer {
                         let (full_dst, rest_dst) = dest_row.split_at_mut(full_cols * 4);
                         for (dst, src) in full_dst.chunks_exact_mut(4).zip(full_src.chunks_exact(4))
                         {
-                            blend_pixel(dst, src[0], src[1], src[2], alpha_lut[src[3] as usize]);
+                            blend_pixel::<BGRA>(
+                                dst,
+                                src[0],
+                                src[1],
+                                src[2],
+                                alpha_lut[src[3] as usize],
+                            );
                         }
                         if fill_cover > 0 && full_cols < cols {
                             let src = &rest_src[..4];
                             let alpha =
                                 (alpha_lut[src[3] as usize] as u32 * fill_cover + 127) / 255;
-                            blend_pixel(&mut rest_dst[..4], src[0], src[1], src[2], alpha as u8);
+                            blend_pixel::<BGRA>(
+                                &mut rest_dst[..4],
+                                src[0],
+                                src[1],
+                                src[2],
+                                alpha as u8,
+                            );
                         }
                     }
                     SwashContent::SubpixelMask => {}
@@ -2135,7 +2458,31 @@ impl Renderer {
     }
 }
 
-fn fill_card_background(pixels: &mut [u8], width: u16, height: u16, opacity: u8, card_height: i32) {
+fn fill_card_background(
+    pixels: &mut [u8],
+    width: u16,
+    height: u16,
+    opacity: u8,
+    card_height: i32,
+    pixel_order: PixelOrder,
+) {
+    match pixel_order {
+        PixelOrder::Rgba => {
+            fill_card_background_impl::<false>(pixels, width, height, opacity, card_height)
+        }
+        PixelOrder::Bgra => {
+            fill_card_background_impl::<true>(pixels, width, height, opacity, card_height)
+        }
+    }
+}
+
+fn fill_card_background_impl<const BGRA: bool>(
+    pixels: &mut [u8],
+    width: u16,
+    height: u16,
+    opacity: u8,
+    card_height: i32,
+) {
     if opacity == 0 {
         return;
     }
@@ -2143,7 +2490,7 @@ fn fill_card_background(pixels: &mut [u8], width: u16, height: u16, opacity: u8,
     // 使用抗锯齿填充，圆角与胶囊保持一致，不会出现硬边像素。
     let (r, g, b) = config::theme_palette().background;
     let a = ((opacity as u32 * 255) / 100).min(255) as u8;
-    fill_rounded_rect_aa(
+    fill_rounded_rect_aa_impl::<BGRA>(
         pixels,
         width,
         height,
@@ -2194,6 +2541,29 @@ pub(crate) fn fill_rounded_rect_aa(
     box_height: i32,
     radius: i32,
     color: Color,
+    pixel_order: PixelOrder,
+) {
+    match pixel_order {
+        PixelOrder::Rgba => fill_rounded_rect_aa_impl::<false>(
+            pixels, width, height, x, y, box_width, box_height, radius, color,
+        ),
+        PixelOrder::Bgra => fill_rounded_rect_aa_impl::<true>(
+            pixels, width, height, x, y, box_width, box_height, radius, color,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_rounded_rect_aa_impl<const BGRA: bool>(
+    pixels: &mut [u8],
+    width: u16,
+    height: u16,
+    x: i32,
+    y: i32,
+    box_width: i32,
+    box_height: i32,
+    radius: i32,
+    color: Color,
 ) {
     let radius = radius.min(box_width / 2).min(box_height / 2);
     let (r, g, b, a) = color.as_rgba_tuple();
@@ -2207,7 +2577,8 @@ pub(crate) fn fill_rounded_rect_aa(
                 continue;
             }
             let alpha = ((a as f32 * coverage) as u8).min(a);
-            blend(pixels, width, col as usize, row as usize, r, g, b, alpha);
+            let index = (row as usize * width as usize + col as usize) * 4;
+            blend_pixel::<BGRA>(&mut pixels[index..index + 4], r, g, b, alpha);
         }
     }
 }
@@ -2327,6 +2698,31 @@ fn stroke_dashed_rounded_rect_aa(
     dash: f32,
     gap: f32,
     color: Color,
+    pixel_order: PixelOrder,
+) {
+    match pixel_order {
+        PixelOrder::Rgba => stroke_dashed_rounded_rect_aa_impl::<false>(
+            pixels, width, height, x, y, box_width, box_height, radius, dash, gap, color,
+        ),
+        PixelOrder::Bgra => stroke_dashed_rounded_rect_aa_impl::<true>(
+            pixels, width, height, x, y, box_width, box_height, radius, dash, gap, color,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stroke_dashed_rounded_rect_aa_impl<const BGRA: bool>(
+    pixels: &mut [u8],
+    width: u16,
+    height: u16,
+    x: i32,
+    y: i32,
+    box_width: i32,
+    box_height: i32,
+    radius: i32,
+    dash: f32,
+    gap: f32,
+    color: Color,
 ) {
     if dash <= 0.0 || box_width <= 0 || box_height <= 0 || width == 0 || height == 0 {
         return;
@@ -2382,7 +2778,8 @@ fn stroke_dashed_rounded_rect_aa(
         }
         let px = index % width as usize;
         let py = index / width as usize;
-        blend(pixels, width, px, py, r, g, b, alpha);
+        let pixel_index = (py * width as usize + px) * 4;
+        blend_pixel::<BGRA>(&mut pixels[pixel_index..pixel_index + 4], r, g, b, alpha);
     }
 }
 
@@ -2393,7 +2790,23 @@ fn stroke_dashed_rounded_rect_aa(
 ///   （不透明背景时为同一份填充，完全透明但辅助关闭时同为全 0）。
 ///
 /// hover 不再产生独立底色或实线外框；是否叠加虚线由 [`use_guide_layer`] 决定。
-fn card_bases(width: u16, height: u16, key: CardBaseKey) -> (Vec<u8>, Vec<u8>) {
+fn card_bases(
+    width: u16,
+    height: u16,
+    key: CardBaseKey,
+    pixel_order: PixelOrder,
+) -> (Vec<u8>, Vec<u8>) {
+    match pixel_order {
+        PixelOrder::Rgba => card_bases_impl::<false>(width, height, key),
+        PixelOrder::Bgra => card_bases_impl::<true>(width, height, key),
+    }
+}
+
+fn card_bases_impl<const BGRA: bool>(
+    width: u16,
+    height: u16,
+    key: CardBaseKey,
+) -> (Vec<u8>, Vec<u8>) {
     let (opacity, fully_transparent, transparent_guide, guide_color, _dark, card_height) = key;
     let size = width as usize * height as usize * 4;
     let mut idle = vec![0u8; size];
@@ -2413,10 +2826,18 @@ fn card_bases(width: u16, height: u16, key: CardBaseKey) -> (Vec<u8>, Vec<u8>) {
                 DASH_LEN,
                 DASH_GAP,
                 guide_outline_color(guide_color, DASH_ALPHA),
+                order_from_bgra::<BGRA>(),
             );
         }
     } else {
-        fill_card_background(&mut idle, width, height, opacity, card_height);
+        fill_card_background(
+            &mut idle,
+            width,
+            height,
+            opacity,
+            card_height,
+            order_from_bgra::<BGRA>(),
+        );
         guide.copy_from_slice(&idle);
     }
 
@@ -2438,9 +2859,28 @@ pub(crate) fn blend(
     src_g: u8,
     src_b: u8,
     src_a: u8,
+    pixel_order: PixelOrder,
+) {
+    match pixel_order {
+        PixelOrder::Rgba => blend_at::<false>(pixels, width, x, y, src_r, src_g, src_b, src_a),
+        PixelOrder::Bgra => blend_at::<true>(pixels, width, x, y, src_r, src_g, src_b, src_a),
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn blend_at<const BGRA: bool>(
+    pixels: &mut [u8],
+    width: u16,
+    x: usize,
+    y: usize,
+    src_r: u8,
+    src_g: u8,
+    src_b: u8,
+    src_a: u8,
 ) {
     let index = (y * width as usize + x) * 4;
-    blend_pixel(&mut pixels[index..index + 4], src_r, src_g, src_b, src_a);
+    blend_pixel::<BGRA>(&mut pixels[index..index + 4], src_r, src_g, src_b, src_a);
 }
 
 /// 把直通 alpha 的源色合成到 4 字节预乘 alpha 像素。
@@ -2448,18 +2888,28 @@ pub(crate) fn blend(
 /// 字形 blit 已按行截好边界，内层循环直接操作 4 字节切片，不再做坐标换算
 /// 与边界检查。
 #[inline(always)]
-fn blend_pixel(dst: &mut [u8], src_r: u8, src_g: u8, src_b: u8, src_a: u8) {
+fn blend_pixel<const BGRA: bool>(dst: &mut [u8], src_r: u8, src_g: u8, src_b: u8, src_a: u8) {
     let src_a32 = src_a as u32;
     if src_a32 == 0 {
         return;
     }
     if src_a32 == 255 {
-        dst[0] = src_r;
+        if BGRA {
+            dst[0] = src_b;
+            dst[2] = src_r;
+        } else {
+            dst[0] = src_r;
+            dst[2] = src_b;
+        }
         dst[1] = src_g;
-        dst[2] = src_b;
         dst[3] = 255;
         return;
     }
+    let (dst_r, dst_g, dst_b) = if BGRA {
+        (dst[2], dst[1], dst[0])
+    } else {
+        (dst[0], dst[1], dst[2])
+    };
     let dst_a = dst[3] as u32;
     let inv = 255 - src_a32;
     let out_a = (src_a32 + dst_a * inv / 255).min(255);
@@ -2467,9 +2917,17 @@ fn blend_pixel(dst: &mut [u8], src_r: u8, src_g: u8, src_b: u8, src_a: u8) {
     let channel = |src: u8, dst: u8| -> u8 {
         ((src as u32 * src_a32 + dst as u32 * inv) / 255).min(out_a) as u8
     };
-    dst[0] = channel(src_r, dst[0]);
-    dst[1] = channel(src_g, dst[1]);
-    dst[2] = channel(src_b, dst[2]);
+    let out_r = channel(src_r, dst_r);
+    let out_g = channel(src_g, dst_g);
+    let out_b = channel(src_b, dst_b);
+    if BGRA {
+        dst[0] = out_b;
+        dst[2] = out_r;
+    } else {
+        dst[0] = out_r;
+        dst[2] = out_b;
+    }
+    dst[1] = out_g;
     dst[3] = out_a as u8;
 }
 
@@ -2663,6 +3121,23 @@ mod tests {
         }
     }
 
+    /// 临时固定全局字号，退出时恢复；与 `DisplayModeGuard` 一起串行使用。
+    struct FontSizeGuard(u8);
+
+    impl FontSizeGuard {
+        fn set(value: u8) -> Self {
+            let original = config::font_size() as u8;
+            config::set_font_size(value);
+            Self(original)
+        }
+    }
+
+    impl Drop for FontSizeGuard {
+        fn drop(&mut self) {
+            config::set_font_size(self.0);
+        }
+    }
+
     /// 与空帧逐像素对比，返回占位文本墨迹（含投影）的边界。
     fn ink_bounds(before: &[u8], after: &[u8]) -> Option<(i32, i32, i32, i32)> {
         let mut bounds: Option<(i32, i32, i32, i32)> = None;
@@ -2676,6 +3151,28 @@ mod tests {
             }
             let x = (index % WIDTH as usize) as i32;
             let y = (index / WIDTH as usize) as i32;
+            bounds = Some(match bounds {
+                Some((left, top, right, bottom)) => {
+                    (left.min(x), top.min(y), right.max(x), bottom.max(y))
+                }
+                None => (x, y, x, y),
+            });
+        }
+        bounds
+    }
+
+    fn diff_bounds(width: u16, before: &[u8], after: &[u8]) -> Option<(i32, i32, i32, i32)> {
+        let mut bounds: Option<(i32, i32, i32, i32)> = None;
+        for (index, (a, b)) in before
+            .chunks_exact(4)
+            .zip(after.chunks_exact(4))
+            .enumerate()
+        {
+            if a == b {
+                continue;
+            }
+            let x = (index % width as usize) as i32;
+            let y = (index / width as usize) as i32;
             bounds = Some(match bounds {
                 Some((left, top, right, bottom)) => {
                     (left.min(x), top.min(y), right.max(x), bottom.max(y))
@@ -2809,7 +3306,12 @@ mod tests {
 
     #[test]
     fn transparent_guide_draws_dashed_outline_only_when_enabled() {
-        let (idle, guide) = card_bases(WIDTH, HEIGHT, base_key(0, true, true, 1, false));
+        let (idle, guide) = card_bases(
+            WIDTH,
+            HEIGHT,
+            base_key(0, true, true, 1, false),
+            PixelOrder::Rgba,
+        );
         assert!(
             idle.iter().all(|&byte| byte == 0),
             "完全透明的 idle 必须全 0（不得有 hover 底色或实线）"
@@ -2830,12 +3332,22 @@ mod tests {
         assert!(transitions >= 4, "虚线交替次数不足: {transitions}");
 
         // 辅助关闭：完全透明的 idle 与 guide 都必须为空。
-        let (idle, guide) = card_bases(WIDTH, HEIGHT, base_key(0, true, false, 1, false));
+        let (idle, guide) = card_bases(
+            WIDTH,
+            HEIGHT,
+            base_key(0, true, false, 1, false),
+            PixelOrder::Rgba,
+        );
         assert!(idle.iter().all(|&byte| byte == 0));
         assert!(guide.iter().all(|&byte| byte == 0));
 
         // 不透明背景：两个图层一致，且不含虚线。
-        let (idle, guide) = card_bases(WIDTH, HEIGHT, base_key(85, false, true, 1, false));
+        let (idle, guide) = card_bases(
+            WIDTH,
+            HEIGHT,
+            base_key(85, false, true, 1, false),
+            PixelOrder::Rgba,
+        );
         assert_eq!(idle, guide, "不透明背景的 guide 层应与 idle 一致");
     }
 
@@ -2859,6 +3371,7 @@ mod tests {
             WIDTH,
             HEIGHT,
             base_key(0, true, true, crate::config::GUIDE_COLOR_WHITE, true),
+            PixelOrder::Rgba,
         );
         let (r, g, b, a) = first_dash_pixel(&guide, WIDTH);
         // 预乘 alpha 下白色像素的 R/G/B 应等于 alpha。
@@ -2876,6 +3389,7 @@ mod tests {
             WIDTH,
             HEIGHT,
             base_key(0, true, true, crate::config::GUIDE_COLOR_GRAY_BLACK, true),
+            PixelOrder::Rgba,
         );
         let (r, g, b, a) = first_dash_pixel(&guide, WIDTH);
         // 预乘 alpha：通道 ≈ 源色 × alpha / 255。
@@ -2897,12 +3411,36 @@ mod tests {
 
     #[test]
     fn guide_color_does_not_follow_theme() {
-        let light = card_bases(WIDTH, HEIGHT, base_key(0, true, true, 1, false)).1;
-        let dark = card_bases(WIDTH, HEIGHT, base_key(0, true, true, 1, true)).1;
+        let light = card_bases(
+            WIDTH,
+            HEIGHT,
+            base_key(0, true, true, 1, false),
+            PixelOrder::Rgba,
+        )
+        .1;
+        let dark = card_bases(
+            WIDTH,
+            HEIGHT,
+            base_key(0, true, true, 1, true),
+            PixelOrder::Rgba,
+        )
+        .1;
         assert_eq!(light, dark, "主题明暗不得改变虚线颜色");
 
-        let gray_light = card_bases(WIDTH, HEIGHT, base_key(0, true, true, 0, false)).1;
-        let gray_dark = card_bases(WIDTH, HEIGHT, base_key(0, true, true, 0, true)).1;
+        let gray_light = card_bases(
+            WIDTH,
+            HEIGHT,
+            base_key(0, true, true, 0, false),
+            PixelOrder::Rgba,
+        )
+        .1;
+        let gray_dark = card_bases(
+            WIDTH,
+            HEIGHT,
+            base_key(0, true, true, 0, true),
+            PixelOrder::Rgba,
+        )
+        .1;
         assert_eq!(gray_light, gray_dark, "灰黑虚线同样不受主题影响");
         assert_ne!(light, gray_light, "两种颜色选项应产生不同像素");
     }
@@ -2910,7 +3448,7 @@ mod tests {
     #[test]
     fn guide_disabled_hover_does_not_change_any_pixel() {
         let key = base_key(0, true, false, 1, false);
-        let (idle, guide) = card_bases(WIDTH, HEIGHT, key);
+        let (idle, guide) = card_bases(WIDTH, HEIGHT, key, PixelOrder::Rgba);
         assert_eq!(idle, guide, "辅助关闭时 hover 前后图层必须完全一致");
         assert!(
             idle.iter().all(|&byte| byte == 0),
@@ -2933,7 +3471,12 @@ mod tests {
 
     #[test]
     fn opaque_background_has_no_dashed_outline() {
-        let (idle, guide) = card_bases(WIDTH, HEIGHT, base_key(85, false, true, 1, false));
+        let (idle, guide) = card_bases(
+            WIDTH,
+            HEIGHT,
+            base_key(85, false, true, 1, false),
+            PixelOrder::Rgba,
+        );
         assert_eq!(idle, guide, "不透明背景的 guide 层应与 idle 一致");
 
         let start = PADDING + CARD_RADIUS + 2;
@@ -2950,7 +3493,12 @@ mod tests {
 
     #[test]
     fn dashed_outline_stays_inside_card_at_min_width() {
-        let (_, guide) = card_bases(MIN_WIDTH, HEIGHT, base_key(0, true, true, 1, true));
+        let (_, guide) = card_bases(
+            MIN_WIDTH,
+            HEIGHT,
+            base_key(0, true, true, 1, true),
+            PixelOrder::Rgba,
+        );
         let width = MIN_WIDTH as usize;
 
         for y in 0..HEIGHT as usize {
@@ -3005,12 +3553,12 @@ mod tests {
         // 透明画布上的半透明红色：存储的 RGB 必须已经乘以 alpha，
         // 否则 X 合成器会把它当成预乘值，叠加出一圈偏白的亮边。
         let mut pixels = [0u8; 4];
-        blend(&mut pixels, 1, 0, 0, 255, 0, 0, 128);
+        blend(&mut pixels, 1, 0, 0, 255, 0, 0, 128, PixelOrder::Rgba);
         assert_eq!(pixels, [128, 0, 0, 128]);
 
         // 叠到不透明灰底上：结果仍是不透明的直通颜色。
         let mut pixels = [128, 128, 128, 255];
-        blend(&mut pixels, 1, 0, 0, 255, 0, 0, 128);
+        blend(&mut pixels, 1, 0, 0, 255, 0, 0, 128, PixelOrder::Rgba);
         assert_eq!(pixels[3], 255);
         assert!((pixels[0] as i32 - 191).abs() <= 1, "{pixels:?}");
         assert!((pixels[1] as i32 - 63).abs() <= 1, "{pixels:?}");
@@ -3033,6 +3581,7 @@ mod tests {
             30,
             15,
             Color::rgba(28, 28, 30, 128),
+            PixelOrder::Rgba,
         );
         let background = 44.0f32;
         for pixel in pixels.chunks_exact(4) {
@@ -3074,6 +3623,7 @@ mod tests {
             Color::rgba(0x00, 0xFF, 0x00, 0xFF),
             clip,
             false,
+            PixelOrder::Rgba,
         );
         let glyph = layout.glyphs.first().expect("单字行应有字形");
         let base_x = (x + glyph.x) as f32;
@@ -3189,6 +3739,7 @@ mod tests {
             pending_color,
             clip,
             true,
+            PixelOrder::Rgba,
         );
 
         // 叠加层自身的字形掩码（不画投影）。
@@ -3204,6 +3755,7 @@ mod tests {
             false,
             0xFF,
             None,
+            PixelOrder::Rgba,
         );
         assert!(
             overlay_mask.chunks_exact(4).any(|pixel| pixel[3] > 0),
@@ -3222,6 +3774,7 @@ mod tests {
             pending_color,
             clip,
             true,
+            PixelOrder::Rgba,
         );
 
         let mut shadow_pixels = 0;
@@ -3269,6 +3822,7 @@ mod tests {
             Color::rgba(0x00, 0xFF, 0x00, 0xFF),
             clip,
             false,
+            PixelOrder::Rgba,
         );
 
         let width = WIDTH as usize;
@@ -3640,9 +4194,31 @@ mod tests {
         };
 
         let mut full = vec![0u8; size];
-        renderer.blit_glyph(&mut full, glyph, color, 400, 150, clip, false, 0xFF, None);
+        renderer.blit_glyph(
+            &mut full,
+            glyph,
+            color,
+            400,
+            150,
+            clip,
+            false,
+            0xFF,
+            None,
+            PixelOrder::Rgba,
+        );
         let mut dim = vec![0u8; size];
-        renderer.blit_glyph(&mut dim, glyph, color, 400, 150, clip, false, 0x3E, None);
+        renderer.blit_glyph(
+            &mut dim,
+            glyph,
+            color,
+            400,
+            150,
+            clip,
+            false,
+            0x3E,
+            None,
+            PixelOrder::Rgba,
+        );
 
         let full_alpha = max_alpha(&full);
         let dim_alpha = max_alpha(&dim);
@@ -3686,6 +4262,7 @@ mod tests {
             false,
             0xFF,
             None,
+            PixelOrder::Rgba,
         );
         let mut half = vec![0u8; size];
         renderer.blit_glyph(
@@ -3698,6 +4275,7 @@ mod tests {
             false,
             0xFF,
             None,
+            PixelOrder::Rgba,
         );
 
         let full_alpha = max_alpha(&full);
@@ -3734,6 +4312,7 @@ mod tests {
             true,
             0xFF,
             None,
+            PixelOrder::Rgba,
         );
         assert!(
             pixels.iter().all(|&byte| byte == 0),
@@ -3741,21 +4320,155 @@ mod tests {
         );
     }
 
+    fn crossfade_frame(text: &str) -> crate::OsdFrame {
+        crate::OsdFrame {
+            first: crate::OsdLine {
+                current: text.to_string(),
+                pending: String::new(),
+                partial: 0.0,
+            },
+            ..crate::OsdFrame::default()
+        }
+    }
+
+    fn expected_blend(from: u8, to: u8, w_to: u32) -> u8 {
+        let w_from = 256 - w_to;
+        ((from as u32 * w_from + to as u32 * w_to + 128) >> 8) as u8
+    }
+
+    /// 条带内逐通道匹配整数混合，条带外逐字节保留 `to`。
+    fn assert_crossfade_window(out: &[u8], from: &[u8], to: &[u8], band_height: i32, w_to: u32) {
+        assert_eq!(out.len(), to.len());
+        assert_eq!(from.len(), to.len());
+        let row_bytes = WIDTH as usize * 4;
+        let band_top = CARD_Y.clamp(0, HEIGHT as i32) as usize;
+        let band_bottom = CARD_Y.saturating_add(band_height).clamp(0, HEIGHT as i32) as usize;
+        for y in 0..HEIGHT as usize {
+            let start = y * row_bytes;
+            let end = start + row_bytes;
+            if y < band_top || y >= band_bottom {
+                assert_eq!(
+                    &out[start..end],
+                    &to[start..end],
+                    "第 {y} 行位于混合条带外，必须逐字节等于 to"
+                );
+                continue;
+            }
+            for index in start..end {
+                let expected = expected_blend(from[index], to[index], w_to);
+                let diff = (out[index] as i32 - expected as i32).abs();
+                assert!(
+                    diff <= 1,
+                    "y={y} channel={} 混合误差 {diff}: out={} expected={expected}",
+                    index % 4,
+                    out[index]
+                );
+            }
+        }
+    }
+
     #[test]
     fn crossfade_endpoints_match_single_frames() {
         let _lock = lock_display_mode();
-        let _guard = DisplayModeGuard::set(0);
+        let _guard = DisplayModeGuard::set(1);
+        let _font = FontSizeGuard::set(48);
         let mut renderer = Renderer::new(WIDTH, HEIGHT);
-        let from = crate::OsdFrame::placeholder("加载中");
-        let to = crate::OsdFrame::placeholder("暂无歌词");
+        let from = crossfade_frame("旧歌词从");
+        let to = crossfade_frame("新歌词到");
+        let card_height = renderer.card_height();
 
         let from_only = renderer.render(&from, false).to_vec();
         let to_only = renderer.render(&to, false).to_vec();
-        let at_zero = renderer.render_crossfade(&from, &to, false, 0.0).to_vec();
-        let at_one = renderer.render_crossfade(&from, &to, false, 1.0);
+        assert_ne!(from_only, to_only, "端点测试的两帧必须有不同像素");
+
+        let at_zero = renderer
+            .render_crossfade(&from, &to, false, 0.0, card_height)
+            .to_vec();
+        let at_one = renderer
+            .render_crossfade(&from, &to, false, 1.0, card_height)
+            .to_vec();
 
         assert_eq!(at_zero, from_only);
         assert_eq!(at_one, to_only);
+
+        // t 超出 [0, 1] 时必须 clamp 到对应端点。
+        let above = renderer
+            .render_crossfade(&from, &to, false, 2.0, card_height)
+            .to_vec();
+        let below = renderer
+            .render_crossfade(&from, &to, false, -1.0, card_height)
+            .to_vec();
+        assert_eq!(above, to_only);
+        assert_eq!(below, from_only);
+    }
+
+    #[test]
+    fn crossfade_midpoint_blends_only_the_card_band() {
+        let _lock = lock_display_mode();
+        let _guard = DisplayModeGuard::set(1);
+        let _font = FontSizeGuard::set(48);
+        let mut renderer = Renderer::new(WIDTH, HEIGHT);
+        let from = crossfade_frame("旧歌词从");
+        let to = crossfade_frame("新歌词到");
+        let card_height = renderer.card_height();
+
+        let from_only = renderer.render(&from, false).to_vec();
+        let to_only = renderer.render(&to, false).to_vec();
+        let mid = renderer
+            .render_crossfade(&from, &to, false, 0.5, card_height)
+            .to_vec();
+
+        assert_crossfade_window(&mid, &from_only, &to_only, card_height, 128);
+    }
+
+    #[test]
+    fn crossfade_band_extends_to_from_card_height() {
+        let _lock = lock_display_mode();
+        let _guard = DisplayModeGuard::set(1);
+        let _font = FontSizeGuard::set(48);
+        let mut renderer = Renderer::new(WIDTH, HEIGHT);
+        let from = crossfade_frame("旧歌词从");
+        let to = crossfade_frame("新歌词到");
+        let card_height = renderer.card_height();
+        let from_card_height = card_height + 48;
+        assert!(from_card_height > card_height);
+        assert!(
+            CARD_Y + from_card_height <= HEIGHT as i32,
+            "扩展条带越出窗口"
+        );
+
+        let to_only = renderer.render(&to, false).to_vec();
+
+        // 直接填充 `from` 缓存，模拟旧画面在更高卡片内留下的像素；
+        // 缓存键保持真实帧的指纹，确保 cross-fade 不会重绘它。
+        let from_key = renderer.paint_key(&from, false);
+        let (from_pixels, _) = renderer.crossfade_from.as_chunks_mut::<4>();
+        for (index, pixel) in from_pixels.iter_mut().enumerate() {
+            let value = (index as u8).wrapping_mul(37).wrapping_add(11);
+            pixel.copy_from_slice(&[value, value.wrapping_add(1), value.wrapping_add(2), 0xFF]);
+        }
+        renderer.crossfade_from_key = Some(from_key);
+        let from_cache = renderer.crossfade_from.clone();
+
+        let mid = renderer
+            .render_crossfade(&from, &to, false, 0.5, from_card_height)
+            .to_vec();
+        assert_eq!(
+            renderer.crossfade_from_renders(),
+            0,
+            "缓存命中时不得重绘 from"
+        );
+        assert_crossfade_window(&mid, &from_cache, &to_only, from_card_height, 128);
+
+        // 当前卡片下沿到 `from_card_height` 之间的扩展区必须真的参与混合，
+        // 而不是简单地保留 `to`（该区域 `to` 为全透明）。
+        let row_bytes = WIDTH as usize * 4;
+        let extension = (CARD_Y + card_height) as usize * row_bytes
+            ..(CARD_Y + from_card_height) as usize * row_bytes;
+        assert!(
+            mid[extension].iter().any(|&byte| byte != 0),
+            "扩展条带没有参与混合"
+        );
     }
 
     #[test]
@@ -3766,22 +4479,29 @@ mod tests {
         let from = crate::OsdFrame::placeholder("加载中");
         let to = crate::OsdFrame::placeholder("暂无歌词");
 
-        let warm = renderer.render_crossfade(&from, &to, false, 0.2).to_vec();
+        let card_height = renderer.card_height();
+        let warm = renderer
+            .render_crossfade(&from, &to, false, 0.2, card_height)
+            .to_vec();
         assert_eq!(renderer.crossfade_from_renders(), 1);
         // 相同 `from` 的后续帧不得重复渲染旧帧。
-        renderer.render_crossfade(&from, &to, false, 0.6);
-        renderer.render_crossfade(&from, &to, false, 0.9);
+        renderer.render_crossfade(&from, &to, false, 0.6, card_height);
+        renderer.render_crossfade(&from, &to, false, 0.9, card_height);
         assert_eq!(renderer.crossfade_from_renders(), 1);
 
         // `from` 内容变化：缓存必须失效并重绘。
         let other = crate::OsdFrame::placeholder("正在播放");
-        renderer.render_crossfade(&other, &to, false, 0.6);
+        renderer.render_crossfade(&other, &to, false, 0.6, card_height);
         assert_eq!(renderer.crossfade_from_renders(), 2);
 
         // 缓存命中与冷启动结果一致：重新构造 renderer 对比同一进度。
         let mut fresh = Renderer::new(WIDTH, HEIGHT);
-        fresh.render_crossfade(&from, &to, false, 0.2);
-        assert_eq!(fresh.render_crossfade(&from, &to, false, 0.2), warm);
+        let fresh_card_height = fresh.card_height();
+        fresh.render_crossfade(&from, &to, false, 0.2, fresh_card_height);
+        assert_eq!(
+            fresh.render_crossfade(&from, &to, false, 0.2, fresh_card_height),
+            warm
+        );
     }
 
     #[test]
@@ -4489,6 +5209,714 @@ mod tests {
         }
     }
 
+    /// 穿透模式是全局配置：测试串行修改并在退出时恢复原值。
+    struct PassthroughGuard(bool);
+
+    impl PassthroughGuard {
+        fn set(value: bool) -> Self {
+            let original = config::passthrough();
+            config::set_passthrough(value);
+            Self(original)
+        }
+    }
+
+    impl Drop for PassthroughGuard {
+        fn drop(&mut self) {
+            config::set_passthrough(self.0);
+        }
+    }
+
+    /// 完全透明虚线辅助开关也是全局配置：测试串行修改并在退出时恢复。
+    struct TransparentGuideGuard(bool);
+
+    impl TransparentGuideGuard {
+        fn set(value: bool) -> Self {
+            let original = config::transparent_guide();
+            config::set_transparent_guide(value);
+            Self(original)
+        }
+    }
+
+    impl Drop for TransparentGuideGuard {
+        fn drop(&mut self) {
+            config::set_transparent_guide(self.0);
+        }
+    }
+
+    fn render_into_pixels(
+        renderer: &mut Renderer,
+        frame: &crate::OsdFrame,
+        offset: f32,
+        outgoing: Option<OutgoingLine<'_>>,
+        hint_alpha: f32,
+        partial: Option<(i32, i32)>,
+    ) -> Vec<u8> {
+        let mut pixels = vec![0u8; WIDTH as usize * HEIGHT as usize * 4];
+        renderer.render_into(
+            &mut pixels,
+            frame,
+            false,
+            offset,
+            outgoing,
+            hint_alpha,
+            partial,
+        );
+        pixels
+    }
+
+    fn set_active_progress(frame: &mut crate::OsdFrame, text: &str, filled: usize, partial: f32) {
+        let chars: Vec<char> = text.chars().collect();
+        let line = match frame.active_slot {
+            OsdSlot::First => &mut frame.first,
+            OsdSlot::Second => frame.second.as_mut().expect("活跃行必须在第二槽位"),
+        };
+        line.current = chars[..filled].iter().collect();
+        line.pending = chars[filled..].iter().collect();
+        line.partial = partial;
+    }
+
+    /// 部分重绘结果必须与同一帧完整渲染逐像素一致。
+    fn assert_partial_matches_full(
+        renderer: &mut Renderer,
+        frame: &crate::OsdFrame,
+        band: Option<(i32, i32)>,
+        context: &str,
+    ) {
+        let partial = renderer.render_with_partial(frame, false, band).to_vec();
+        let full = renderer.render(frame, false).to_vec();
+        assert_eq!(partial, full, "{context}");
+    }
+
+    fn bgra_to_rgba(pixels: &[u8]) -> Vec<u8> {
+        let mut rgba = Vec::with_capacity(pixels.len());
+        let (pixels, _) = pixels.as_chunks::<4>();
+        for pixel in pixels {
+            rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+        }
+        rgba
+    }
+
+    #[test]
+    fn blend_bgra_matches_rgba_after_reorder() {
+        for (src_a, expected) in [
+            (0u8, [0u8, 0, 0, 0]),
+            (128, [128, 0, 0, 128]),
+            (255, [255, 0, 0, 255]),
+        ] {
+            let mut rgba = [0u8, 0, 0, 0];
+            blend(&mut rgba, 1, 0, 0, 255, 0, 0, src_a, PixelOrder::Rgba);
+            let mut bgra = [0u8, 0, 0, 0];
+            blend(&mut bgra, 1, 0, 0, 255, 0, 0, src_a, PixelOrder::Bgra);
+            assert_eq!(bgra_to_rgba(&bgra), rgba);
+            assert_eq!(rgba, expected);
+        }
+    }
+
+    #[test]
+    fn bgra_renderer_matches_rgba_for_guide_and_partial() {
+        let _lock = lock_display_mode();
+        let _guard = DisplayModeGuard::set(0);
+        let _config = BenchConfigGuard::new(48, 0);
+        let _guide = TransparentGuideGuard::set(true);
+        let _passthrough = PassthroughGuard::set(false);
+        let mut rgba = Renderer::new(WIDTH, HEIGHT);
+        let mut bgra = Renderer::with_pixel_order(WIDTH, HEIGHT, PixelOrder::Bgra);
+        let text = "夜色渐浓灯火";
+        let mut frame = crate::OsdFrame {
+            first: split_line(text, 0),
+            second: Some(split_line("晚风轻拂旧日", 0)),
+            active_slot: OsdSlot::First,
+            ..crate::OsdFrame::default()
+        };
+
+        let rgba_full = rgba.render(&frame, true).to_vec();
+        let bgra_full = bgra.render(&frame, true).to_vec();
+        assert_eq!(bgra_to_rgba(&bgra_full), rgba_full);
+
+        set_active_progress(&mut frame, text, 3, 0.5);
+        let band = rgba
+            .paint_key(&frame, true)
+            .active_ink_band()
+            .expect("活跃行应有墨迹条带");
+        let rgba_partial = rgba.render_with_partial(&frame, true, Some(band)).to_vec();
+        let bgra_partial = bgra.render_with_partial(&frame, true, Some(band)).to_vec();
+        assert_eq!(bgra_to_rgba(&bgra_partial), rgba_partial);
+    }
+
+    #[test]
+    fn bgra_crossfade_matches_rgba_after_reorder() {
+        let _lock = lock_display_mode();
+        let _guard = DisplayModeGuard::set(1);
+        let _config = BenchConfigGuard::new(48, 0);
+        let mut rgba = Renderer::new(WIDTH, HEIGHT);
+        let mut bgra = Renderer::with_pixel_order(WIDTH, HEIGHT, PixelOrder::Bgra);
+        let from = crossfade_frame("旧歌词从");
+        let to = crossfade_frame("新歌词到");
+        let height = rgba.card_height();
+
+        let rgba_mid = rgba
+            .render_crossfade(&from, &to, false, 0.37, height)
+            .to_vec();
+        let bgra_mid = bgra
+            .render_crossfade(&from, &to, false, 0.37, height)
+            .to_vec();
+        assert_eq!(bgra_to_rgba(&bgra_mid), rgba_mid);
+    }
+
+    #[test]
+    fn bgra_scroll_matches_rgba_after_reorder() {
+        let _lock = lock_display_mode();
+        let _guard = DisplayModeGuard::set_scroll();
+        let _config = BenchConfigGuard::new(28, 85);
+        let mut rgba = Renderer::new(WIDTH, HEIGHT);
+        let mut bgra = Renderer::with_pixel_order(WIDTH, HEIGHT, PixelOrder::Bgra);
+        let frame = scroll_frame("当前行", Some("下一行歌词"));
+        let outgoing = || OutgoingLine {
+            text: "旧行歌词",
+            slot: -1,
+            font: 28.0,
+            active: true,
+            alpha: 0.5,
+        };
+        let rgba_out = rgba
+            .render_with_scroll(&frame, false, 8.0, Some(outgoing()))
+            .to_vec();
+        let bgra_out = bgra
+            .render_with_scroll(&frame, false, 8.0, Some(outgoing()))
+            .to_vec();
+        assert_eq!(bgra_to_rgba(&bgra_out), rgba_out);
+    }
+
+    #[test]
+    fn active_upload_x_covers_partial_diff_for_all_layouts() {
+        let _lock = lock_display_mode();
+        let _passthrough = PassthroughGuard::set(false);
+        let long =
+            "极长的歌词极长的歌词极长的歌词极长的歌词极长的歌词极长的歌词极长的歌词极长的歌词";
+        let cases = [
+            (
+                0u8,
+                OsdSlot::First,
+                28u8,
+                85u8,
+                WIDTH,
+                "编曲: 薛琳可",
+                4usize,
+            ),
+            (0, OsdSlot::Second, 48, 0, WIDTH, "编曲: 薛琳可", 5),
+            (1, OsdSlot::First, 28, 85, WIDTH, "短句", 1),
+            (1, OsdSlot::First, 48, 0, MIN_WIDTH, long, 8),
+            (0, OsdSlot::Second, 28, 85, MIN_WIDTH, long, 6),
+        ];
+
+        for (mode, active_slot, font, opacity, width, text, filled) in cases {
+            let _mode = DisplayModeGuard::set(mode);
+            let _config = BenchConfigGuard::new(font, opacity);
+            let mut renderer = Renderer::new(width, HEIGHT);
+            let inactive = "上一行歌词";
+            let mut frame = if mode == 0 {
+                match active_slot {
+                    OsdSlot::First => crate::OsdFrame {
+                        first: split_line(text, 0),
+                        second: Some(split_line(inactive, 0)),
+                        active_slot,
+                        ..crate::OsdFrame::default()
+                    },
+                    OsdSlot::Second => crate::OsdFrame {
+                        first: split_line(inactive, 0),
+                        second: Some(split_line(text, 0)),
+                        active_slot,
+                        ..crate::OsdFrame::default()
+                    },
+                }
+            } else {
+                crate::OsdFrame {
+                    first: split_line(text, 0),
+                    second: None,
+                    active_slot,
+                    ..crate::OsdFrame::default()
+                }
+            };
+            let previous = renderer.paint_key(&frame, false);
+            let before = renderer.render(&frame, false).to_vec();
+
+            // 一次跨过多个字符，覆盖丢帧 / seek 后进度跳跃的场景。
+            set_active_progress(&mut frame, text, filled.min(text.chars().count()), 0.5);
+            let key = renderer.paint_key(&frame, false);
+            assert!(
+                key.only_active_line_changed(&previous),
+                "mode={mode} slot={active_slot:?} 应只有活跃行变化"
+            );
+            let (left, right) = key
+                .active_upload_x()
+                .unwrap_or_else(|| panic!("mode={mode} slot={active_slot:?} 应有横向范围"));
+            if mode == 1 {
+                assert_eq!(key.active_half(), None, "单行没有半区上传，但仍有横向范围");
+            }
+            let (band_top, band_height) = key
+                .active_ink_band()
+                .unwrap_or_else(|| panic!("mode={mode} slot={active_slot:?} 应有纵向条带"));
+            let legacy_height = key.active_half().map_or(CARD_HEIGHT, |(_, height)| height);
+            assert!(
+                band_height < legacy_height,
+                "mode={mode} slot={active_slot:?}: active_ink_band={band_height} \
+                 应短于 legacy={legacy_height}"
+            );
+
+            let after = renderer.render(&frame, false).to_vec();
+            let (diff_left, diff_top, diff_right, diff_bottom) =
+                diff_bounds(width, &before, &after)
+                    .unwrap_or_else(|| panic!("mode={mode} slot={active_slot:?} 应有像素变化"));
+            assert!(
+                left <= diff_left && right > diff_right,
+                "mode={mode} slot={active_slot:?} font={font} width={width}: \
+                 范围 [{left}, {right}) 未覆盖变化 [{diff_left}, {diff_right}]"
+            );
+            let band_top = CARD_Y + band_top;
+            let band_bottom = band_top + band_height;
+            assert!(
+                band_top <= diff_top && band_bottom > diff_bottom,
+                "mode={mode} slot={active_slot:?} font={font} width={width}: \
+                 纵向条带 [{band_top}, {band_bottom}) 未覆盖变化 [{diff_top}, {diff_bottom}]"
+            );
+            assert!(right - left < width as i32, "应真正收窄横向范围");
+        }
+    }
+
+    #[test]
+    fn active_upload_x_covers_ellipsis_and_negative_bearing() {
+        let _lock = lock_display_mode();
+        let _guard = DisplayModeGuard::set(1);
+        let _config = BenchConfigGuard::new(48, 0);
+        let _passthrough = PassthroughGuard::set(false);
+        let text = "极长的歌词".repeat(50);
+        let mut renderer = Renderer::new(MIN_WIDTH, HEIGHT);
+        let frame = crate::OsdFrame {
+            first: split_line(&text, 0),
+            second: None,
+            active_slot: OsdSlot::First,
+            ..crate::OsdFrame::default()
+        };
+        let key = renderer.paint_key(&frame, false);
+        let (left, right) = key.active_upload_x().expect("长行应有横向范围");
+        let available = line_available_width(MIN_WIDTH, 48.0);
+        let (fit, _) =
+            renderer.fit_line_layout(frame.active_line(), 48.0, Weight::NORMAL, available);
+        assert!(fit.ellipsis, "测试需触发省略号");
+        let origin = single_line_x(MIN_WIDTH, fit.font, fit.total_width);
+        assert!(
+            left <= origin && right >= origin + fit.total_width.round() as i32,
+            "省略号横向范围不足: [{left}, {right}) origin={origin} width={}",
+            fit.total_width
+        );
+    }
+
+    #[test]
+    fn alternate_partial_matches_full_at_48px_transparent() {
+        let _lock = lock_display_mode();
+        let _guard = DisplayModeGuard::set(0);
+        let _config = BenchConfigGuard::new(48, 0);
+        let _passthrough = PassthroughGuard::set(false);
+        let text = "夜色渐浓灯火";
+        let next = "晚风轻拂旧日";
+        let substeps = [0.0f32, 0.34, 0.67, 0.97, 1.0];
+
+        for active_slot in [OsdSlot::First, OsdSlot::Second] {
+            let mut renderer = Renderer::new(WIDTH, HEIGHT);
+            let mut frame = crate::OsdFrame {
+                first: split_line(next, 0),
+                second: Some(split_line(next, 0)),
+                active_slot,
+                ..crate::OsdFrame::default()
+            };
+            renderer.render(&frame, false);
+
+            let chars = text.chars().count();
+            for filled in 0..=chars {
+                let steps: &[f32] = if filled == chars { &[0.0] } else { &substeps };
+                for &partial in steps {
+                    set_active_progress(&mut frame, text, filled, partial);
+                    let band = renderer
+                        .paint_key(&frame, false)
+                        .active_ink_band()
+                        .unwrap_or_else(|| {
+                            panic!("slot={active_slot:?} filled={filled} partial={partial} 应能计算墨迹条带")
+                        });
+                    assert_partial_matches_full(
+                        &mut renderer,
+                        &frame,
+                        Some(band),
+                        &format!(
+                            "slot={active_slot:?} filled={filled} partial={partial} band={band:?}"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn single_line_partial_matches_full_while_progressing() {
+        let _lock = lock_display_mode();
+        let _guard = DisplayModeGuard::set(1);
+        let _config = BenchConfigGuard::new(48, 0);
+        let _passthrough = PassthroughGuard::set(false);
+        let text = "夜色渐浓灯火";
+        let substeps = [0.0f32, 0.34, 0.67, 0.97, 1.0];
+        let mut renderer = Renderer::new(WIDTH, HEIGHT);
+        let mut frame = crate::OsdFrame {
+            first: split_line(text, 0),
+            second: None,
+            active_slot: OsdSlot::First,
+            ..crate::OsdFrame::default()
+        };
+        renderer.render(&frame, false);
+
+        let chars = text.chars().count();
+        for filled in 0..=chars {
+            let steps: &[f32] = if filled == chars { &[0.0] } else { &substeps };
+            for &partial in steps {
+                set_active_progress(&mut frame, text, filled, partial);
+                let band = renderer
+                    .paint_key(&frame, false)
+                    .active_ink_band()
+                    .unwrap_or_else(|| {
+                        panic!("filled={filled} partial={partial} 应能计算墨迹条带")
+                    });
+                assert_partial_matches_full(
+                    &mut renderer,
+                    &frame,
+                    Some(band),
+                    &format!("filled={filled} partial={partial} band={band:?}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn partial_really_keeps_pixels_outside_the_clear_band() {
+        let _lock = lock_display_mode();
+        let _guard = DisplayModeGuard::set(0);
+        let _config = BenchConfigGuard::new(48, 0);
+        let _passthrough = PassthroughGuard::set(false);
+        let text = "夜色渐浓灯火";
+        let mut renderer = Renderer::new(WIDTH, HEIGHT);
+        let mut frame = crate::OsdFrame {
+            first: split_line(text, 0),
+            second: Some(split_line("晚风轻拂旧日", 0)),
+            active_slot: OsdSlot::First,
+            ..crate::OsdFrame::default()
+        };
+        renderer.render(&frame, false);
+        set_active_progress(&mut frame, text, 3, 0.5);
+        let (top, height) = renderer
+            .paint_key(&frame, false)
+            .active_ink_band()
+            .expect("应有活跃行墨迹条带");
+        assert!(
+            top > 0 || CARD_Y + top + height < CARD_Y + CARD_HEIGHT,
+            "测试需要条带小于整卡: {top} {height}"
+        );
+
+        // 条带外写入哨兵；若 render_with_partial 偷偷整卡 copy_from_slice(base)，
+        // 这些像素会被覆盖，测试立即失败。
+        let row_bytes = WIDTH as usize * 4;
+        let band_top = CARD_Y + top;
+        let band_bottom = band_top + height;
+        for y in 0..HEIGHT as i32 {
+            if y >= band_top && y < band_bottom {
+                continue;
+            }
+            let start = y as usize * row_bytes;
+            renderer.canvas[start..start + row_bytes].fill(0x5A);
+        }
+
+        let output = renderer
+            .render_with_partial(&frame, false, Some((top, height)))
+            .to_vec();
+        for y in 0..HEIGHT as i32 {
+            if y >= band_top && y < band_bottom {
+                continue;
+            }
+            let start = y as usize * row_bytes;
+            assert!(
+                output[start..start + row_bytes]
+                    .iter()
+                    .all(|&byte| byte == 0x5A),
+                "条带外第 {y} 行被部分重绘覆盖"
+            );
+        }
+    }
+
+    #[test]
+    fn partial_matches_full_with_guide_hover() {
+        let _lock = lock_display_mode();
+        let _guard = DisplayModeGuard::set(0);
+        let _config = BenchConfigGuard::new(48, 0);
+        let _guide = TransparentGuideGuard::set(true);
+        let _passthrough = PassthroughGuard::set(false);
+        let text = "夜色渐浓灯火";
+        let mut renderer = Renderer::new(WIDTH, HEIGHT);
+        let mut frame = crate::OsdFrame {
+            first: split_line(text, 0),
+            second: Some(split_line("晚风轻拂旧日", 0)),
+            active_slot: OsdSlot::First,
+            ..crate::OsdFrame::default()
+        };
+        renderer.render(&frame, true);
+        set_active_progress(&mut frame, text, 3, 0.5);
+        let band = renderer
+            .paint_key(&frame, true)
+            .active_ink_band()
+            .expect("应有活跃行墨迹条带");
+        let partial = renderer
+            .render_with_partial(&frame, true, Some(band))
+            .to_vec();
+        let full = renderer.render(&frame, true).to_vec();
+        assert_eq!(partial, full, "guide hover 下部分重绘必须保留辅助虚线");
+    }
+
+    #[test]
+    fn partial_matches_full_at_min_width_with_ellipsis() {
+        let _lock = lock_display_mode();
+        let _guard = DisplayModeGuard::set(0);
+        let _config = BenchConfigGuard::new(48, 0);
+        let _passthrough = PassthroughGuard::set(false);
+        let text = "极长的歌词".repeat(30);
+        let mut renderer = Renderer::new(MIN_WIDTH, HEIGHT);
+        let mut frame = crate::OsdFrame {
+            first: split_line("上一行歌词", 0),
+            second: Some(split_line(&text, 0)),
+            active_slot: OsdSlot::Second,
+            ..crate::OsdFrame::default()
+        };
+        renderer.render(&frame, false);
+        set_active_progress(&mut frame, &text, 3, 0.97);
+        let key = renderer.paint_key(&frame, false);
+        let band = key.active_ink_band().expect("应有活跃行墨迹条带");
+        assert!(
+            key.lines[1].as_ref().is_some_and(|line| line.ellipsis),
+            "最小窗口下的长活跃行必须触发省略号"
+        );
+        let partial = renderer
+            .render_with_partial(&frame, false, Some(band))
+            .to_vec();
+        let full = renderer.render(&frame, false).to_vec();
+        let (partial_pixels, _) = partial.as_chunks::<4>();
+        let (full_pixels, _) = full.as_chunks::<4>();
+        if let Some(index) = partial_pixels
+            .iter()
+            .zip(full_pixels)
+            .position(|(a, b)| a != b)
+        {
+            let x = index % MIN_WIDTH as usize;
+            let y = index / MIN_WIDTH as usize;
+            panic!(
+                "最小窗口省略号场景不一致: first diff pixel=({x},{y}) partial={:?} full={:?} band={band:?}",
+                partial_pixels[index],
+                full_pixels[index]
+            );
+        }
+    }
+
+    #[test]
+    fn second_active_partial_keeps_first_line_pixels() {
+        let _lock = lock_display_mode();
+        let _guard = DisplayModeGuard::set(0);
+        let _config = BenchConfigGuard::new(48, 0);
+        let _passthrough = PassthroughGuard::set(false);
+        let first_text = "夜色渐浓";
+        let second_text = "晚风轻拂旧日旋律";
+        let mut renderer = Renderer::new(WIDTH, HEIGHT);
+        let mut frame = crate::OsdFrame {
+            first: split_line(first_text, first_text.len()),
+            second: Some(split_line(second_text, 0)),
+            active_slot: OsdSlot::Second,
+            ..crate::OsdFrame::default()
+        };
+        let before = renderer.render(&frame, false).to_vec();
+        let row_bytes = WIDTH as usize * 4;
+        let half = CARD_HEIGHT / 2;
+        let first_line_end = (CARD_Y + half) as usize * row_bytes;
+        assert!(
+            before[..first_line_end]
+                .iter()
+                .skip(3)
+                .step_by(4)
+                .any(|&alpha| alpha > 0),
+            "测试需要第一行墨迹"
+        );
+
+        set_active_progress(&mut frame, second_text, 3, 0.5);
+        let band = renderer
+            .paint_key(&frame, false)
+            .active_ink_band()
+            .expect("第二行应有墨迹条带");
+        let after = renderer
+            .render_with_partial(&frame, false, Some(band))
+            .to_vec();
+        assert_eq!(
+            &before[..first_line_end],
+            &after[..first_line_end],
+            "第二行推进不应清掉上半区的第一行像素"
+        );
+        // 上传半区在行间留白处重叠 4px，这段也必须保持原样。
+        let overlap_start = (CARD_Y + half - 4) as usize * row_bytes;
+        assert_eq!(
+            &before[overlap_start..first_line_end],
+            &after[overlap_start..first_line_end],
+            "active_half 的 4px 重叠区不应被清掉"
+        );
+    }
+
+    #[test]
+    fn partial_falls_back_for_hint_scroll_offset_and_outgoing() {
+        let _lock = lock_display_mode();
+        let _config = BenchConfigGuard::new(48, 0);
+        let _passthrough = PassthroughGuard::set(false);
+        let band = Some((40, 40));
+
+        // 占位提示。
+        {
+            let _mode = DisplayModeGuard::set(0);
+            let mut renderer = Renderer::new(WIDTH, HEIGHT);
+            let frame = crate::OsdFrame::placeholder("正在加载歌曲");
+            renderer.render(&frame, false);
+            assert_partial_matches_full(&mut renderer, &frame, band, "centered hint");
+        }
+
+        // 滚动双行。
+        {
+            let _mode = DisplayModeGuard::set_scroll();
+            let mut renderer = Renderer::new(WIDTH, HEIGHT);
+            let frame = crate::OsdFrame {
+                scroll_two_line: Some(crate::ScrollTwoLineView {
+                    active: crate::OsdLine {
+                        current: "国".to_string(),
+                        pending: "国国".to_string(),
+                        partial: 0.5,
+                    },
+                    next: Some("下一行歌词".to_string()),
+                    active_index: 1,
+                    active_time: std::time::Duration::ZERO,
+                }),
+                ..crate::OsdFrame::default()
+            };
+            renderer.render(&frame, false);
+            assert_partial_matches_full(&mut renderer, &frame, band, "scroll two line");
+        }
+
+        // 非零换行偏移：直接走私有入口。
+        {
+            let _mode = DisplayModeGuard::set(0);
+            let mut renderer = Renderer::new(WIDTH, HEIGHT);
+            let frame = crate::OsdFrame {
+                first: split_line("夜色渐浓", 3),
+                second: Some(split_line("晚风轻拂", 0)),
+                active_slot: OsdSlot::First,
+                ..crate::OsdFrame::default()
+            };
+            let full = render_into_pixels(&mut renderer, &frame, 12.0, None, 1.0, None);
+            let partial = render_into_pixels(&mut renderer, &frame, 12.0, None, 1.0, band);
+            assert_eq!(partial, full, "offset fallback");
+        }
+
+        // 无效 / 空条带同样回退完整渲染。
+        {
+            let _mode = DisplayModeGuard::set(0);
+            let mut renderer = Renderer::new(WIDTH, HEIGHT);
+            let frame = crate::OsdFrame {
+                first: split_line("夜色渐浓", 3),
+                second: Some(split_line("晚风轻拂", 0)),
+                active_slot: OsdSlot::First,
+                ..crate::OsdFrame::default()
+            };
+            let full = render_into_pixels(&mut renderer, &frame, 0.0, None, 1.0, None);
+            for invalid in [
+                Some((0, 0)),
+                Some((-1, 10)),
+                Some((CARD_HEIGHT, 4)),
+                Some((0, -1)),
+            ] {
+                let partial = render_into_pixels(&mut renderer, &frame, 0.0, None, 1.0, invalid);
+                assert_eq!(partial, full, "invalid band {invalid:?} fallback");
+            }
+        }
+
+        // 正在滑出的旧行：滚动样式下才会真正绘制，仍必须完整回退。
+        {
+            let _mode = DisplayModeGuard::set_scroll();
+            let mut renderer = Renderer::new(WIDTH, HEIGHT);
+            let frame = crate::OsdFrame {
+                scroll_two_line: Some(crate::ScrollTwoLineView {
+                    active: crate::OsdLine {
+                        current: "国".to_string(),
+                        pending: "国国".to_string(),
+                        partial: 0.5,
+                    },
+                    next: Some("下一行歌词".to_string()),
+                    active_index: 1,
+                    active_time: std::time::Duration::ZERO,
+                }),
+                ..crate::OsdFrame::default()
+            };
+            let outgoing = || OutgoingLine {
+                text: "旧行歌词",
+                slot: -1,
+                font: 48.0,
+                active: true,
+                alpha: 0.5,
+            };
+            let full = render_into_pixels(&mut renderer, &frame, 0.0, Some(outgoing()), 1.0, None);
+            let partial =
+                render_into_pixels(&mut renderer, &frame, 0.0, Some(outgoing()), 1.0, band);
+            assert_eq!(partial, full, "outgoing fallback");
+        }
+    }
+
+    #[test]
+    fn passthrough_grip_intersection_falls_back_to_full() {
+        let _lock = lock_display_mode();
+        let _guard = DisplayModeGuard::set(0);
+        let _config = BenchConfigGuard::new(48, 0);
+        let _passthrough = PassthroughGuard::set(true);
+        let text = "夜色渐浓灯火";
+
+        // 上把手 + 第一槽位活跃；下把手 + 第二槽位活跃。
+        for (active_slot, grip_at_bottom) in [(OsdSlot::First, false), (OsdSlot::Second, true)] {
+            let mut renderer = Renderer::new(WIDTH, HEIGHT);
+            renderer.set_grip_at_bottom(grip_at_bottom);
+            let mut frame = crate::OsdFrame {
+                first: split_line("晚风轻拂旧日", 0),
+                second: Some(split_line("晚风轻拂旧日", 0)),
+                active_slot,
+                ..crate::OsdFrame::default()
+            };
+            renderer.render(&frame, false);
+            set_active_progress(&mut frame, text, 3, 0.5);
+            let band = renderer
+                .paint_key(&frame, false)
+                .active_ink_band()
+                .expect("应有墨迹条带");
+            let grip = grip_rect(WIDTH, CARD_HEIGHT, grip_at_bottom);
+            let band_top = CARD_Y + band.0;
+            let band_bottom = band_top + band.1;
+            let grip_top = grip.y as i32;
+            let grip_bottom = grip_top + grip.height as i32;
+            assert!(
+                grip_top < band_bottom && grip_bottom > band_top,
+                "测试需要条带与把手相交: slot={active_slot:?} band={band:?} grip={:?}",
+                (grip_top, grip_bottom)
+            );
+            assert_partial_matches_full(
+                &mut renderer,
+                &frame,
+                Some(band),
+                &format!("passthrough grip slot={active_slot:?}"),
+            );
+        }
+    }
+
     #[test]
     fn half_upload_requires_only_progress_to_change() {
         let _lock = lock_display_mode();
@@ -4737,6 +6165,52 @@ mod tests {
         }
         let per_frame = start.elapsed() / FRAMES;
         println!("render steady frame: {per_frame:?}/frame ({FRAMES} frames)");
+    }
+
+    /// 基准：同一稳态帧的完整渲染 vs 活跃行墨迹条带部分渲染。
+    #[test]
+    #[ignore = "performance benchmark"]
+    fn bench_partial_render_vs_full() {
+        let _lock = lock_display_mode();
+        let _guard = DisplayModeGuard::set(0);
+        let _config = BenchConfigGuard::new(48, 0);
+        let _passthrough = PassthroughGuard::set(false);
+        let mut renderer = Renderer::new(WIDTH, HEIGHT);
+        let frame = crate::OsdFrame {
+            first: crate::OsdLine {
+                current: "夜色渐浓灯火".to_string(),
+                pending: "映出谁的侧脸".to_string(),
+                partial: 0.5,
+            },
+            second: Some(crate::OsdLine {
+                current: "晚风轻拂旧日".to_string(),
+                pending: "旋律还在耳边".to_string(),
+                partial: 0.0,
+            }),
+            active_slot: OsdSlot::First,
+            ..crate::OsdFrame::default()
+        };
+        renderer.render(&frame, false);
+        let band = renderer
+            .paint_key(&frame, false)
+            .active_ink_band()
+            .expect("稳态交错双行应有墨迹条带");
+        const FRAMES: u32 = 2_000;
+
+        let start = std::time::Instant::now();
+        for _ in 0..FRAMES {
+            std::hint::black_box(renderer.render_with_partial(&frame, false, Some(band)));
+        }
+        let partial = start.elapsed() / FRAMES;
+
+        let start = std::time::Instant::now();
+        for _ in 0..FRAMES {
+            std::hint::black_box(renderer.render(&frame, false));
+        }
+        let full = start.elapsed() / FRAMES;
+        println!(
+            "render steady frame: partial={partial:?}/frame band={band:?}, full={full:?}/frame"
+        );
     }
 
     /// 基准：换行瞬间（布局缓存必然 miss）的整帧渲染成本。

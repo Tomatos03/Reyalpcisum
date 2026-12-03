@@ -11,7 +11,8 @@ use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, Sw
 use crate::{
     config, icons,
     render::{
-        blend, fill_rounded_rect_aa, PixelRect, ToolbarButton, ToolbarHit, ToolbarState, CARD_Y,
+        blend, fill_rounded_rect_aa, PixelOrder, PixelRect, ToolbarButton, ToolbarHit,
+        ToolbarState, CARD_Y,
     },
     OsdFrame,
 };
@@ -486,6 +487,7 @@ impl ToolbarRenderer {
             capsule,
             radius,
             Color::rgba(r, g, b, alpha),
+            PixelOrder::Rgba,
         );
 
         // 分隔线属于胶囊本身，任何歌词状态下都保留。
@@ -501,6 +503,7 @@ impl ToolbarRenderer {
             ACTION - 16,
             0,
             outline_color(40),
+            PixelOrder::Rgba,
         );
 
         self.base_key = (opacity, palette.dark);
@@ -586,6 +589,7 @@ impl ToolbarRenderer {
                     hit.height as i32,
                     hit.width as i32 / 2,
                     outline_color(alpha_circle),
+                    PixelOrder::Rgba,
                 );
             }
 
@@ -624,6 +628,7 @@ impl ToolbarRenderer {
                 rect.height as i32,
                 TOOLTIP_RADIUS,
                 Color::rgba(r, g, b, fill_alpha),
+                PixelOrder::Rgba,
             );
             draw_label_centered(
                 &mut self.font_system,
@@ -679,6 +684,7 @@ fn draw_icon_scaled(
                 icon.pixels[index + 1],
                 icon.pixels[index + 2],
                 a,
+                PixelOrder::Rgba,
             );
         }
     }
@@ -788,6 +794,7 @@ fn draw_label_centered(
                     g,
                     b,
                     ((a as f32) * alpha) as u8,
+                    PixelOrder::Rgba,
                 );
             });
         }
