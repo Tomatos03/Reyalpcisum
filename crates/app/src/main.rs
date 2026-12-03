@@ -18,6 +18,10 @@ use gpui::{px, AppContext as _};
 pub(crate) const APP_ID: &str = "reyalpcisum";
 /// 与桌面条目的 Name 保持一致，标题栏品牌也读这里。
 pub(crate) const APP_NAME: &str = "Reyalpcisum";
+/// 项目主页；标题栏品牌与设置页页脚都跳转到这里。
+pub(crate) const PROJECT_URL: &str = "https://github.com/Tomatos03/Reyalpcisum";
+/// 项目作者 GitHub 用户名，设置页页脚展示。
+pub(crate) const PROJECT_AUTHOR: &str = "Tomatos03";
 
 fn main() {
     // SDK 使用 reqwest/tokio；在网络请求时保持 tokio 运行时上下文。

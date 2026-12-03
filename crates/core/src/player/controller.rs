@@ -181,6 +181,14 @@ struct CachedDetail {
     fetched_at: Instant,
 }
 
+/// 启动恢复的播放进度：只在第一次播放该曲时生效，任何主动切歌/停止都会丢弃。
+struct ResumePoint {
+    song_id: u64,
+    position: Duration,
+    /// 保存时的歌曲总时长；用于启动时先把进度条和总时长展示出来。
+    duration: Duration,
+}
+
 /// 播放控制器。持有队列、服务层、播放引擎与事件通道。
 pub struct PlayerController<E: PlayerEngine = GstreamerPlayer> {
     queue: PlaybackQueue,
@@ -207,6 +215,8 @@ pub struct PlayerController<E: PlayerEngine = GstreamerPlayer> {
     load_tasks: Vec<JoinHandle<()>>,
     /// 播放引擎是否已拿到可播放的 URL。`Loading` 且为 false 时 Resume 是 no-op。
     url_ready: bool,
+    /// 启动恢复的播放进度；只对 `song_id` 生效，并首次加载后消耗。
+    resume: Option<ResumePoint>,
 }
 
 impl PlayerController<GstreamerPlayer> {
@@ -249,6 +259,7 @@ impl<E: PlayerEngine> PlayerController<E> {
                 load_notify,
                 load_tasks: Vec::new(),
                 url_ready: false,
+                resume: None,
             },
             receiver,
         )
@@ -308,20 +319,20 @@ impl<E: PlayerEngine> PlayerController<E> {
         self.volume
     }
 
-    /// 当前播放位置，供 MPRIS 启动时发布快照。
-    pub fn position(&self) -> Duration {
-        self.player.position().unwrap_or_default()
-    }
-
     pub fn is_shuffled(&self) -> bool {
         self.queue.is_shuffled()
     }
 
-    /// 用持久化快照恢复队列；保持 Idle，不自动播放。
+    /// 用持久化快照、播放位置与总时长恢复队列；保持 Idle，不自动播放。
     ///
     /// 只在启动阶段调用，初始事件快照由 app 层统一发布。这里仅预取当前曲目
-    /// 详情，不请求音频 URL 或歌词。
-    pub fn restore_queue(&mut self, snapshot: QueueSnapshot) {
+    /// 详情，不请求音频 URL 或歌词；首次真正播放该曲时再 seek 到 `position`。
+    pub fn restore_queue(
+        &mut self,
+        snapshot: QueueSnapshot,
+        position: Duration,
+        duration: Duration,
+    ) {
         self.queue = PlaybackQueue::restore(snapshot);
         self.load_generation = self.load_generation.wrapping_add(1);
         self.abort_load_tasks();
@@ -330,6 +341,15 @@ impl<E: PlayerEngine> PlayerController<E> {
         self.current_trial = false;
         self.last_position = None;
         self.last_duration = None;
+        self.resume = self
+            .queue
+            .current()
+            .filter(|_| !position.is_zero())
+            .map(|song_id| ResumePoint {
+                song_id,
+                position,
+                duration,
+            });
 
         let Some(song_id) = self.queue.current() else {
             return;
@@ -344,6 +364,32 @@ impl<E: PlayerEngine> PlayerController<E> {
             let _ = tx.send(LoadProgress::Detail { generation, result });
             notify.notify_one();
         }));
+    }
+
+    /// 当前应落盘的播放位置：优先返回尚未应用的恢复进度。
+    ///
+    /// 用 `last_position` 而不是直接查引擎：加载新曲时引擎可能短暂报 0，
+    /// 会把刚恢复的进度误写成 0；`last_position` 由进度事件维护，更稳定。
+    pub fn playback_position(&self) -> Duration {
+        if let Some(resume) = &self.resume {
+            return resume.position;
+        }
+        self.last_position
+            .or_else(|| self.player.position())
+            .unwrap_or_default()
+    }
+
+    /// 当前应展示/落盘的歌曲总时长：优先使用引擎结果，其次使用恢复时保存的时长。
+    pub fn playback_duration(&self) -> Duration {
+        self.last_duration
+            .or_else(|| {
+                self.resume
+                    .as_ref()
+                    .map(|resume| resume.duration)
+                    .filter(|duration| !duration.is_zero())
+            })
+            .or_else(|| self.player.duration())
+            .unwrap_or_default()
     }
 
     /// 后台加载结果到达时触发；播放循环用它替代 `poll_load` 的定时轮询。
@@ -366,6 +412,19 @@ impl<E: PlayerEngine> PlayerController<E> {
                 "[player-trace] controller command={:?} state_before={:?} pending={:?}",
                 command, self.state, self.pending_state
             );
+        }
+        // 任何显式的切歌/停止都代表用户不再想接着恢复的进度播放。
+        if matches!(
+            &command,
+            PlayerControllerCommand::PlayQueue { .. }
+                | PlayerControllerCommand::PlayQueueAt { .. }
+                | PlayerControllerCommand::PlaySong { .. }
+                | PlayerControllerCommand::JumpTo { .. }
+                | PlayerControllerCommand::Next
+                | PlayerControllerCommand::Previous
+                | PlayerControllerCommand::Stop
+        ) {
+            self.resume = None;
         }
         match command {
             PlayerControllerCommand::PlayQueue { song_ids } => {
@@ -536,6 +595,12 @@ impl<E: PlayerEngine> PlayerController<E> {
             match event {
                 PlayerEvent::StateChanged { state } => {
                     self.apply_bus_state(state)?;
+                    // 恢复进度只能在引擎真正进入可 seek 状态后应用一次。
+                    // 以控制器的权威状态为准：bus 会先报 Idle / Paused 等中间态，
+                    // 直接用原始事件判断会误触发 seek。
+                    if matches!(self.state, PlaybackState::Paused | PlaybackState::Playing) {
+                        self.apply_resume_point()?;
+                    }
                 }
                 PlayerEvent::Failed { message } => {
                     // 播放引擎失败后不应继续显示「试听中」。
@@ -585,6 +650,27 @@ impl<E: PlayerEngine> PlayerController<E> {
         }
         self.last_position = Some(position);
         self.emit(PlayerControllerEvent::PositionChanged { position })
+    }
+
+    /// 应用启动恢复的播放进度；只在当前曲目与记录一致时 seek 一次。
+    ///
+    /// 调用方需保证引擎已可 seek（bus 状态为 Paused / Playing）。
+    /// 无论 seek 成功与否，恢复点都会被取走，避免永远返回旧进度。
+    fn apply_resume_point(&mut self) -> Result<(), ControllerError> {
+        let Some(current) = self.queue.current() else {
+            self.resume = None;
+            return Ok(());
+        };
+        let Some(resume) = self.resume.take() else {
+            return Ok(());
+        };
+        if resume.song_id != current || resume.position.is_zero() {
+            return Ok(());
+        }
+        self.player.handle(&PlayerCommand::Seek {
+            position: resume.position,
+        })?;
+        self.emit_position(resume.position)
     }
 
     fn emit_duration(&mut self, duration: Duration) -> Result<(), ControllerError> {
@@ -657,6 +743,7 @@ impl<E: PlayerEngine> PlayerController<E> {
             self.player
                 .handle(&PlayerCommand::Load { url: source.url })?;
             self.url_ready = true;
+            // 此时管线可能仍是 READY，seek 会失败；等 bus 报告可播放状态后再应用。
         } else {
             let service = self.service.clone();
             let tx = self.load_tx.clone();
@@ -708,6 +795,7 @@ impl<E: PlayerEngine> PlayerController<E> {
                             self.player
                                 .handle(&PlayerCommand::Load { url: source.url })?;
                             self.url_ready = true;
+                            // 等 bus 进入可播放状态后再 seek，见 `poll_events`。
                         }
                         Err(error) => {
                             self.url_ready = false;
@@ -730,6 +818,10 @@ impl<E: PlayerEngine> PlayerController<E> {
                     // 详情失败 / 为空时保持旧信息，不阻断播放，也不广播空标题。
                     if let Ok(Some(song)) = result {
                         if let Some(track) = track_info_from_search_song(&song) {
+                            // 详情里的时长可以让启动恢复的歌曲在真正播放前就有总时长。
+                            if !track.duration().is_zero() {
+                                self.emit_duration(track.duration())?;
+                            }
                             self.remember_detail(track.clone());
                             self.current_track = Some(track.clone());
                             self.emit(PlayerControllerEvent::TrackInfoChanged {
@@ -1035,11 +1127,12 @@ mod tests {
         }
     }
 
-    fn test_controller() -> (
+    fn test_controller_with_player_events() -> (
         PlayerController<MockEngine>,
         Receiver<PlayerControllerEvent>,
+        Sender<PlayerEvent>,
     ) {
-        let (_player_events_tx, player_events) = mpsc::channel();
+        let (player_events_tx, player_events) = mpsc::channel();
         let (mut controller, events) = PlayerController::with_engine(
             MusicService::new(None),
             MockEngine::default(),
@@ -1047,6 +1140,14 @@ mod tests {
         );
         controller.queue = PlaybackQueue::new(vec![7]);
         controller.queue.start();
+        (controller, events, player_events_tx)
+    }
+
+    fn test_controller() -> (
+        PlayerController<MockEngine>,
+        Receiver<PlayerControllerEvent>,
+    ) {
+        let (controller, events, _player_events_tx) = test_controller_with_player_events();
         (controller, events)
     }
 
@@ -1344,13 +1445,17 @@ mod tests {
     async fn restore_queue_matches_snapshot_and_stays_idle_without_loading() {
         let (mut controller, events) = test_controller();
 
-        controller.restore_queue(QueueSnapshot {
-            song_ids: vec![1, 2, 3],
-            play_order: vec![3, 1, 2],
-            current_song: Some(3),
-            repeat: RepeatMode::All,
-            shuffle: true,
-        });
+        controller.restore_queue(
+            QueueSnapshot {
+                song_ids: vec![1, 2, 3],
+                play_order: vec![3, 1, 2],
+                current_song: Some(3),
+                repeat: RepeatMode::All,
+                shuffle: true,
+            },
+            Duration::ZERO,
+            Duration::ZERO,
+        );
 
         assert_eq!(controller.queue().song_ids(), &[1u64, 2, 3]);
         assert_eq!(controller.queue().play_order(), &[3u64, 1, 2]);
@@ -1365,6 +1470,193 @@ mod tests {
             .any(|command| matches!(command, PlayerCommand::Load { .. })));
         // 也不主动发布队列/当前曲目事件（由 app 层统一发布）。
         assert!(state_events(&events).is_empty());
+    }
+
+    #[tokio::test]
+    async fn restored_position_is_seeked_once_the_song_loads() {
+        let (mut controller, _events, player_events_tx) = test_controller_with_player_events();
+        controller.restore_queue(
+            QueueSnapshot {
+                song_ids: vec![1, 2],
+                play_order: vec![1, 2],
+                current_song: Some(2),
+                repeat: RepeatMode::All,
+                shuffle: false,
+            },
+            Duration::from_secs(42),
+            Duration::from_secs(215),
+        );
+
+        assert_eq!(controller.playback_position(), Duration::from_secs(42));
+        assert_eq!(controller.playback_duration(), Duration::from_secs(215));
+
+        controller
+            .handle(PlayerControllerCommand::TogglePlayPause)
+            .await
+            .unwrap();
+        assert_eq!(controller.state(), &PlaybackState::Loading);
+
+        // 模拟 URL 解析完成：只加载、还不能 seek（管线此时仍为 READY）。
+        let generation = controller.load_generation;
+        controller
+            .load_tx
+            .send(LoadProgress::Url {
+                generation,
+                result: Ok(source("https://example.test/song.mp3", false)),
+            })
+            .unwrap();
+        controller.poll_load().unwrap();
+
+        assert!(!commands(&controller)
+            .iter()
+            .any(|command| matches!(command, PlayerCommand::Seek { .. })));
+
+        // bus 报告真正进入播放状态后，才应用一次恢复进度。
+        player_events_tx
+            .send(PlayerEvent::StateChanged {
+                state: PlaybackState::Playing,
+            })
+            .unwrap();
+        controller.poll_events().await.unwrap();
+
+        assert_eq!(
+            commands(&controller),
+            vec![
+                PlayerCommand::Stop,
+                PlayerCommand::Load {
+                    url: "https://example.test/song.mp3".to_string()
+                },
+                PlayerCommand::Seek {
+                    position: Duration::from_secs(42)
+                },
+            ]
+        );
+        assert_eq!(controller.playback_position(), Duration::from_secs(42));
+    }
+
+    #[tokio::test]
+    async fn detail_duration_fills_in_when_restore_had_none() {
+        let (mut controller, _events) = test_controller();
+        controller.restore_queue(
+            QueueSnapshot {
+                song_ids: vec![1, 2],
+                play_order: vec![1, 2],
+                current_song: Some(2),
+                repeat: RepeatMode::All,
+                shuffle: false,
+            },
+            Duration::from_secs(42),
+            Duration::ZERO,
+        );
+        assert_eq!(controller.playback_duration(), Duration::ZERO);
+
+        let generation = controller.load_generation;
+        let song: SearchSong = serde_json::from_value(serde_json::json!({
+            "id": 2,
+            "name": "歌曲",
+            "ar": [{"id": 42, "name": "歌手"}],
+            "dt": 215000
+        }))
+        .unwrap();
+        controller
+            .load_tx
+            .send(LoadProgress::Detail {
+                generation,
+                result: Ok(Some(song)),
+            })
+            .unwrap();
+        controller.poll_load().unwrap();
+
+        assert_eq!(controller.playback_duration(), Duration::from_secs(215));
+    }
+
+    #[tokio::test]
+    async fn restored_position_is_seeked_once_after_intermediate_paused_state() {
+        let (mut controller, _events, player_events_tx) = test_controller_with_player_events();
+        controller.restore_queue(
+            QueueSnapshot {
+                song_ids: vec![1, 2],
+                play_order: vec![1, 2],
+                current_song: Some(2),
+                repeat: RepeatMode::All,
+                shuffle: false,
+            },
+            Duration::from_secs(42),
+            Duration::from_secs(215),
+        );
+
+        controller
+            .handle(PlayerControllerCommand::TogglePlayPause)
+            .await
+            .unwrap();
+        let generation = controller.load_generation;
+        controller
+            .load_tx
+            .send(LoadProgress::Url {
+                generation,
+                result: Ok(source("https://example.test/song.mp3", false)),
+            })
+            .unwrap();
+        controller.poll_load().unwrap();
+
+        // 加载期的 Paused 是中间态，不应触发 seek。
+        player_events_tx
+            .send(PlayerEvent::StateChanged {
+                state: PlaybackState::Paused,
+            })
+            .unwrap();
+        controller.poll_events().await.unwrap();
+        assert!(!commands(&controller)
+            .iter()
+            .any(|command| matches!(command, PlayerCommand::Seek { .. })));
+
+        player_events_tx
+            .send(PlayerEvent::StateChanged {
+                state: PlaybackState::Playing,
+            })
+            .unwrap();
+        controller.poll_events().await.unwrap();
+
+        let seeks = commands(&controller)
+            .into_iter()
+            .filter(|command| matches!(command, PlayerCommand::Seek { .. }))
+            .count();
+        assert_eq!(seeks, 1);
+    }
+
+    #[tokio::test]
+    async fn switching_songs_drops_the_restored_position() {
+        let (mut controller, _events) = test_controller();
+        controller.restore_queue(
+            QueueSnapshot {
+                song_ids: vec![1, 2],
+                play_order: vec![1, 2],
+                current_song: Some(1),
+                repeat: RepeatMode::All,
+                shuffle: false,
+            },
+            Duration::from_secs(42),
+            Duration::from_secs(215),
+        );
+
+        controller
+            .handle(PlayerControllerCommand::Next)
+            .await
+            .unwrap();
+        let generation = controller.load_generation;
+        controller
+            .load_tx
+            .send(LoadProgress::Url {
+                generation,
+                result: Ok(source("https://example.test/next.mp3", false)),
+            })
+            .unwrap();
+        controller.poll_load().unwrap();
+
+        assert!(!commands(&controller).iter().any(|command| matches!(
+            command,
+            PlayerCommand::Seek { position } if *position == Duration::from_secs(42)
+        )));
     }
 
     #[tokio::test]

@@ -136,14 +136,31 @@ impl AppView {
                 h_flex()
                     .items_center()
                     .gap(px(10.0))
-                    .child(brand_icon)
                     .child(
-                        div()
-                            .truncate()
-                            .text_size(m::text_px(14.0))
-                            .font_weight(FontWeight(650.0))
-                            .text_color(cx.theme().foreground)
-                            .child(crate::APP_NAME),
+                        h_flex()
+                            .id("titlebar-brand-link")
+                            .items_center()
+                            .gap(px(10.0))
+                            .cursor_pointer()
+                            .rounded(m::radius_sm())
+                            // 品牌区域用于拖动窗口，点击链接时不要启动拖拽。
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.open_url(crate::PROJECT_URL);
+                            }))
+                            .hover(|style| style.opacity(0.72))
+                            .active(|style| style.opacity(0.6))
+                            .child(brand_icon)
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(m::text_px(14.0))
+                                    .font_weight(FontWeight(650.0))
+                                    .text_color(cx.theme().foreground)
+                                    .child(crate::APP_NAME),
+                            ),
                     )
                     .child(sidebar_button(false))
                     .into_any_element()

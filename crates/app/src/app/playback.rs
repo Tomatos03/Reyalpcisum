@@ -18,7 +18,6 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::Notify;
 
 use reyalpcisum_core::library::model::Lyric;
-use reyalpcisum_core::library::queue::QueueSnapshot;
 use reyalpcisum_core::player::controller::{
     PlayerController, PlayerControllerCommand, PlayerControllerEvent,
 };
@@ -44,6 +43,8 @@ const IDLE_FALLBACK_INTERVAL: Duration = Duration::from_secs(1);
 const COMMAND_RESYNC_DELAY: Duration = Duration::from_millis(50);
 /// MPRIS 音量属性发布的最小间隔；UI 不受这个防抖影响。
 const MPRIS_VOLUME_INTERVAL: Duration = Duration::from_millis(120);
+/// 播放中写盘队列进度的最小间隔；切换状态时会立即写。
+const QUEUE_PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 
 struct PlaybackRuntime {
     view: ActiveView,
@@ -59,7 +60,9 @@ struct PlaybackRuntime {
     mpris_volume: Option<u32>,
     mpris_volume_at: Option<Instant>,
     /// 最近一次成功落盘的队列快照；用于跳过无变化的写入。
-    saved_queue: QueueSnapshot,
+    saved_queue: queue_store::StoredQueue,
+    /// 播放中进度落盘的限流时间点，避免每个进度 tick 都写文件。
+    last_progress_save: Instant,
     /// 本轮是否收到过队列事件；未置位时连快照都不导出。
     queue_dirty: bool,
     /// MV 覆盖层打开时拒绝任何会启动音乐播放的命令。
@@ -110,9 +113,9 @@ pub(super) async fn run(
     };
 
     // 队列恢复必须在 MPRIS 建桥之前完成，让初始快照反映恢复后的状态。
-    if let Some(snapshot) = queue_store::load() {
+    if let Some(stored) = queue_store::load() {
         tokio_scope::scope(async {
-            controller.restore_queue(snapshot);
+            controller.restore_queue(stored.snapshot, stored.position, stored.duration);
         })
         .await;
     }
@@ -146,7 +149,8 @@ pub(super) async fn run(
         osd_epoch,
         mpris_volume: None,
         mpris_volume_at: None,
-        saved_queue: controller.queue().snapshot(),
+        saved_queue: stored_queue(&controller),
+        last_progress_save: Instant::now(),
         queue_dirty: false,
         mv_active,
     };
@@ -373,6 +377,7 @@ impl PlaybackRuntime {
         }
         sync_osd(&self.shared, &self.progress, &self.osd_epoch, osd_sync, cx);
         self.persist_queue(controller);
+        self.persist_progress(controller);
         self.mpris_volume_deadline()
     }
 
@@ -386,7 +391,7 @@ impl PlaybackRuntime {
             let result = tokio_scope::scope(bridge.publish_snapshot(
                 controller.state(),
                 controller.current_track(),
-                controller.position(),
+                controller.playback_position(),
                 controller.volume(),
                 controller.queue().repeat(),
                 controller.is_shuffled(),
@@ -462,6 +467,29 @@ impl PlaybackRuntime {
             },
             cx,
         );
+        // 恢复出的队列在真正播放前也把上次的进度与总时长展示出来。
+        publish(
+            &self.shared,
+            &self.progress,
+            &self.volume,
+            &self.view,
+            &self.tray,
+            PlayerControllerEvent::PositionChanged {
+                position: controller.playback_position(),
+            },
+            cx,
+        );
+        publish(
+            &self.shared,
+            &self.progress,
+            &self.volume,
+            &self.view,
+            &self.tray,
+            PlayerControllerEvent::DurationChanged {
+                duration: controller.playback_duration(),
+            },
+            cx,
+        );
     }
 
     async fn drain_events(&mut self, mpris: Option<&MprisBridge>, cx: &mut AsyncApp) {
@@ -513,12 +541,29 @@ impl PlaybackRuntime {
         if !self.queue_dirty {
             return;
         }
-        let snapshot = controller.queue().snapshot();
-        if snapshot != self.saved_queue {
-            queue_store::save(&snapshot);
-            self.saved_queue = snapshot;
+        let stored = stored_queue(controller);
+        if stored != self.saved_queue {
+            queue_store::save(&stored);
+            self.saved_queue = stored;
+            self.last_progress_save = Instant::now();
         }
         self.queue_dirty = false;
+    }
+
+    /// 记录播放进度：播放中每 5 秒写一次，暂停 / 结束 / 停止时立即写。
+    fn persist_progress(&mut self, controller: &PlayerController) {
+        if controller.state().is_playing()
+            && self.last_progress_save.elapsed() < QUEUE_PROGRESS_INTERVAL
+        {
+            return;
+        }
+        let stored = stored_queue(controller);
+        if stored == self.saved_queue {
+            return;
+        }
+        queue_store::save(&stored);
+        self.saved_queue = stored;
+        self.last_progress_save = Instant::now();
     }
 
     /// 在防抖窗口结束后把 latest 音量写到 MPRIS；没有待发值或还没到期时为空操作。
@@ -560,6 +605,15 @@ impl PlaybackRuntime {
             PlayerControllerEvent::Failed { message },
             cx,
         );
+    }
+}
+
+/// 当前可落盘的队列与进度快照。
+fn stored_queue(controller: &PlayerController) -> queue_store::StoredQueue {
+    queue_store::StoredQueue {
+        snapshot: controller.queue().snapshot(),
+        position: controller.playback_position(),
+        duration: controller.playback_duration(),
     }
 }
 

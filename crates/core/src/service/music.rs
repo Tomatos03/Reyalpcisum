@@ -22,7 +22,6 @@ use crate::service::dto::{
     QrCreateRequest, QrCreateResponse, QrKeyRequest, QrKeyResponse, QrLoginStatus,
     RefreshLoginRequest, ResolvedSongUrl, SearchRequest, SearchResponse, SearchResult,
     SongDetailRequest, SongDetailResponse, SongDetailsRequest, SongUrlRequest, SongUrlResponse,
-    SongUrlsRequest,
 };
 
 /// UI 可直接显示的服务错误；不 panic，也不泄漏 SDK 内部类型。
@@ -313,7 +312,7 @@ impl MusicService {
                 return;
             }
         };
-        let urls = match self.song_urls(&SongUrlsRequest::new(ids)).await {
+        let urls = match self.song_urls(&ids).await {
             Ok(urls) => urls,
             Err(error) => {
                 eprintln!("搜索结果补充播放地址失败：{error}");
@@ -356,25 +355,43 @@ impl MusicService {
         }
     }
 
-    /// 批量播放地址，按歌曲 ID 索引；无版权歌曲可能返回空 URL。
+    /// 批量播放地址，按歌曲 ID 索引；取不到地址的歌曲不会出现在结果里。
+    ///
+    /// 新版 `song/url/v1` 只支持单曲，这里按 id 分批并发解析；全部失败时返回
+    /// 首个错误，部分失败则保留成功结果，避免一首歌拖垮整批搜索补全。
     pub async fn song_urls(
         &self,
-        request: &SongUrlsRequest,
+        ids: &[u64],
     ) -> Result<std::collections::HashMap<u64, ResolvedSongUrl>, ServiceError> {
-        // 批量接口仍为旧版 `song/url`，只接受码率；按当前音质就近映射。
-        let request =
-            SongUrlsRequest::new(request.ids().to_vec()).with_quality(self.audio_quality());
-        let response = Self::request(self.api().song_url(&query_from(&request))).await?;
-        check_response(&response.status, &response.body)?;
-        let payload: SongUrlResponse = decode(response.body)?;
-        Ok(payload
-            .data
-            .into_iter()
-            .filter_map(|item| {
-                let id = item.id?;
-                Some((id, item.resolved()?))
-            })
-            .collect())
+        // 控制并发，避免一次搜索补全就对风控接口发出几十个并行请求。
+        const BATCH: usize = 8;
+
+        let mut urls = std::collections::HashMap::new();
+        let mut first_error = None;
+        for chunk in ids.chunks(BATCH) {
+            let mut tasks = tokio::task::JoinSet::new();
+            for &id in chunk {
+                let service = self.clone();
+                tasks.spawn(async move { (id, service.resolve_song_url_v1(id).await) });
+            }
+            while let Some(joined) = tasks.join_next().await {
+                let Ok((id, resolved)) = joined else {
+                    continue;
+                };
+                match resolved {
+                    Ok(source) => {
+                        urls.insert(id, source);
+                    }
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
+                }
+            }
+        }
+        match first_error {
+            Some(error) if urls.is_empty() => Err(error),
+            _ => Ok(urls),
+        }
     }
 
     /// 批量歌曲详情。返回顺序与请求一致（接口本身按 ids 顺序响应）。
@@ -392,9 +409,17 @@ impl MusicService {
         &self,
         request: &SongUrlRequest,
     ) -> Result<ResolvedSongUrl, ServiceError> {
-        // 新版接口用音质等级取代码率，支持无损/Hi-Res 等档位。
-        let request = SongUrlRequest::new(request.id()).with_quality(self.audio_quality());
-        let response = Self::request(self.api().song_url_v1(&query_from(&request))).await?;
+        self.resolve_song_url_v1(request.id()).await
+    }
+
+    async fn resolve_song_url_v1(&self, id: u64) -> Result<ResolvedSongUrl, ServiceError> {
+        let request = SongUrlRequest::new(id).with_quality(self.audio_quality());
+        let mut query = query_from(&request);
+        // SDK 给 eapi 请求默认配 iPhone UA，而 eapi header 里的 os 默认是 pc；
+        // song/url/v1 会校验双方一致性，不一致时固定返回 `Invalid parameter`。
+        // 这里显式使用与 header 匹配的桌面端 UA。
+        query.ua = Some(ncm_api_rs::util::config::choose_user_agent("eapi", "pc").to_string());
+        let response = Self::request(self.api().song_url_v1(&query)).await?;
         check_response(&response.status, &response.body)?;
 
         let payload: SongUrlResponse = decode(response.body)?;
@@ -795,6 +820,13 @@ mod tests {
         )
         .await;
         assert!(matches!(result, Err(ServiceError::Request(_))));
+    }
+
+    #[tokio::test]
+    async fn empty_song_urls_returns_without_requests() {
+        let service = MusicService::new(None);
+        let urls = service.song_urls(&[]).await.unwrap();
+        assert!(urls.is_empty());
     }
 
     #[test]

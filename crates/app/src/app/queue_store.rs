@@ -5,34 +5,49 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use reyalpcisum_core::library::queue::{QueueSnapshot, RepeatMode};
 
 const VERSION: u32 = 1;
 
-pub(super) fn load() -> Option<QueueSnapshot> {
+/// 落盘的队列状态：队列表快照 + 当前曲目的播放进度。
+///
+/// 进度与队列顺序相互独立：`QueueSnapshot` 保持纯队列语义，
+/// 恢复时由播放控制器决定何时 seek。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct StoredQueue {
+    pub snapshot: QueueSnapshot,
+    pub position: Duration,
+    /// 当前曲目的总时长；启动时用于先展示进度条与总时长。
+    pub duration: Duration,
+}
+
+pub(super) fn load() -> Option<StoredQueue> {
     load_from(&config_file()?)
 }
 
-pub(super) fn save(snapshot: &QueueSnapshot) {
+pub(super) fn save(queue: &StoredQueue) {
     let Some(path) = config_file() else {
         return;
     };
-    save_to(&path, snapshot);
+    save_to(&path, queue);
 }
 
-fn load_from(path: &Path) -> Option<QueueSnapshot> {
+fn load_from(path: &Path) -> Option<StoredQueue> {
     let text = fs::read_to_string(path).ok()?;
     parse(&text)
 }
 
-fn parse(text: &str) -> Option<QueueSnapshot> {
+fn parse(text: &str) -> Option<StoredQueue> {
     let mut version = None;
     let mut repeat = RepeatMode::All;
     let mut shuffle = false;
     let mut current_song = None;
     let mut song_ids = None;
     let mut play_order = Vec::new();
+    let mut position = Duration::ZERO;
+    let mut duration = Duration::ZERO;
 
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
@@ -44,6 +59,8 @@ fn parse(text: &str) -> Option<QueueSnapshot> {
             "repeat" => repeat = repeat_from_str(value),
             "shuffle" => shuffle = value == "1",
             "current" => current_song = value.parse::<u64>().ok(),
+            "position" => position = Duration::from_millis(value.parse().unwrap_or(0)),
+            "duration" => duration = Duration::from_millis(value.parse().unwrap_or(0)),
             "songs" => song_ids = Some(parse_ids(value)),
             "order" => play_order = parse_ids(value),
             _ => {}
@@ -57,16 +74,21 @@ fn parse(text: &str) -> Option<QueueSnapshot> {
     if song_ids.is_empty() {
         return None;
     }
-    Some(QueueSnapshot {
-        song_ids,
-        play_order,
-        current_song,
-        repeat,
-        shuffle,
+    Some(StoredQueue {
+        snapshot: QueueSnapshot {
+            song_ids,
+            play_order,
+            current_song,
+            repeat,
+            shuffle,
+        },
+        position,
+        duration,
     })
 }
 
-fn save_to(path: &Path, snapshot: &QueueSnapshot) {
+fn save_to(path: &Path, queue: &StoredQueue) {
+    let snapshot = &queue.snapshot;
     if snapshot.song_ids.is_empty() {
         let _ = fs::remove_file(path);
         return;
@@ -83,6 +105,10 @@ fn save_to(path: &Path, snapshot: &QueueSnapshot) {
     if let Some(current) = snapshot.current_song {
         lines.push(format!("current={current}"));
     }
+    let position = queue.position.as_millis().min(u128::from(u64::MAX)) as u64;
+    lines.push(format!("position={position}"));
+    let duration = queue.duration.as_millis().min(u128::from(u64::MAX)) as u64;
+    lines.push(format!("duration={duration}"));
     lines.push(format!("songs={}", join_ids(&snapshot.song_ids)));
     lines.push(format!("order={}", join_ids(&snapshot.play_order)));
     let mut text = lines.join("\n");
@@ -147,13 +173,17 @@ mod tests {
         ))
     }
 
-    fn snapshot() -> QueueSnapshot {
-        QueueSnapshot {
-            song_ids: vec![1, 2, 3, 4],
-            play_order: vec![4, 2, 1, 3],
-            current_song: Some(2),
-            repeat: RepeatMode::None,
-            shuffle: true,
+    fn snapshot() -> StoredQueue {
+        StoredQueue {
+            snapshot: QueueSnapshot {
+                song_ids: vec![1, 2, 3, 4],
+                play_order: vec![4, 2, 1, 3],
+                current_song: Some(2),
+                repeat: RepeatMode::None,
+                shuffle: true,
+            },
+            position: Duration::from_millis(95_500),
+            duration: Duration::from_millis(215_000),
         }
     }
 
@@ -186,11 +216,13 @@ mod tests {
             unknown=ignored
             ";
         let loaded = parse(text).expect("valid version and songs should parse");
-        assert_eq!(loaded.song_ids, vec![1, 3]);
-        assert_eq!(loaded.play_order, vec![3]);
-        assert_eq!(loaded.current_song, None);
-        assert_eq!(loaded.repeat, RepeatMode::All);
-        assert!(!loaded.shuffle);
+        assert_eq!(loaded.snapshot.song_ids, vec![1, 3]);
+        assert_eq!(loaded.snapshot.play_order, vec![3]);
+        assert_eq!(loaded.snapshot.current_song, None);
+        assert_eq!(loaded.snapshot.repeat, RepeatMode::All);
+        assert!(!loaded.snapshot.shuffle);
+        assert_eq!(loaded.position, Duration::ZERO);
+        assert_eq!(loaded.duration, Duration::ZERO);
     }
 
     #[test]
@@ -209,12 +241,16 @@ mod tests {
         save_to(&path, &snapshot());
         assert!(path.exists());
 
-        let empty = QueueSnapshot {
-            song_ids: Vec::new(),
-            play_order: Vec::new(),
-            current_song: None,
-            repeat: RepeatMode::All,
-            shuffle: false,
+        let empty = StoredQueue {
+            snapshot: QueueSnapshot {
+                song_ids: Vec::new(),
+                play_order: Vec::new(),
+                current_song: None,
+                repeat: RepeatMode::All,
+                shuffle: false,
+            },
+            position: Duration::ZERO,
+            duration: Duration::ZERO,
         };
         save_to(&path, &empty);
         assert!(!path.exists());
@@ -227,7 +263,21 @@ mod tests {
     #[test]
     fn omitted_order_parses_as_empty() {
         let loaded = parse("version=1\nsongs=7,8\n").expect("order is optional");
-        assert_eq!(loaded.song_ids, vec![7, 8]);
-        assert!(loaded.play_order.is_empty());
+        assert_eq!(loaded.snapshot.song_ids, vec![7, 8]);
+        assert!(loaded.snapshot.play_order.is_empty());
+        assert_eq!(loaded.position, Duration::ZERO);
+        assert_eq!(loaded.duration, Duration::ZERO);
+    }
+
+    #[test]
+    fn invalid_duration_falls_back_to_zero() {
+        let loaded = parse("version=1\nduration=abc\nsongs=7\n").expect("duration is optional");
+        assert_eq!(loaded.duration, Duration::ZERO);
+    }
+
+    #[test]
+    fn invalid_position_falls_back_to_zero() {
+        let loaded = parse("version=1\nposition=abc\nsongs=7\n").expect("position is optional");
+        assert_eq!(loaded.position, Duration::ZERO);
     }
 }

@@ -160,21 +160,6 @@ impl AudioQuality {
         }
     }
 
-    /// 旧版批量接口只认码率；无损及以上统一请求最大码率。
-    pub fn bitrate(self) -> u32 {
-        match self {
-            Self::Standard => 128_000,
-            Self::Higher => 192_000,
-            Self::Exhigh => 320_000,
-            Self::Lossless
-            | Self::Hires
-            | Self::Jyeffect
-            | Self::Sky
-            | Self::Dolby
-            | Self::Jymaster => 999_000,
-        }
-    }
-
     pub fn from_level(value: &str) -> Self {
         match value {
             "standard" => Self::Standard,
@@ -233,45 +218,6 @@ impl From<&SongUrlRequest> for Query {
         Query::new()
             .param("id", &request.id.to_string())
             .param("level", request.quality.level())
-    }
-}
-
-/// 批量播放地址请求，接口支持 `id=1,2,3`；旧接口只接受码率，按音质映射。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SongUrlsRequest {
-    ids: Vec<u64>,
-    quality: AudioQuality,
-}
-
-impl SongUrlsRequest {
-    pub fn new(ids: Vec<u64>) -> Self {
-        Self {
-            ids,
-            quality: AudioQuality::default(),
-        }
-    }
-
-    pub fn with_quality(mut self, quality: AudioQuality) -> Self {
-        self.quality = quality;
-        self
-    }
-
-    pub fn ids(&self) -> &[u64] {
-        &self.ids
-    }
-}
-
-impl From<&SongUrlsRequest> for Query {
-    fn from(request: &SongUrlsRequest) -> Self {
-        let ids = request
-            .ids
-            .iter()
-            .map(|id| id.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        Query::new()
-            .param("id", &ids)
-            .param("br", &request.quality.bitrate().to_string())
     }
 }
 
@@ -1052,14 +998,6 @@ mod tests {
         assert_eq!(query.get("id"), Some("42"));
         assert_eq!(query.get("level"), Some("lossless"));
         assert_eq!(query.get("br"), None);
-    }
-
-    #[test]
-    fn batch_song_url_request_maps_quality_to_bitrate() {
-        let query =
-            Query::from(&SongUrlsRequest::new(vec![1, 2]).with_quality(AudioQuality::Standard));
-        assert_eq!(query.get("id"), Some("1,2"));
-        assert_eq!(query.get("br"), Some("128000"));
     }
 
     #[test]

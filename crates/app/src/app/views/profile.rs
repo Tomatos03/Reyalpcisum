@@ -415,5 +415,38 @@ impl AppView {
                 ),
             ))
             .child(settings_group(&t!("settings.about"), about_rows))
+            .child(github_footer(cx))
     }
+}
+
+/// 设置页页脚：GitHub 图标 + 作者，点击打开项目主页。
+fn github_footer(cx: &mut Context<AppView>) -> impl IntoElement {
+    let color = cx.theme().muted_foreground;
+    h_flex()
+        .id("settings-github-link")
+        .w_full()
+        .justify_center()
+        .items_center()
+        .gap(px(7.0))
+        .mt(px(30.0))
+        .pb(px(18.0))
+        .cursor_pointer()
+        .rounded(m::radius_sm())
+        .hover(|style| style.opacity(0.72))
+        .active(|style| style.opacity(0.6))
+        .on_click(cx.listener(|_, _, _, cx| {
+            cx.open_url(crate::PROJECT_URL);
+        }))
+        .child(
+            Icon::new(IconName::Github)
+                .w(px(16.0))
+                .h(px(16.0))
+                .text_color(color),
+        )
+        .child(
+            div()
+                .text_size(m::text_px(11.0))
+                .text_color(color)
+                .child(format!("by {}", crate::PROJECT_AUTHOR)),
+        )
 }
