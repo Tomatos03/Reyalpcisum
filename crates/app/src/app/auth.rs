@@ -582,7 +582,7 @@ impl AppView {
         self.auth.captcha_sent = false;
         self.auth.qr_status = QrStatus::Idle;
         self.auth.qr_image = None;
-        self.go_to_view(NavPage::Home, None, cx);
+        self.go_to_view(NavPage::Home, None, None, cx);
         self.load_home(cx);
         self.show_preview_toast(t!("auth.signed_in").to_string(), cx);
     }
@@ -636,6 +636,7 @@ fn describe_auth_error(error: &ServiceError) -> String {
             t!("auth.bad_response", message = message).to_string()
         }
         ServiceError::RateLimited(message) => t!("auth.failed", message = message).to_string(),
+        ServiceError::PrivateContent(message) => t!("auth.failed", message = message).to_string(),
     }
 }
 

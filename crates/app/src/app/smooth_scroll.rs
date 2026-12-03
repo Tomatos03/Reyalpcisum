@@ -345,10 +345,15 @@ impl SmoothScroll {
         reduced_motion: bool,
         cx: &mut Context<Self>,
     ) -> CaptureOutcome {
-        let in_content = self
+        let over_mv_page = self
             .areas
-            .get("app-content")
+            .get("mv-page")
             .is_some_and(|handle| handle.bounds().contains(&event.position));
+        let in_content = !over_mv_page
+            && self
+                .areas
+                .get("app-content")
+                .is_some_and(|handle| handle.bounds().contains(&event.position));
         let idle = CaptureOutcome {
             claimed: None,
             in_content: false,
@@ -378,6 +383,11 @@ impl SmoothScroll {
                 (*key, handle.clone(), area)
             })
             .collect();
+        // MV 覆盖层铺满整个窗口，面积比背后的主内容区大；按面积排序会先
+        // 命中最内层，但这里必须让覆盖层独占滚轮，否则背后页面会跟着滚。
+        if over_mv_page {
+            candidates.retain(|(key, _, _)| *key == "mv-page");
+        }
         candidates.sort_by(|a, b| a.2.total_cmp(&b.2));
 
         for (key, handle, _) in candidates {
@@ -593,7 +603,12 @@ pub(super) fn capture_layer(
                 let page_event = outcome.in_content
                     && !matches!(
                         outcome.claimed,
-                        Some("immersive-lyrics-lines" | "immersive-overlay" | "album-description")
+                        Some(
+                            "mv-page"
+                                | "immersive-lyrics-lines"
+                                | "immersive-overlay"
+                                | "album-description"
+                        )
                     );
                 if page_event {
                     view.update(cx, |this, cx| this.maybe_load_more_on_scroll(cx));

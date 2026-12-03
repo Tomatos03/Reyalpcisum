@@ -7,15 +7,16 @@ use gpui::{
     AnyElement, Context, Entity, IntoElement, ParentElement as _, Pixels, Styled as _, Window,
 };
 use reyalpcisum_core::library::model::Song;
-use reyalpcisum_core::service::catalog::CatalogAlbum;
+use reyalpcisum_core::service::catalog::{CatalogAlbum, CatalogPlaylist, UserSummary};
 
 use super::super::metrics::sp as px;
 use super::super::smooth_scroll::SmoothScroll;
-use super::super::state::CollectionKind;
+use super::super::state::{CollectionKind, FollowTarget, UserRef};
 use super::super::AppView;
 use super::cover_card::{
     content_album_card, content_playlist_card, content_song_card, CoverTextLayout,
 };
+use super::profile_card::{FollowState, ProfileCard};
 use super::virtual_list::{windowed_rows, RowGeometry, WindowedListSpec};
 
 /// 封面网格的行间距（参考稿单位）：文字块与下一排封面之间保留充分留白。
@@ -176,6 +177,144 @@ pub(crate) fn virtual_song_grid(
     )
 }
 
+/// 相关歌单网格：卡片带播放态，口径与专辑网格一致。
+pub(crate) fn virtual_playlist_grid_from(
+    view: &AppView,
+    cx: &mut Context<AppView>,
+    smooth: &Entity<SmoothScroll>,
+    window: &mut Window,
+    spec: VirtualCoverGrid,
+    playlists: &[CatalogPlaylist],
+) -> AnyElement {
+    let id_prefix = spec.id_prefix;
+    let max_width = spec.max_width;
+    virtual_cover_grid(
+        view,
+        cx,
+        smooth,
+        window,
+        spec,
+        playlists,
+        |_| CoverTextLayout::playlist(),
+        move |this, playlist, _window, cx| {
+            let playing = this.is_collection_playing(CollectionKind::Playlist, playlist.id, cx);
+            content_playlist_card(cx, &this.images, playlist, id_prefix, max_width, playing)
+                .into_any_element()
+        },
+    )
+}
+
+/// 用户资料卡网格：关注与粉丝共用同一套圆形卡片与行窗口化。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn virtual_user_grid_from(
+    view: &AppView,
+    cx: &mut Context<AppView>,
+    smooth: &Entity<SmoothScroll>,
+    window: &mut Window,
+    spec: VirtualCoverGrid,
+    users: &[UserSummary],
+    id_prefix: &'static str,
+    small: bool,
+) -> AnyElement {
+    let columns = spec.columns.max(1);
+    let card_width = spec.max_width;
+    let row_height = super::super::metrics::profile_card_row_height(small, card_width);
+    let avatar_size = super::super::metrics::profile_avatar_size(small, card_width);
+    let rows = users.len().div_ceil(columns);
+    windowed_rows(
+        view,
+        cx,
+        smooth,
+        window,
+        WindowedListSpec {
+            id: spec.id,
+            scroll: spec.scroll,
+            geometry: RowGeometry::uniform(row_height, rows),
+            columns,
+        },
+        move |this, visible_range: Range<usize>, _window, cx| {
+            let end = (visible_range.end * columns).min(users.len());
+            let start = (visible_range.start * columns).min(end);
+            if start >= end {
+                return Vec::new();
+            }
+            let self_uid = this.home.user.as_ref().map(|user| user.uid);
+            users[start..end]
+                .chunks(columns)
+                .map(|chunk| {
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(super::super::metrics::PROFILE_COLUMN_GAP))
+                        .children(chunk.iter().map(|user| {
+                            let uid = user.uid;
+                            let target = FollowTarget::User(uid);
+                            let pending = this.search.follow_pending.contains(&target);
+                            let followed = this.followed_state(target).unwrap_or(user.followed);
+                            let follow = if self_uid == Some(uid) {
+                                FollowState::Hidden
+                            } else if pending {
+                                FollowState::Pending
+                            } else if followed {
+                                FollowState::Followed
+                            } else {
+                                FollowState::Idle
+                            };
+                            let avatar_url = (!user.avatar_url.is_empty())
+                                .then(|| user.avatar_url.clone().into());
+                            let fallback = user
+                                .nickname
+                                .chars()
+                                .find(|ch| !ch.is_whitespace())
+                                .unwrap_or('♪');
+                            let nickname = user.nickname.clone();
+                            let avatar = user.avatar_url.clone();
+                            ProfileCard::new(
+                                uid,
+                                id_prefix,
+                                nickname.clone().into(),
+                                avatar_url,
+                                fallback,
+                                avatar_size,
+                                card_width,
+                                this.images.clone(),
+                            )
+                            .follow(follow)
+                            .follow_hovered(this.search.follow_hovered.contains(&target))
+                            .on_follow_click(
+                                cx.listener(move |this, _, _, cx| this.toggle_follow_user(uid, cx)),
+                            )
+                            .on_follow_hover(cx.listener(move |this, hovered, _, cx| {
+                                let target = FollowTarget::User(uid);
+                                let changed = if *hovered {
+                                    this.search.follow_hovered.insert(target)
+                                } else {
+                                    this.search.follow_hovered.remove(&target)
+                                };
+                                if changed {
+                                    cx.notify();
+                                }
+                            }))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.go_to_user(
+                                        UserRef {
+                                            uid,
+                                            nickname: nickname.clone(),
+                                            avatar_url: avatar.clone(),
+                                        },
+                                        cx,
+                                    );
+                                },
+                            ))
+                        }))
+                        .into_any_element()
+                })
+                .collect()
+        },
+    )
+}
+
 /// 虚拟化网格的数据源：从 AppView 读完整列表，列表增长时不重建整页。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VirtualAlbumSource {
@@ -313,6 +452,67 @@ pub(crate) fn virtual_discover_playlist_grid(
                                 &this.images,
                                 playlist,
                                 "discover-playlists",
+                                max_width,
+                                playing,
+                            )
+                        }))
+                        .into_any_element()
+                })
+                .collect()
+        },
+    )
+}
+
+/// 歌单广场：真实歌单网格，跟随页面滚动。
+pub(crate) fn virtual_square_playlist_grid(
+    view: &AppView,
+    cx: &mut Context<AppView>,
+    smooth: &Entity<SmoothScroll>,
+    window: &mut Window,
+    columns: usize,
+    max_width: f32,
+    scroll: VirtualListScrollHandle,
+) -> AnyElement {
+    let columns = columns.max(1);
+    let playlists = &view.square.playlists;
+    let row_heights =
+        cover_grid_row_heights(playlists, columns, max_width, COVER_GRID_ROW_GAP, |_| {
+            CoverTextLayout::playlist()
+        });
+    let geometry = RowGeometry::from_heights(row_heights);
+    windowed_rows(
+        view,
+        cx,
+        smooth,
+        window,
+        WindowedListSpec {
+            id: "square-playlists-virtual",
+            scroll,
+            geometry,
+            columns,
+        },
+        move |this, visible_range: Range<usize>, _window, cx| {
+            playlists
+                .chunks(columns)
+                .enumerate()
+                .filter(|(index, _)| visible_range.contains(index))
+                .map(|(_, chunk)| {
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_start()
+                        .gap(px(COVER_GRID_COMPACT_GAP))
+                        .children(chunk.iter().map(|playlist| {
+                            let playing = this.is_collection_playing(
+                                CollectionKind::Playlist,
+                                playlist.id,
+                                cx,
+                            );
+                            content_playlist_card(
+                                cx,
+                                &this.images,
+                                playlist,
+                                "square-playlists",
                                 max_width,
                                 playing,
                             )

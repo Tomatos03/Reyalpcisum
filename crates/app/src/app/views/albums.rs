@@ -15,7 +15,8 @@ use gpui::prelude::FluentBuilder as _;
 
 use gpui::{
     div, img, AnyElement, BoxShadow, Context, FontWeight, InteractiveElement as _, IntoElement,
-    ObjectFit, ParentElement as _, Styled as _, StyledImage as _, Window,
+    ObjectFit, ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
+    Window,
 };
 use reyalpcisum_core::service::catalog::CatalogAlbum;
 
@@ -23,7 +24,7 @@ use reyalpcisum_core::service::catalog::CatalogAlbum;
 use super::super::format::format_count;
 use super::super::metrics as m;
 use super::super::metrics::sp as px;
-use super::super::state::LazySection;
+use super::super::state::{ArtistRef, LazySection};
 use super::super::{AppView, HomeLoadState};
 
 use crate::app::component::*;
@@ -189,6 +190,7 @@ impl AppView {
         let id = self.navigation.playlist_id.unwrap_or(0);
         let name = self.navigation.playlist_name.clone();
         let artist = self.album_artist(id, &self.playlist_detail.songs);
+        let artist_id = self.album_detail.meta.artist_id;
         let track_count = self.playlist_detail.song_ids.len();
         let track_count_label = format_count(track_count as u64);
         let cover_url = Some(self.navigation.playlist_cover.clone())
@@ -233,6 +235,9 @@ impl AppView {
                         .id(("album-detail-cover", id))
                         .w_full()
                         .h_full()
+                        // 圆角必须落在图片自身：GPUI 的 `paint_image` 会按这里的
+                        // corner radii 裁切，外层的 `overflow_hidden` 只做矩形裁剪。
+                        .rounded(px(cover_radius))
                         .object_fit(ObjectFit::Cover)
                         .with_fallback(move || {
                             album_placeholder(cover_size, cover_radius, &fallback)
@@ -261,16 +266,26 @@ impl AppView {
             album_header_button(cx, window, "album-shuffle", &t!("player.shuffle"), false)
                 .icon(Icon::new(IconName::Shuffle).w(px(13.0)).h(px(13.0)))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.playlist_detail.songs.is_empty() {
+                    // 分页专辑的 `songs` 可能只是已加载部分，优先用完整 song_ids。
+                    let ids = if this.playlist_detail.song_ids.is_empty() {
+                        this.playlist_detail
+                            .songs
+                            .iter()
+                            .map(|song| song.id())
+                            .collect::<Vec<u64>>()
+                    } else {
+                        this.playlist_detail.song_ids.clone()
+                    };
+                    if ids.is_empty() {
                         return;
                     }
                     let elapsed = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_nanos();
-                    let index = (elapsed % this.playlist_detail.songs.len() as u128) as usize;
-                    let song_id = this.playlist_detail.songs[index].id();
-                    this.play_playlist_song(song_id, cx);
+                    let index = (elapsed % ids.len() as u128) as usize;
+                    let song_id = ids[index];
+                    this.play_playlist_shuffled(song_id, cx);
                     cx.notify();
                 }));
         let saved = self.is_album_saved(id);
@@ -411,7 +426,32 @@ impl AppView {
                 .child(name.clone()),
         );
         if !artist.is_empty() {
-            hero_copy = hero_copy.child(
+            let click_name = artist.clone();
+            let artist_element: AnyElement = if artist_id != 0 {
+                // 有真实艺人 ID 时才提供入口；头像由艺人详情补齐。
+                div()
+                    .id("album-artist-link")
+                    .truncate()
+                    .mt(px(HERO_ARTIST_GAP))
+                    .text_size(m::text_px(if small { 12.0 } else { 15.0 }))
+                    .line_height(m::line_px(if small { 12.0 } else { 15.0 }))
+                    .font_weight(FontWeight(600.0))
+                    .text_color(cx.theme().foreground)
+                    .cursor_pointer()
+                    .active(|style| style.opacity(0.7))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.go_to_artist(
+                            ArtistRef {
+                                id: artist_id,
+                                name: click_name.clone(),
+                                avatar_url: String::new(),
+                            },
+                            cx,
+                        );
+                    }))
+                    .child(artist.clone())
+                    .into_any_element()
+            } else {
                 div()
                     .truncate()
                     .mt(px(HERO_ARTIST_GAP))
@@ -419,8 +459,10 @@ impl AppView {
                     .line_height(m::line_px(if small { 12.0 } else { 15.0 }))
                     .font_weight(FontWeight(600.0))
                     .text_color(cx.theme().foreground)
-                    .child(artist.clone()),
-            );
+                    .child(artist.clone())
+                    .into_any_element()
+            };
+            hero_copy = hero_copy.child(artist_element);
         }
         if !meta.is_empty() {
             hero_copy = hero_copy.child(
@@ -492,6 +534,8 @@ impl AppView {
                         .songs
                         .len()
                         .min(self.playlist_detail.visible),
+                    songs: &self.playlist_detail.songs,
+                    show_artist: true,
                     play: AppView::play_playlist_song,
                 },
             ))

@@ -5,10 +5,13 @@ use rust_i18n::t;
 use gpui::assets::IconName;
 use gpui::base::{h_flex, StyledExt as _};
 use gpui::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
-use gpui::component::select::Select;
+use gpui::component::select::{SearchableVec, Select};
 use gpui::component::tooltip::Tooltip;
 use gpui::component::{ActiveTheme, Icon};
 use gpui::prelude::FluentBuilder as _;
+
+use reyalpcisum_core::player::engine::list_audio_devices;
+use reyalpcisum_core::player::model::AudioDevice;
 
 use gpui::{
     div, img, AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ObjectFit,
@@ -16,20 +19,87 @@ use gpui::{
 };
 
 // 参考稿像素在渲染时按窗口大小等比缩放。
+use super::super::i18n;
 use super::super::metrics as m;
 use super::super::metrics::sp as px;
+use super::super::settings_store::AUTOPLAY_QUEUE_KEY;
 use super::super::AppView;
 
 use super::desktop_lyrics_settings::appearance_rows;
 use crate::app::component::*;
 
 impl AppView {
+    /// 首次进入设置页时异步枚举输出设备。
+    ///
+    /// 枚举需要启动 GStreamer 设备监视器，耗时可达数十到数百毫秒；放在渲染
+    /// 路径里会卡住设置页首帧，因此改为后台线程执行、结果到达后再补下拉选项。
+    fn ensure_audio_devices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 设备已返回但选项还没填充：趁这次渲染（有 Window）补上。
+        if self.settings_ui.audio_devices_pending_apply {
+            self.populate_audio_device_select(window, cx);
+            return;
+        }
+        if self.settings_ui.audio_devices_loaded || self.settings_ui.audio_devices_loading {
+            return;
+        }
+
+        self.settings_ui.audio_devices_loading = true;
+        let stored = self.settings_ui.output_device.clone();
+        self.settings_ui.audio_devices_task = cx.spawn(async move |this, cx| {
+            let devices = cx
+                .background_executor()
+                .spawn(async move { list_audio_devices() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.apply_audio_devices(devices, &stored);
+                cx.notify();
+            });
+        });
+    }
+
+    /// 写回后台枚举结果；下拉选项留到下一次渲染填充（填充需要 `Window`）。
+    fn apply_audio_devices(&mut self, devices: Vec<AudioDevice>, stored: &str) {
+        // 旧版本可能保存的是显示名；能解析就换成稳定的设备 ID。
+        let selected_id = devices
+            .iter()
+            .find(|device| device.id == stored || device.display_name == stored)
+            .map(|device| device.id.clone())
+            .unwrap_or_default();
+        self.settings_ui.audio_devices = devices;
+        self.settings_ui.output_device = selected_id;
+        self.settings_ui.audio_devices_loaded = true;
+        self.settings_ui.audio_devices_loading = false;
+        self.settings_ui.audio_devices_pending_apply = true;
+    }
+
+    /// 用已枚举的设备重建下拉选项，并同步当前选中值。
+    fn populate_audio_device_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut items = vec![i18n::ChoiceItem::key(
+            String::new(),
+            "device.system_default",
+        )];
+        items.extend(
+            self.settings_ui.audio_devices.iter().map(|device| {
+                i18n::ChoiceItem::text(device.id.clone(), device.display_name.clone())
+            }),
+        );
+        let selected_id = self.settings_ui.output_device.clone();
+        self.settings_ui
+            .output_device_select
+            .update(cx, |state, cx| {
+                state.set_items(SearchableVec::new(items), window, cx);
+                state.set_selected_value(&selected_id, window, cx);
+            });
+        self.settings_ui.audio_devices_pending_apply = false;
+    }
+
     pub(super) fn render_profile_page(
-        &self,
+        &mut self,
         layout: &m::Layout,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        self.ensure_audio_devices(window, cx);
         let compact = toggle(
             cx,
             window,
@@ -53,6 +123,15 @@ impl AppView {
             "settings-smooth-scroll",
             &t!("settings.smooth_scroll"),
             self.setting_enabled("settings-smooth-scroll"),
+        )
+        .into_any_element();
+
+        let autoplay_queue = toggle(
+            cx,
+            window,
+            AUTOPLAY_QUEUE_KEY,
+            &t!("settings.autoplay_queue"),
+            self.setting_enabled(AUTOPLAY_QUEUE_KEY),
         )
         .into_any_element();
 
@@ -241,6 +320,12 @@ impl AppView {
         ];
 
         let system_rows: Vec<AnyElement> = vec![
+            setting_row(
+                cx,
+                &t!("settings.autoplay_queue"),
+                &t!("settings.autoplay_queue.hint"),
+                autoplay_queue,
+            ),
             setting_row(
                 cx,
                 &t!("settings.on_window_close"),

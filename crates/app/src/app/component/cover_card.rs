@@ -563,6 +563,7 @@ pub(crate) fn content_album_card(
                 click_name.clone(),
                 click_cover_url.clone(),
             )),
+            None,
             cx,
         );
     }))
@@ -658,6 +659,7 @@ pub(crate) fn content_playlist_card(
                 click_name.clone(),
                 click_cover_url.clone(),
             )),
+            None,
             cx,
         );
     }))

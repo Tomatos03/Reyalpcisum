@@ -33,6 +33,8 @@ pub struct AppHost {
     pub progress: Entity<ProgressState>,
     /// 音量交互状态：拖动期间只失效音量视图，不重建整棵界面。
     pub volume: Entity<VolumeState>,
+    /// MV 覆盖层打开时为真；音乐控制器据此拒绝启动音频，避免与 MV 叠音。
+    pub mv_active: Arc<AtomicBool>,
     close_dialog_commands: UnboundedSender<CloseDialogRequest>,
     close_dialog_open: Arc<AtomicBool>,
     dialog_window: Arc<Mutex<Option<WindowId>>>,
@@ -65,6 +67,7 @@ impl AppHost {
             shared,
             progress,
             volume: volume.clone(),
+            mv_active: Arc::new(AtomicBool::new(false)),
             close_dialog_commands,
             close_dialog_open: Arc::new(AtomicBool::new(false)),
             dialog_window: Arc::new(Mutex::new(None)),
@@ -83,6 +86,7 @@ impl AppHost {
             command_rx,
             osd_wakeup,
             osd_epoch,
+            Arc::clone(&host.mv_active),
             cx,
         );
         spawn_tray(host.clone(), tray_rx, cx);
@@ -195,6 +199,7 @@ impl AppHost {
 
     /// 退出：先停托盘和 OSD，再结束进程。
     pub fn quit(&self, cx: &mut App) {
+        self.mv_active.store(false, Ordering::Relaxed);
         reyalpcisum_desktop_lyrics::disable();
         self.close_dialog_window(cx);
         self.tray_shutdown();
@@ -203,6 +208,8 @@ impl AppHost {
 
     /// 最小化到托盘：只关闭主窗口，宿主与托盘继续在后台运行。
     pub fn close_main_window(&self, cx: &mut App) {
+        // 窗口关闭会释放 MV 播放层；音乐门禁必须同步解除，避免托盘恢复后无法播放。
+        self.mv_active.store(false, Ordering::Relaxed);
         self.close_dialog_window(cx);
         let view = self.active_view.lock().ok().and_then(|guard| guard.clone());
         if let Some(view) = view {
@@ -235,7 +242,7 @@ fn show_main_window(
             window.activate_window();
             view.focus_handle.focus(window, cx);
             if let Some(nav) = nav {
-                view.go_to_view(nav, None, cx);
+                view.go_to_view(nav, None, None, cx);
             }
         });
         if updated.is_ok() {
@@ -250,7 +257,7 @@ fn show_main_window(
             view.update(cx, |view, cx| {
                 window.activate_window();
                 view.focus_handle.focus(window, cx);
-                view.go_to_view(nav, None, cx);
+                view.go_to_view(nav, None, None, cx);
             });
         })?;
     }
@@ -272,11 +279,13 @@ fn spawn_playback(
     commands: UnboundedReceiver<PlayerControllerCommand>,
     osd_wakeup: Arc<Notify>,
     osd_epoch: Arc<AtomicU64>,
+    mv_active: Arc<AtomicBool>,
     cx: &mut App,
 ) {
     let task = cx.spawn(async move |cx| {
         playback::run(
-            service, view, shared, progress, volume, tray, commands, osd_wakeup, osd_epoch, cx,
+            service, view, shared, progress, volume, tray, commands, osd_wakeup, osd_epoch,
+            mv_active, cx,
         )
         .await;
     });
@@ -295,8 +304,9 @@ fn spawn_tray(host: AppHost, mut commands: UnboundedReceiver<tray::TrayCommand>,
                 tray::TrayCommand::Quit => cx.update(|cx| host.open_close_dialog(cx)),
                 // 播放命令不依赖主窗口：托盘常驻时也要立即下发。
                 tray::TrayCommand::TogglePlayback => {
-                    let has_track = cx.update(|cx| host.shared.read(cx).player().track().is_some());
-                    if has_track {
+                    let has_song =
+                        cx.update(|cx| host.shared.read(cx).player().song_id().is_some());
+                    if has_song {
                         let _ = host.commands.send(PlayerControllerCommand::TogglePlayPause);
                     }
                 }

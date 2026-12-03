@@ -32,7 +32,7 @@ use super::motion::motion;
 use super::volume::{ratio_from_y, VolumeDragSource, VolumeState};
 use super::{
     metrics,
-    state::{favorite_for, format_duration, NavPage, ProgressState, SharedState},
+    state::{favorite_for, format_duration, ArtistRef, NavPage, ProgressState, SharedState},
     window_rounding, HeartbeatState,
 };
 
@@ -710,6 +710,7 @@ impl super::AppView {
             .track()
             .map(|track| track.artist().to_string())
             .unwrap_or_else(|| t!("player.start_hint").to_string());
+        let artist_id = player.track().and_then(|track| track.artist_id());
         let monogram = player
             .track()
             .and_then(|track| track.title().chars().next())
@@ -881,6 +882,12 @@ impl super::AppView {
                 .into_any_element()
         };
         let now_playing_height = if compact_player { 62.0 } else { 64.0 };
+        let now_playing_pl = if compact_player { 6.0 } else { 7.0 };
+        let now_playing_pr = if compact_player { 6.0 } else { 9.0 };
+        // 曲目卡片与进度条 grow 为 1:2：flex-basis 增加 15px 时，
+        // 卡片净增 10px，进度条同步让出 10px。Taffy 会把 flex-basis
+        // 下限到内边距之和，所以基准值要从内边距算起。
+        let now_playing_basis = px(now_playing_pl + now_playing_pr + 15.0);
         let now_playing_min_width = if compact_player {
             48.0
         } else if player_width <= 1120.0 {
@@ -948,12 +955,13 @@ impl super::AppView {
             .child(
                 div()
                     .flex_1()
+                    .flex_basis(now_playing_basis)
                     .min_w(px(now_playing_min_width))
                     .h(px(now_playing_height))
                     .flex()
                     .items_center()
-                    .pl(px(if compact_player { 6.0 } else { 7.0 }))
-                    .pr(px(if compact_player { 6.0 } else { 9.0 }))
+                    .pl(px(now_playing_pl))
+                    .pr(px(now_playing_pr))
                     .py(px(if compact_player { 6.0 } else { 7.0 }))
                     .rounded(m::radius_lg())
                     .bg(metrics::surface_control())
@@ -978,14 +986,39 @@ impl super::AppView {
                                             .text_color(metrics::text())
                                             .child(title),
                                     )
-                                    .child(
-                                        div()
+                                    .child(match artist_id {
+                                        Some(id) => {
+                                            let click_name = artist.clone();
+                                            div()
+                                                .id("player-artist-link")
+                                                .mt(px(4.0))
+                                                .truncate()
+                                                .text_size(metrics::text_px(10.0))
+                                                .text_color(metrics::muted())
+                                                .cursor_pointer()
+                                                .hover(|style| style.text_color(metrics::blue()))
+                                                .active(|style| style.opacity(0.7))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.go_to_artist(
+                                                        ArtistRef {
+                                                            id,
+                                                            name: click_name.clone(),
+                                                            avatar_url: String::new(),
+                                                        },
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(artist.clone())
+                                                .into_any_element()
+                                        }
+                                        None => div()
                                             .mt(px(4.0))
                                             .truncate()
                                             .text_size(metrics::text_px(10.0))
                                             .text_color(metrics::muted())
-                                            .child(artist),
-                                    ),
+                                            .child(artist)
+                                            .into_any_element(),
+                                    }),
                             )
                             .when(trial, |now_playing| {
                                 now_playing.child(
@@ -1422,7 +1455,7 @@ impl super::AppView {
                                 .p(px(0.0))
                                 .rounded(m::radius_lg())
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.go_to_view(NavPage::Queue, None, cx);
+                                    this.go_to_view(NavPage::Queue, None, None, cx);
                                 })),
                         ))
                     })

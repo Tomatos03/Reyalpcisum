@@ -6,9 +6,13 @@
 
 const AVATAR_PX: u32 = 160;
 const ROW_PX: u32 = 120;
-const CARD_PX: u32 = 240;
-const HERO_PX: u32 = 500;
-const BACKDROP_PX: u32 = 1000;
+const CARD_PX: u32 = 200;
+const HERO_PX: u32 = 420;
+const BACKDROP_PX: u32 = 800;
+const MV_COVER_WIDTH: u32 = 480;
+const MV_COVER_HEIGHT: u32 = 270;
+const MV_HERO_WIDTH: u32 = 960;
+const MV_HERO_HEIGHT: u32 = 540;
 
 /// 头像（标题栏 29px、设置页 46px、首页 66px）。
 pub(crate) fn avatar(url: impl AsRef<str>) -> String {
@@ -25,18 +29,34 @@ pub(crate) fn card(url: impl AsRef<str>) -> String {
     thumbnail(url, CARD_PX)
 }
 
-/// 专辑/歌单详情与沉浸式播放页的大图（最大约 220–500px）。
+/// 专辑/歌单详情与沉浸式播放页的大图（最大约 220–420px）。
 pub(crate) fn hero(url: impl AsRef<str>) -> String {
     thumbnail(url, HERO_PX)
 }
 
-/// 整卡背景/横幅底图：铺满约 980px 宽的内容区，按 2× 密度预留尺寸。
+/// 整卡背景/横幅底图：铺满约 980px 宽的内容区；800px 在 1x 下足够，
+/// 同时显著降低解码与纹理内存。
 pub(crate) fn backdrop(url: impl AsRef<str>) -> String {
     thumbnail(url, BACKDROP_PX)
 }
 
-/// 给网易云图片 URL 设置 `param=px x px`；其它来源保持原样。
+/// MV 卡片封面：16:9，约 480×270。
+pub(crate) fn mv_cover(url: impl AsRef<str>) -> String {
+    thumbnail_size(url, MV_COVER_WIDTH, MV_COVER_HEIGHT)
+}
+
+/// MV 播放层加载前的大封面：16:9，约 960×540。
+pub(crate) fn mv_hero(url: impl AsRef<str>) -> String {
+    thumbnail_size(url, MV_HERO_WIDTH, MV_HERO_HEIGHT)
+}
+
+/// 给网易云图片 URL 设置方形 `param=px x px`；其它来源保持原样。
 pub(crate) fn thumbnail(url: impl AsRef<str>, px: u32) -> String {
+    thumbnail_size(url, px, px)
+}
+
+/// 给网易云图片 URL 设置非方形 `param=width x height`；其它来源保持原样。
+pub(crate) fn thumbnail_size(url: impl AsRef<str>, width: u32, height: u32) -> String {
     let url = url.as_ref();
     if url.is_empty() || !is_netease_image(url) {
         return url.to_owned();
@@ -53,7 +73,7 @@ pub(crate) fn thumbnail(url: impl AsRef<str>, px: u32) -> String {
                 .map(str::to_owned),
         );
     }
-    pairs.push(format!("param={px}y{px}"));
+    pairs.push(format!("param={width}y{height}"));
 
     let mut result = String::with_capacity(
         base.len() + pairs.iter().map(String::len).sum::<usize>() + pairs.len() + 2,
@@ -119,8 +139,18 @@ mod tests {
     fn tier_helpers_use_display_sizes() {
         assert_eq!(avatar(COVER), format!("{COVER}?param=160y160"));
         assert_eq!(row(COVER), format!("{COVER}?param=120y120"));
-        assert_eq!(card(COVER), format!("{COVER}?param=240y240"));
-        assert_eq!(hero(COVER), format!("{COVER}?param=500y500"));
-        assert_eq!(backdrop(COVER), format!("{COVER}?param=1000y1000"));
+        assert_eq!(card(COVER), format!("{COVER}?param=200y200"));
+        assert_eq!(hero(COVER), format!("{COVER}?param=420y420"));
+        assert_eq!(backdrop(COVER), format!("{COVER}?param=800y800"));
+        assert_eq!(mv_cover(COVER), format!("{COVER}?param=480y270"));
+        assert_eq!(mv_hero(COVER), format!("{COVER}?param=960y540"));
+    }
+
+    #[test]
+    fn thumbnail_size_preserves_query_and_fragment() {
+        assert_eq!(
+            thumbnail_size("https://p2.music.126.net/a.jpg?foo=1#frag", 480, 270),
+            "https://p2.music.126.net/a.jpg?foo=1&param=480y270#frag"
+        );
     }
 }

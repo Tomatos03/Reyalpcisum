@@ -50,6 +50,7 @@ pub(crate) struct ProfileCard {
     images: Entity<BoundedImageCache>,
     follow_state: FollowState,
     follow_hovered: bool,
+    on_click: Option<ClickListener>,
     on_follow_click: Option<ClickListener>,
     on_follow_hover: Option<HoverListener>,
 }
@@ -77,9 +78,19 @@ impl ProfileCard {
             images,
             follow_state: FollowState::Idle,
             follow_hovered: false,
+            on_click: None,
             on_follow_click: None,
             on_follow_hover: None,
         }
+    }
+
+    /// 卡片本体点击（关注按钮已 `stop_propagation`，不会误触）。
+    pub(crate) fn on_click(
+        mut self,
+        listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Box::new(listener));
+        self
     }
 
     /// 设置关注按钮状态；`Hidden` 时不显示按钮。
@@ -124,6 +135,7 @@ impl RenderOnce for ProfileCard {
             images,
             follow_state,
             follow_hovered,
+            on_click,
             on_follow_click,
             on_follow_hover,
         } = self;
@@ -190,7 +202,7 @@ impl RenderOnce for ProfileCard {
             .flex()
             .items_center()
             .justify_center()
-            .child(follow_button(
+            .child(follow_pill(
                 id,
                 prefix,
                 follow_state,
@@ -201,7 +213,7 @@ impl RenderOnce for ProfileCard {
                 on_follow_hover,
             ));
 
-        div()
+        let card = div()
             .id(ElementId::Name(key.clone().into()))
             .flex_1()
             .min_w_0()
@@ -225,7 +237,17 @@ impl RenderOnce for ProfileCard {
                     .text_color(cx.theme().foreground)
                     .child(name),
             )
-            .child(follow_slot)
+            .child(follow_slot);
+
+        let clickable = on_click.is_some();
+        let mut root = card;
+        if clickable {
+            root = root.cursor_pointer().active(|style| style.opacity(0.97));
+        }
+        if let Some(on_click) = on_click {
+            root = root.on_click(move |event, window, cx| on_click(event, window, cx));
+        }
+        root
     }
 }
 
@@ -246,8 +268,8 @@ fn avatar_fallback(size: f32, avatar_size: f32, initial: SharedString) -> AnyEle
         .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn follow_button(
+/// 关注胶囊。艺人详情页与搜索页共用同一套视觉与四态行为。
+pub(crate) fn follow_pill(
     id: u64,
     prefix: &'static str,
     state: FollowState,

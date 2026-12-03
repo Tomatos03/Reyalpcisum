@@ -1,0 +1,171 @@
+//! 歌单广场：按分类与标签浏览真实歌单。
+//!
+//! 一级 chip 对应 `playlist_catlist` 的分组，二级 chip 是该组的标签；
+//! 「热门推荐」走 `top_playlist`，「精品歌单」走 `top_playlist_highquality`。
+
+use rust_i18n::t;
+
+use gpui::base::{h_flex, StyledExt as _};
+use gpui::{div, Context, ElementId, IntoElement, ParentElement as _, Styled as _, Window};
+
+// 参考稿像素在渲染时按窗口大小等比缩放。
+use super::super::metrics as m;
+use super::super::metrics::sp as px;
+
+use super::super::state::SquareTab;
+use super::super::AppView;
+
+use crate::app::component::*;
+
+impl AppView {
+    pub(super) fn render_square_page(
+        &self,
+        layout: &m::Layout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let eyebrow = t!("square.eyebrow").to_string();
+        let title = t!("nav.playlist_square").to_string();
+        let subtitle = t!("square.subtitle").to_string();
+        let head = heading(
+            cx,
+            layout,
+            Some(eyebrow.as_str()),
+            &title,
+            Some(subtitle.as_str()),
+            None,
+        );
+
+        let categories = self.square.categories.clone();
+        let selected_category = self.square.category.clone();
+        let selected_tag = self.square.tag.clone();
+        let tab = self.square.tab;
+
+        // 一级 chip：两个数据源与所有分类组。
+        let mut primary = h_flex()
+            .w_full()
+            .flex_wrap()
+            .gap(px(8.0))
+            .mb(px(20.0))
+            .child(
+                PillButton::new("square-tab-hot", t!("square.hot").to_string())
+                    .active(matches!(tab, SquareTab::Hot) && selected_category.is_none())
+                    .padding_x(12.0)
+                    .text_size(11.0)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.select_square_tab(SquareTab::Hot, cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                PillButton::new(
+                    "square-tab-high-quality",
+                    t!("square.high_quality").to_string(),
+                )
+                .active(matches!(tab, SquareTab::HighQuality) && selected_category.is_none())
+                .padding_x(12.0)
+                .text_size(11.0)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.select_square_tab(SquareTab::HighQuality, cx);
+                    cx.notify();
+                })),
+            );
+
+        for category in &categories {
+            let name = category.name.clone();
+            let active = selected_category.as_deref() == Some(name.as_str());
+            let id = ElementId::Name(format!("square-category-{name}").into());
+            let click_name = name.clone();
+            primary = primary.child(
+                PillButton::new(id, name)
+                    .active(active)
+                    .padding_x(12.0)
+                    .text_size(11.0)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_square_category(click_name.clone(), cx);
+                        cx.notify();
+                    })),
+            );
+        }
+
+        // 二级 chip：仅在选中某个分类组时展示该组标签。
+        let secondary = selected_category
+            .as_ref()
+            .and_then(|name| categories.iter().find(|category| &category.name == name))
+            .map(|category| {
+                let mut row = h_flex().w_full().flex_wrap().gap(px(8.0)).mb(px(20.0));
+                for tag in &category.tags {
+                    let active = selected_tag.as_deref() == Some(tag.as_str());
+                    let id = ElementId::Name(format!("square-tag-{tag}").into());
+                    let click_tag = tag.clone();
+                    row = row.child(
+                        PillButton::new(id, tag.clone())
+                            .active(active)
+                            .padding_x(10.0)
+                            .text_size(10.0)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_square_tag(click_tag.clone(), cx);
+                                cx.notify();
+                            })),
+                    );
+                }
+                row
+            });
+
+        let grid = virtual_square_playlist_grid(
+            self,
+            cx,
+            &self.smooth_scroll,
+            window,
+            layout.playlist_columns,
+            layout.card_width(),
+            self.scroll.square_playlist_scroll.clone(),
+        );
+
+        let has_playlists = !self.square.playlists.is_empty();
+        let mut body = div().v_flex().w_full().child(grid);
+        if let Some(notice) = &self.square.notice {
+            body = body.child(div().mt(px(12.0)).child(note_text(cx, notice)));
+        }
+        if has_playlists && self.square.has_more {
+            body = body.child(load_more_row(
+                load_more_button("square-load-more", self.square.loading_more).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.load_more_square(cx);
+                        cx.notify();
+                    }),
+                ),
+            ));
+        } else if !self.square.has_more && has_playlists {
+            body = body.child(load_more_end_row(&t!("load_more.end")));
+        }
+
+        let content = content_list_state(
+            cx,
+            &self.square.state,
+            &t!("common.loading_recommendations"),
+            ContentEmpty {
+                glyph: "♫",
+                title: &t!("square.no_playlists"),
+                detail: &t!("square.no_playlists_hint"),
+                action: None,
+            },
+            "square-retry",
+            AppView::load_square,
+            !has_playlists,
+            ContentSkeleton::Grid {
+                cards: 6,
+                columns: layout.playlist_columns,
+            },
+            body.into_any_element(),
+        );
+
+        div()
+            .v_flex()
+            .w_full()
+            .child(head)
+            .child(primary)
+            .children(secondary)
+            .child(content)
+    }
+}

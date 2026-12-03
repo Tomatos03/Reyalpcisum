@@ -20,6 +20,7 @@ const RETURN_GRACE: Duration = Duration::from_millis(400);
 pub enum VolumeDragSource {
     PlayerBar,
     Immersive,
+    Mv,
 }
 
 /// 音量交互状态，独立 Entity 持有。

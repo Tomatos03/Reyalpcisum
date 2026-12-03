@@ -4,7 +4,7 @@
 //! `load` touch，因此不会被淘汰。失败的图片保留并在退避后重试，避免长列表滚动时
 //! 反复创建请求导致更多失败。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,8 @@ struct Entry {
     bytes: usize,
     /// 最后一次被渲染的时间。
     last_used: Instant,
+    /// 单调递增的最近使用序号；淘汰时只扫描它，不再维护第二份 LRU 队列。
+    last_touch_seq: u64,
     /// 加载失败时记录失败时间与该 URL 的连续失败次数。
     failed: Option<(Instant, u32)>,
     /// 封面主色提取结果；`None` 表示尚未提取，`Some(None)` 表示
@@ -56,8 +58,7 @@ impl Entry {
 /// 有界 LRU 图片缓存，可作为 `img().image_cache(&entity)` 的后端。
 pub(crate) struct BoundedImageCache {
     entries: HashMap<u64, Entry>,
-    /// 队头是最久未使用，队尾是最近使用。
-    lru: VecDeque<u64>,
+    next_touch_seq: u64,
     total_bytes: usize,
 }
 
@@ -65,7 +66,7 @@ impl BoundedImageCache {
     pub(crate) fn new(cx: &mut App) -> Entity<Self> {
         let cache = cx.new(|_| Self {
             entries: HashMap::new(),
-            lru: VecDeque::new(),
+            next_touch_seq: 0,
             total_bytes: 0,
         });
         // Entity 释放时（例如窗口重建）清掉所有 GPU 纹理，避免残留。
@@ -81,12 +82,10 @@ impl BoundedImageCache {
     }
 
     fn touch(&mut self, key: u64, now: Instant) {
-        if let Some(pos) = self.lru.iter().position(|&k| k == key) {
-            self.lru.remove(pos);
-        }
-        self.lru.push_back(key);
+        self.next_touch_seq = self.next_touch_seq.wrapping_add(1);
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.last_used = now;
+            entry.last_touch_seq = self.next_touch_seq;
         }
     }
 
@@ -98,9 +97,6 @@ impl BoundedImageCache {
             if let Some(Ok(image)) = entry.item.get() {
                 cx.drop_image(image, Some(window));
             }
-        }
-        if let Some(pos) = self.lru.iter().position(|&k| k == key) {
-            self.lru.remove(pos);
         }
     }
 
@@ -121,15 +117,16 @@ impl BoundedImageCache {
         while self.entries.len() > MAX_ENTRIES
             || (self.total_bytes > MAX_BYTES && self.entries.len() > 1)
         {
-            let Some(index) = self.lru.iter().position(|&key| {
-                self.entries.get(&key).is_some_and(|entry| {
-                    entry.item.get().is_some() && entry.stale(now) && !entry.in_backoff(now)
-                })
-            }) else {
+            let Some(key) = oldest_eligible_key(self.entries.iter().map(|(&key, entry)| {
+                (
+                    key,
+                    entry.last_touch_seq,
+                    entry.item.get().is_some() && entry.stale(now) && !entry.in_backoff(now),
+                )
+            })) else {
                 // 没有符合条件的条目：暂时超限也不能闪或打断重试。
                 break;
             };
-            let key = self.lru[index];
             self.remove(key, window, cx);
         }
     }
@@ -179,17 +176,18 @@ impl ImageCache for BoundedImageCache {
         }
 
         let item = ImageCacheItem::new(resource, cx);
+        self.next_touch_seq = self.next_touch_seq.wrapping_add(1);
         self.entries.insert(
             key,
             Entry {
                 item,
                 bytes: 0,
                 last_used: now,
+                last_touch_seq: self.next_touch_seq,
                 failed: None,
                 tint: None,
             },
         );
-        self.lru.push_back(key);
         self.evict(now, window, cx);
 
         let result = self
@@ -203,6 +201,13 @@ impl ImageCache for BoundedImageCache {
         }
         result
     }
+}
+
+fn oldest_eligible_key(items: impl Iterator<Item = (u64, u64, bool)>) -> Option<u64> {
+    items
+        .filter(|(_, _, eligible)| *eligible)
+        .min_by_key(|(_, seq, _)| *seq)
+        .map(|(key, _, _)| key)
 }
 
 /// 用第 0 帧的解码字节数估算图片内存占用（BGRA，4 字节/像素）。
@@ -219,5 +224,17 @@ mod tests {
         assert_eq!(retry_delay(0), RETRY_BASE);
         assert_eq!(retry_delay(1), RETRY_BASE * 2);
         assert_eq!(retry_delay(20), RETRY_MAX);
+    }
+
+    #[test]
+    fn eviction_scan_selects_oldest_eligible_only() {
+        let items = [(1, 10, true), (2, 5, false), (3, 20, true), (4, 40, true)];
+        assert_eq!(oldest_eligible_key(items.into_iter()), Some(1));
+    }
+
+    #[test]
+    fn eviction_scan_stops_when_all_entries_are_active() {
+        let items = [(1, 10, false), (2, 20, false)];
+        assert_eq!(oldest_eligible_key(items.into_iter()), None);
     }
 }

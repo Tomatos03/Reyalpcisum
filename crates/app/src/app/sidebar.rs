@@ -89,21 +89,6 @@ impl AppView {
             .child(nav_item(
                 cx,
                 window,
-                "sidebar-songs".to_string(),
-                t!("nav.songs").to_string(),
-                IconName::Music2,
-                count_badge(self.library.songs.len()),
-                self.navigation.nav == NavPage::Songs,
-                crate::app::motion::hovered_page("sidebar-songs"),
-                NavPage::Songs,
-                None,
-                compact,
-                expanded,
-                nav_content_width,
-            ))
-            .child(nav_item(
-                cx,
-                window,
                 "sidebar-recent".to_string(),
                 t!("nav.recent").to_string(),
                 IconName::ListMusic,
@@ -162,6 +147,21 @@ impl AppView {
                 self.navigation.nav == NavPage::Discover,
                 crate::app::motion::hovered_page("sidebar-discover"),
                 NavPage::Discover,
+                None,
+                compact,
+                expanded,
+                nav_content_width,
+            ))
+            .child(nav_item(
+                cx,
+                window,
+                "sidebar-square".to_string(),
+                t!("nav.playlist_square").to_string(),
+                IconName::Grid2x2,
+                None,
+                self.navigation.nav == NavPage::PlaylistSquare,
+                crate::app::motion::hovered_page("sidebar-square"),
+                NavPage::PlaylistSquare,
                 None,
                 compact,
                 expanded,
@@ -439,7 +439,9 @@ fn nav_item(
         .text_left()
         .text_size(m::text_px(NAV_TEXT_SIZE))
         .font_weight(nav_weight)
-        .when(truncated, |el| {
+        // 折叠态文字不渲染，改为悬停显示完整名称；展开态仅在文字被截断时显示。
+        // 只挂一次 `.tooltip()`，重复调用会触发 gpui 的 debug_assert。
+        .when(truncated || compact, |el| {
             let full_text = label.to_string();
             el.tooltip(move |window, cx| Tooltip::new(full_text.clone()).build(window, cx))
         })
@@ -452,7 +454,7 @@ fn nav_item(
             window.refresh();
         })
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.go_to_view(page, playlist.clone(), cx);
+            this.go_to_view(page, playlist.clone(), None, cx);
         }))
         .child(
             h_flex()

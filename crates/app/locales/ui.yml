@@ -109,6 +109,12 @@ settings.smooth_scroll:
 settings.smooth_scroll.hint:
   en: Ease wheel scrolling through lists and lyrics.
   zh-CN: 让列表和歌词的滚轮滚动更柔和。
+settings.autoplay_queue:
+  en: Autoplay queue on launch
+  zh-CN: 启动时自动播放队列
+settings.autoplay_queue.hint:
+  en: Automatically start playing the restored queue when the app launches. Does nothing when the queue is empty.
+  zh-CN: 启动时自动播放恢复的播放队列；队列为空时不播放。
 settings.load_more:
   en: Load more
   zh-CN: 加载更多
@@ -292,6 +298,9 @@ nav.explore:
 nav.discover:
   en: For you
   zh-CN: 为你推荐
+nav.playlist_square:
+  en: Playlist Square
+  zh-CN: 歌单广场
 nav.playlists:
   en: Playlists
   zh-CN: 歌单
@@ -596,6 +605,15 @@ discover.albums_title:
 discover.albums_note:
   en: New albums from the catalog.
   zh-CN: 来自曲库的新专辑。
+discover.charts_title:
+  en: Top charts
+  zh-CN: 排行榜
+discover.no_charts:
+  en: No charts to show
+  zh-CN: 暂无榜单
+discover.no_charts_hint:
+  en: Check back later for the latest charts.
+  zh-CN: 稍后再来查看最新榜单。
 discover.tags_note:
   en: Genres from the catalog.
   zh-CN: 来自曲库的曲风。
@@ -615,6 +633,26 @@ discover.no_releases:
 discover.no_releases_hint:
   en: Check back soon for fresh albums.
   zh-CN: 稍后再来查看新专辑。
+
+# Playlist square
+square.eyebrow:
+  en: DISCOVER
+  zh-CN: 发现
+square.subtitle:
+  en: A square of real playlists from the catalog.
+  zh-CN: 来自曲库的真实歌单广场。
+square.hot:
+  en: Popular
+  zh-CN: 热门推荐
+square.high_quality:
+  en: Curated
+  zh-CN: 精品歌单
+square.no_playlists:
+  en: No playlists to show
+  zh-CN: 暂无歌单
+square.no_playlists_hint:
+  en: Try another category or check back later.
+  zh-CN: 换个分类或稍后再来查看。
 
 # Favorites
 favorites.nothing_to_play:
@@ -746,6 +784,24 @@ playlist.eyebrow:
 playlist.play:
   en: Play playlist
   zh-CN: 播放歌单
+playlist.favorite:
+  en: Save playlist
+  zh-CN: 收藏歌单
+playlist.favorited:
+  en: Saved
+  zh-CN: 已收藏
+playlist.favorite_added:
+  en: Playlist saved
+  zh-CN: 已收藏歌单
+playlist.favorite_removed:
+  en: Playlist removed
+  zh-CN: 已取消收藏
+playlist.favorite_failed:
+  en: "Could not update playlist: %{error}"
+  zh-CN: "无法更新歌单收藏：%{error}"
+playlist.sign_in_save:
+  en: Sign in to save playlists
+  zh-CN: 登录后收藏歌单
 playlist.created_on:
   en: Created %{date}
   zh-CN: 创建于 %{date}
@@ -789,9 +845,9 @@ playlist.empty_hint:
 queue.current_track:
   en: CURRENT TRACK
   zh-CN: 当前曲目
-queue.browse_songs:
-  en: Browse songs
-  zh-CN: 浏览歌曲
+queue.browse_recent:
+  en: Browse recently played
+  zh-CN: 浏览最近播放
 queue.empty:
   en: Nothing queued
   zh-CN: 队列为空
@@ -851,29 +907,6 @@ search.results_for:
 search.results_summary:
   en: "Songs %{songs} · Albums %{albums} · Artists %{artists} · Playlists %{playlists} · Users %{users}"
   zh-CN: "单曲 %{songs} · 专辑 %{albums} · 歌手 %{artists} · 歌单 %{playlists} · 用户 %{users}"
-
-# Songs
-songs.empty:
-  en: No songs found
-  zh-CN: 未找到歌曲
-songs.empty_hint:
-  en: Your recently played songs and liked tracks will appear here.
-  zh-CN: 最近播放和喜欢的曲目会显示在这里。
-songs.sign_in:
-  en: Sign in to sync your songs
-  zh-CN: 登录后同步歌曲
-songs.sign_in_hint:
-  en: Sign in to see your recently played songs and liked tracks.
-  zh-CN: 登录后查看最近播放和喜欢的曲目。
-songs.all:
-  en: All songs
-  zh-CN: 全部歌曲
-songs.recently_added:
-  en: Recently added
-  zh-CN: 最近添加
-songs.liked:
-  en: Liked
-  zh-CN: 喜欢
 
 # Auth, toasts, placeholders, dynamic copy
 auth.refresh_cancelled:
@@ -1111,3 +1144,223 @@ search.unfollow_success:
 search.follow_failed:
   en: Couldn’t update follow status
   zh-CN: 无法更新关注状态
+
+# Artist
+artist.kind:
+  en: Artist
+  zh-CN: 艺人
+artist.tab_songs:
+  en: Top songs
+  zh-CN: 热门单曲
+artist.tab_albums:
+  en: Albums
+  zh-CN: 专辑
+artist.tab_mvs:
+  en: MVs
+  zh-CN: MV
+artist.songs_label:
+  en: Songs
+  zh-CN: 单曲
+artist.albums_label:
+  en: Albums
+  zh-CN: 专辑
+artist.mvs_label:
+  en: MVs
+  zh-CN: MV
+artist.details:
+  en: View details
+  zh-CN: 查看详情
+artist.detail_title:
+  en: Artist details
+  zh-CN: 艺人详细资料
+artist.about:
+  en: About
+  zh-CN: 艺人简介
+artist.basic_info:
+  en: Basic info
+  zh-CN: 基本资料
+artist.no_bio:
+  en: No bio yet
+  zh-CN: 暂无简介
+artist.no_songs:
+  en: No songs
+  zh-CN: 暂无歌曲
+artist.no_albums:
+  en: No albums
+  zh-CN: 暂无专辑
+artist.no_mvs:
+  en: No MVs
+  zh-CN: 暂无 MV
+artist.loading:
+  en: Loading artist…
+  zh-CN: 正在加载艺人…
+artist.loading_albums:
+  en: Loading albums…
+  zh-CN: 正在加载专辑…
+artist.loading_mvs:
+  en: Loading MVs…
+  zh-CN: 正在加载 MV…
+artist.load_failed:
+  en: Couldn’t load this section
+  zh-CN: 加载失败
+artist.music_count:
+  en: "%{count} songs"
+  zh-CN: "%{count} 首单曲"
+artist.album_count:
+  en: "%{count} albums"
+  zh-CN: "%{count} 张专辑"
+artist.mv_count:
+  en: "%{count} MVs"
+  zh-CN: "%{count} 部 MV"
+artist.alias:
+  en: Alias
+  zh-CN: 别名
+artist.translated_name:
+  en: Also known as
+  zh-CN: 外文名
+artist.followers:
+  en: Followers
+  zh-CN: 粉丝
+artist.follow_status:
+  en: Follow status
+  zh-CN: 关注状态
+artist.followed:
+  en: Following
+  zh-CN: 已关注
+artist.not_followed:
+  en: Not following
+  zh-CN: 未关注
+
+# User
+user.kind:
+  en: User
+  zh-CN: 用户
+user.tab_playlists:
+  en: Playlists
+  zh-CN: 歌单
+user.tab_following:
+  en: Following
+  zh-CN: 关注
+user.tab_followers:
+  en: Followers
+  zh-CN: 粉丝
+user.details:
+  en: View details
+  zh-CN: 查看详情
+user.detail_title:
+  en: User details
+  zh-CN: 用户资料
+user.about:
+  en: About
+  zh-CN: 个人简介
+user.basic_info:
+  en: Basic info
+  zh-CN: 基本资料
+user.no_bio:
+  en: No bio yet
+  zh-CN: 暂无简介
+user.no_playlists:
+  en: No playlists
+  zh-CN: 暂无歌单
+user.no_following:
+  en: Not following anyone
+  zh-CN: 暂无关注
+user.no_followers:
+  en: No followers
+  zh-CN: 暂无粉丝
+user.private_list:
+  en: This list is hidden by the user’s privacy settings
+  zh-CN: 该用户设置了隐私权限，无法查看
+user.loading:
+  en: Loading user…
+  zh-CN: 正在加载用户…
+user.loading_playlists:
+  en: Loading playlists…
+  zh-CN: 正在加载歌单…
+user.loading_following:
+  en: Loading following…
+  zh-CN: 正在加载关注…
+user.loading_followers:
+  en: Loading followers…
+  zh-CN: 正在加载粉丝…
+user.load_failed:
+  en: Couldn’t load this section
+  zh-CN: 加载失败
+user.playlists_label:
+  en: Playlists
+  zh-CN: 歌单
+user.following_label:
+  en: Following
+  zh-CN: 关注
+user.followers_label:
+  en: Followers
+  zh-CN: 粉丝
+user.level:
+  en: Level
+  zh-CN: 等级
+user.uid:
+  en: User ID
+  zh-CN: 用户 ID
+user.follow_status:
+  en: Follow status
+  zh-CN: 关注状态
+user.followed:
+  en: Following
+  zh-CN: 已关注
+user.not_followed:
+  en: Not following
+  zh-CN: 未关注
+user.self:
+  en: You
+  zh-CN: 自己
+mv.title:
+  en: MV
+  zh-CN: MV
+mv.back:
+  en: Back
+  zh-CN: 返回
+mv.loading:
+  en: Loading MV…
+  zh-CN: 正在加载 MV…
+mv.failed:
+  en: "Playback failed: %{message}"
+  zh-CN: "播放失败：%{message}"
+mv.retry:
+  en: Retry
+  zh-CN: 重试
+mv.play:
+  en: Play
+  zh-CN: 播放
+mv.pause:
+  en: Pause
+  zh-CN: 暂停
+mv.replay:
+  en: Replay
+  zh-CN: 重播
+mv.views:
+  en: "%{count} views"
+  zh-CN: "%{count} 次播放"
+mv.more:
+  en: More videos
+  zh-CN: 更多视频
+mv.more_loading:
+  en: Loading videos…
+  zh-CN: 正在加载视频…
+mv.more_empty:
+  en: No related videos yet.
+  zh-CN: 暂无相关视频。
+mv.more_failed:
+  en: Failed to load related videos.
+  zh-CN: 更多视频加载失败。
+mv.error_empty_url:
+  en: This MV has no playable stream.
+  zh-CN: 该 MV 暂无可用播放地址。
+mv.error_no_resolution:
+  en: No playable resolution is available for this MV.
+  zh-CN: 该 MV 没有可用的清晰度。
+mv.quality:
+  en: Quality
+  zh-CN: 清晰度
+mv.quality.auto:
+  en: Auto
+  zh-CN: 自动

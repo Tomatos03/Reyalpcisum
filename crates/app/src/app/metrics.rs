@@ -30,6 +30,9 @@ pub struct Layout {
     /// 悬浮播放条的当前高度（参考稿单位），内容留白由它派生。
     pub player_bar_height: f32,
     pub album_columns: usize,
+    /// 艺人详情页的 MV 网格列数：宽窗口三列、窄窗口两列。
+    /// 独立于专辑列数，避免 4 列把 16:9 封面压得过小。
+    pub mv_columns: usize,
     /// Discover 两个网格列数一致；窄窗口降到两列。
     pub playlist_columns: usize,
     pub quick_columns: usize,
@@ -104,6 +107,11 @@ impl Layout {
                 2
             } else {
                 4
+            },
+            mv_columns: if small_window || compact_sidebar {
+                2
+            } else {
+                3
             },
             playlist_columns: if small_window || compact_sidebar {
                 2
@@ -615,6 +623,7 @@ mod tests {
         let wide = layout(1480.0);
         assert_eq!(wide.sidebar_width, 229.0);
         assert_eq!(wide.album_columns, 4);
+        assert_eq!(wide.mv_columns, 3);
         assert_eq!(wide.playlist_columns, 4);
         assert_eq!(wide.quick_columns, 3);
         assert!((wide.width - 1480.0).abs() < 0.01);
@@ -625,18 +634,21 @@ mod tests {
         let medium = layout(1000.0);
         assert_eq!(medium.sidebar_width, 205.0);
         assert_eq!(medium.album_columns, 4);
+        assert_eq!(medium.mv_columns, 3);
         assert_eq!(medium.playlist_columns, 4);
         assert_eq!(medium.content_padding_x, 34.0);
 
         let compact = layout(900.0);
         assert_eq!(compact.sidebar_width, 81.0);
         assert_eq!(compact.album_columns, 2);
+        assert_eq!(compact.mv_columns, 2);
         assert_eq!(compact.playlist_columns, 2);
         assert_eq!(compact.content_padding_x, 25.0);
 
         let small = layout(640.0);
         assert_eq!(small.sidebar_width, 81.0);
         assert_eq!(small.album_columns, 2);
+        assert_eq!(small.mv_columns, 2);
         assert_eq!(small.playlist_columns, 2);
         assert_eq!(small.quick_columns, 2);
         assert_eq!(small.titlebar_height, 50.0);

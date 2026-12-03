@@ -8,7 +8,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -18,6 +18,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::Notify;
 
 use reyalpcisum_core::library::model::Lyric;
+use reyalpcisum_core::library::queue::QueueSnapshot;
 use reyalpcisum_core::player::controller::{
     PlayerController, PlayerControllerCommand, PlayerControllerEvent,
 };
@@ -26,7 +27,9 @@ use reyalpcisum_core::player::mpris::MprisBridge;
 use reyalpcisum_core::service::music::MusicService;
 
 use super::host::ActiveView;
+use super::queue_store;
 use super::runtime as tokio_scope;
+use super::settings_store::autoplay_queue_on_start;
 use super::state::{osd_mode, ProgressState, SharedState};
 use super::tray;
 use super::volume::VolumeState;
@@ -55,6 +58,12 @@ struct PlaybackRuntime {
     /// 待发布到 MPRIS 的 latest 音量；UI 立即刷新，D-Bus 端防抖。
     mpris_volume: Option<u32>,
     mpris_volume_at: Option<Instant>,
+    /// 最近一次成功落盘的队列快照；用于跳过无变化的写入。
+    saved_queue: QueueSnapshot,
+    /// 本轮是否收到过队列事件；未置位时连快照都不导出。
+    queue_dirty: bool,
+    /// MV 覆盖层打开时拒绝任何会启动音乐播放的命令。
+    mv_active: Arc<AtomicBool>,
 }
 
 /// 播放循环的唤醒源。命令、MPRIS、加载结果与 bus 事件都是即时唤醒；
@@ -79,6 +88,7 @@ pub(super) async fn run(
     commands: UnboundedReceiver<PlayerControllerCommand>,
     osd_wakeup: Arc<Notify>,
     osd_epoch: Arc<AtomicU64>,
+    mv_active: Arc<AtomicBool>,
     cx: &mut AsyncApp,
 ) {
     let (mut controller, events) = match PlayerController::new(service) {
@@ -98,6 +108,14 @@ pub(super) async fn run(
             return;
         }
     };
+
+    // 队列恢复必须在 MPRIS 建桥之前完成，让初始快照反映恢复后的状态。
+    if let Some(snapshot) = queue_store::load() {
+        tokio_scope::scope(async {
+            controller.restore_queue(snapshot);
+        })
+        .await;
+    }
 
     // MPRIS 是可选能力：D-Bus 获取失败（例如已有同名实例）时只记录，
     // 不影响主播放器。
@@ -128,10 +146,26 @@ pub(super) async fn run(
         osd_epoch,
         mpris_volume: None,
         mpris_volume_at: None,
+        saved_queue: controller.queue().snapshot(),
+        queue_dirty: false,
+        mv_active,
     };
     runtime
         .publish_snapshot(&controller, mpris.as_ref(), cx)
         .await;
+
+    // 默认不自动播放；只有设置开启且恢复出的队列非空时才启动。
+    if autoplay_queue_on_start() && !controller.queue().song_ids().is_empty() {
+        let command = if controller.current_song().is_some() {
+            PlayerControllerCommand::Resume
+        } else {
+            // 队列存在但从未开始播放：Next 会把游标落到第一首。
+            PlayerControllerCommand::Next
+        };
+        if let Err(error) = tokio_scope::scope(controller.handle(command)).await {
+            runtime.report_error(error.to_string(), cx);
+        }
+    }
 
     // 所有唤醒源都是事件驱动；暂停 / Idle 且 OSD 关闭时不设置定时器。
     let load_wakeup = controller.load_wakeup();
@@ -296,6 +330,9 @@ impl PlaybackRuntime {
         command: PlayerControllerCommand,
         cx: &mut AsyncApp,
     ) {
+        if self.mv_active.load(Ordering::Relaxed) && starts_music_playback(&command) {
+            return;
+        }
         if let Err(error) = tokio_scope::scope(controller.handle(command)).await {
             self.report_error(error.to_string(), cx);
         }
@@ -335,6 +372,7 @@ impl PlaybackRuntime {
             self.flush_mpris_volume(bridge).await;
         }
         sync_osd(&self.shared, &self.progress, &self.osd_epoch, osd_sync, cx);
+        self.persist_queue(controller);
         self.mpris_volume_deadline()
     }
 
@@ -375,7 +413,9 @@ impl PlaybackRuntime {
             &self.volume,
             &self.view,
             &self.tray,
-            PlayerControllerEvent::CurrentSongChanged { song_id: None },
+            PlayerControllerEvent::CurrentSongChanged {
+                song_id: controller.current_song(),
+            },
             cx,
         );
         publish(
@@ -406,7 +446,9 @@ impl PlaybackRuntime {
             &self.volume,
             &self.view,
             &self.tray,
-            PlayerControllerEvent::ShuffleChanged { enabled: false },
+            PlayerControllerEvent::ShuffleChanged {
+                enabled: controller.is_shuffled(),
+            },
             cx,
         );
         publish(
@@ -446,6 +488,9 @@ impl PlaybackRuntime {
                 }
                 continue;
             }
+            if queue_event(&event) {
+                self.queue_dirty = true;
+            }
             if let Some(bridge) = mpris {
                 if let Err(error) = tokio_scope::scope(bridge.apply_event(&event)).await {
                     eprintln!("Publishing MPRIS event failed: {error}");
@@ -461,6 +506,19 @@ impl PlaybackRuntime {
                 cx,
             );
         }
+    }
+
+    /// 只在队列事件置脏后导出快照；内容与上次落盘一致时跳过写文件。
+    fn persist_queue(&mut self, controller: &PlayerController) {
+        if !self.queue_dirty {
+            return;
+        }
+        let snapshot = controller.queue().snapshot();
+        if snapshot != self.saved_queue {
+            queue_store::save(&snapshot);
+            self.saved_queue = snapshot;
+        }
+        self.queue_dirty = false;
     }
 
     /// 在防抖窗口结束后把 latest 音量写到 MPRIS；没有待发值或还没到期时为空操作。
@@ -503,6 +561,32 @@ impl PlaybackRuntime {
             cx,
         );
     }
+}
+
+/// 只有会改变持久化队列状态的事件才需要触发落盘。
+/// MV 打开时，这些命令会重新加载或启动音频，必须拒绝；音量/设备/停止等安全命令放行。
+fn starts_music_playback(command: &PlayerControllerCommand) -> bool {
+    matches!(
+        command,
+        PlayerControllerCommand::PlayQueue { .. }
+            | PlayerControllerCommand::PlayQueueAt { .. }
+            | PlayerControllerCommand::PlaySong { .. }
+            | PlayerControllerCommand::JumpTo { .. }
+            | PlayerControllerCommand::Next
+            | PlayerControllerCommand::Previous
+            | PlayerControllerCommand::Resume
+            | PlayerControllerCommand::TogglePlayPause
+    )
+}
+
+fn queue_event(event: &PlayerControllerEvent) -> bool {
+    matches!(
+        event,
+        PlayerControllerEvent::QueueChanged { .. }
+            | PlayerControllerEvent::CurrentSongChanged { .. }
+            | PlayerControllerEvent::RepeatModeChanged { .. }
+            | PlayerControllerEvent::ShuffleChanged { .. }
+    )
 }
 
 /// `SetVolume` 只保留本轮最后一个值，其他命令按原顺序跟随。
@@ -815,6 +899,7 @@ fn timeline_from_lyric(lyric: &Lyric) -> Vec<TimelineLine> {
 mod tests {
     use super::*;
     use reyalpcisum_core::library::model::LyricLine;
+    use reyalpcisum_core::library::queue::RepeatMode;
     use reyalpcisum_core::player::model::TrackInfo;
 
     #[test]
@@ -847,6 +932,39 @@ mod tests {
     #[test]
     fn empty_lyric_yields_empty_timeline() {
         assert!(timeline_from_lyric(&Lyric::default()).is_empty());
+    }
+
+    #[test]
+    fn only_queue_events_mark_the_queue_dirty() {
+        let queue_events = [
+            PlayerControllerEvent::QueueChanged {
+                song_ids: Arc::new(vec![1]),
+            },
+            PlayerControllerEvent::CurrentSongChanged { song_id: Some(1) },
+            PlayerControllerEvent::RepeatModeChanged {
+                mode: RepeatMode::One,
+            },
+            PlayerControllerEvent::ShuffleChanged { enabled: true },
+        ];
+        for event in queue_events {
+            assert!(queue_event(&event), "{event:?} should mark the queue dirty");
+        }
+
+        let other_events = [
+            PlayerControllerEvent::PositionChanged {
+                position: Duration::from_secs(1),
+            },
+            PlayerControllerEvent::VolumeChanged { volume: 50 },
+            PlayerControllerEvent::StateChanged {
+                state: PlaybackState::Idle,
+            },
+        ];
+        for event in other_events {
+            assert!(
+                !queue_event(&event),
+                "{event:?} must not mark the queue dirty"
+            );
+        }
     }
 
     #[test]

@@ -1,0 +1,2174 @@
+//! 应用内 MV 播放层。
+//!
+//! 覆盖层是跟随主窗口生命周期的独立 `Entity`：异步加载、GStreamer 命令与
+//! 帧转换为 `RenderImage` 都由这里的前台任务驱动。高频帧只保留 current +
+//! retiring 两张，旧纹理在下一帧渲染时释放，不写入任何全局状态。
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::assets::IconName;
+use gpui::base::StyledExt as _;
+use gpui::component::tooltip::Tooltip;
+use gpui::component::Icon;
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    canvas, div, img, point, px, relative, AnyElement, AsyncApp, BoxShadow, Context, DispatchPhase,
+    Entity, EventEmitter, FontWeight, Hitbox, HitboxBehavior, InteractiveElement as _, IntoElement,
+    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    ParentElement as _, Render, RenderImage, ScrollHandle, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, Subscription, Task, WeakEntity, Window,
+};
+use reyalpcisum_core::player::controller::PlayerControllerCommand;
+use reyalpcisum_core::player::model::PlaybackState;
+use reyalpcisum_core::player::video::{
+    MvVideoCommand, MvVideoEvent, MvVideoFrame, MvVideoPlayer, MV_AUTO_MAX_HEIGHT,
+};
+use reyalpcisum_core::service::catalog::{
+    ArtistMv, MvDetail, MvDetailRequest, MvStream, MvUrlRequest, SimiMvRequest,
+};
+use reyalpcisum_core::service::music::MusicService;
+use rust_i18n::t;
+use tokio::sync::mpsc::{self, Receiver, UnboundedReceiver, UnboundedSender};
+
+use super::component::{mv_card, MvCardTone};
+use super::format::{format_count, format_date};
+use super::image_cache::BoundedImageCache;
+use super::metrics as m;
+use super::player::volume_icon;
+use super::runtime;
+use super::smooth_scroll::SmoothScroll;
+use super::state::format_duration;
+use super::volume::{VolumeDragSource, VolumeState};
+
+const POSITION_INTERVAL: Duration = Duration::from_millis(100);
+
+const PAGE_PADDING_X: f32 = 48.0;
+const VIDEO_MAX_WIDTH: f32 = 980.0;
+const VIDEO_MIN_WIDTH: f32 = 240.0;
+/// 视频高度最多占视口高度的比例，给下方标题与「更多视频」留出空间。
+const VIDEO_VIEWPORT_HEIGHT_RATIO: f32 = 0.72;
+
+const TOP_BAR_HEIGHT: f32 = 64.0;
+const TOP_BAR_PADDING_X: f32 = 24.0;
+const TOP_BAR_GAP: f32 = 14.0;
+const BACK_BUTTON_SIZE: f32 = 36.0;
+const BACK_ICON_SIZE: f32 = 18.0;
+const TOP_TITLE_SIZE: f32 = 17.0;
+
+const CONTENT_TOP_GAP: f32 = 20.0;
+const CONTENT_BOTTOM_GAP: f32 = 48.0;
+const CONTENT_SECTION_GAP: f32 = 24.0;
+
+const META_INNER_GAP: f32 = 6.0;
+const TITLE_SIZE: f32 = 24.0;
+const ARTIST_SIZE: f32 = 14.0;
+const META_SIZE: f32 = 12.0;
+const DESCRIPTION_SIZE: f32 = 13.0;
+const DESCRIPTION_MAX_LINES: usize = 2;
+
+const MORE_TITLE_SIZE: f32 = 18.0;
+const MORE_GAP: f32 = 19.0;
+const MORE_MIN_CARD: f32 = 160.0;
+const MORE_MAX_ITEMS: usize = 10;
+const MORE_COLUMNS_MIN: usize = 2;
+const MORE_COLUMNS_MAX: usize = 5;
+
+const CONTROL_BAR_HEIGHT: f32 = 48.0;
+const CONTROL_BAR_PADDING_X: f32 = 16.0;
+const CONTROL_BAR_GAP: f32 = 12.0;
+const TRACK_HIT_HEIGHT: f32 = 20.0;
+const TRACK_HEIGHT: f32 = 4.0;
+const TIME_TEXT_SIZE: f32 = 11.0;
+const TIME_MIN_WIDTH: f32 = 38.0;
+const PLAY_BUTTON_SIZE: f32 = 32.0;
+const PLAY_ICON_SIZE: f32 = 18.0;
+const CENTER_PLAY_SIZE: f32 = 64.0;
+const CENTER_PLAY_ICON_SIZE: f32 = 26.0;
+const VOLUME_ICON_SIZE: f32 = 18.0;
+const VOLUME_SLIDER_WIDTH: f32 = 72.0;
+/// 视频太窄时隐藏音量滑条，保留图标、进度与全屏按钮。
+const VOLUME_SLIDER_MIN_VIDEO_WIDTH: f32 = 560.0;
+const CONTROL_ICON_SIZE: f32 = 16.0;
+const CONTROL_ICON_BUTTON_SIZE: f32 = 30.0;
+const QUALITY_MENU_WIDTH: f32 = 128.0;
+const QUALITY_MENU_GAP: f32 = 6.0;
+const QUALITY_ITEM_HEIGHT: f32 = 30.0;
+const QUALITY_TEXT_SIZE: f32 = 11.0;
+const RETRY_HEIGHT: f32 = 34.0;
+const RETRY_PADDING_X: f32 = 16.0;
+
+/// 关闭请求由覆盖层发出，窗口级 `AppView` 负责真正隐藏覆盖层。
+pub(super) enum MvPlayerEvent {
+    CloseRequested,
+    OpenDescription,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum MvPhase {
+    #[default]
+    Closed,
+    Loading,
+    Ready,
+    Failed(String),
+}
+
+/// 「更多视频」区块的加载状态，与主视频播放状态互不影响。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum MvRelatedPhase {
+    #[default]
+    Idle,
+    Loading,
+    Ready,
+    Failed,
+}
+
+/// 覆盖层内部命令。所有 GStreamer 调用都集中在同一个前台任务里。
+enum MvCommand {
+    Open {
+        id: u64,
+        generation: u64,
+        device: Option<String>,
+        quality: Option<u32>,
+    },
+    Close,
+    Loaded {
+        generation: u64,
+        result: Result<(MvDetail, MvStream), String>,
+    },
+    TogglePlayback {
+        generation: u64,
+    },
+    Seek {
+        position: Duration,
+        generation: u64,
+    },
+    SetQuality {
+        resolution: Option<u32>,
+        generation: u64,
+    },
+    QualityLoaded {
+        mv_generation: u64,
+        request: u64,
+        position: Duration,
+        autoplay: bool,
+        result: Result<MvStream, String>,
+    },
+    ReloadRelated {
+        id: u64,
+        generation: u64,
+    },
+    RelatedLoaded {
+        generation: u64,
+        result: Result<Vec<ArtistMv>, String>,
+    },
+}
+
+pub(super) struct MvPlayerView {
+    images: Entity<BoundedImageCache>,
+    smooth_scroll: Entity<SmoothScroll>,
+    volume: Entity<VolumeState>,
+    music_commands: UnboundedSender<PlayerControllerCommand>,
+    output_device: Option<String>,
+    commands: UnboundedSender<MvCommand>,
+    request_generation: u64,
+    phase: MvPhase,
+    mv_id: Option<u64>,
+    detail: Option<MvDetail>,
+    frame: Option<Arc<RenderImage>>,
+    retiring_frame: Option<Arc<RenderImage>>,
+    position: Duration,
+    duration: Duration,
+    state: PlaybackState,
+    error: Option<String>,
+    scrubbing: bool,
+    scrub_position: Duration,
+    video_fullscreen: bool,
+    quality: Option<u32>,
+    quality_menu_open: bool,
+    quality_generation: u64,
+    scroll: ScrollHandle,
+    related: Vec<ArtistMv>,
+    related_phase: MvRelatedPhase,
+    _volume_subscription: Subscription,
+    _task: Task<()>,
+}
+
+impl EventEmitter<MvPlayerEvent> for MvPlayerView {}
+
+impl MvPlayerView {
+    pub(super) fn new(
+        cx: &mut Context<Self>,
+        service: MusicService,
+        images: Entity<BoundedImageCache>,
+        volume: Entity<VolumeState>,
+        smooth_scroll: Entity<SmoothScroll>,
+        music_commands: UnboundedSender<PlayerControllerCommand>,
+        output_device: Option<String>,
+    ) -> Self {
+        let (commands, command_rx) = mpsc::unbounded_channel();
+        let command_tx = commands.clone();
+        // 音量变化（滑条拖动、播放条回传、键盘调节）都需要刷新 MV 页滑条。
+        let volume_subscription = cx.observe(&volume, |_, _, cx| cx.notify());
+        let mut view = Self {
+            images,
+            smooth_scroll,
+            volume: volume.clone(),
+            music_commands,
+            output_device,
+            commands,
+            request_generation: 0,
+            phase: MvPhase::Closed,
+            mv_id: None,
+            detail: None,
+            frame: None,
+            retiring_frame: None,
+            position: Duration::ZERO,
+            duration: Duration::ZERO,
+            state: PlaybackState::Idle,
+            error: None,
+            scrubbing: false,
+            scrub_position: Duration::ZERO,
+            video_fullscreen: false,
+            quality: None,
+            quality_menu_open: false,
+            quality_generation: 0,
+            scroll: ScrollHandle::new(),
+            related: Vec::new(),
+            related_phase: MvRelatedPhase::Idle,
+            _volume_subscription: volume_subscription,
+            _task: Task::ready(()),
+        };
+        view._task = cx.spawn(async move |this, cx| {
+            run(this, cx, service, volume, command_rx, command_tx).await;
+        });
+        view
+    }
+
+    pub(super) fn open(&mut self, id: u64, cx: &mut Context<Self>) {
+        // 双保险：即使调用方漏发 Stop，也不让音乐继续发声。
+        let _ = self.music_commands.send(PlayerControllerCommand::Stop);
+        let first_open = matches!(self.phase, MvPhase::Closed);
+        if first_open {
+            self.quality = None;
+        }
+        self.quality_menu_open = false;
+        self.request_generation = self.request_generation.wrapping_add(1);
+        let generation = self.request_generation;
+        self.mv_id = Some(id);
+        self.phase = MvPhase::Loading;
+        self.detail = None;
+        self.error = None;
+        self.position = Duration::ZERO;
+        self.duration = Duration::ZERO;
+        self.state = PlaybackState::Loading;
+        self.scrubbing = false;
+        self.scrub_position = Duration::ZERO;
+        self.video_fullscreen = false;
+        self.related.clear();
+        self.related_phase = MvRelatedPhase::Loading;
+        // 上一次滚动的弹簧动画可能还在运行，先把目标拉回顶部。
+        let _ = self
+            .smooth_scroll
+            .update(cx, |smooth, _| smooth.cancel_animation("mv-page"));
+        self.scroll.set_offset(point(px(0.0), px(0.0)));
+        self.clear_frames(cx);
+        let _ = self.commands.send(MvCommand::Open {
+            id,
+            generation,
+            device: self.output_device.clone(),
+            quality: self.quality,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn close(&mut self, cx: &mut Context<Self>) {
+        self.request_generation = self.request_generation.wrapping_add(1);
+        let _ = self.commands.send(MvCommand::Close);
+        self.phase = MvPhase::Closed;
+        self.mv_id = None;
+        self.detail = None;
+        self.error = None;
+        self.position = Duration::ZERO;
+        self.duration = Duration::ZERO;
+        self.state = PlaybackState::Idle;
+        self.scrubbing = false;
+        self.scrub_position = Duration::ZERO;
+        self.video_fullscreen = false;
+        self.quality = None;
+        self.quality_menu_open = false;
+        self.related.clear();
+        self.related_phase = MvRelatedPhase::Idle;
+        let _ = self
+            .smooth_scroll
+            .update(cx, |smooth, _| smooth.cancel_animation("mv-page"));
+        self.scroll.set_offset(point(px(0.0), px(0.0)));
+        self.clear_frames(cx);
+        cx.notify();
+    }
+
+    pub(super) fn set_output_device(&mut self, device: Option<String>) {
+        self.output_device = device;
+    }
+
+    pub(super) fn is_video_fullscreen(&self) -> bool {
+        self.video_fullscreen
+    }
+
+    pub(super) fn toggle_video_fullscreen(&mut self, cx: &mut Context<Self>) {
+        self.video_fullscreen = !self.video_fullscreen;
+        cx.notify();
+    }
+
+    pub(super) fn exit_video_fullscreen(&mut self, cx: &mut Context<Self>) {
+        if self.video_fullscreen {
+            self.video_fullscreen = false;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn description(&self) -> Option<(String, String)> {
+        let detail = self.detail.as_ref()?;
+        if detail.description.trim().is_empty() {
+            return None;
+        }
+        let title = if detail.name.is_empty() {
+            t!("common.unknown_title").to_string()
+        } else {
+            detail.name.clone()
+        };
+        Some((title, detail.description.clone()))
+    }
+
+    fn toggle_quality_menu(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.phase, MvPhase::Ready) {
+            return;
+        }
+        self.quality_menu_open = !self.quality_menu_open;
+        cx.notify();
+    }
+
+    fn select_quality(&mut self, resolution: Option<u32>, cx: &mut Context<Self>) {
+        if !matches!(self.phase, MvPhase::Ready) {
+            return;
+        }
+        self.quality_menu_open = false;
+        if self.quality == resolution {
+            cx.notify();
+            return;
+        }
+        self.quality = resolution;
+        self.quality_generation = self.quality_generation.wrapping_add(1);
+        self.phase = MvPhase::Loading;
+        self.error = None;
+        let _ = self.commands.send(MvCommand::SetQuality {
+            resolution,
+            generation: self.quality_generation,
+        });
+        cx.notify();
+    }
+
+    fn retry(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.mv_id {
+            self.open(id, cx);
+        }
+    }
+
+    fn open_related(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.mv_id == Some(id) && matches!(self.phase, MvPhase::Ready) {
+            return;
+        }
+        self.open(id, cx);
+    }
+
+    fn reload_related(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.mv_id else {
+            return;
+        };
+        self.related_phase = MvRelatedPhase::Loading;
+        let _ = self.commands.send(MvCommand::ReloadRelated {
+            id,
+            generation: self.request_generation,
+        });
+        cx.notify();
+    }
+
+    fn toggle_playback(&mut self) {
+        let _ = self.commands.send(MvCommand::TogglePlayback {
+            generation: self.request_generation,
+        });
+    }
+
+    fn clear_frames(&mut self, cx: &mut Context<Self>) {
+        if let Some(image) = self.retiring_frame.take() {
+            cx.drop_image(image, None);
+        }
+        if let Some(image) = self.frame.take() {
+            cx.drop_image(image, None);
+        }
+    }
+
+    fn set_frame(&mut self, image: Arc<RenderImage>, cx: &mut Context<Self>) {
+        if let Some(old) = self.retiring_frame.take() {
+            cx.drop_image(old, None);
+        }
+        self.retiring_frame = self.frame.take();
+        self.frame = Some(image);
+        cx.notify();
+    }
+
+    fn flush_retiring_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(image) = self.retiring_frame.take() {
+            cx.drop_image(image, Some(window));
+        }
+    }
+
+    fn scrub_target(&self, fraction: f32) -> Duration {
+        Duration::from_secs_f32(self.duration.as_secs_f32() * fraction.clamp(0.0, 1.0))
+    }
+
+    fn update_scrub(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        if self.duration.is_zero() {
+            return;
+        }
+        self.scrubbing = true;
+        self.scrub_position = self.scrub_target(fraction);
+        cx.notify();
+    }
+
+    fn commit_scrub(&mut self, cx: &mut Context<Self>) {
+        if !self.scrubbing {
+            return;
+        }
+        self.scrubbing = false;
+        self.position = self.scrub_position;
+        let _ = self.commands.send(MvCommand::Seek {
+            position: self.scrub_position,
+            generation: self.request_generation,
+        });
+        cx.notify();
+    }
+
+    fn play_label(&self) -> (IconName, String) {
+        match self.state {
+            PlaybackState::Playing => (IconName::Pause, t!("mv.pause").to_string()),
+            PlaybackState::Ended => (IconName::RotateCcw, t!("mv.replay").to_string()),
+            _ => (IconName::Play, t!("mv.play").to_string()),
+        }
+    }
+}
+
+impl Render for MvPlayerView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.flush_retiring_frame(window, cx);
+
+        if matches!(self.phase, MvPhase::Closed) {
+            return div().into_any_element();
+        }
+
+        let scroll_handle = self.scroll.clone();
+        self.smooth_scroll.update(cx, |smooth, _| {
+            smooth.register_area("mv-page", scroll_handle);
+        });
+
+        let s = m::ui_scale(window);
+        let viewport = window.viewport_size();
+        if self.video_fullscreen {
+            let stage = self.render_stage(
+                viewport.width.as_f32(),
+                s,
+                true,
+                viewport.width.as_f32(),
+                cx,
+            );
+            return div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(m::immersive_background())
+                .overflow_hidden()
+                .child(stage)
+                .into_any_element();
+        }
+        let padding_x = px(PAGE_PADDING_X * s).as_f32();
+        let available_width = (viewport.width.as_f32() - padding_x * 2.0).max(0.0);
+        let video_width = px(VIDEO_MAX_WIDTH * s)
+            .as_f32()
+            .min(available_width)
+            .min(viewport.height.as_f32() * VIDEO_VIEWPORT_HEIGHT_RATIO * 16.0 / 9.0)
+            .max(px(VIDEO_MIN_WIDTH * s).as_f32());
+        let content_ref = if s > 0.0 {
+            video_width / s
+        } else {
+            VIDEO_MAX_WIDTH
+        };
+
+        let mut content = div()
+            .w(px(video_width))
+            .v_flex()
+            .mx_auto()
+            .gap(px(CONTENT_SECTION_GAP * s))
+            .child(self.render_stage(video_width, s, false, video_width, cx));
+        if let Some(meta) = self.render_meta(s, cx) {
+            content = content.child(meta);
+        }
+        content = content.child(self.render_related(content_ref, s, viewport.width.as_f32(), cx));
+
+        let scroll = div()
+            .id("mv-page-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                window.start_window_move();
+            })
+            .track_scroll(&self.scroll)
+            .scrollbar_width(px(0.0))
+            .child(
+                div()
+                    .w_full()
+                    .v_flex()
+                    .items_center()
+                    .pt(px((TOP_BAR_HEIGHT + CONTENT_TOP_GAP) * s))
+                    .px(px(PAGE_PADDING_X * s))
+                    .pb(px(CONTENT_BOTTOM_GAP * s))
+                    .child(content),
+            );
+
+        let top_bar = self.render_top_bar(s, cx);
+
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(m::immersive_background())
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                window.start_window_move();
+            })
+            .child(div().relative().size_full().child(scroll).child(top_bar))
+            .into_any_element()
+    }
+}
+
+impl MvPlayerView {
+    fn render_top_bar(&self, s: f32, cx: &mut Context<Self>) -> AnyElement {
+        let px = move |value: f32| gpui::px(value * s);
+        let text = move |value: f32| gpui::px(value * s + 3.0);
+        let line = move |value: f32| gpui::px((value * s + 3.0) * 1.3);
+        let title = match &self.detail {
+            Some(detail) if !detail.name.is_empty() => detail.name.clone(),
+            Some(_) => t!("common.unknown_title").to_string(),
+            None => t!("mv.title").to_string(),
+        };
+
+        let back = div()
+            .id("mv-back")
+            .size(px(BACK_BUTTON_SIZE))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .cursor_pointer()
+            .active(|style| style.opacity(0.82))
+            .aria_label(t!("mv.back").to_string())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(MvPlayerEvent::CloseRequested)))
+            .child(
+                Icon::new(IconName::ChevronLeft)
+                    .w(px(BACK_ICON_SIZE))
+                    .h(px(BACK_ICON_SIZE))
+                    .text_color(m::immersive_text()),
+            );
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(px(TOP_BAR_HEIGHT))
+            .flex()
+            .items_center()
+            .gap(px(TOP_BAR_GAP))
+            .px(px(TOP_BAR_PADDING_X))
+            .bg(m::immersive_background())
+            .child(back)
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .text_size(text(TOP_TITLE_SIZE))
+                    .line_height(line(TOP_TITLE_SIZE))
+                    .font_weight(FontWeight(650.0))
+                    .text_color(m::immersive_text())
+                    .child(title),
+            )
+            .into_any_element()
+    }
+
+    fn render_stage(
+        &self,
+        width: f32,
+        s: f32,
+        fullscreen: bool,
+        controls_width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let px = move |value: f32| gpui::px(value * s);
+        let text = move |value: f32| gpui::px(value * s + 3.0);
+        let line = move |value: f32| gpui::px((value * s + 3.0) * 1.35);
+
+        let content: AnyElement = if let Some(frame) = self.frame.clone() {
+            img(frame)
+                .size_full()
+                .object_fit(ObjectFit::Contain)
+                .into_any_element()
+        } else if let Some(detail) = &self.detail {
+            if detail.cover_url.is_empty() {
+                mv_placeholder(px)
+            } else {
+                img(crate::app::image_url::mv_hero(&detail.cover_url))
+                    .image_cache(&self.images)
+                    .id(("mv-stage-cover", detail.id))
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .with_loading(|| div().size_full().bg(m::cover_default()).into_any_element())
+                    .with_fallback(move || mv_placeholder(px))
+                    .into_any_element()
+            }
+        } else {
+            mv_placeholder(px)
+        };
+
+        let overlay: Option<AnyElement> = match &self.phase {
+            MvPhase::Loading => Some(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .text_size(text(META_SIZE))
+                            .text_color(m::alpha(0xFFFFFFB0))
+                            .child(t!("mv.loading").to_string()),
+                    )
+                    .into_any_element(),
+            ),
+            MvPhase::Failed(message) => Some(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(CONTROL_BAR_GAP))
+                    .px(px(24.0))
+                    .child(
+                        div()
+                            .max_w(px(640.0))
+                            .text_center()
+                            .line_clamp(3)
+                            .text_size(text(META_SIZE))
+                            .line_height(line(META_SIZE))
+                            .text_color(m::alpha(0xFFFFFFD0))
+                            .child(t!("mv.failed", message = message).to_string()),
+                    )
+                    .child(retry_button("mv-retry", s, cx))
+                    .into_any_element(),
+            ),
+            MvPhase::Ready => (self.state != PlaybackState::Playing).then(|| {
+                let (icon, label) = (IconName::Play, t!("mv.play").to_string());
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("mv-center-play")
+                            .size(px(CENTER_PLAY_SIZE))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(m::blue())
+                            .cursor_pointer()
+                            .active(|style| style.opacity(0.86))
+                            .aria_label(label)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_playback();
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(icon)
+                                    .w(px(CENTER_PLAY_ICON_SIZE))
+                                    .h(px(CENTER_PLAY_ICON_SIZE))
+                                    .text_color(m::primary_foreground()),
+                            ),
+                    )
+                    .into_any_element()
+            }),
+            MvPhase::Closed => None,
+        };
+
+        let mut stage = div()
+            .relative()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .bg(m::color(0x000000))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(content);
+        stage = if fullscreen {
+            stage.size_full()
+        } else {
+            stage
+                .w(px(width))
+                .aspect_ratio(16.0 / 9.0)
+                .rounded(gpui::px(m::radius_lg().as_f32() * s))
+        };
+        if let Some(overlay) = overlay {
+            stage = stage.child(overlay);
+        }
+        if matches!(self.phase, MvPhase::Ready) {
+            stage = stage.child(self.render_controls(controls_width, s, cx));
+        }
+        stage.into_any_element()
+    }
+
+    /// 控制条只锚定在视频底部；`render_stage` 里以绝对定位叠加。
+    fn render_controls(&self, width: f32, s: f32, cx: &mut Context<Self>) -> AnyElement {
+        let px = move |value: f32| gpui::px(value * s);
+        let text = move |value: f32| gpui::px(value * s + 3.0);
+        let line = move |value: f32| gpui::px((value * s + 3.0) * 1.35);
+
+        let position = if self.scrubbing {
+            self.scrub_position
+        } else {
+            self.position
+        };
+        let ratio = if self.duration.is_zero() {
+            0.0
+        } else {
+            (position.as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0)
+        };
+        let volume_ratio = self.volume.read(cx).ratio();
+        let volume_percent = self.volume.read(cx).percent();
+
+        let view = cx.entity().downgrade();
+        let track = div()
+            .relative()
+            .h(px(TRACK_HIT_HEIGHT))
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(TRACK_HEIGHT))
+                    .rounded_full()
+                    .bg(m::alpha(0xFFFFFF33))
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(relative(ratio))
+                            .rounded_full()
+                            .bg(m::blue()),
+                    ),
+            )
+            .child(
+                canvas(
+                    move |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                    move |_, hitbox, window, _| {
+                        register_mv_scrub_pointer(window, &view, &hitbox);
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+
+        let time_style = div()
+            .flex_shrink_0()
+            .min_w(px(TIME_MIN_WIDTH))
+            .text_size(text(TIME_TEXT_SIZE))
+            .line_height(line(TIME_TEXT_SIZE))
+            .text_color(m::alpha(0xFFFFFFB0));
+
+        let (icon, label) = self.play_label();
+        let play = div()
+            .id("mv-play")
+            .size(px(PLAY_BUTTON_SIZE))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .cursor_pointer()
+            .active(|style| style.opacity(0.72))
+            .aria_label(label)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_playback();
+                cx.notify();
+            }))
+            .child(
+                Icon::new(icon)
+                    .w(px(PLAY_ICON_SIZE))
+                    .h(px(PLAY_ICON_SIZE))
+                    .text_color(m::immersive_text()),
+            );
+
+        let volume_slider = {
+            let volume_entity = self.volume.clone();
+            div()
+                .id("mv-volume")
+                .relative()
+                .w(px(VOLUME_SLIDER_WIDTH))
+                .h(px(TRACK_HIT_HEIGHT))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .active(|style| style.opacity(0.86))
+                .tooltip(move |window, cx| {
+                    Tooltip::new(t!("player.volume", volume = volume_percent).to_string())
+                        .build(window, cx)
+                })
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(px(TRACK_HEIGHT))
+                        .rounded_full()
+                        .bg(m::alpha(0xFFFFFF33))
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(relative(volume_ratio))
+                                .rounded_full()
+                                .bg(m::immersive_text()),
+                        ),
+                )
+                .child({
+                    canvas(
+                        move |bounds, window, _| {
+                            window.insert_hitbox(bounds, HitboxBehavior::Normal)
+                        },
+                        move |_, hitbox, window, _| {
+                            register_mv_volume_pointer(window, &volume_entity, &hitbox);
+                        },
+                    )
+                    .absolute()
+                    .inset_0()
+                })
+        };
+
+        let quality_label = self
+            .quality
+            .map(|height| format!("{height}P"))
+            .unwrap_or_else(|| t!("mv.quality.auto").to_string());
+        let quality_heights = self
+            .detail
+            .as_ref()
+            .map(MvDetail::resolution_heights)
+            .unwrap_or_default();
+        let mut quality_menu = div()
+            .absolute()
+            .right_0()
+            .bottom(px(CONTROL_ICON_BUTTON_SIZE + QUALITY_MENU_GAP))
+            .w(px(QUALITY_MENU_WIDTH))
+            .v_flex()
+            .gap(px(2.0))
+            .p(px(6.0))
+            .rounded(m::radius_md())
+            .border_1()
+            .border_color(m::border_black())
+            .bg(m::dark_surface())
+            .shadow(vec![
+                BoxShadow::new(px(0.0), px(4.0), m::alpha(0x0000002E)).blur_radius(px(12.0))
+            ])
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(quality_menu_item(
+                0,
+                t!("mv.quality.auto").to_string(),
+                self.quality.is_none(),
+                s,
+                cx.listener(|this, _, _, cx| this.select_quality(None, cx)),
+            ));
+        for height in quality_heights {
+            quality_menu = quality_menu.child(quality_menu_item(
+                height as u64,
+                format!("{height}P"),
+                self.quality == Some(height),
+                s,
+                cx.listener(move |this, _, _, cx| this.select_quality(Some(height), cx)),
+            ));
+        }
+
+        let quality = div()
+            .relative()
+            .flex_shrink_0()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id("mv-quality")
+                    .h(px(CONTROL_ICON_BUTTON_SIZE))
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(m::radius_sm())
+                    .cursor_pointer()
+                    .active(|style| style.opacity(0.72))
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(t!("mv.quality").to_string()).build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_quality_menu(cx)))
+                    .text_size(text(QUALITY_TEXT_SIZE))
+                    .line_height(line(QUALITY_TEXT_SIZE))
+                    .text_color(m::immersive_text())
+                    .child(quality_label),
+            )
+            .when(self.quality_menu_open, |el| el.child(quality_menu));
+
+        let video_fullscreen = self.video_fullscreen;
+        let fullscreen = div()
+            .id("mv-fullscreen")
+            .size(px(CONTROL_ICON_BUTTON_SIZE))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .cursor_pointer()
+            .active(|style| style.opacity(0.72))
+            .tooltip(move |window, cx| {
+                let label = if video_fullscreen {
+                    t!("immersive.exit_fullscreen").to_string()
+                } else {
+                    t!("immersive.enter_fullscreen").to_string()
+                };
+                Tooltip::new(label).build(window, cx)
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_video_fullscreen(cx)))
+            .child(
+                Icon::new(if video_fullscreen {
+                    IconName::Minimize2
+                } else {
+                    IconName::Fullscreen
+                })
+                .w(px(CONTROL_ICON_SIZE))
+                .h(px(CONTROL_ICON_SIZE))
+                .text_color(m::immersive_text()),
+            );
+
+        let show_slider = width >= VOLUME_SLIDER_MIN_VIDEO_WIDTH * s;
+
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .h(px(CONTROL_BAR_HEIGHT))
+            .px(px(CONTROL_BAR_PADDING_X))
+            .flex()
+            .items_center()
+            .gap(px(CONTROL_BAR_GAP))
+            .bg(m::alpha(0x000000A6))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(play)
+            .child(time_style.child(format_duration(position)))
+            .child(track)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .min_w(px(TIME_MIN_WIDTH))
+                    .text_size(text(TIME_TEXT_SIZE))
+                    .line_height(line(TIME_TEXT_SIZE))
+                    .text_color(m::alpha(0xFFFFFFB0))
+                    .child(format_duration(self.duration)),
+            )
+            .child(
+                div().flex_shrink_0().child(
+                    Icon::new(volume_icon(volume_percent))
+                        .w(px(VOLUME_ICON_SIZE))
+                        .h(px(VOLUME_ICON_SIZE))
+                        .text_color(m::immersive_text()),
+                ),
+            )
+            .when(show_slider, |el| el.child(volume_slider))
+            .child(quality)
+            .child(fullscreen)
+            .into_any_element()
+    }
+
+    fn render_meta(&self, s: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let detail = self.detail.as_ref()?;
+        let px = move |value: f32| gpui::px(value * s);
+        let text = move |value: f32| gpui::px(value * s + 3.0);
+        let line = move |value: f32, factor: f32| gpui::px((value * s + 3.0) * factor);
+
+        let title = if detail.name.is_empty() {
+            t!("common.unknown_title").to_string()
+        } else {
+            detail.name.clone()
+        };
+
+        let mut block = div().w_full().v_flex().gap(px(META_INNER_GAP)).child(
+            div()
+                .w_full()
+                .truncate()
+                .text_size(text(TITLE_SIZE))
+                .line_height(line(TITLE_SIZE, 1.3))
+                .font_weight(FontWeight(650.0))
+                .text_color(m::immersive_text())
+                .child(title),
+        );
+
+        if !detail.artist_name.is_empty() {
+            block = block.child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_size(text(ARTIST_SIZE))
+                    .line_height(line(ARTIST_SIZE, 1.35))
+                    .text_color(m::alpha(0xFFFFFF9E))
+                    .child(detail.artist_name.clone()),
+            );
+        }
+
+        let mut meta_items: Vec<String> = Vec::new();
+        if detail.play_count > 0 {
+            meta_items.push(t!("mv.views", count = format_count(detail.play_count)).to_string());
+        }
+        if let Some(date) = mv_publish_date(&detail.publish_time) {
+            meta_items.push(date);
+        }
+        if !meta_items.is_empty() {
+            block = block.child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_size(text(META_SIZE))
+                    .line_height(line(META_SIZE, 1.35))
+                    .text_color(m::alpha(0xFFFFFFB0))
+                    .child(meta_items.join(" · ")),
+            );
+        }
+
+        if !detail.description.is_empty() {
+            block = block.child(
+                div()
+                    .id("mv-description")
+                    .w_full()
+                    .line_clamp(DESCRIPTION_MAX_LINES)
+                    .text_ellipsis()
+                    .max_h(gpui::px(
+                        (DESCRIPTION_SIZE * s + 3.0) * 1.5 * DESCRIPTION_MAX_LINES as f32,
+                    ))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.emit(MvPlayerEvent::OpenDescription);
+                    }))
+                    .text_size(text(DESCRIPTION_SIZE))
+                    .line_height(line(DESCRIPTION_SIZE, 1.5))
+                    .text_color(m::alpha(0xFFFFFFB0))
+                    .child(detail.description.clone()),
+            );
+        }
+
+        Some(block.into_any_element())
+    }
+
+    fn render_related(
+        &self,
+        content_ref: f32,
+        s: f32,
+        viewport_width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let px = move |value: f32| gpui::px(value * s);
+        let text = move |value: f32| gpui::px(value * s + 3.0);
+        let line = move |value: f32, factor: f32| gpui::px((value * s + 3.0) * factor);
+
+        let heading = div()
+            .w_full()
+            .text_size(text(MORE_TITLE_SIZE))
+            .line_height(line(MORE_TITLE_SIZE, 1.3))
+            .font_weight(FontWeight(650.0))
+            .text_color(m::immersive_text())
+            .child(t!("mv.more").to_string());
+
+        let muted_text = |label: String| {
+            div()
+                .w_full()
+                .text_size(text(META_SIZE))
+                .line_height(line(META_SIZE, 1.35))
+                .text_color(m::alpha(0xFFFFFF9E))
+                .child(label)
+                .into_any_element()
+        };
+
+        let body: AnyElement = match &self.related_phase {
+            MvRelatedPhase::Idle | MvRelatedPhase::Loading => {
+                muted_text(t!("mv.more_loading").to_string())
+            }
+            MvRelatedPhase::Failed => div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(CONTROL_BAR_GAP))
+                .child(
+                    div()
+                        .text_size(text(META_SIZE))
+                        .line_height(line(META_SIZE, 1.35))
+                        .text_color(m::alpha(0xFFFFFF9E))
+                        .child(t!("mv.more_failed").to_string()),
+                )
+                .child(retry_button("mv-related-retry", s, cx))
+                .into_any_element(),
+            MvRelatedPhase::Ready => {
+                let current = self.mv_id;
+                let items: Vec<&ArtistMv> = self
+                    .related
+                    .iter()
+                    .filter(|mv| Some(mv.id) != current)
+                    .take(MORE_MAX_ITEMS)
+                    .collect();
+                if items.is_empty() {
+                    muted_text(t!("mv.more_empty").to_string())
+                } else {
+                    // 窄窗口与主内容页保持一致：≤900 降到 4 列，≤650 降到 2 列。
+                    let max_columns = if viewport_width <= 650.0 {
+                        2
+                    } else if viewport_width <= 900.0 {
+                        4
+                    } else {
+                        MORE_COLUMNS_MAX
+                    };
+                    let columns = related_columns(content_ref, MORE_GAP, MORE_MIN_CARD)
+                        .min(max_columns)
+                        .max(MORE_COLUMNS_MIN);
+                    // 内容宽度由 `ui_scale` 决定，而 `mv_card` 内部会再乘一次
+                    // `window_scale`；这里按实际像素反算参考稿宽度，避免两套缩放
+                    // 不一致时宽窗口提前掉列。
+                    let content_actual = content_ref * s;
+                    let gap_actual = MORE_GAP * s;
+                    let card_actual = ((content_actual
+                        - gap_actual * columns.saturating_sub(1) as f32)
+                        / columns as f32)
+                        .max(1.0);
+                    let card_ref = card_actual / m::window_scale_amount().max(f32::EPSILON);
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(MORE_GAP))
+                        .children(items.into_iter().map(|mv| {
+                            let id = mv.id;
+                            mv_card(&self.images, mv, card_ref, MvCardTone::Overlay)
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.open_related(id, cx)),
+                                )
+                        }))
+                        .into_any_element()
+                }
+            }
+        };
+
+        div()
+            .w_full()
+            .v_flex()
+            .gap(px(CONTROL_BAR_GAP))
+            .child(heading)
+            .child(body)
+            .into_any_element()
+    }
+}
+
+fn retry_button(id: &'static str, s: f32, cx: &mut Context<MvPlayerView>) -> AnyElement {
+    let px = move |value: f32| gpui::px(value * s);
+    let text = move |value: f32| gpui::px(value * s + 3.0);
+    div()
+        .id(id)
+        .h(px(RETRY_HEIGHT))
+        .px(px(RETRY_PADDING_X))
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(m::blue())
+        .text_color(m::primary_foreground())
+        .text_size(text(META_SIZE))
+        .font_weight(FontWeight(600.0))
+        .cursor_pointer()
+        .active(|style| style.opacity(0.86))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |this, _, _, cx| match id {
+            "mv-related-retry" => this.reload_related(cx),
+            _ => this.retry(cx),
+        }))
+        .child(t!("mv.retry").to_string())
+        .into_any_element()
+}
+
+fn quality_menu_item(
+    id: u64,
+    label: String,
+    selected: bool,
+    s: f32,
+    handler: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    let px = move |value: f32| gpui::px(value * s);
+    let text = move |value: f32| gpui::px(value * s + 3.0);
+    div()
+        .id(("mv-quality-option", id))
+        .h(px(QUALITY_ITEM_HEIGHT))
+        .w_full()
+        .px(px(10.0))
+        .flex()
+        .items_center()
+        .rounded(m::radius_sm())
+        .cursor_pointer()
+        .active(|style| style.opacity(0.82))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(handler)
+        .text_size(text(QUALITY_TEXT_SIZE))
+        .text_color(m::immersive_text())
+        .when(selected, |el| el.bg(m::blue_soft()).text_color(m::blue()))
+        .when(!selected, |el| {
+            el.hover(|style| style.bg(m::alpha(0xFFFFFF14)))
+        })
+        .child(label)
+        .into_any_element()
+}
+
+fn mv_placeholder(px: impl Fn(f32) -> gpui::Pixels) -> AnyElement {
+    div()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(m::cover_default())
+        .text_size(px(18.0))
+        .text_color(m::secondary())
+        .child("▷")
+        .into_any_element()
+}
+
+/// 与播放条拖动一致：按下开始预览，窗口内任意位置继续跟手，松手时才 seek。
+fn register_mv_scrub_pointer(
+    window: &mut Window,
+    view: &WeakEntity<MvPlayerView>,
+    hitbox: &Hitbox,
+) {
+    let left = hitbox.bounds.left().as_f32();
+    let width = hitbox.bounds.size.width.as_f32().max(1.0);
+    let fraction_at = move |x: f32| ((x - left) / width).clamp(0.0, 1.0);
+
+    let down_hitbox = hitbox.clone();
+    let down_view = view.clone();
+    window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+        if phase != DispatchPhase::Bubble
+            || event.button != MouseButton::Left
+            || !down_hitbox.is_hovered(window)
+        {
+            return;
+        }
+        let fraction = fraction_at(event.position.x.as_f32());
+        let _ = down_view.update(cx, |this, cx| this.update_scrub(fraction, cx));
+        cx.stop_propagation();
+    });
+
+    let move_view = view.clone();
+    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+        let scrubbing = move_view
+            .read_with(cx, |this, _| this.scrubbing)
+            .unwrap_or(false);
+        if phase != DispatchPhase::Bubble || !scrubbing {
+            return;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
+            let _ = move_view.update(cx, |this, cx| this.commit_scrub(cx));
+            return;
+        }
+        let fraction = fraction_at(event.position.x.as_f32());
+        let _ = move_view.update(cx, |this, cx| this.update_scrub(fraction, cx));
+    });
+
+    let up_view = view.clone();
+    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+        let scrubbing = up_view
+            .read_with(cx, |this, _| this.scrubbing)
+            .unwrap_or(false);
+        if phase != DispatchPhase::Bubble || event.button != MouseButton::Left || !scrubbing {
+            return;
+        }
+        let fraction = fraction_at(event.position.x.as_f32());
+        let _ = up_view.update(cx, |this, cx| {
+            this.update_scrub(fraction, cx);
+            this.commit_scrub(cx);
+        });
+    });
+
+    let exit_view = view.clone();
+    window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+        if phase != DispatchPhase::Bubble {
+            return;
+        }
+        let _ = exit_view.update(cx, |this, cx| this.commit_scrub(cx));
+    });
+}
+
+/// 横向音量滑条：按下即设定，拖动按 x 换算比例，松手提交最终值。
+fn register_mv_volume_pointer(window: &mut Window, volume: &Entity<VolumeState>, hitbox: &Hitbox) {
+    let left = hitbox.bounds.left().as_f32();
+    let width = hitbox.bounds.size.width.as_f32().max(1.0);
+    let ratio_at = move |x: f32| ((x - left) / width).clamp(0.0, 1.0);
+
+    let down_hitbox = hitbox.clone();
+    let down_volume = volume.clone();
+    window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+        if phase != DispatchPhase::Bubble
+            || event.button != MouseButton::Left
+            || !down_hitbox.is_hovered(window)
+        {
+            return;
+        }
+        let ratio = ratio_at(event.position.x.as_f32());
+        down_volume.update(cx, |state, cx| {
+            state.begin_drag(VolumeDragSource::Mv, ratio, cx)
+        });
+        cx.stop_propagation();
+    });
+
+    let move_volume = volume.clone();
+    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+        if phase != DispatchPhase::Bubble || !move_volume.read(cx).dragging() {
+            return;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
+            move_volume.update(cx, |state, cx| state.end_drag(VolumeDragSource::Mv, cx));
+            return;
+        }
+        let ratio = ratio_at(event.position.x.as_f32());
+        move_volume.update(cx, |state, cx| {
+            state.drag_to(VolumeDragSource::Mv, ratio, cx)
+        });
+    });
+
+    let up_volume = volume.clone();
+    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+        if phase != DispatchPhase::Bubble
+            || event.button != MouseButton::Left
+            || !up_volume.read(cx).dragging()
+        {
+            return;
+        }
+        let ratio = ratio_at(event.position.x.as_f32());
+        up_volume.update(cx, |state, cx| {
+            state.drag_to(VolumeDragSource::Mv, ratio, cx);
+            state.end_drag(VolumeDragSource::Mv, cx);
+        });
+    });
+
+    let exit_volume = volume.clone();
+    window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+        if phase != DispatchPhase::Bubble {
+            return;
+        }
+        exit_volume.update(cx, |state, cx| state.cancel_drag(cx));
+    });
+}
+
+/// 旧播放器必须在后台线程释放：`MvVideoPlayer::Drop` 会停止管线并 join worker，
+/// 不能发生在 GPUI 前台任务里。这里只负责把所有权移出主线程，不等待 drop 完成。
+struct PlayerSlot(Option<MvVideoPlayer>);
+
+impl PlayerSlot {
+    fn new() -> Self {
+        Self(None)
+    }
+
+    fn as_ref(&self) -> Option<&MvVideoPlayer> {
+        self.0.as_ref()
+    }
+
+    fn replace(&mut self, player: MvVideoPlayer) {
+        release_player_async(self.0.replace(player));
+    }
+
+    fn release(&mut self) {
+        release_player_async(self.0.take());
+    }
+}
+
+impl Drop for PlayerSlot {
+    fn drop(&mut self) {
+        release_player_async(self.0.take());
+    }
+}
+
+fn release_player_async(player: Option<MvVideoPlayer>) {
+    let Some(player) = player else {
+        return;
+    };
+    std::thread::spawn(move || drop(player));
+}
+
+async fn run(
+    this: WeakEntity<MvPlayerView>,
+    cx: &mut AsyncApp,
+    service: MusicService,
+    volume: Entity<VolumeState>,
+    mut commands: UnboundedReceiver<MvCommand>,
+    command_tx: UnboundedSender<MvCommand>,
+) {
+    let mut player = PlayerSlot::new();
+    let mut events: Option<UnboundedReceiver<MvVideoEvent>> = None;
+    let mut frames: Option<Receiver<MvVideoFrame>> = None;
+    let mut generation = 0u64;
+    let mut current_id: Option<u64> = None;
+    let mut state = PlaybackState::Idle;
+    let mut last_position = Duration::ZERO;
+    let mut last_duration = Duration::ZERO;
+    // seek 后 FLUSH 完成前 query_position 仍可能返回旧值；短暂保持目标位置，避免进度条回跳。
+    let mut seek_target: Option<(Duration, Instant)> = None;
+    let mut output_device: Option<String> = None;
+    // 进度 deadline 跨循环保留：视频帧会频繁唤醒 select 并取消定时器，
+    // 只在最长 33ms 后重建会让 100ms 的 tick 永远无法到期。
+    let mut next_tick: Option<Instant> = None;
+
+    loop {
+        if state.is_playing() {
+            let now = Instant::now();
+            match next_tick {
+                None => next_tick = Some(now + POSITION_INTERVAL),
+                Some(deadline) if now >= deadline => {
+                    if let Some(player) = player.as_ref() {
+                        publish_position(
+                            &this,
+                            cx,
+                            generation,
+                            player,
+                            &mut last_position,
+                            &mut last_duration,
+                            &mut seek_target,
+                        );
+                    }
+                    next_tick = Some(now + POSITION_INTERVAL);
+                }
+                _ => {}
+            }
+        } else {
+            next_tick = None;
+        }
+
+        let tick = if state.is_playing() {
+            next_tick.map(|deadline| {
+                cx.background_executor()
+                    .timer(deadline.saturating_duration_since(Instant::now()))
+            })
+        } else {
+            None
+        };
+
+        tokio::select! {
+            command = commands.recv() => {
+                let Some(command) = command else { break };
+                match command {
+                    MvCommand::Open { id, generation: next_generation, device, quality } => {
+                        generation = next_generation;
+                        current_id = Some(id);
+                        output_device = device;
+                        player.release();
+                        events = None;
+                        frames = None;
+                        state = PlaybackState::Loading;
+                        last_position = Duration::ZERO;
+                        last_duration = Duration::ZERO;
+                        seek_target = None;
+                        spawn_load(cx, service.clone(), command_tx.clone(), id, generation, quality);
+                        spawn_load_related(cx, service.clone(), command_tx.clone(), id, generation);
+                    }
+                    MvCommand::Close => {
+                        generation = 0;
+                        current_id = None;
+                        player.release();
+                        events = None;
+                        frames = None;
+                        seek_target = None;
+                        state = PlaybackState::Idle;
+                    }
+                    MvCommand::SetQuality { resolution, generation: request } => {
+                        let Some(id) = current_id else { continue };
+                        let candidates = this
+                            .read_with(cx, |view, _| {
+                                view.detail
+                                    .as_ref()
+                                    .map(|detail| mv_candidates(detail, resolution))
+                                    .unwrap_or_default()
+                            })
+                            .unwrap_or_default();
+                        if candidates.is_empty() {
+                            let message = t!("mv.error_no_resolution").to_string();
+                            player.release();
+                            events = None;
+                            frames = None;
+                            state = PlaybackState::Failed(message.clone());
+                            update_view(&this, cx, generation, |view, cx| {
+                                view.phase = MvPhase::Failed(message.clone());
+                                view.error = Some(message.clone());
+                                view.state = PlaybackState::Failed(message);
+                                cx.notify();
+                            });
+                            continue;
+                        }
+                        spawn_quality_load(
+                            cx,
+                            service.clone(),
+                            command_tx.clone(),
+                            id,
+                            generation,
+                            request,
+                            candidates,
+                            last_position,
+                            state.is_playing(),
+                        );
+                    }
+                    MvCommand::QualityLoaded {
+                        mv_generation,
+                        request,
+                        position,
+                        autoplay,
+                        result,
+                    } => {
+                        if mv_generation != generation {
+                            continue;
+                        }
+                        let current = this
+                            .read_with(cx, |view, _| {
+                                view.request_generation == mv_generation
+                                    && view.quality_generation == request
+                            })
+                            .unwrap_or(false);
+                        if !current {
+                            continue;
+                        }
+                        match result {
+                            Ok(stream) => {
+                                state = PlaybackState::Loading;
+                                let switched = player
+                                    .as_ref()
+                                    .ok_or_else(|| "MV 播放器不可用".to_string())
+                                    .and_then(|player| {
+                                        player
+                                            .handle(&MvVideoCommand::Switch {
+                                                url: stream.url,
+                                                position,
+                                                autoplay,
+                                            })
+                                            .map_err(|error| error.to_string())
+                                    });
+                                match switched {
+                                    Ok(()) => {
+                                        last_position = position;
+                                        seek_target = if position.is_zero() {
+                                            None
+                                        } else {
+                                            Some((
+                                                position,
+                                                Instant::now() + Duration::from_secs(1),
+                                            ))
+                                        };
+                                        update_view(&this, cx, generation, |view, cx| {
+                                            view.position = position;
+                                            view.error = None;
+                                            view.phase = MvPhase::Ready;
+                                            view.state = PlaybackState::Loading;
+                                            cx.notify();
+                                        });
+                                    }
+                                    Err(message) => {
+                                        player.release();
+                                        events = None;
+                                        frames = None;
+                                        state = PlaybackState::Failed(message.clone());
+                                        update_view(&this, cx, generation, |view, cx| {
+                                            view.phase = MvPhase::Failed(message.clone());
+                                            view.error = Some(message.clone());
+                                            view.state = PlaybackState::Failed(message);
+                                            cx.notify();
+                                        });
+                                    }
+                                }
+                            }
+                            Err(message) => {
+                                player.release();
+                                events = None;
+                                frames = None;
+                                state = PlaybackState::Failed(message.clone());
+                                update_view(&this, cx, generation, |view, cx| {
+                                    view.phase = MvPhase::Failed(message.clone());
+                                    view.error = Some(message.clone());
+                                    view.state = PlaybackState::Failed(message);
+                                    cx.notify();
+                                });
+                            }
+                        }
+                    }
+                    MvCommand::ReloadRelated { id, generation: target_generation } => {
+                        if target_generation != generation {
+                            continue;
+                        }
+                        spawn_load_related(cx, service.clone(), command_tx.clone(), id, generation);
+                    }
+                    MvCommand::RelatedLoaded { generation: loaded_generation, result } => {
+                        if loaded_generation != generation {
+                            continue;
+                        }
+                        update_view(&this, cx, loaded_generation, |view, cx| {
+                            match result {
+                                Ok(items) => {
+                                    view.related = items;
+                                    view.related_phase = MvRelatedPhase::Ready;
+                                }
+                                Err(_) => {
+                                    view.related.clear();
+                                    view.related_phase = MvRelatedPhase::Failed;
+                                }
+                            }
+                            cx.notify();
+                        });
+                    }
+                    MvCommand::Loaded { generation: loaded_generation, result } => {
+                        if loaded_generation != generation {
+                            continue;
+                        }
+                        // 视图可能已经递增代际但命令尚未送达；先确认它仍是当前请求，
+                        // 避免旧 MV 短暂启动播放器并出声。
+                        let current = this
+                            .read_with(cx, |view, _| {
+                                view.request_generation == loaded_generation
+                            })
+                            .unwrap_or(false);
+                        if !current {
+                            continue;
+                        }
+                        match result {
+                            Ok((detail, stream)) => {
+                                let initial_volume = volume
+                                    .read_with(cx, |state, _| state.percent());
+                                match MvVideoPlayer::new(initial_volume, output_device.clone()) {
+                                    Ok((new_player, event_receiver, frame_receiver)) => {
+                                        if let Err(error) = new_player.handle(&MvVideoCommand::Load {
+                                            url: stream.url,
+                                        }) {
+                                            let message = error.to_string();
+                                            release_player_async(Some(new_player));
+                                            update_view(&this, cx, generation, |view, cx| {
+                                                view.phase = MvPhase::Failed(message.clone());
+                                                view.error = Some(message.clone());
+                                                view.state = PlaybackState::Failed(message);
+                                                cx.notify();
+                                            });
+                                            continue;
+                                        }
+                                        player.replace(new_player);
+                                        events = Some(event_receiver);
+                                        frames = Some(frame_receiver);
+                                        state = PlaybackState::Loading;
+                                        last_position = Duration::ZERO;
+                                        last_duration = Duration::from_millis(detail.duration_ms);
+                                        seek_target = None;
+                                        update_view(&this, cx, generation, |view, cx| {
+                                            view.phase = MvPhase::Ready;
+                                            view.detail = Some(detail);
+                                            view.duration = last_duration;
+                                            view.error = None;
+                                            view.state = PlaybackState::Loading;
+                                            cx.notify();
+                                        });
+                                    }
+                                    Err(error) => {
+                                        let message = error.to_string();
+                                        update_view(&this, cx, generation, |view, cx| {
+                                            view.phase = MvPhase::Failed(message.clone());
+                                            view.error = Some(message.clone());
+                                            view.state = PlaybackState::Failed(message);
+                                            cx.notify();
+                                        });
+                                    }
+                                }
+                            }
+                            Err(message) => {
+                                update_view(&this, cx, generation, |view, cx| {
+                                    view.phase = MvPhase::Failed(message.clone());
+                                    view.error = Some(message.clone());
+                                    view.state = PlaybackState::Failed(message);
+                                    cx.notify();
+                                });
+                            }
+                        }
+                    }
+                    MvCommand::TogglePlayback { generation: target_generation } => {
+                        if target_generation != generation {
+                            continue;
+                        }
+                        let Some(player) = player.as_ref() else { continue };
+                        match state {
+                            PlaybackState::Playing => {
+                                if let Err(error) = player.handle(&MvVideoCommand::Pause) {
+                                    report_failure(&this, cx, generation, error.to_string());
+                                } else {
+                                    state = PlaybackState::Paused;
+                                    update_view(&this, cx, generation, |view, cx| {
+                                        view.state = PlaybackState::Paused;
+                                        cx.notify();
+                                    });
+                                }
+                            }
+                            PlaybackState::Paused | PlaybackState::Loading => {
+                                if let Err(error) = player.handle(&MvVideoCommand::Play) {
+                                    report_failure(&this, cx, generation, error.to_string());
+                                } else {
+                                    state = PlaybackState::Playing;
+                                    update_view(&this, cx, generation, |view, cx| {
+                                        view.state = PlaybackState::Playing;
+                                        cx.notify();
+                                    });
+                                }
+                            }
+                            PlaybackState::Ended => {
+                                let seek = player.handle(&MvVideoCommand::Seek {
+                                    position: Duration::ZERO,
+                                });
+                                let play = player.handle(&MvVideoCommand::Play);
+                                if let Err(error) = seek.and(play) {
+                                    report_failure(&this, cx, generation, error.to_string());
+                                } else {
+                                    state = PlaybackState::Playing;
+                                    last_position = Duration::ZERO;
+                                    seek_target = Some((
+                                        Duration::ZERO,
+                                        Instant::now() + Duration::from_secs(1),
+                                    ));
+                                    update_view(&this, cx, generation, |view, cx| {
+                                        view.position = Duration::ZERO;
+                                        view.state = PlaybackState::Playing;
+                                        cx.notify();
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    MvCommand::Seek { position, generation: target_generation } => {
+                        if target_generation != generation {
+                            continue;
+                        }
+                        let Some(player) = player.as_ref() else { continue };
+                        if let Err(error) = player.handle(&MvVideoCommand::Seek { position }) {
+                            report_failure(&this, cx, generation, error.to_string());
+                        } else {
+                            last_position = position;
+                            seek_target = Some((
+                                position,
+                                Instant::now() + Duration::from_secs(1),
+                            ));
+                            update_view(&this, cx, generation, |view, cx| {
+                                view.position = position;
+                                cx.notify();
+                            });
+                        }
+                    }
+                }
+            }
+            event = next_event(&mut events) => {
+                let Some(event) = event else {
+                    events = None;
+                    continue;
+                };
+                match event {
+                    MvVideoEvent::StateChanged { state: next } => {
+                        // Load 先 set_state(Null) 会短暂发 Idle；加载期间忽略它，避免闪回。
+                        if matches!(state, PlaybackState::Loading)
+                            && matches!(next, PlaybackState::Idle)
+                        {
+                            continue;
+                        }
+                        if next == state {
+                            continue;
+                        }
+                        state = next.clone();
+                        update_view(&this, cx, generation, |view, cx| {
+                            view.state = next;
+                            cx.notify();
+                        });
+                    }
+                    MvVideoEvent::EndOfStream => {
+                        state = PlaybackState::Ended;
+                        update_view(&this, cx, generation, |view, cx| {
+                            view.state = PlaybackState::Ended;
+                            cx.notify();
+                        });
+                    }
+                    MvVideoEvent::Failed { message } => {
+                        player.release();
+                        events = None;
+                        frames = None;
+                        state = PlaybackState::Failed(message.clone());
+                        update_view(&this, cx, generation, |view, cx| {
+                            view.phase = MvPhase::Failed(message.clone());
+                            view.error = Some(message.clone());
+                            view.state = PlaybackState::Failed(message);
+                            cx.notify();
+                        });
+                    }
+                }
+            }
+            frame = next_frame(&mut frames) => {
+                let Some(frame) = frame else {
+                    frames = None;
+                    continue;
+                };
+                let Some(image) = frame_to_image(frame) else {
+                    continue;
+                };
+                let _ = this.update(cx, |view, cx| {
+                    if view.request_generation == generation {
+                        view.set_frame(image, cx);
+                    } else {
+                        cx.drop_image(image, None);
+                    }
+                });
+            }
+            _ = tick_or_pending(tick) => {
+                if !state.is_playing() {
+                    next_tick = None;
+                    continue;
+                }
+                let now = Instant::now();
+                if next_tick.is_some_and(|deadline| now < deadline) {
+                    continue;
+                }
+                next_tick = Some(now + POSITION_INTERVAL);
+                let Some(player) = player.as_ref() else { continue };
+                publish_position(
+                    &this,
+                    cx,
+                    generation,
+                    player,
+                    &mut last_position,
+                    &mut last_duration,
+                    &mut seek_target,
+                );
+            }
+        }
+    }
+}
+
+fn publish_position(
+    this: &WeakEntity<MvPlayerView>,
+    cx: &mut AsyncApp,
+    generation: u64,
+    player: &MvVideoPlayer,
+    last_position: &mut Duration,
+    last_duration: &mut Duration,
+    seek_target: &mut Option<(Duration, Instant)>,
+) {
+    let raw_position = player.position().unwrap_or(*last_position);
+    let position = match *seek_target {
+        Some((target, until)) if Instant::now() < until => {
+            if raw_position.abs_diff(target) <= Duration::from_millis(400) {
+                *seek_target = None;
+                raw_position
+            } else {
+                target
+            }
+        }
+        Some(_) => {
+            *seek_target = None;
+            raw_position
+        }
+        None => raw_position,
+    };
+    let duration = player
+        .duration()
+        .unwrap_or(*last_duration)
+        .max(*last_duration);
+    if position == *last_position && duration == *last_duration {
+        return;
+    }
+    *last_position = position;
+    *last_duration = duration;
+    update_view(this, cx, generation, |view, cx| {
+        view.position = position;
+        view.duration = duration;
+        cx.notify();
+    });
+}
+
+fn spawn_load(
+    cx: &mut AsyncApp,
+    service: MusicService,
+    commands: UnboundedSender<MvCommand>,
+    id: u64,
+    generation: u64,
+    quality: Option<u32>,
+) {
+    let task = cx.spawn(async move |_| {
+        let result = load_mv(service, id, quality).await;
+        let _ = commands.send(MvCommand::Loaded { generation, result });
+    });
+    task.detach();
+}
+
+fn spawn_quality_load(
+    cx: &mut AsyncApp,
+    service: MusicService,
+    commands: UnboundedSender<MvCommand>,
+    id: u64,
+    mv_generation: u64,
+    request: u64,
+    candidates: Vec<u32>,
+    position: Duration,
+    autoplay: bool,
+) {
+    let task = cx.spawn(async move |_| {
+        let result = resolve_mv_stream(service, id, candidates).await;
+        let _ = commands.send(MvCommand::QualityLoaded {
+            mv_generation,
+            request,
+            position,
+            autoplay,
+            result,
+        });
+    });
+    task.detach();
+}
+
+fn spawn_load_related(
+    cx: &mut AsyncApp,
+    service: MusicService,
+    commands: UnboundedSender<MvCommand>,
+    id: u64,
+    generation: u64,
+) {
+    let task = cx.spawn(async move |_| {
+        let result = runtime::scope(service.similar_mvs(&SimiMvRequest::new(id)))
+            .await
+            .map_err(|error| error.to_string());
+        let _ = commands.send(MvCommand::RelatedLoaded { generation, result });
+    });
+    task.detach();
+}
+
+fn mv_candidates(detail: &MvDetail, quality: Option<u32>) -> Vec<u32> {
+    let mut candidates = Vec::new();
+    if let Some(quality) = quality {
+        candidates.push(quality);
+    }
+    if let Some(auto) = detail.preferred_resolution(MV_AUTO_MAX_HEIGHT) {
+        if !candidates.contains(&auto) {
+            candidates.push(auto);
+        }
+    }
+    for fallback in [MV_AUTO_MAX_HEIGHT, 480] {
+        if !candidates.contains(&fallback) {
+            candidates.push(fallback);
+        }
+    }
+    candidates
+}
+
+async fn load_mv(
+    service: MusicService,
+    id: u64,
+    quality: Option<u32>,
+) -> Result<(MvDetail, MvStream), String> {
+    let detail = runtime::scope(service.mv_detail(&MvDetailRequest::new(id)))
+        .await
+        .map_err(|error| error.to_string())?;
+    let stream = resolve_mv_stream(service, id, mv_candidates(&detail, quality)).await?;
+    Ok((detail, stream))
+}
+
+async fn resolve_mv_stream(
+    service: MusicService,
+    id: u64,
+    candidates: Vec<u32>,
+) -> Result<MvStream, String> {
+    let mut last_error = String::new();
+    for resolution in candidates {
+        match runtime::scope(service.mv_url(&MvUrlRequest::new(id).with_resolution(resolution)))
+            .await
+        {
+            Ok(stream) if !stream.url.trim().is_empty() => return Ok(stream),
+            Ok(_) => last_error = t!("mv.error_empty_url").to_string(),
+            Err(error) => last_error = error.to_string(),
+        }
+    }
+
+    Err(if last_error.is_empty() {
+        t!("mv.error_no_resolution").to_string()
+    } else {
+        last_error
+    })
+}
+
+fn update_view<F>(this: &WeakEntity<MvPlayerView>, cx: &mut AsyncApp, generation: u64, update: F)
+where
+    F: FnOnce(&mut MvPlayerView, &mut Context<MvPlayerView>),
+{
+    let _ = this.update(cx, |view, cx| {
+        if view.request_generation != generation {
+            return;
+        }
+        update(view, cx);
+    });
+}
+
+fn report_failure(
+    this: &WeakEntity<MvPlayerView>,
+    cx: &mut AsyncApp,
+    generation: u64,
+    message: String,
+) {
+    update_view(this, cx, generation, |view, cx| {
+        view.phase = MvPhase::Failed(message.clone());
+        view.error = Some(message.clone());
+        view.state = PlaybackState::Failed(message);
+        cx.notify();
+    });
+}
+
+async fn next_event(
+    receiver: &mut Option<UnboundedReceiver<MvVideoEvent>>,
+) -> Option<MvVideoEvent> {
+    match receiver {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn next_frame(receiver: &mut Option<Receiver<MvVideoFrame>>) -> Option<MvVideoFrame> {
+    match receiver {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn tick_or_pending(timer: Option<Task<()>>) {
+    match timer {
+        Some(timer) => timer.await,
+        None => std::future::pending().await,
+    }
+}
+
+fn frame_to_image(frame: MvVideoFrame) -> Option<Arc<RenderImage>> {
+    let buffer =
+        image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(frame.width, frame.height, frame.bytes)?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+}
+
+/// 发布时间展示：空串省略；毫秒时间戳按日期格式化；`YYYY-MM-DD` 前缀取前 10 位；
+/// 其他原样返回。
+fn mv_publish_date(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return match raw.parse::<u64>() {
+            Ok(millis) => format_date(millis),
+            Err(_) => Some(raw.to_string()),
+        };
+    }
+    if let Some(prefix) = raw.get(..10) {
+        let bytes = prefix.as_bytes();
+        if bytes[4] == b'-'
+            && bytes[7] == b'-'
+            && bytes[..4].iter().all(u8::is_ascii_digit)
+            && bytes[5..7].iter().all(u8::is_ascii_digit)
+            && bytes[8..10].iter().all(u8::is_ascii_digit)
+        {
+            return Some(prefix.to_string());
+        }
+    }
+    Some(raw.to_string())
+}
+
+/// 「更多视频」列数：以参考稿单位计算，至少 2 列、最多 5 列。
+fn related_columns(content_width: f32, gap: f32, min_card: f32) -> usize {
+    if content_width <= 0.0 || min_card <= 0.0 {
+        return MORE_COLUMNS_MIN;
+    }
+    let columns = ((content_width + gap) / (min_card + gap)).floor() as usize;
+    columns.clamp(MORE_COLUMNS_MIN, MORE_COLUMNS_MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{mv_candidates, mv_publish_date, related_columns};
+    use reyalpcisum_core::service::catalog::{MvDetail, MvResolution};
+
+    fn detail(resolutions: &[&str]) -> MvDetail {
+        MvDetail {
+            resolutions: resolutions
+                .iter()
+                .map(|resolution| MvResolution {
+                    resolution: (*resolution).to_string(),
+                    br: 0,
+                    size: 0,
+                })
+                .collect(),
+            ..MvDetail::default()
+        }
+    }
+
+    #[test]
+    fn publish_date_handles_empty_timestamp_prefix_and_raw_text() {
+        assert_eq!(mv_publish_date(""), None);
+        assert_eq!(mv_publish_date("   "), None);
+        assert_eq!(
+            mv_publish_date("1715961600000").as_deref(),
+            Some("2024-05-17")
+        );
+        assert_eq!(mv_publish_date("2024-05-18").as_deref(), Some("2024-05-18"));
+        assert_eq!(
+            mv_publish_date("2024-05-18 00:00:00").as_deref(),
+            Some("2024-05-18")
+        );
+        assert_eq!(mv_publish_date("unknown").as_deref(), Some("unknown"));
+    }
+
+    #[test]
+    fn quality_candidates_prefer_fixed_then_auto_then_480() {
+        let detail = detail(&["480", "1080", "720"]);
+        assert_eq!(mv_candidates(&detail, None), vec![720, 480]);
+        assert_eq!(mv_candidates(&detail, Some(1080)), vec![1080, 720, 480]);
+        assert_eq!(mv_candidates(&detail, Some(480)), vec![480, 720]);
+    }
+
+    #[test]
+    fn related_columns_respects_reference_width_and_bounds() {
+        assert_eq!(related_columns(980.0, 19.0, 160.0), 5);
+        assert_eq!(related_columns(100.0, 19.0, 160.0), 2);
+        assert_eq!(related_columns(4000.0, 19.0, 160.0), 5);
+    }
+}

@@ -439,7 +439,7 @@ impl AppView {
                     ),
             )
             .on_click(cx.listener(|this, _, _, cx| {
-                this.go_to_view(NavPage::Profile, None, cx);
+                this.go_to_view(NavPage::Profile, None, None, cx);
             }));
 
         let user_container = div().relative().flex_shrink_0().child(user_button);
@@ -797,7 +797,7 @@ impl AppView {
                     .on_click(cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
                         this.close_user_menu(cx);
-                        this.go_to_view(NavPage::Profile, None, cx);
+                        this.go_to_view(NavPage::Profile, None, None, cx);
                     }))
                     .child(
                         Icon::new(IconName::Settings)

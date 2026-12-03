@@ -4,6 +4,7 @@
 //! 以盖住导航栏和底部播放条。
 
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rust_i18n::t;
@@ -18,9 +19,10 @@ use gpui::{
     canvas, div, img, point, px, relative, size, AnyElement, BoxShadow, Context, DispatchPhase,
     ElementId, Entity, FontWeight, Hitbox, HitboxBehavior, Hsla, InteractiveElement as _,
     IntoElement, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, ParentElement as _, Size, StatefulInteractiveElement as _, StyleRefinement,
-    Styled as _, StyledImage as _, Subscription, Window,
+    ObjectFit, ParentElement as _, SharedString, Size, StatefulInteractiveElement as _,
+    StyleRefinement, Styled as _, StyledImage as _, Subscription, Window,
 };
+use reyalpcisum_core::library::model::Lyric;
 use reyalpcisum_core::player::controller::PlayerControllerCommand;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -28,7 +30,7 @@ use super::host::ActiveView;
 use super::metrics as m;
 use super::motion::{motion, set_hovered};
 use super::smooth_scroll::SmoothScroll;
-use super::state::{favorite_for, lyric_segments, ProgressState, SharedState};
+use super::state::{favorite_for, ProgressState, SharedState};
 
 /// 沉浸页辅助按钮的背景/前景色过渡时长（HTML `.overlay-icon-button` 等 180ms）。
 const ICON_MOTION_MS: u64 = 180;
@@ -84,8 +86,19 @@ impl LyricsRowMetrics {
         if self.line_count == 0 {
             return 0.0;
         }
-        let rows: f32 = (0..self.line_count).map(|ix| self.item_height(ix)).sum();
-        rows + self.gap * self.line_count.saturating_sub(1) as f32
+        let line_count = self.line_count as f32;
+        let active_extra = if self
+            .active_index
+            .is_some_and(|index| index < self.line_count)
+        {
+            self.active_height - self.inactive_height
+        } else {
+            0.0
+        };
+        self.inactive_height * line_count
+            + 2.0 * self.padding
+            + self.gap * self.line_count.saturating_sub(1) as f32
+            + active_extra
     }
 
     fn item_sizes(self) -> Vec<Size<gpui::Pixels>> {
@@ -158,11 +171,10 @@ fn transition_lyric_row(
     active_font: f32,
     lyric_font: f32,
     scale: f32,
-    ease: &Easing,
+    policy: &Transition,
     window: &mut Window,
     cx: &mut gpui::App,
 ) -> LyricRowStyle {
-    let policy = || Transition::new(Duration::from_millis(180)).easing(ease.clone());
     let active = role == LyricRowRole::Active;
     let target_color = if active {
         m::immersive_text()
@@ -173,30 +185,42 @@ fn transition_lyric_row(
     };
     LyricRowStyle {
         color: transition(
-            format!("immersive-lyric-color-{index}"),
+            (
+                ElementId::named_usize("immersive-lyric-color", index),
+                "value",
+            ),
             target_color,
-            policy(),
+            policy.clone(),
             window,
             cx,
         ),
         shift: transition(
-            format!("immersive-lyric-shift-{index}"),
+            (
+                ElementId::named_usize("immersive-lyric-shift", index),
+                "value",
+            ),
             if active { 4.0 * scale } else { 0.0 },
-            policy(),
+            policy.clone(),
             window,
             cx,
         ),
         size: transition(
-            format!("immersive-lyric-size-{index}"),
+            (
+                ElementId::named_usize("immersive-lyric-size", index),
+                "value",
+            ),
             if active { active_font } else { lyric_font },
-            policy(),
+            policy.clone(),
             window,
             cx,
         ),
         weight: transition(
-            format!("immersive-lyric-weight-{index}"),
+            (
+                ElementId::named_usize("immersive-lyric-weight", index),
+                "value",
+            ),
             if active { 700.0 } else { 580.0 },
-            policy(),
+            policy.clone(),
             window,
             cx,
         ),
@@ -220,6 +244,8 @@ pub(super) struct ImmersiveLyricsView {
     centered_lyric: Option<usize>,
     active_lyric_index: Option<usize>,
     follow_anim: Option<LyricsFollowAnim>,
+    row_metrics_cache: Option<(LyricsRowMetrics, Rc<Vec<Size<gpui::Pixels>>>)>,
+    line_texts_cache: Option<(Arc<Lyric>, Rc<Vec<SharedString>>)>,
 }
 
 impl ImmersiveLyricsView {
@@ -243,7 +269,37 @@ impl ImmersiveLyricsView {
             centered_lyric: None,
             active_lyric_index: None,
             follow_anim: None,
+            row_metrics_cache: None,
+            line_texts_cache: None,
         }
+    }
+
+    fn cached_item_sizes(&mut self, metrics: LyricsRowMetrics) -> Rc<Vec<Size<gpui::Pixels>>> {
+        if let Some((cached, sizes)) = &self.row_metrics_cache {
+            if *cached == metrics {
+                return Rc::clone(sizes);
+            }
+        }
+        let sizes = Rc::new(metrics.item_sizes());
+        self.row_metrics_cache = Some((metrics, Rc::clone(&sizes)));
+        sizes
+    }
+
+    fn cached_line_texts(&mut self, lyric: &Arc<Lyric>) -> Rc<Vec<SharedString>> {
+        if let Some((cached, texts)) = &self.line_texts_cache {
+            if Arc::ptr_eq(cached, lyric) {
+                return Rc::clone(texts);
+            }
+        }
+        let texts = Rc::new(
+            lyric
+                .lines()
+                .iter()
+                .map(|line| SharedString::from(line.text().to_owned()))
+                .collect::<Vec<_>>(),
+        );
+        self.line_texts_cache = Some((Arc::clone(lyric), Rc::clone(&texts)));
+        texts
     }
 
     /// 用户滚动/按下歌词时中断自动居中；程序化 set_offset 不会产生 ScrollEvent。
@@ -265,14 +321,8 @@ impl gpui::Render for ImmersiveLyricsView {
         let narrow = window.viewport_size().width.as_f32() <= 650.0;
         let position = self.progress.read(cx).position();
         // 借用的 guard 必须在这里释放，后面 transition 需要可变 cx。
-        let (lyric, segments) = {
-            let shared = self.shared.read(cx);
-            let player = shared.player();
-            (
-                player.lyric_arc(),
-                lyric_segments(player, position, cx.reduce_motion()),
-            )
-        };
+        let lyric = self.shared.read(cx).player().lyric_arc();
+        let line_texts = self.cached_line_texts(&lyric);
 
         let active_index = lyric.line_index_at(position);
         let active_font = (window.viewport_size().width.as_f32() * 0.019).clamp(19.0 * s, 24.0 * s);
@@ -338,6 +388,7 @@ impl gpui::Render for ImmersiveLyricsView {
             x2: 0.25,
             y2: 1.0,
         };
+        let lyric_transition = Transition::new(Duration::from_millis(180)).easing(ease.clone());
         // 过渡在这里按绝对行索引推进，虚拟列表闭包只读取本帧快照；
         // 这样动画不再依赖行的可见范围，每帧采样数固定为 O(1)。
         let motion = active_index.map(|index| {
@@ -347,7 +398,7 @@ impl gpui::Render for ImmersiveLyricsView {
                 active_font,
                 lyric_font,
                 s,
-                &ease,
+                &lyric_transition,
                 window,
                 cx,
             );
@@ -358,7 +409,7 @@ impl gpui::Render for ImmersiveLyricsView {
                     active_font,
                     lyric_font,
                     s,
-                    &ease,
+                    &lyric_transition,
                     window,
                     cx,
                 )
@@ -370,7 +421,7 @@ impl gpui::Render for ImmersiveLyricsView {
                     active_font,
                     lyric_font,
                     s,
-                    &ease,
+                    &lyric_transition,
                     window,
                     cx,
                 )
@@ -405,7 +456,7 @@ impl gpui::Render for ImmersiveLyricsView {
             // 也不用独立 spacer（list gap 会在 spacer 和首/末行之间多插一道间距），
             // 而是并入首/末行 item 高度，让留白随内容一起滚动。
             let list_height = metrics.content_height().min(lyrics_max_height);
-            let item_sizes = Rc::new(metrics.item_sizes());
+            let item_sizes = self.cached_item_sizes(metrics);
             v_virtual_list(
                 cx.entity(),
                 "immersive-lyrics-lines",
@@ -415,15 +466,9 @@ impl gpui::Render for ImmersiveLyricsView {
                     let mut rows = Vec::with_capacity(visible_range.len());
                     for ix in visible_range {
                         let line = &lyric.lines()[ix];
-                        let active = active_index == Some(ix);
                         let role = lyric_row_role(ix, active_index);
-                        let text_element: AnyElement = if active && !segments.current.is_empty() {
-                            div()
-                                .child(format!("{}{}", segments.current, segments.pending))
-                                .into_any_element()
-                        } else {
-                            div().child(line.text().to_string()).into_any_element()
-                        };
+                        let text_element: AnyElement =
+                            div().child(line_texts[ix].clone()).into_any_element();
                         // 活跃行及其前后行使用 render 中采样的快照；其余行静态。
                         let (color, shift, size, weight) = motion
                             .and_then(|motion| motion.style_for(ix))
@@ -1562,6 +1607,32 @@ mod tests {
         let metrics = metrics(Some(1), 3);
         let rows: f32 = (0..3).map(|ix| metrics.row_height(ix)).sum();
         assert_eq!(metrics.content_height(), rows + 2.0 * 280.0 + 2.0 * 19.0);
+    }
+
+    #[test]
+    fn content_height_formula_matches_item_sum_for_all_active_positions() {
+        for line_count in [0usize, 1, 2, 7, 100] {
+            let candidates = [None, Some(0), Some(line_count.saturating_sub(1)), Some(999)];
+            for active_index in candidates {
+                for (inactive, active, gap, padding) in
+                    [(30.0, 40.0, 19.0, 280.0), (22.5, 28.75, 17.0, 4.0)]
+                {
+                    let metrics = LyricsRowMetrics {
+                        inactive_height: inactive,
+                        active_height: active,
+                        gap,
+                        padding,
+                        active_index,
+                        line_count,
+                    };
+                    let legacy: f32 = (0..line_count)
+                        .map(|index| metrics.item_height(index))
+                        .sum::<f32>()
+                        + gap * line_count.saturating_sub(1) as f32;
+                    assert_eq!(metrics.content_height(), legacy);
+                }
+            }
+        }
     }
 
     #[test]

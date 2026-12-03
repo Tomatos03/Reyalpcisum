@@ -1,0 +1,632 @@
+//! 艺人详情页：头像、真实计数、关注与单曲/专辑/MV 三个区块。
+//!
+//! 所有内容都来自接口；缺少的字段直接省略，不使用演示数据，也不铺背景图。
+
+use rust_i18n::t;
+
+use gpui::assets::IconName;
+use gpui::base::{h_flex, Disableable as _, StyledExt as _};
+use gpui::component::tab::{Tab, TabBar};
+use gpui::component::{ActiveTheme, Icon};
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    div, img, AnyElement, BoxShadow, Context, FontWeight, InteractiveElement as _, IntoElement,
+    ObjectFit, ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
+    Window,
+};
+
+use reyalpcisum_core::service::catalog::CatalogAlbum;
+
+// 参考稿像素在渲染时按窗口大小等比缩放。
+use super::super::format::format_count;
+use super::super::metrics as m;
+use super::super::metrics::sp as px;
+use super::super::state::{ArtistTab, FollowTarget};
+use super::super::{AppView, HomeLoadState};
+
+use crate::app::component::*;
+
+const ARTIST_COVER_SIZE: f32 = 248.0;
+const ARTIST_COVER_SIZE_SMALL: f32 = 200.0;
+const HERO_DESCRIPTION_GAP: f32 = 8.0;
+const HERO_ACTIONS_GAP: f32 = 10.0;
+const BRIEF_MAX_LINES: usize = 3;
+
+fn retry_artist(this: &mut AppView, cx: &mut Context<AppView>) {
+    this.load_artist(cx);
+}
+
+fn retry_artist_songs(this: &mut AppView, cx: &mut Context<AppView>) {
+    this.load_artist_songs(cx);
+}
+
+fn retry_artist_albums(this: &mut AppView, cx: &mut Context<AppView>) {
+    this.load_artist_albums(cx);
+}
+
+fn retry_artist_mvs(this: &mut AppView, cx: &mut Context<AppView>) {
+    this.load_artist_mvs(cx);
+}
+
+fn artist_initial(name: &str) -> String {
+    name.chars()
+        .find(|ch| !ch.is_whitespace())
+        .map(|ch| ch.to_uppercase().collect())
+        .unwrap_or_else(|| "♫".to_string())
+}
+
+/// 方形头像占位：灰底 + 名称首字，深色模式下由 `m::` 自动切换。
+fn artist_placeholder(size: f32, radius: f32, glyph: &str) -> AnyElement {
+    div()
+        .w(px(size))
+        .h(px(size))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(radius))
+        .bg(m::cover_default())
+        .text_size(m::text_px(size * 0.3))
+        .font_weight(FontWeight(650.0))
+        .text_color(m::secondary())
+        .child(glyph.to_string())
+        .into_any_element()
+}
+
+fn hero_button(
+    cx: &mut Context<AppView>,
+    window: &mut Window,
+    id: &'static str,
+    label: &str,
+    primary: bool,
+) -> gpui::component::button::Button {
+    detail_button(cx, window, id, label, primary)
+        .h(px(34.0))
+        .px(px(12.0))
+        .rounded(m::radius_sm())
+}
+
+impl AppView {
+    pub(super) fn render_artist_page(
+        &self,
+        layout: &m::Layout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let body: AnyElement = match self.artist.meta_state {
+            HomeLoadState::Ready => self.render_artist_loaded(layout, window, cx),
+            _ => content_list_state(
+                cx,
+                &self.artist.meta_state,
+                &t!("artist.loading"),
+                ContentEmpty {
+                    glyph: "♪",
+                    title: &t!("artist.load_failed"),
+                    detail: "",
+                    action: None,
+                },
+                "artist-retry",
+                retry_artist,
+                false,
+                ContentSkeleton::Songs {
+                    rows: 4,
+                    small: layout.small,
+                },
+                div().into_any_element(),
+            ),
+        };
+
+        div()
+            .v_flex()
+            .w_full()
+            .max_w(px(980.0))
+            .mx_auto()
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_artist_loaded(
+        &self,
+        layout: &m::Layout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let small = layout.small;
+        let meta = &self.artist.meta;
+        let name = if meta.name.is_empty() {
+            self.navigation.artist_name.clone()
+        } else {
+            meta.name.clone()
+        };
+        let cover_size = if small {
+            ARTIST_COVER_SIZE_SMALL
+        } else {
+            ARTIST_COVER_SIZE
+        };
+        let cover_radius = if small {
+            m::radius_lg().as_f32()
+        } else {
+            m::radius_2xl().as_f32()
+        };
+        let glyph = artist_initial(&name);
+        let cover: AnyElement = match meta.avatar_url.as_deref().filter(|url| !url.is_empty()) {
+            Some(url) => {
+                let fallback = glyph.clone();
+                div()
+                    .w(px(cover_size))
+                    .h(px(cover_size))
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .rounded(px(cover_radius))
+                    .child(
+                        img(crate::app::image_url::hero(url))
+                            .image_cache(&self.images)
+                            .id(("artist-avatar", meta.id))
+                            .w_full()
+                            .h_full()
+                            .rounded(px(cover_radius))
+                            .object_fit(ObjectFit::Cover)
+                            .with_fallback(move || {
+                                artist_placeholder(cover_size, cover_radius, &fallback)
+                            }),
+                    )
+                    .into_any_element()
+            }
+            None => artist_placeholder(cover_size, cover_radius, &glyph),
+        };
+
+        // 只展示接口真实提供的数量，0 项直接省略。
+        let mut meta_parts = Vec::new();
+        if meta.music_count > 0 {
+            meta_parts
+                .push(t!("artist.music_count", count = format_count(meta.music_count)).to_string());
+        }
+        if meta.album_count > 0 {
+            meta_parts
+                .push(t!("artist.album_count", count = format_count(meta.album_count)).to_string());
+        }
+        if meta.mv_count > 0 {
+            meta_parts.push(t!("artist.mv_count", count = format_count(meta.mv_count)).to_string());
+        }
+        let meta_line = meta_parts.join(" · ");
+
+        let hero_padding = if small { 20.0 } else { 28.0 };
+        let hero_gap = if small { 18.0 } else { 32.0 };
+        let content_width =
+            (layout.width - layout.sidebar_width - 2.0 * layout.content_padding_x).min(980.0);
+        let copy_width = (content_width - 2.0 * hero_padding - hero_gap - cover_size).max(0.0);
+        let description_width = copy_width.min(560.0);
+        let brief = meta.brief_desc.trim();
+        let (brief_text, _) = if brief.is_empty() {
+            (String::new(), false)
+        } else {
+            clamp_description(brief, description_width, 14.0, BRIEF_MAX_LINES)
+        };
+        let brief_text = brief_text.trim().to_string();
+        let description_line = m::line_px(17.0).as_f32();
+        let copy_height = px(cover_size).as_f32()
+            - px(hero_padding * 2.0).as_f32()
+            - px(if small { 14.0 } else { 18.0 }).as_f32()
+            - m::line_px(if small { 24.0 } else { 37.0 }).as_f32()
+            - px(HERO_ACTIONS_GAP).as_f32()
+            - px(34.0).as_f32()
+            - px(HERO_DESCRIPTION_GAP).as_f32();
+        // 简介固定最多 3 行；高度预算只用来避免窄窗口下挤爆头像。
+        let brief_lines =
+            ((copy_height / description_line.max(1.0)).floor() as usize).clamp(1, BRIEF_MAX_LINES);
+
+        let target = FollowTarget::Artist(meta.id);
+        let pending = self.search.follow_pending.contains(&target);
+        let followed = self.followed_state(target).unwrap_or(meta.followed);
+        let follow = if pending {
+            FollowState::Pending
+        } else if followed {
+            FollowState::Followed
+        } else {
+            FollowState::Idle
+        };
+        let follow_hovered = self.search.follow_hovered.contains(&target);
+        let id = meta.id;
+        let follow_click = cx.listener(move |this, _, _, cx| this.toggle_follow_artist(id, cx));
+        let follow_hover = cx.listener(move |this, hovered: &bool, _, cx| {
+            let target = FollowTarget::Artist(id);
+            let changed = if *hovered {
+                this.search.follow_hovered.insert(target)
+            } else {
+                this.search.follow_hovered.remove(&target)
+            };
+            if changed {
+                cx.notify();
+            }
+        });
+        let follow_pill = follow_pill(
+            meta.id,
+            "artist",
+            follow,
+            follow_hovered,
+            1.0,
+            cx,
+            Some(Box::new(follow_click)),
+            Some(Box::new(follow_hover)),
+        );
+
+        let has_songs = !self.artist.songs.is_empty();
+        let songs_loading = matches!(self.artist.songs_state, HomeLoadState::Loading);
+        let play_label = if !has_songs && songs_loading {
+            t!("common.loading_songs").to_string()
+        } else {
+            t!("player.play").to_string()
+        };
+        let play = hero_button(cx, window, "artist-play", &play_label, true)
+            .icon(Icon::new(IconName::Play).w(px(11.0)).h(px(11.0)))
+            .disabled(!has_songs)
+            .on_click(cx.listener(|this, _, _, cx| this.play_all_artist(cx)));
+        let shuffle = hero_button(cx, window, "artist-shuffle", &t!("player.shuffle"), false)
+            .icon(Icon::new(IconName::Shuffle).w(px(13.0)).h(px(13.0)))
+            .disabled(!has_songs)
+            .on_click(cx.listener(|this, _, _, cx| this.play_all_artist_shuffled(cx)));
+        let has_details = !meta.description.is_empty()
+            || !meta.brief_desc.is_empty()
+            || !meta.translated_name.is_empty()
+            || !meta.alias.is_empty()
+            || meta.music_count > 0
+            || meta.album_count > 0
+            || meta.mv_count > 0;
+
+        let mut actions = h_flex()
+            .mt(px(HERO_ACTIONS_GAP))
+            .gap(px(8.0))
+            .items_center()
+            .child(play)
+            .child(shuffle)
+            .child(follow_pill);
+        if has_details {
+            actions = actions.child(
+                hero_button(
+                    cx,
+                    window,
+                    "artist-description-more",
+                    &t!("artist.details"),
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.open_description(cx))),
+            );
+        }
+
+        let mut copy = div()
+            .min_w_0()
+            .flex_1()
+            .v_flex()
+            .child(
+                div()
+                    .text_size(m::text_px(10.0))
+                    .text_color(m::muted())
+                    .child(t!("artist.kind").to_string()),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .mt(px(6.0))
+                    .max_w(px(640.0))
+                    .text_size(m::text_px(if small { 22.0 } else { 34.0 }))
+                    .line_height(m::line_px(if small { 24.0 } else { 37.0 }))
+                    .font_weight(FontWeight(720.0))
+                    .text_color(cx.theme().foreground)
+                    .child(name.clone()),
+            );
+        if !meta_line.is_empty() {
+            copy = copy.child(
+                div()
+                    .truncate()
+                    .mt(px(8.0))
+                    .text_size(m::text_px(11.0))
+                    .line_height(m::line_px(11.0))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(meta_line),
+            );
+        }
+        if !brief_text.is_empty() {
+            copy = copy.child(
+                div()
+                    .mt(px(HERO_DESCRIPTION_GAP))
+                    .w_full()
+                    .max_w(px(560.0))
+                    .line_clamp(brief_lines)
+                    .text_ellipsis()
+                    .text_size(m::text_px(11.0))
+                    .line_height(m::line_px(17.0))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(brief_text),
+            );
+        }
+        copy = copy.child(actions);
+
+        let hero = h_flex()
+            .w_full()
+            .items_start()
+            .gap(px(hero_gap))
+            .p(px(hero_padding))
+            .mb(px(48.0))
+            .rounded(m::radius_md())
+            .bg(m::surface_raised())
+            .shadow(vec![
+                BoxShadow::new(px(0.0), px(4.0), m::alpha(0x00000012)).blur_radius(px(14.0))
+            ])
+            .child(cover)
+            .child(copy);
+
+        let tabs = TabBar::new("artist-tabs")
+            .underline()
+            .selected_index(self.artist.tab.index())
+            .children([
+                Tab::new().label(t!("artist.tab_songs").to_string()),
+                Tab::new().label(t!("artist.tab_albums").to_string()),
+                Tab::new().label(t!("artist.tab_mvs").to_string()),
+            ])
+            .on_click(cx.listener(|this, index: &usize, _, cx| {
+                this.select_artist_tab(ArtistTab::from_index(*index), cx);
+            }));
+
+        let content: AnyElement = match self.artist.tab {
+            ArtistTab::Songs => self.render_artist_songs(layout, window, cx),
+            ArtistTab::Albums => self.render_artist_albums(layout, window, cx),
+            ArtistTab::Mvs => self.render_artist_mvs(layout, window, cx),
+        };
+
+        div()
+            .v_flex()
+            .w_full()
+            .child(hero)
+            .child(div().w_full().mb(px(22.0)).child(tabs))
+            .child(div().v_flex().w_full().mb(px(48.0)).child(content))
+            .into_any_element()
+    }
+
+    fn render_artist_songs(
+        &self,
+        layout: &m::Layout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let small = layout.small;
+        let loaded = self.artist.songs.len();
+        if loaded == 0 {
+            return content_list_state(
+                cx,
+                &self.artist.songs_state,
+                &t!("common.loading_songs"),
+                ContentEmpty {
+                    glyph: "♪",
+                    title: &t!("artist.no_songs"),
+                    detail: "",
+                    action: None,
+                },
+                "artist-songs-retry",
+                retry_artist_songs,
+                true,
+                ContentSkeleton::Songs { rows: 6, small },
+                div().into_any_element(),
+            );
+        }
+
+        let tracks = div()
+            .v_flex()
+            .w_full()
+            .child(numbered_song_head(small))
+            .child(numbered_song_table(
+                self,
+                cx,
+                &self.smooth_scroll,
+                window,
+                NumberedSongTable {
+                    id: "artist-songs-virtual",
+                    id_prefix: "artist-song",
+                    scroll: self.scroll.artist_song_scroll.clone(),
+                    small,
+                    rows: loaded,
+                    songs: &self.artist.songs,
+                    show_artist: false,
+                    play: AppView::play_artist_song,
+                },
+            ))
+            .when(self.artist.song_has_more, |el| {
+                el.child(load_more_row(
+                    load_more_button("artist-songs-more", self.artist.songs_more_loading)
+                        .on_click(cx.listener(|this, _, _, cx| this.load_more_artist_songs(cx))),
+                ))
+            })
+            .when(!self.artist.song_has_more, |el| {
+                el.child(load_more_end_row(&t!("load_more.end")))
+            });
+
+        let note = (self.artist.meta.music_count > 0).then(|| {
+            note_text(
+                cx,
+                &t!(
+                    "artist.music_count",
+                    count = format_count(self.artist.meta.music_count)
+                ),
+            )
+            .into_any_element()
+        });
+        div()
+            .v_flex()
+            .w_full()
+            .child(content_section_heading(&t!("artist.tab_songs"), note))
+            .child(tracks)
+            .into_any_element()
+    }
+
+    fn render_artist_albums(
+        &self,
+        layout: &m::Layout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let loaded = self.artist.albums.len();
+        let note = (self.artist.meta.album_count > 0).then(|| {
+            note_text(
+                cx,
+                &t!(
+                    "artist.album_count",
+                    count = format_count(self.artist.meta.album_count)
+                ),
+            )
+            .into_any_element()
+        });
+        let heading = content_section_heading(&t!("artist.tab_albums"), note);
+
+        if loaded == 0 {
+            return div()
+                .v_flex()
+                .w_full()
+                .child(heading)
+                .child(content_list_state(
+                    cx,
+                    &self.artist.albums_state,
+                    &t!("artist.loading_albums"),
+                    ContentEmpty {
+                        glyph: "◉",
+                        title: &t!("artist.no_albums"),
+                        detail: "",
+                        action: None,
+                    },
+                    "artist-albums-retry",
+                    retry_artist_albums,
+                    true,
+                    ContentSkeleton::Grid {
+                        cards: layout.album_columns.max(1) * 2,
+                        columns: layout.album_columns,
+                    },
+                    div().into_any_element(),
+                ))
+                .into_any_element();
+        }
+
+        let albums: &[CatalogAlbum] = &self.artist.albums;
+        let grid = virtual_album_grid_from(
+            self,
+            cx,
+            &self.smooth_scroll,
+            window,
+            VirtualCoverGrid {
+                id: "artist-albums-virtual",
+                id_prefix: "artist-albums",
+                columns: layout.album_columns,
+                max_width: layout.card_width_within(layout.album_columns, 980.0),
+                scroll: self.scroll.artist_album_scroll.clone(),
+            },
+            albums,
+        );
+
+        div()
+            .v_flex()
+            .w_full()
+            .child(heading)
+            .child(grid)
+            .when(self.artist.album_has_more, |el| {
+                el.child(load_more_row(
+                    load_more_button("artist-albums-more", self.artist.albums_more_loading)
+                        .on_click(cx.listener(|this, _, _, cx| this.load_more_artist_albums(cx))),
+                ))
+            })
+            .when(!self.artist.album_has_more, |el| {
+                el.child(load_more_end_row(&t!("load_more.end")))
+            })
+            .into_any_element()
+    }
+
+    fn render_artist_mvs(
+        &self,
+        layout: &m::Layout,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let loaded = self.artist.mvs.len();
+        let note = (self.artist.meta.mv_count > 0).then(|| {
+            note_text(
+                cx,
+                &t!(
+                    "artist.mv_count",
+                    count = format_count(self.artist.meta.mv_count)
+                ),
+            )
+            .into_any_element()
+        });
+        let heading = content_section_heading(&t!("artist.tab_mvs"), note);
+
+        if loaded == 0 {
+            return div()
+                .v_flex()
+                .w_full()
+                .child(heading)
+                .child(content_list_state(
+                    cx,
+                    &self.artist.mvs_state,
+                    &t!("artist.loading_mvs"),
+                    ContentEmpty {
+                        glyph: "▷",
+                        title: &t!("artist.no_mvs"),
+                        detail: "",
+                        action: None,
+                    },
+                    "artist-mvs-retry",
+                    retry_artist_mvs,
+                    true,
+                    ContentSkeleton::Grid {
+                        cards: layout.mv_columns.max(1),
+                        columns: layout.mv_columns,
+                    },
+                    div().into_any_element(),
+                ))
+                .into_any_element();
+        }
+
+        let card_width = layout.card_width_within(layout.mv_columns, 980.0);
+        let grid =
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .gap(px(19.0))
+                .children(self.artist.mvs.iter().map(|mv| {
+                    let id = mv.id;
+                    mv_card(&self.images, mv, card_width, MvCardTone::Page).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            // 让根视图持有焦点，MV 打开后 Esc 始终可用。
+                            this.focus_handle.focus(window, cx);
+                            this.open_mv(id, cx);
+                        },
+                    ))
+                }));
+
+        div()
+            .v_flex()
+            .w_full()
+            .child(heading)
+            .child(grid)
+            .when(self.artist.mv_has_more, |el| {
+                el.child(load_more_row(
+                    load_more_button("artist-mvs-more", self.artist.mvs_more_loading)
+                        .on_click(cx.listener(|this, _, _, cx| this.load_more_artist_mvs(cx))),
+                ))
+            })
+            .when(!self.artist.mv_has_more, |el| {
+                el.child(load_more_end_row(&t!("load_more.end")))
+            })
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::artist_initial;
+
+    #[test]
+    fn artist_initial_uses_first_visible_character() {
+        assert_eq!(artist_initial("  jay chou"), "J");
+        assert_eq!(artist_initial("周杰伦"), "周");
+        assert_eq!(artist_initial("   "), "♫");
+    }
+}

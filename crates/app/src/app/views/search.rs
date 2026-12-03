@@ -28,7 +28,9 @@ use crate::app::image_cache::BoundedImageCache;
 use super::super::metrics as m;
 use super::super::metrics::sp as px;
 use super::super::smooth_scroll::SmoothScroll;
-use super::super::state::{format_duration, CollectionKind, FollowTarget, NavPage, SearchFilter};
+use super::super::state::{
+    format_duration, ArtistRef, CollectionKind, FollowTarget, NavPage, SearchFilter, UserRef,
+};
 use super::super::{AppView, SearchStatus};
 
 use crate::app::component::*;
@@ -990,6 +992,8 @@ fn windowed_search_artist_grid(
                                 .chars()
                                 .find(|c| !c.is_whitespace())
                                 .unwrap_or('♪');
+                            let click_name = artist.name.clone();
+                            let click_avatar = artist.avatar_url.clone().unwrap_or_default();
                             ProfileCard::new(
                                 id,
                                 "search-artists",
@@ -1007,17 +1011,27 @@ fn windowed_search_artist_grid(
                                     this.toggle_follow_artist(id, cx)
                                 }),
                             )
-                            .on_follow_hover(cx.listener(
-                                move |this, hovered, _, cx| {
-                                    let target = FollowTarget::Artist(id);
-                                    let changed = if *hovered {
-                                        this.search.follow_hovered.insert(target)
-                                    } else {
-                                        this.search.follow_hovered.remove(&target)
-                                    };
-                                    if changed {
-                                        cx.notify();
-                                    }
+                            .on_follow_hover(cx.listener(move |this, hovered, _, cx| {
+                                let target = FollowTarget::Artist(id);
+                                let changed = if *hovered {
+                                    this.search.follow_hovered.insert(target)
+                                } else {
+                                    this.search.follow_hovered.remove(&target)
+                                };
+                                if changed {
+                                    cx.notify();
+                                }
+                            }))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.go_to_artist(
+                                        ArtistRef {
+                                            id,
+                                            name: click_name.clone(),
+                                            avatar_url: click_avatar.clone(),
+                                        },
+                                        cx,
+                                    );
                                 },
                             ))
                         }))
@@ -1161,6 +1175,8 @@ fn windowed_search_user_grid(
                                 .chars()
                                 .find(|c| !c.is_whitespace())
                                 .unwrap_or('♪');
+                            let click_nickname = user.nickname.clone();
+                            let click_avatar = user.avatar_url.clone().unwrap_or_default();
                             ProfileCard::new(
                                 id,
                                 "search-users",
@@ -1176,17 +1192,27 @@ fn windowed_search_user_grid(
                             .on_follow_click(
                                 cx.listener(move |this, _, _, cx| this.toggle_follow_user(id, cx)),
                             )
-                            .on_follow_hover(cx.listener(
-                                move |this, hovered, _, cx| {
-                                    let target = FollowTarget::User(id);
-                                    let changed = if *hovered {
-                                        this.search.follow_hovered.insert(target)
-                                    } else {
-                                        this.search.follow_hovered.remove(&target)
-                                    };
-                                    if changed {
-                                        cx.notify();
-                                    }
+                            .on_follow_hover(cx.listener(move |this, hovered, _, cx| {
+                                let target = FollowTarget::User(id);
+                                let changed = if *hovered {
+                                    this.search.follow_hovered.insert(target)
+                                } else {
+                                    this.search.follow_hovered.remove(&target)
+                                };
+                                if changed {
+                                    cx.notify();
+                                }
+                            }))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.go_to_user(
+                                        UserRef {
+                                            uid: id,
+                                            nickname: click_nickname.clone(),
+                                            avatar_url: click_avatar.clone(),
+                                        },
+                                        cx,
+                                    );
                                 },
                             ))
                         }))

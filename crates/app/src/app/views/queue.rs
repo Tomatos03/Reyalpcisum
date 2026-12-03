@@ -18,7 +18,7 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
 };
 use reyalpcisum_core::library::model::Song;
-use reyalpcisum_core::player::controller::PlayerControllerCommand;
+use reyalpcisum_core::player::controller::{track_info_from_song, PlayerControllerCommand};
 use reyalpcisum_core::service::dto::ResolvedSongUrl;
 
 use super::super::format::format_count;
@@ -204,7 +204,7 @@ impl AppView {
         let small = layout.small;
         let player = self.shared.read(cx).player().clone();
         let current_id = player.song_id();
-        let queue_ids = player.queue_ids().to_vec();
+        let queue_ids = player.queue_ids();
         let current_song = current_id.and_then(|id| self.queue_songs.get(&id));
 
         let (title, subtitle, art_url) = match current_song {
@@ -249,7 +249,7 @@ impl AppView {
             },
         };
 
-        let upcoming = upcoming_ids(&queue_ids, current_id);
+        let upcoming = upcoming_ids(queue_ids, current_id);
         let total = upcoming.len();
         // 队列可能包含整张歌单或全部搜索结果：只为当前可见窗口补详情。
         let row_height = queue_row_height(small);
@@ -310,9 +310,9 @@ impl AppView {
             });
 
         let count = t!("common.count_tracks", count = format_count(total as u64)).to_string();
-        let browse = SoftButton::new("queue-browse-songs", t!("queue.browse_songs")).on_click(
+        let browse = SoftButton::new("queue-browse-recent", t!("queue.browse_recent")).on_click(
             cx.listener(|this, _, _, cx| {
-                this.go_to_view(NavPage::Songs, None, cx);
+                this.go_to_view(NavPage::RecentlyPlayed, None, None, cx);
             }),
         );
         let empty = content_empty_state(
@@ -433,6 +433,7 @@ fn queue_row(
         .foreground(m::button_neutral_foreground_hover())
         .active(m::active_black())
         .shadow(false);
+    let start_track = song.and_then(track_info_from_song);
     // 缺详情时不查缓存，保持原有的加载占位。
     let row = song.map(|song| rows.get_or_insert("queue", song));
     let title: SharedString = match row.as_ref() {
@@ -559,6 +560,7 @@ fn queue_row(
             this.send_command(PlayerControllerCommand::JumpTo {
                 song_id,
                 start_source: start_source.clone(),
+                start_track: start_track.clone(),
             });
             this.show_preview_toast(t!("queue.playing_selected").to_string(), cx);
             cx.notify();

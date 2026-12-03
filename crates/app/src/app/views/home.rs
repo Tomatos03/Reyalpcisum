@@ -167,7 +167,7 @@ impl AppView {
         let restoring = self.auth.auth_state == AuthState::Restoring;
         let explore = SoftButton::new("home-guest-explore", t!("home.explore_music")).on_click(
             cx.listener(|this, _, _, cx| {
-                this.go_to_view(NavPage::Discover, None, cx);
+                this.go_to_view(NavPage::Discover, None, None, cx);
             }),
         );
         let sign_in = primary_button(cx, window, "home-guest-sign-in", &t!("auth.sign_in"))
@@ -257,12 +257,12 @@ impl AppView {
     ) -> impl IntoElement {
         let see_all = link_button(cx, "home-see-all", &t!("common.see_all")).on_click(cx.listener(
             |this, _, _, cx| {
-                this.go_to_view(NavPage::RecentlyPlayed, None, cx);
+                this.go_to_view(NavPage::RecentlyPlayed, None, None, cx);
             },
         ));
         let view_albums = link_button(cx, "home-view-albums", &t!("home.view_albums")).on_click(
             cx.listener(|this, _, _, cx| {
-                this.go_to_view(NavPage::Albums, None, cx);
+                this.go_to_view(NavPage::Albums, None, None, cx);
             }),
         );
 

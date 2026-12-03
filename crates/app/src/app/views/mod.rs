@@ -1,6 +1,7 @@
 //! 页面渲染：按导航页面拆分，视图共享控件见 `crate::app::component`。
 
 mod albums;
+mod artist;
 mod desktop_lyrics_settings;
 mod discover;
 mod favorites;
@@ -11,7 +12,8 @@ mod profile;
 mod queue;
 mod recent;
 pub(super) mod search;
-mod songs;
+mod square;
+mod user;
 
 use gpui::base::StyledExt as _;
 
@@ -41,9 +43,6 @@ impl AppView {
                         .into_any_element()
                 }
             }
-            NavPage::Songs => self
-                .render_songs_page(&layout, window, cx)
-                .into_any_element(),
             NavPage::Queue => self
                 .render_queue_page(&layout, window, cx)
                 .into_any_element(),
@@ -58,6 +57,9 @@ impl AppView {
                 .into_any_element(),
             NavPage::Discover => self
                 .render_discover_page(&layout, window, cx)
+                .into_any_element(),
+            NavPage::PlaylistSquare => self
+                .render_square_page(&layout, window, cx)
                 .into_any_element(),
             NavPage::Search => self
                 .render_search_page(&layout, window, cx)
@@ -76,6 +78,12 @@ impl AppView {
             }
             NavPage::Login => self
                 .render_login_page(&layout, window, cx)
+                .into_any_element(),
+            NavPage::Artist => self
+                .render_artist_page(&layout, window, cx)
+                .into_any_element(),
+            NavPage::User => self
+                .render_user_page(&layout, window, cx)
                 .into_any_element(),
         };
 

@@ -19,7 +19,8 @@ use reyalpcisum_core::library::queue::RepeatMode;
 use reyalpcisum_core::player::controller::PlayerControllerEvent;
 use reyalpcisum_core::player::model::{AudioDevice, LyricState, PlaybackState, TrackInfo};
 use reyalpcisum_core::service::catalog::{
-    AlbumDetail, AlbumDynamic, CatalogAlbum, CatalogPlaylist, UserProfile,
+    AlbumDetail, AlbumDynamic, ArtistDetail, ArtistMv, CatalogAlbum, CatalogPlaylist,
+    PlaylistCategory, UserDetail, UserProfile, UserSummary,
 };
 use reyalpcisum_core::service::dto::{Artist, SearchAlbum, SearchPlaylist, SearchUser};
 use reyalpcisum_core::service::profile::ProfileStore;
@@ -157,16 +158,88 @@ pub enum QrStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavPage {
     Home,
-    Songs,
     Queue,
     RecentlyPlayed,
     Albums,
     Favorites,
     Discover,
+    PlaylistSquare,
     Search,
     Profile,
     Playlist,
+    Artist,
+    User,
     Login,
+}
+
+/// 艺人页的历史身份：名字与头像只用于跳转瞬间占位，真实资料仍由详情接口给出。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtistRef {
+    pub id: u64,
+    pub name: String,
+    pub avatar_url: String,
+}
+
+/// 艺人页的三个区块；切换不进入全局导航历史。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArtistTab {
+    #[default]
+    Songs,
+    Albums,
+    Mvs,
+}
+
+impl ArtistTab {
+    pub fn index(self) -> usize {
+        match self {
+            Self::Songs => 0,
+            Self::Albums => 1,
+            Self::Mvs => 2,
+        }
+    }
+
+    pub fn from_index(index: usize) -> Self {
+        match index {
+            1 => Self::Albums,
+            2 => Self::Mvs,
+            _ => Self::Songs,
+        }
+    }
+}
+
+/// 用户页的历史身份：昵称与头像只用于跳转瞬间占位，真实资料仍由详情接口给出。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserRef {
+    pub uid: u64,
+    pub nickname: String,
+    pub avatar_url: String,
+}
+
+/// 用户页的三个区块；切换不进入全局导航历史。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UserTab {
+    #[default]
+    Playlists,
+    Following,
+    Followers,
+}
+
+impl UserTab {
+    pub fn index(self) -> usize {
+        match self {
+            Self::Playlists => 0,
+            Self::Following => 1,
+            Self::Followers => 2,
+        }
+    }
+
+    pub fn from_index(index: usize) -> Self {
+        match index {
+            1 => Self::Following,
+            2 => Self::Followers,
+            _ => Self::Playlists,
+        }
+    }
 }
 
 /// 详情页的数据源：歌单与专辑共用同一套曲目视图，只是取详情的接口不同。
@@ -217,6 +290,8 @@ impl CollectionRef {
 pub struct ViewState {
     pub(super) nav: NavPage,
     pub(super) playlist: Option<CollectionRef>,
+    pub(super) artist: Option<ArtistRef>,
+    pub(super) user: Option<UserRef>,
     pub(super) query: String,
     pub(super) filter: SearchFilter,
 }
@@ -225,27 +300,20 @@ impl NavPage {
     pub fn label(self) -> &'static str {
         match self {
             Self::Home => "Home",
-            Self::Songs => "Songs",
             Self::Queue => "Playing Queue",
             Self::RecentlyPlayed => "Recently Played",
             Self::Albums => "Albums",
             Self::Favorites => "My Likes",
             Self::Discover => "Discover",
+            Self::PlaylistSquare => "Playlist Square",
             Self::Search => "Search",
             Self::Profile => "Account",
             Self::Playlist => "Playlists",
+            Self::Artist => "Artist",
+            Self::User => "User",
             Self::Login => "Login",
         }
     }
-}
-
-/// 曲目页筛选：All / Recent / Liked 三档都来自真实接口数据。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum LibraryFilter {
-    #[default]
-    All,
-    Recent,
-    Liked,
 }
 
 /// Discover 页当前选中的场景：每日推荐或某个真实曲风。
@@ -270,6 +338,8 @@ pub struct PlayerSnapshot {
     trial: bool,
     /// 控制器的唯一队列顺序（随机播放时为实际播放顺序）。
     queue_ids: Arc<Vec<u64>>,
+    /// 与 `queue_ids` 同步的成员集合，供队列详情裁剪复用。
+    queue_id_set: Arc<HashSet<u64>>,
     /// 歌词用 Arc 持有，视图克隆快照时不复制整份歌词表。
     lyric: Arc<Lyric>,
     /// 歌词生命周期；`lyric` 是它在 `Ready` 时的快照。
@@ -287,6 +357,7 @@ impl PlayerSnapshot {
             shuffle: false,
             trial: false,
             queue_ids: Arc::new(Vec::new()),
+            queue_id_set: Arc::new(HashSet::new()),
             lyric: Arc::new(Lyric::default()),
             lyric_state: LyricState::Empty,
             error: None,
@@ -319,6 +390,10 @@ impl PlayerSnapshot {
 
     pub fn queue_ids(&self) -> &[u64] {
         &self.queue_ids
+    }
+
+    pub fn queue_id_set(&self) -> &Arc<HashSet<u64>> {
+        &self.queue_id_set
     }
 
     pub fn lyric(&self) -> &Lyric {
@@ -408,6 +483,7 @@ impl PlayerSnapshot {
                 if Arc::ptr_eq(&self.queue_ids, &song_ids) {
                     return false;
                 }
+                self.queue_id_set = Arc::new(song_ids.iter().copied().collect());
                 self.queue_ids = song_ids;
             }
             // 队列末尾只是通知播放循环是否切歌，本身不改变展示状态。
@@ -435,6 +511,7 @@ pub(super) struct ScrollHandles {
     pub(super) home_album_scroll: gpui::base::VirtualListScrollHandle,
     pub(super) discover_playlist_scroll: gpui::base::VirtualListScrollHandle,
     pub(super) discover_album_scroll: gpui::base::VirtualListScrollHandle,
+    pub(super) square_playlist_scroll: gpui::base::VirtualListScrollHandle,
     pub(super) library_album_scroll: gpui::base::VirtualListScrollHandle,
     pub(super) library_song_scroll: gpui::base::VirtualListScrollHandle,
     pub(super) liked_song_scroll: gpui::base::VirtualListScrollHandle,
@@ -447,6 +524,11 @@ pub(super) struct ScrollHandles {
     pub(super) search_artist_scroll: gpui::base::VirtualListScrollHandle,
     pub(super) search_playlist_scroll: gpui::base::VirtualListScrollHandle,
     pub(super) search_user_scroll: gpui::base::VirtualListScrollHandle,
+    pub(super) artist_song_scroll: gpui::base::VirtualListScrollHandle,
+    pub(super) artist_album_scroll: gpui::base::VirtualListScrollHandle,
+    pub(super) user_playlist_scroll: gpui::base::VirtualListScrollHandle,
+    pub(super) user_following_scroll: gpui::base::VirtualListScrollHandle,
+    pub(super) user_followers_scroll: gpui::base::VirtualListScrollHandle,
 }
 
 impl ScrollHandles {
@@ -459,6 +541,7 @@ impl ScrollHandles {
             home_album_scroll: gpui::base::VirtualListScrollHandle::new(),
             discover_playlist_scroll: gpui::base::VirtualListScrollHandle::new(),
             discover_album_scroll: gpui::base::VirtualListScrollHandle::new(),
+            square_playlist_scroll: gpui::base::VirtualListScrollHandle::new(),
             library_album_scroll: gpui::base::VirtualListScrollHandle::new(),
             library_song_scroll: gpui::base::VirtualListScrollHandle::new(),
             liked_song_scroll: gpui::base::VirtualListScrollHandle::new(),
@@ -471,6 +554,11 @@ impl ScrollHandles {
             search_artist_scroll: gpui::base::VirtualListScrollHandle::new(),
             search_playlist_scroll: gpui::base::VirtualListScrollHandle::new(),
             search_user_scroll: gpui::base::VirtualListScrollHandle::new(),
+            artist_song_scroll: gpui::base::VirtualListScrollHandle::new(),
+            artist_album_scroll: gpui::base::VirtualListScrollHandle::new(),
+            user_playlist_scroll: gpui::base::VirtualListScrollHandle::new(),
+            user_following_scroll: gpui::base::VirtualListScrollHandle::new(),
+            user_followers_scroll: gpui::base::VirtualListScrollHandle::new(),
         }
     }
 }
@@ -490,6 +578,8 @@ pub(super) struct Tasks {
     pub(super) discover_tab_task: gpui::Task<()>,
     pub(super) discover_more_task: gpui::Task<()>,
     pub(super) discover_album_more_task: gpui::Task<()>,
+    pub(super) square_task: gpui::Task<()>,
+    pub(super) square_more_task: gpui::Task<()>,
     pub(super) playlists_task: gpui::Task<()>,
     pub(super) playlist_task: gpui::Task<()>,
     pub(super) playlist_similar_task: gpui::Task<()>,
@@ -497,7 +587,16 @@ pub(super) struct Tasks {
     /// 封面卡载入合集队列；独立于 `playlist_task`，不取消详情页加载。
     pub(super) collection_play_task: gpui::Task<()>,
     pub(super) favorite_task: gpui::Task<()>,
+    pub(super) playlist_favorite_task: gpui::Task<()>,
     pub(super) album_favorite_task: gpui::Task<()>,
+    pub(super) artist_detail_task: gpui::Task<()>,
+    pub(super) artist_songs_task: gpui::Task<()>,
+    pub(super) artist_albums_task: gpui::Task<()>,
+    pub(super) artist_mvs_task: gpui::Task<()>,
+    pub(super) user_detail_task: gpui::Task<()>,
+    pub(super) user_playlists_task: gpui::Task<()>,
+    pub(super) user_following_task: gpui::Task<()>,
+    pub(super) user_followers_task: gpui::Task<()>,
 }
 
 impl Tasks {
@@ -513,13 +612,24 @@ impl Tasks {
             discover_tab_task: gpui::Task::ready(()),
             discover_more_task: gpui::Task::ready(()),
             discover_album_more_task: gpui::Task::ready(()),
+            square_task: gpui::Task::ready(()),
+            square_more_task: gpui::Task::ready(()),
             playlists_task: gpui::Task::ready(()),
             playlist_task: gpui::Task::ready(()),
             playlist_similar_task: gpui::Task::ready(()),
             album_related_task: gpui::Task::ready(()),
             collection_play_task: gpui::Task::ready(()),
             favorite_task: gpui::Task::ready(()),
+            playlist_favorite_task: gpui::Task::ready(()),
             album_favorite_task: gpui::Task::ready(()),
+            artist_detail_task: gpui::Task::ready(()),
+            artist_songs_task: gpui::Task::ready(()),
+            artist_albums_task: gpui::Task::ready(()),
+            artist_mvs_task: gpui::Task::ready(()),
+            user_detail_task: gpui::Task::ready(()),
+            user_playlists_task: gpui::Task::ready(()),
+            user_following_task: gpui::Task::ready(()),
+            user_followers_task: gpui::Task::ready(()),
         }
     }
 }
@@ -567,6 +677,14 @@ pub(super) struct SettingsUiState {
     pub(super) base_color_picker: Entity<ColorPickerState>,
     pub(super) active_color_picker: Entity<ColorPickerState>,
     pub(super) audio_devices: Vec<AudioDevice>,
+    /// 设备枚举推迟到首次打开设置页，并在后台线程执行，避免阻塞首帧渲染。
+    pub(super) audio_devices_loaded: bool,
+    /// 后台枚举进行中，用于避免重复发起。
+    pub(super) audio_devices_loading: bool,
+    /// 设备已返回，但下拉框选项要等下一次带 `Window` 的渲染才能填充。
+    pub(super) audio_devices_pending_apply: bool,
+    /// 后台枚举任务句柄；丢弃会取消任务。
+    pub(super) audio_devices_task: gpui::Task<()>,
     pub(super) output_device: String,
     pub(super) load_more_on_scroll: bool,
     pub(super) close_preference: CloseAction,
@@ -648,7 +766,6 @@ pub(super) struct LibraryState {
     pub(super) songs: Vec<Song>,
     pub(super) songs_state: HomeLoadState,
     pub(super) revision: u64,
-    pub(super) filter: LibraryFilter,
     pub(super) visible: usize,
     pub(super) end_notice: bool,
     pub(super) last_list_scroll_load: Option<Instant>,
@@ -742,10 +859,13 @@ pub(super) struct DiscoverState {
     pub(super) hero_songs: Vec<Song>,
     pub(super) playlists: Vec<CatalogPlaylist>,
     pub(super) albums: Vec<CatalogAlbum>,
+    /// 榜单速览：`toplist` 返回的榜单（每项都是可播放歌单）。
+    pub(super) charts: Vec<CatalogPlaylist>,
     pub(super) style_tags: Vec<(u64, String)>,
     pub(super) hero_state: HomeLoadState,
     pub(super) playlists_state: HomeLoadState,
     pub(super) albums_state: HomeLoadState,
+    pub(super) charts_state: HomeLoadState,
     pub(super) revision: u64,
     /// 曲风标签与新碟的代际；切换场景不递增，避免取消仍在加载的辅助区块。
     pub(super) aux_revision: u64,
@@ -771,10 +891,12 @@ impl Default for DiscoverState {
             hero_songs: Vec::new(),
             playlists: Vec::new(),
             albums: Vec::new(),
+            charts: Vec::new(),
             style_tags: Vec::new(),
             hero_state: HomeLoadState::Idle,
             playlists_state: HomeLoadState::Idle,
             albums_state: HomeLoadState::Idle,
+            charts_state: HomeLoadState::Idle,
             revision: 0,
             aux_revision: 0,
             tab: DiscoverTab::Daily,
@@ -790,6 +912,51 @@ impl Default for DiscoverState {
             albums_has_more: false,
             albums_loading: false,
             albums_notice: None,
+        }
+    }
+}
+
+/// 歌单广场的两个数据源：网友热门与精品歌单。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum SquareTab {
+    #[default]
+    Hot,
+    HighQuality,
+}
+
+/// 歌单广场：分类树、当前筛选与首屏/分页数据。
+pub(super) struct SquareState {
+    pub(super) categories: Vec<PlaylistCategory>,
+    pub(super) categories_state: HomeLoadState,
+    pub(super) tab: SquareTab,
+    /// 选中的分类组名。
+    pub(super) category: Option<String>,
+    /// 选中的二级标签。
+    pub(super) tag: Option<String>,
+    pub(super) playlists: Vec<CatalogPlaylist>,
+    pub(super) state: HomeLoadState,
+    pub(super) cursor: u64,
+    pub(super) has_more: bool,
+    pub(super) loading_more: bool,
+    pub(super) notice: Option<String>,
+    pub(super) revision: u64,
+}
+
+impl Default for SquareState {
+    fn default() -> Self {
+        Self {
+            categories: Vec::new(),
+            categories_state: HomeLoadState::Idle,
+            tab: SquareTab::Hot,
+            category: None,
+            tag: None,
+            playlists: Vec::new(),
+            state: HomeLoadState::Idle,
+            cursor: 0,
+            has_more: false,
+            loading_more: false,
+            notice: None,
+            revision: 0,
         }
     }
 }
@@ -836,6 +1003,158 @@ impl AlbumDetailState {
         self.dynamic = None;
         self.similar.clear();
         self.similar_state = HomeLoadState::Idle;
+    }
+}
+
+/// 艺人详情页：资料、三个可切换区块与各自的游标。
+///
+/// 每个区块独立保存加载状态，MV 失败不会影响单曲与专辑。
+pub(super) struct ArtistDetailState {
+    pub(super) meta: ArtistDetail,
+    pub(super) meta_state: HomeLoadState,
+    pub(super) songs: Vec<Song>,
+    pub(super) songs_state: HomeLoadState,
+    pub(super) song_offset: u32,
+    pub(super) song_has_more: bool,
+    pub(super) songs_more_loading: bool,
+    pub(super) albums: Vec<CatalogAlbum>,
+    pub(super) albums_state: HomeLoadState,
+    pub(super) album_offset: u32,
+    pub(super) album_has_more: bool,
+    pub(super) albums_more_loading: bool,
+    pub(super) mvs: Vec<ArtistMv>,
+    pub(super) mvs_state: HomeLoadState,
+    pub(super) mv_offset: u32,
+    pub(super) mv_has_more: bool,
+    pub(super) mvs_more_loading: bool,
+    pub(super) tab: ArtistTab,
+    pub(super) revision: u64,
+}
+
+impl ArtistDetailState {
+    pub(super) fn new() -> Self {
+        Self {
+            meta: ArtistDetail::default(),
+            meta_state: HomeLoadState::Idle,
+            songs: Vec::new(),
+            songs_state: HomeLoadState::Idle,
+            song_offset: 0,
+            song_has_more: false,
+            songs_more_loading: false,
+            albums: Vec::new(),
+            albums_state: HomeLoadState::Idle,
+            album_offset: 0,
+            album_has_more: false,
+            albums_more_loading: false,
+            mvs: Vec::new(),
+            mvs_state: HomeLoadState::Idle,
+            mv_offset: 0,
+            mv_has_more: false,
+            mvs_more_loading: false,
+            tab: ArtistTab::Songs,
+            revision: 0,
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.meta = ArtistDetail::default();
+        self.meta_state = HomeLoadState::Idle;
+        self.songs.clear();
+        self.songs_state = HomeLoadState::Idle;
+        self.song_offset = 0;
+        self.song_has_more = false;
+        self.songs_more_loading = false;
+        self.albums.clear();
+        self.albums_state = HomeLoadState::Idle;
+        self.album_offset = 0;
+        self.album_has_more = false;
+        self.albums_more_loading = false;
+        self.mvs.clear();
+        self.mvs_state = HomeLoadState::Idle;
+        self.mv_offset = 0;
+        self.mv_has_more = false;
+        self.mvs_more_loading = false;
+        self.tab = ArtistTab::Songs;
+    }
+}
+
+/// 用户详情页：资料与歌单/关注/粉丝三个区块。
+///
+/// 每个区块独立保存加载状态，关注列表失败不影响歌单与粉丝。
+pub(super) struct UserDetailState {
+    pub(super) meta: UserDetail,
+    pub(super) meta_state: HomeLoadState,
+    pub(super) playlists: Vec<CatalogPlaylist>,
+    pub(super) playlists_state: HomeLoadState,
+    pub(super) playlist_offset: u32,
+    pub(super) playlist_has_more: bool,
+    pub(super) playlists_more_loading: bool,
+    pub(super) following: Vec<UserSummary>,
+    pub(super) following_state: HomeLoadState,
+    pub(super) following_private: bool,
+    pub(super) following_offset: u32,
+    pub(super) following_has_more: bool,
+    pub(super) following_more_loading: bool,
+    pub(super) followers: Vec<UserSummary>,
+    pub(super) followers_state: HomeLoadState,
+    pub(super) followers_private: bool,
+    pub(super) followers_offset: u32,
+    pub(super) followers_has_more: bool,
+    pub(super) followers_more_loading: bool,
+    pub(super) tab: UserTab,
+    pub(super) revision: u64,
+}
+
+impl UserDetailState {
+    pub(super) fn new() -> Self {
+        Self {
+            meta: UserDetail::default(),
+            meta_state: HomeLoadState::Idle,
+            playlists: Vec::new(),
+            playlists_state: HomeLoadState::Idle,
+            playlist_offset: 0,
+            playlist_has_more: false,
+            playlists_more_loading: false,
+            following: Vec::new(),
+            following_state: HomeLoadState::Idle,
+            following_private: false,
+            following_offset: 0,
+            following_has_more: false,
+            following_more_loading: false,
+            followers: Vec::new(),
+            followers_state: HomeLoadState::Idle,
+            followers_private: false,
+            followers_offset: 0,
+            followers_has_more: false,
+            followers_more_loading: false,
+            tab: UserTab::Playlists,
+            revision: 0,
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.meta = UserDetail::default();
+        self.meta_state = HomeLoadState::Idle;
+        self.playlists.clear();
+        self.playlists_state = HomeLoadState::Idle;
+        self.playlist_offset = 0;
+        self.playlist_has_more = false;
+        self.playlists_more_loading = false;
+        self.following.clear();
+        self.following_state = HomeLoadState::Idle;
+        self.following_private = false;
+        self.following_offset = 0;
+        self.following_has_more = false;
+        self.following_more_loading = false;
+        self.followers.clear();
+        self.followers_state = HomeLoadState::Idle;
+        self.followers_private = false;
+        self.followers_offset = 0;
+        self.followers_has_more = false;
+        self.followers_more_loading = false;
+        self.tab = UserTab::Playlists;
     }
 }
 
@@ -945,6 +1264,12 @@ pub(super) struct NavigationState {
     pub(super) playlist_id: Option<u64>,
     pub(super) playlist_kind: CollectionKind,
     pub(super) playlist_cover: String,
+    pub(super) artist_id: Option<u64>,
+    pub(super) artist_name: String,
+    pub(super) artist_avatar: String,
+    pub(super) user_id: Option<u64>,
+    pub(super) user_name: String,
+    pub(super) user_avatar: String,
     pub(super) view_history: Vec<ViewState>,
     pub(super) history_index: usize,
 }
@@ -1094,48 +1419,6 @@ impl SharedState {
 
     pub fn set_scrub_dragging(&mut self, value: bool) {
         self.scrub_dragging = value;
-    }
-}
-
-/// 按进度把当前歌词行拆成「已点亮」与「未点亮」两段。
-///
-/// 减少动态效果时整行同时点亮。OSD 歌词与全屏歌词页共用同一份计算，
-/// 保证两个窗口的显示进度一致。
-pub struct LyricSegment {
-    pub current: String,
-    pub pending: String,
-}
-
-pub fn lyric_segments(
-    player: &PlayerSnapshot,
-    position: Duration,
-    reduce_motion: bool,
-) -> LyricSegment {
-    let lines = player.lyric().lines();
-    let Some(index) = player.lyric().line_index_at(position) else {
-        return LyricSegment {
-            current: String::new(),
-            pending: String::new(),
-        };
-    };
-    let line = &lines[index];
-    let chars: Vec<char> = line.text().chars().collect();
-    let next_time = lines
-        .get(index + 1)
-        .map(|next| next.time())
-        .unwrap_or_else(|| line.time() + Duration::from_secs(2));
-    let span = next_time.saturating_sub(line.time());
-    let filled = if reduce_motion || span.is_zero() {
-        chars.len()
-    } else {
-        let elapsed = position.saturating_sub(line.time());
-        ((elapsed.as_secs_f64() / span.as_secs_f64()) * chars.len() as f64) as usize
-    }
-    .min(chars.len());
-
-    LyricSegment {
-        current: chars[..filled].iter().collect(),
-        pending: chars[filled..].iter().collect(),
     }
 }
 
@@ -1306,6 +1589,20 @@ mod tests {
             song_ids: Arc::new(vec![4, 2, 9]),
         });
         assert_eq!(player.queue_ids(), &[4, 2, 9]);
+        assert_eq!(player.queue_id_set().len(), 3);
+        assert!(player.queue_id_set().contains(&2));
+    }
+
+    #[test]
+    fn identical_queue_arc_keeps_the_same_membership_cache() {
+        let mut player = PlayerSnapshot::new();
+        let queue = Arc::new(vec![1, 2, 3]);
+        assert!(player.apply(PlayerControllerEvent::QueueChanged {
+            song_ids: Arc::clone(&queue),
+        }));
+        let cached = Arc::clone(player.queue_id_set());
+        assert!(!player.apply(PlayerControllerEvent::QueueChanged { song_ids: queue }));
+        assert!(Arc::ptr_eq(&cached, player.queue_id_set()));
     }
 
     #[test]
@@ -1393,5 +1690,21 @@ mod tests {
     fn favorite_for_finds_target_among_multiple_liked_ids() {
         assert_eq!(favorite_for(Some(3), &[1, 2, 3, 4]), true);
         assert_eq!(favorite_for(Some(5), &[1, 2, 3, 4]), false);
+    }
+
+    #[test]
+    fn artist_tab_index_round_trips() {
+        for tab in [ArtistTab::Songs, ArtistTab::Albums, ArtistTab::Mvs] {
+            assert_eq!(ArtistTab::from_index(tab.index()), tab);
+        }
+        assert_eq!(ArtistTab::default(), ArtistTab::Songs);
+    }
+
+    #[test]
+    fn user_tab_index_round_trips() {
+        for tab in [UserTab::Playlists, UserTab::Following, UserTab::Followers] {
+            assert_eq!(UserTab::from_index(tab.index()), tab);
+        }
+        assert_eq!(UserTab::default(), UserTab::Playlists);
     }
 }

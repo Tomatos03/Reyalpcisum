@@ -12,9 +12,12 @@ use super::i18n::LocaleChoice;
 use super::state::ThemeChoice;
 
 // 只保留设置页实际提供、且代码会读取的开关。
-// autoplay/normalize/crossfade/history/clear-history/remember-close
-// 此前既无 UI 也无读取方，已从持久化中移除；关窗行为仍由 close-action 文件负责。
-pub(super) const DEFAULT_BOOLEANS: [(&'static str, bool); 3] = [
+// normalize/crossfade/history/clear-history/remember-close 此前既无 UI 也无读取方，
+// 已从持久化中移除；关窗行为仍由 close-action 文件负责。
+pub(super) const AUTOPLAY_QUEUE_KEY: &str = "settings-autoplay-queue";
+
+pub(super) const DEFAULT_BOOLEANS: [(&'static str, bool); 4] = [
+    (AUTOPLAY_QUEUE_KEY, false),
     ("settings-compact", false),
     ("settings-sidebar-collapsed", false),
     ("settings-smooth-scroll", true),
@@ -106,6 +109,15 @@ impl StoredSettings {
     }
 }
 
+/// 启动时是否自动播放恢复的队列；默认关闭。
+pub(super) fn autoplay_queue_on_start() -> bool {
+    StoredSettings::load()
+        .booleans
+        .get(AUTOPLAY_QUEUE_KEY)
+        .copied()
+        .unwrap_or(false)
+}
+
 pub(super) fn theme_index(choice: ThemeChoice) -> usize {
     match choice {
         ThemeChoice::Light => 0,
@@ -180,5 +192,11 @@ mod tests {
         keys.sort();
         keys.dedup();
         assert_eq!(keys.len(), DEFAULT_BOOLEANS.len());
+    }
+
+    #[test]
+    fn autoplay_queue_is_disabled_by_default() {
+        let settings = StoredSettings::default();
+        assert_eq!(settings.booleans.get(AUTOPLAY_QUEUE_KEY), Some(&false));
     }
 }

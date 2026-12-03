@@ -10,10 +10,11 @@ use std::ops::Range;
 use gpui::base::{h_flex, VirtualListScrollHandle};
 use gpui::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui::component::ActiveTheme;
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     div, img, AnyElement, App, ClickEvent, Context, ElementId, Entity, FontWeight,
-    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, RenderOnce, SharedString,
-    Styled as _, StyledImage as _, Window,
+    InteractiveElement as _, IntoElement, MouseButton, ObjectFit, ParentElement as _, RenderOnce,
+    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
 };
 use reyalpcisum_core::library::model::Song;
 
@@ -24,7 +25,7 @@ use super::super::metrics as m;
 use super::super::metrics::sp as px;
 use super::super::motion::hovered_page;
 use super::super::smooth_scroll::SmoothScroll;
-use super::super::state::format_duration;
+use super::super::state::{format_duration, ArtistRef};
 use super::super::{AppView, SongListSource};
 use super::hover::{page_hover, page_hover_t};
 use super::virtual_list::{windowed_rows, RowGeometry, WindowedListSpec};
@@ -335,12 +336,15 @@ pub(crate) fn numbered_song_head(small: bool) -> AnyElement {
         .into_any_element()
 }
 
-pub(crate) struct NumberedSongTable {
+pub(crate) struct NumberedSongTable<'a> {
     pub id: &'static str,
     pub id_prefix: &'static str,
     pub scroll: VirtualListScrollHandle,
     pub small: bool,
     pub rows: usize,
+    pub songs: &'a [Song],
+    /// 详情页默认显示艺人副标题；艺人页的歌全部归属同一人，隐藏副标题。
+    pub show_artist: bool,
     pub play: fn(&mut AppView, u64, &mut Context<AppView>),
 }
 
@@ -350,13 +354,15 @@ pub(crate) fn numbered_song_table(
     cx: &mut Context<AppView>,
     smooth: &Entity<SmoothScroll>,
     window: &mut Window,
-    spec: NumberedSongTable,
+    spec: NumberedSongTable<'_>,
 ) -> AnyElement {
-    let (id, id_prefix, small, rows, play, scroll) = (
+    let songs = spec.songs;
+    let (id, id_prefix, small, rows, show_artist, play, scroll) = (
         spec.id,
         spec.id_prefix,
         spec.small,
         spec.rows,
+        spec.show_artist,
         spec.play,
         spec.scroll,
     );
@@ -371,24 +377,35 @@ pub(crate) fn numbered_song_table(
             geometry: RowGeometry::uniform(px(DETAIL_SONG_ROW_HEIGHT), rows),
             columns: 1,
         },
-        move |this, visible_range: Range<usize>, window, cx| {
+        move |_this, visible_range: Range<usize>, window, cx| {
             let start = visible_range.start;
             visible_range
-                .filter_map(|index| this.playlist_detail.songs.get(index))
+                .filter_map(|index| songs.get(index))
                 .enumerate()
                 .map(|(offset, song)| {
-                    numbered_song_row(cx, window, id_prefix, small, start + offset, song, play)
+                    numbered_song_row(
+                        cx,
+                        window,
+                        id_prefix,
+                        small,
+                        show_artist,
+                        start + offset,
+                        song,
+                        play,
+                    )
                 })
                 .collect()
         },
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn numbered_song_row(
     cx: &mut Context<AppView>,
     window: &mut Window,
     id_prefix: &'static str,
     small: bool,
+    show_artist: bool,
     index: usize,
     song: &Song,
     play: fn(&mut AppView, u64, &mut Context<AppView>),
@@ -418,6 +435,46 @@ fn numbered_song_row(
         "▶".to_string()
     } else {
         format!("{:02}", index + 1)
+    };
+    // 有艺人 ID 时作者名可点击；点击只导航，不触发整行播放。
+    let artist_element: AnyElement = match song.artist_id() {
+        Some(artist_id) => {
+            let click_name = artist.clone();
+            div()
+                .id(ElementId::Name(
+                    format!("{id_prefix}-artist-{song_id}").into(),
+                ))
+                .mt(px(4.0))
+                .w_full()
+                .truncate()
+                .text_size(m::text_px(10.0))
+                .text_color(cx.theme().muted_foreground)
+                .cursor_pointer()
+                .hover(|style| style.text_color(m::blue()))
+                .active(|style| style.opacity(0.7))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.go_to_artist(
+                        ArtistRef {
+                            id: artist_id,
+                            name: click_name.clone(),
+                            avatar_url: String::new(),
+                        },
+                        cx,
+                    );
+                }))
+                .child(artist)
+                .into_any_element()
+        }
+        None => div()
+            .mt(px(4.0))
+            .w_full()
+            .truncate()
+            .text_size(m::text_px(10.0))
+            .text_color(cx.theme().muted_foreground)
+            .child(artist)
+            .into_any_element(),
     };
 
     let row = Button::new(ElementId::NamedInteger(id_prefix.into(), song_id))
@@ -458,15 +515,7 @@ fn numbered_song_row(
                         .font_weight(FontWeight(620.0))
                         .child(title),
                 )
-                .child(
-                    div()
-                        .mt(px(4.0))
-                        .w_full()
-                        .truncate()
-                        .text_size(m::text_px(10.0))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(artist),
-                ),
+                .when(show_artist, |el| el.child(artist_element)),
         )
         .child(
             div()

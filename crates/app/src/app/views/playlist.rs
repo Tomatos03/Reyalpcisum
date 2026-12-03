@@ -1,7 +1,6 @@
 //! 歌单详情页：封面、标题与曲目全部来自接口。
 //!
-//! 页面只保留真实可执行的动作：播放整份歌单、播放单曲、登录。
-//! 没有接口支撑的「保存歌单 / 更多操作」不再展示，避免用 toast 假装功能已完成。
+//! 页面只保留真实可执行的动作：播放整份歌单、收藏歌单、查看简介、播放单曲、登录。
 
 use rust_i18n::t;
 
@@ -12,8 +11,8 @@ use gpui::prelude::FluentBuilder as _;
 
 use gpui::{
     div, img, AnyElement, BoxShadow, Context, ElementId, Entity, FontWeight,
-    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Styled as _,
-    StyledImage as _, Window,
+    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
 };
 use reyalpcisum_core::library::model::PlaylistUser;
 
@@ -22,7 +21,7 @@ use super::super::format::{format_count, format_date};
 use super::super::image_cache::BoundedImageCache;
 use super::super::metrics as m;
 use super::super::metrics::sp as px;
-use super::super::state::LazySection;
+use super::super::state::{LazySection, UserRef};
 use super::super::{AppView, HomeLoadState};
 
 use crate::app::component::*;
@@ -197,6 +196,9 @@ impl AppView {
                         .id(("playlist-cover", cover_id))
                         .w_full()
                         .h_full()
+                        // 圆角必须落在图片自身：GPUI 的 `paint_image` 会按这里的
+                        // corner radii 裁切，外层的 `overflow_hidden` 只做矩形裁剪。
+                        .rounded(px(cover_radius))
                         .object_fit(ObjectFit::Cover)
                         .with_fallback(move || playlist_placeholder(cover_size, cover_radius)),
                 )
@@ -232,14 +234,31 @@ impl AppView {
 
         let has_creator = meta.creator.is_some();
         if let Some(creator) = meta.creator.as_ref() {
+            let creator_id = creator.id();
+            let creator_name = creator.nickname().to_string();
+            let click_name = creator_name.clone();
+            let creator_avatar = creator.avatar_url().unwrap_or_default().to_string();
             copy = copy.child(
                 h_flex()
+                    .id(("playlist-creator", creator_id))
                     .mt(px(HERO_CREATOR_GAP))
                     .items_center()
                     .gap(px(8.0))
+                    .cursor_pointer()
+                    .active(|style| style.opacity(0.9))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.go_to_user(
+                            UserRef {
+                                uid: creator_id,
+                                nickname: click_name.clone(),
+                                avatar_url: creator_avatar.clone(),
+                            },
+                            cx,
+                        );
+                    }))
                     .child(avatar_circle(
                         &self.images,
-                        ("playlist-creator-avatar", creator.id()),
+                        ("playlist-creator-avatar", creator_id),
                         creator,
                         HERO_CREATOR_AVATAR,
                     ))
@@ -250,7 +269,7 @@ impl AppView {
                             .text_size(m::text_px(12.0))
                             .line_height(m::line_px(12.0))
                             .font_weight(FontWeight(600.0))
-                            .child(creator.nickname().to_string()),
+                            .child(creator_name),
                     ),
             );
         }
@@ -366,7 +385,7 @@ impl AppView {
         } else {
             (content_width - 2.0 * hero_padding - hero_gap - cover_size).max(0.0)
         };
-        let (description_text, description_truncated) = if description_lines == 0 {
+        let (description_text, _description_truncated) = if description_lines == 0 {
             (String::new(), false)
         } else {
             clamp_description(
@@ -407,7 +426,34 @@ impl AppView {
             );
             has_actions = true;
         }
-        if description_truncated {
+        if matches!(self.playlist_detail.detail_state, HomeLoadState::Ready) {
+            let is_own_playlist = meta.creator.as_ref().is_some_and(|creator| {
+                Some(creator.id()) == self.home.user.as_ref().map(|u| u.uid)
+            });
+            let is_favorite_playlist = self.catalog.favorite_playlist_id.is_some()
+                && self.catalog.favorite_playlist_id == self.navigation.playlist_id;
+            if !is_own_playlist && !is_favorite_playlist {
+                let saved = meta.subscribed;
+                let label = if saved {
+                    t!("playlist.favorited")
+                } else {
+                    t!("playlist.favorite")
+                };
+                let icon = if saved {
+                    Icon::new(IconName::Heart).data(super::super::player::FILLED_HEART_SVG)
+                } else {
+                    Icon::new(IconName::Heart)
+                };
+                actions = actions.child(
+                    detail_button(cx, window, "playlist-favorite", &label, false)
+                        .h(px(HERO_ACTION_HEIGHT))
+                        .icon(icon.w(px(11.0)).h(px(11.0)))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_playlist_favorite(cx))),
+                );
+                has_actions = true;
+            }
+        }
+        if !meta.description.is_empty() {
             // 实体按钮而不是纯链接：保留背景色，与播放按钮同一行高。
             actions = actions.child(
                 detail_button(
@@ -471,6 +517,8 @@ impl AppView {
                         .songs
                         .len()
                         .min(self.playlist_detail.visible),
+                    songs: &self.playlist_detail.songs,
+                    show_artist: true,
                     play: AppView::play_playlist_song,
                 },
             ))
