@@ -8,6 +8,8 @@ pub struct Song {
     id: u64,
     title: String,
     artist: String,
+    /// 首位艺人的 ID；缺失或为 0 时表示没有可跳转的艺人页。
+    artist_id: Option<u64>,
     duration: Duration,
     album: String,
     cover_url: Option<String>,
@@ -31,6 +33,7 @@ impl Song {
             id,
             title: title.into(),
             artist: artist.into(),
+            artist_id: None,
             duration,
             album: String::new(),
             cover_url: None,
@@ -63,6 +66,16 @@ impl Song {
 
     pub fn artist(&self) -> &str {
         &self.artist
+    }
+
+    /// 首位艺人的 ID；0 视为未知，统一收敛为 `None`。
+    pub fn with_artist_id(mut self, artist_id: Option<u64>) -> Self {
+        self.artist_id = artist_id.filter(|id| *id != 0);
+        self
+    }
+
+    pub fn artist_id(&self) -> Option<u64> {
+        self.artist_id
     }
 
     pub fn duration(&self) -> Duration {
@@ -141,6 +154,7 @@ pub struct PlaylistMeta {
     pub track_count: u64,
     pub create_time_ms: u64,
     pub update_time_ms: u64,
+    pub subscribed: bool,
 }
 
 /// 歌单用歌曲 ID 保存曲目引用，避免复制完整的 `Song` 数据。

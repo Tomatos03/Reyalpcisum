@@ -13,6 +13,16 @@ pub enum RepeatMode {
     One,
 }
 
+/// 可持久化的完整队列状态：原始顺序、实际播放顺序、当前曲目与两种模式。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueueSnapshot {
+    pub song_ids: Vec<u64>,
+    pub play_order: Vec<u64>,
+    pub current_song: Option<u64>,
+    pub repeat: RepeatMode,
+    pub shuffle: bool,
+}
+
 /// 播放队列的纯状态；操作都是显式方法，不把模式散落成多个 `bool`。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlaybackQueue {
@@ -38,6 +48,46 @@ impl PlaybackQueue {
             current_song: None,
             repeat: RepeatMode::All,
             shuffle: false,
+        }
+    }
+
+    /// 导出完整队列状态，供持久化层原样保存。
+    pub fn snapshot(&self) -> QueueSnapshot {
+        QueueSnapshot {
+            song_ids: self.song_ids.clone(),
+            play_order: self.play_order.clone(),
+            current_song: self.current_song,
+            repeat: self.repeat,
+            shuffle: self.shuffle,
+        }
+    }
+
+    /// 从快照重建队列；过滤未知/重复 ID，保持给定播放顺序并补全缺失曲目。
+    ///
+    /// 当前曲目不在播放顺序中时丢弃；`repeat`/`shuffle` 按快照恢复，
+    /// 不会重新洗牌，因此持久化的随机顺序可以原样还原。
+    pub fn restore(snapshot: QueueSnapshot) -> Self {
+        let song_ids = dedup_ids(snapshot.song_ids);
+        let available: std::collections::HashSet<u64> = song_ids.iter().copied().collect();
+        let mut seen = std::collections::HashSet::with_capacity(song_ids.len());
+        let mut play_order = Vec::with_capacity(song_ids.len());
+        for id in snapshot.play_order {
+            if available.contains(&id) && seen.insert(id) {
+                play_order.push(id);
+            }
+        }
+        for id in &song_ids {
+            if seen.insert(*id) {
+                play_order.push(*id);
+            }
+        }
+        let current_song = snapshot.current_song.filter(|id| seen.contains(id));
+        Self {
+            song_ids,
+            play_order,
+            current_song,
+            repeat: snapshot.repeat,
+            shuffle: snapshot.shuffle,
         }
     }
 
@@ -436,5 +486,69 @@ mod tests {
         queue.truncate_from(2);
         assert_eq!(queue.repeat(), RepeatMode::One);
         assert_eq!(queue.next(), Some(2));
+    }
+
+    #[test]
+    fn snapshot_restore_round_trips_every_field() {
+        let mut queue = PlaybackQueue::new(vec![1, 2, 3, 4]);
+        queue.set_repeat(RepeatMode::None);
+        queue.enable_shuffle(vec![4, 2, 1, 3]);
+        assert_eq!(queue.start_at(2), Some(2));
+
+        let restored = PlaybackQueue::restore(queue.snapshot());
+
+        assert_eq!(restored, queue);
+        assert_eq!(restored.song_ids(), &[1u64, 2, 3, 4]);
+        assert_eq!(restored.play_order(), &[4u64, 2, 1, 3]);
+        assert_eq!(restored.current(), Some(2));
+        assert_eq!(restored.repeat(), RepeatMode::None);
+        assert!(restored.is_shuffled());
+    }
+
+    #[test]
+    fn restore_filters_unknown_and_duplicate_ids_and_appends_missing() {
+        let restored = PlaybackQueue::restore(QueueSnapshot {
+            song_ids: vec![1, 2, 1, 3],
+            play_order: vec![9, 3, 3, 1],
+            current_song: Some(3),
+            repeat: RepeatMode::All,
+            shuffle: true,
+        });
+
+        assert_eq!(restored.song_ids(), &[1u64, 2, 3]);
+        assert_eq!(restored.play_order(), &[3u64, 1, 2]);
+        assert_eq!(restored.current(), Some(3));
+        assert!(restored.is_shuffled());
+    }
+
+    #[test]
+    fn restore_drops_current_song_missing_from_play_order() {
+        let restored = PlaybackQueue::restore(QueueSnapshot {
+            song_ids: vec![1, 2],
+            play_order: vec![2, 1],
+            current_song: Some(9),
+            repeat: RepeatMode::One,
+            shuffle: false,
+        });
+
+        assert_eq!(restored.current(), None);
+        assert_eq!(restored.play_order(), &[2u64, 1]);
+        assert_eq!(restored.repeat(), RepeatMode::One);
+        assert!(!restored.is_shuffled());
+    }
+
+    #[test]
+    fn restore_empty_snapshot_is_an_empty_queue() {
+        let restored = PlaybackQueue::restore(QueueSnapshot {
+            song_ids: Vec::new(),
+            play_order: vec![1, 2],
+            current_song: Some(1),
+            repeat: RepeatMode::All,
+            shuffle: true,
+        });
+
+        assert!(restored.song_ids().is_empty());
+        assert!(restored.play_order().is_empty());
+        assert_eq!(restored.current(), None);
     }
 }
