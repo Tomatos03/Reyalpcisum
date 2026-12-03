@@ -18,8 +18,12 @@ version = "0.1.0"
 edition = "2021"
 
 [profile.release]
-opt-level = 3
-lto = "thin"
+# 体积优先：GUI 应用不需要 O3 级别的向量化/内联；"s" 相对 3 通常能小 15~25%，
+# 若还嫌大可以改成更激进的 "z"（会牺牲更多运行时性能）。
+opt-level = "s"
+# 全量 LTO 能跨 crate 删掉未使用的泛型实例与死代码，代价是链接明显变慢。
+lto = "fat"
 codegen-units = 1
 panic = "abort"
-strip = "symbols"
+# 去掉符号表与调试信息。
+strip = true
