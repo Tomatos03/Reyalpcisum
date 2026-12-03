@@ -82,6 +82,8 @@ struct TrayState {
     title: String,
     repeat: RepeatMode,
     dark_icon: bool,
+    /// 当前曲目是否已在“我喜欢的音乐”中；已收藏时菜单项置灰不可点。
+    favorited: bool,
     commands: UnboundedSender<TrayCommand>,
 }
 
@@ -94,12 +96,13 @@ impl TrayState {
         }
     }
 
-    /// 菜单里的播放/暂停项仍使用标准的媒体状态图标。
+    /// 菜单里的播放/暂停项仍使用标准的媒体状态图标；`-symbolic` 让托盘
+    /// 按面板前景色重绘为单色图标。
     fn action_icon_name(&self) -> String {
         if self.playing {
-            "media-playback-pause".into()
+            "media-playback-pause-symbolic".into()
         } else {
-            "media-playback-start".into()
+            "media-playback-start-symbolic".into()
         }
     }
 }
@@ -161,7 +164,7 @@ impl ksni::Tray for TrayState {
         vec![
             StandardItem {
                 label: t!("tray.show_window").to_string(),
-                icon_name: "window".into(),
+                icon_name: "view-restore-symbolic".into(),
                 activate: Box::new(|tray: &mut Self| {
                     let _ = tray.commands.send(show_window_command());
                 }),
@@ -179,6 +182,7 @@ impl ksni::Tray for TrayState {
             .into(),
             StandardItem {
                 label: t!("player.previous").to_string(),
+                icon_name: "media-skip-backward-symbolic".into(),
                 activate: Box::new(|tray: &mut Self| {
                     let _ = tray.commands.send(TrayCommand::Previous);
                 }),
@@ -187,6 +191,7 @@ impl ksni::Tray for TrayState {
             .into(),
             StandardItem {
                 label: t!("player.next").to_string(),
+                icon_name: "media-skip-forward-symbolic".into(),
                 activate: Box::new(|tray: &mut Self| {
                     let _ = tray.commands.send(TrayCommand::Next);
                 }),
@@ -195,7 +200,7 @@ impl ksni::Tray for TrayState {
             .into(),
             StandardItem {
                 label: t!("tray.repeat", label = self.repeat_label()).to_string(),
-                icon_name: "media-playlist-repeat".into(),
+                icon_name: "media-playlist-repeat-symbolic".into(),
                 activate: Box::new(|tray: &mut Self| {
                     let _ = tray.commands.send(TrayCommand::ToggleRepeat);
                 }),
@@ -204,6 +209,9 @@ impl ksni::Tray for TrayState {
             .into(),
             StandardItem {
                 label: t!("tray.add_favorite").to_string(),
+                icon_name: "non-starred-symbolic".into(),
+                // 已收藏时置灰：菜单项不再响应点击。
+                enabled: !self.favorited,
                 activate: Box::new(|tray: &mut Self| {
                     let _ = tray.commands.send(TrayCommand::AddFavorite);
                 }),
@@ -213,7 +221,7 @@ impl ksni::Tray for TrayState {
             MenuItem::Separator,
             StandardItem {
                 label: t!("tray.quit").to_string(),
-                icon_name: "application-exit".into(),
+                icon_name: "application-exit-symbolic".into(),
                 activate: Box::new(|tray: &mut Self| {
                     let _ = tray.commands.send(TrayCommand::Quit);
                 }),
@@ -239,6 +247,7 @@ impl AppTray {
                 title: "Reyalpcisum".into(),
                 repeat: RepeatMode::All,
                 dark_icon: false,
+                favorited: false,
                 commands,
             };
             let result = state.spawn().map_err(|error| error.to_string());
@@ -305,6 +314,13 @@ impl AppTray {
         }
     }
 
+    /// 同步当前曲目的收藏状态；只影响“加入喜欢”菜单项是否可点。
+    pub fn set_favorite(&self, favorited: bool) {
+        if let Some(handle) = &self.handle {
+            handle.update(|state| state.favorited = favorited);
+        }
+    }
+
     pub fn shutdown(&self) {
         if let Some(handle) = &self.handle {
             handle.shutdown().wait();
@@ -337,6 +353,7 @@ mod tests {
             title: "Reyalpcisum".into(),
             repeat: RepeatMode::All,
             dark_icon: false,
+            favorited: false,
             commands,
         }
     }
@@ -351,7 +368,20 @@ mod tests {
         dark.dark_icon = true;
         assert_eq!(dark.icon_name(), "reyalpcisum-tray-dark");
         assert_eq!(dark.icon_pixmap()[0].width, 22);
-        assert_eq!(dark.action_icon_name(), "media-playback-start");
+        assert_eq!(dark.action_icon_name(), "media-playback-start-symbolic");
+    }
+
+    #[test]
+    fn tray_menu_icons_are_monochrome_symbolic() {
+        for item in test_state(false).menu() {
+            if let MenuItem::Standard(item) = item {
+                assert!(
+                    item.icon_name.ends_with("-symbolic"),
+                    "menu icon should be symbolic: {}",
+                    item.icon_name
+                );
+            }
+        }
     }
 
     #[test]
@@ -376,5 +406,41 @@ mod tests {
                 "Quit",
             ]
         );
+    }
+
+    #[test]
+    fn every_standard_item_has_text_and_icon() {
+        for item in test_state(false).menu() {
+            if let MenuItem::Standard(item) = item {
+                assert!(!item.label.is_empty(), "menu item needs text");
+                assert!(!item.icon_name.is_empty(), "menu item needs icon");
+            }
+        }
+    }
+
+    #[test]
+    fn favorited_song_disables_add_favorite_item() {
+        let mut state = test_state(true);
+        state.favorited = true;
+        let favorite = state
+            .menu()
+            .into_iter()
+            .find_map(|item| match item {
+                MenuItem::Standard(item) if item.icon_name == "non-starred-symbolic" => Some(item),
+                _ => None,
+            })
+            .expect("favorite item");
+        assert!(!favorite.enabled);
+
+        state.favorited = false;
+        let favorite = state
+            .menu()
+            .into_iter()
+            .find_map(|item| match item {
+                MenuItem::Standard(item) if item.icon_name == "non-starred-symbolic" => Some(item),
+                _ => None,
+            })
+            .expect("favorite item");
+        assert!(favorite.enabled);
     }
 }

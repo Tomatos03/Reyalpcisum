@@ -177,6 +177,11 @@ impl AppView {
             .w(px(150.0))
             .into_any_element();
 
+        let audio_quality_select = Select::new(&self.settings_ui.audio_quality_select)
+            .id("settings-audio-quality-select")
+            .w(px(150.0))
+            .into_any_element();
+
         let check_update = SoftButton::new("settings-check-update", t!("settings.check_updates"))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.show_preview_toast(t!("settings.up_to_date").to_string(), cx);
@@ -331,6 +336,12 @@ impl AppView {
                 &t!("settings.on_window_close"),
                 &t!("settings.on_window_close.hint"),
                 close_action_select,
+            ),
+            setting_row(
+                cx,
+                &t!("settings.audio_quality"),
+                &t!("settings.audio_quality.hint"),
+                audio_quality_select,
             ),
             setting_row(
                 cx,

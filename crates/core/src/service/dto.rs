@@ -113,21 +113,118 @@ impl From<&SongDetailsRequest> for Query {
     }
 }
 
-/// `song_url` 请求。默认使用最高码率。
+/// 播放音质等级，对应 `/song/url/v1` 的 `level` 参数。
+///
+/// 从低到高排列；默认「极高」在非会员下也能获得较好质量，需要 VIP 的音质
+/// 由网易云自动降级或返回试听片段。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AudioQuality {
+    Standard,
+    Higher,
+    #[default]
+    Exhigh,
+    Lossless,
+    Hires,
+    Jyeffect,
+    Sky,
+    Dolby,
+    Jymaster,
+}
+
+/// 设置页下拉顺序，与 `AudioQuality` 的音质高低一致。
+pub const AUDIO_QUALITIES: [AudioQuality; 9] = [
+    AudioQuality::Standard,
+    AudioQuality::Higher,
+    AudioQuality::Exhigh,
+    AudioQuality::Lossless,
+    AudioQuality::Hires,
+    AudioQuality::Jyeffect,
+    AudioQuality::Sky,
+    AudioQuality::Dolby,
+    AudioQuality::Jymaster,
+];
+
+impl AudioQuality {
+    /// `/song/url/v1` 的 `level` 值，同时作为持久化编码。
+    pub fn level(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Higher => "higher",
+            Self::Exhigh => "exhigh",
+            Self::Lossless => "lossless",
+            Self::Hires => "hires",
+            Self::Jyeffect => "jyeffect",
+            Self::Sky => "sky",
+            Self::Dolby => "dolby",
+            Self::Jymaster => "jymaster",
+        }
+    }
+
+    /// 旧版批量接口只认码率；无损及以上统一请求最大码率。
+    pub fn bitrate(self) -> u32 {
+        match self {
+            Self::Standard => 128_000,
+            Self::Higher => 192_000,
+            Self::Exhigh => 320_000,
+            Self::Lossless
+            | Self::Hires
+            | Self::Jyeffect
+            | Self::Sky
+            | Self::Dolby
+            | Self::Jymaster => 999_000,
+        }
+    }
+
+    pub fn from_level(value: &str) -> Self {
+        match value {
+            "standard" => Self::Standard,
+            "higher" => Self::Higher,
+            "exhigh" => Self::Exhigh,
+            "lossless" => Self::Lossless,
+            "hires" => Self::Hires,
+            "jyeffect" => Self::Jyeffect,
+            "sky" => Self::Sky,
+            "dolby" => Self::Dolby,
+            "jymaster" => Self::Jymaster,
+            _ => Self::default(),
+        }
+    }
+
+    /// 在 `AUDIO_QUALITIES` 中的下标，供设置页选择控件使用。
+    pub fn index(self) -> usize {
+        AUDIO_QUALITIES
+            .iter()
+            .position(|quality| *quality == self)
+            .unwrap_or(2)
+    }
+
+    pub fn from_index(index: usize) -> Self {
+        AUDIO_QUALITIES.get(index).copied().unwrap_or_default()
+    }
+}
+
+/// `song_url` 请求；实际走新版接口，用音质等级而非码率。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SongUrlRequest {
     id: u64,
-    br: u32,
+    quality: AudioQuality,
 }
 
 impl SongUrlRequest {
     pub fn new(id: u64) -> Self {
-        Self { id, br: 999_000 }
+        Self {
+            id,
+            quality: AudioQuality::default(),
+        }
     }
 
-    pub fn with_br(mut self, br: u32) -> Self {
-        self.br = br;
+    pub fn with_quality(mut self, quality: AudioQuality) -> Self {
+        self.quality = quality;
         self
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
     }
 }
 
@@ -135,20 +232,32 @@ impl From<&SongUrlRequest> for Query {
     fn from(request: &SongUrlRequest) -> Self {
         Query::new()
             .param("id", &request.id.to_string())
-            .param("br", &request.br.to_string())
+            .param("level", request.quality.level())
     }
 }
 
-/// 批量播放地址请求，接口支持 `id=1,2,3`。
+/// 批量播放地址请求，接口支持 `id=1,2,3`；旧接口只接受码率，按音质映射。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SongUrlsRequest {
     ids: Vec<u64>,
-    br: u32,
+    quality: AudioQuality,
 }
 
 impl SongUrlsRequest {
     pub fn new(ids: Vec<u64>) -> Self {
-        Self { ids, br: 999_000 }
+        Self {
+            ids,
+            quality: AudioQuality::default(),
+        }
+    }
+
+    pub fn with_quality(mut self, quality: AudioQuality) -> Self {
+        self.quality = quality;
+        self
+    }
+
+    pub fn ids(&self) -> &[u64] {
+        &self.ids
     }
 }
 
@@ -162,7 +271,7 @@ impl From<&SongUrlsRequest> for Query {
             .join(",");
         Query::new()
             .param("id", &ids)
-            .param("br", &request.br.to_string())
+            .param("br", &request.quality.bitrate().to_string())
     }
 }
 
@@ -925,6 +1034,32 @@ mod tests {
         assert_eq!(query.get("email"), Some("me@163.com"));
         assert_eq!(query.get("password"), Some("secret"));
         assert_eq!(query.params.len(), 2);
+    }
+
+    #[test]
+    fn audio_quality_round_trips_and_defaults_to_exhigh() {
+        for quality in AUDIO_QUALITIES {
+            assert_eq!(AudioQuality::from_level(quality.level()), quality);
+            assert_eq!(AudioQuality::from_index(quality.index()), quality);
+        }
+        assert_eq!(AudioQuality::default(), AudioQuality::Exhigh);
+        assert_eq!(AudioQuality::from_level("unknown"), AudioQuality::Exhigh);
+    }
+
+    #[test]
+    fn song_url_request_sends_level_instead_of_bitrate() {
+        let query = Query::from(&SongUrlRequest::new(42).with_quality(AudioQuality::Lossless));
+        assert_eq!(query.get("id"), Some("42"));
+        assert_eq!(query.get("level"), Some("lossless"));
+        assert_eq!(query.get("br"), None);
+    }
+
+    #[test]
+    fn batch_song_url_request_maps_quality_to_bitrate() {
+        let query =
+            Query::from(&SongUrlsRequest::new(vec![1, 2]).with_quality(AudioQuality::Standard));
+        assert_eq!(query.get("id"), Some("1,2"));
+        assert_eq!(query.get("br"), Some("128000"));
     }
 
     #[test]

@@ -17,7 +17,7 @@ use serde_json::Value;
 use crate::library::model::{Lyric, LyricLine, Playlist, PlaylistMeta, PlaylistUser};
 use crate::service::cookie::CookieStore;
 use crate::service::dto::{
-    CaptchaSentRequest, EmailLoginRequest, LikeRequest, LyricRequest, LyricResponse,
+    AudioQuality, CaptchaSentRequest, EmailLoginRequest, LikeRequest, LyricRequest, LyricResponse,
     PhoneLoginRequest, PlaylistDetailRequest, PlaylistDetailResponse, QrCheckRequest, QrCreateData,
     QrCreateRequest, QrCreateResponse, QrKeyRequest, QrKeyResponse, QrLoginStatus,
     RefreshLoginRequest, ResolvedSongUrl, SearchRequest, SearchResponse, SearchResult,
@@ -105,6 +105,8 @@ pub struct MusicService {
     pub(super) cookie_store: Option<CookieStore>,
     /// 搜索节流闸门：所有克隆共享下一次允许发起搜索的时间点。
     search_gate: Arc<tokio::sync::Mutex<Instant>>,
+    /// 播放音质：所有克隆共享，设置页修改后立即作用于后续播放请求。
+    audio_quality: Arc<StdMutex<AudioQuality>>,
 }
 
 impl MusicService {
@@ -113,6 +115,7 @@ impl MusicService {
             client: Arc::new(StdMutex::new(create_client(cookie))),
             cookie_store: None,
             search_gate: Arc::new(tokio::sync::Mutex::new(Instant::now())),
+            audio_quality: Arc::new(StdMutex::new(AudioQuality::default())),
         }
     }
 
@@ -123,7 +126,22 @@ impl MusicService {
             client: Arc::new(StdMutex::new(create_client(cookie))),
             cookie_store: Some(store),
             search_gate: Arc::new(tokio::sync::Mutex::new(Instant::now())),
+            audio_quality: Arc::new(StdMutex::new(AudioQuality::default())),
         })
+    }
+
+    pub fn audio_quality(&self) -> AudioQuality {
+        *self
+            .audio_quality
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub fn set_audio_quality(&self, quality: AudioQuality) {
+        *self
+            .audio_quality
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = quality;
     }
 
     /// 单次 API 请求的上限；reqwest 默认无总超时，网络挂起时会一直卡住界面。
@@ -343,7 +361,10 @@ impl MusicService {
         &self,
         request: &SongUrlsRequest,
     ) -> Result<std::collections::HashMap<u64, ResolvedSongUrl>, ServiceError> {
-        let response = Self::request(self.api().song_url(&query_from(request))).await?;
+        // 批量接口仍为旧版 `song/url`，只接受码率；按当前音质就近映射。
+        let request =
+            SongUrlsRequest::new(request.ids().to_vec()).with_quality(self.audio_quality());
+        let response = Self::request(self.api().song_url(&query_from(&request))).await?;
         check_response(&response.status, &response.body)?;
         let payload: SongUrlResponse = decode(response.body)?;
         Ok(payload
@@ -371,7 +392,9 @@ impl MusicService {
         &self,
         request: &SongUrlRequest,
     ) -> Result<ResolvedSongUrl, ServiceError> {
-        let response = Self::request(self.api().song_url(&query_from(request))).await?;
+        // 新版接口用音质等级取代码率，支持无损/Hi-Res 等档位。
+        let request = SongUrlRequest::new(request.id()).with_quality(self.audio_quality());
+        let response = Self::request(self.api().song_url_v1(&query_from(&request))).await?;
         check_response(&response.status, &response.body)?;
 
         let payload: SongUrlResponse = decode(response.body)?;
@@ -903,6 +926,15 @@ mod tests {
         service.apply_cookie("MUSIC_U=shared".to_string()).unwrap();
         // 两个句柄指向同一个 ApiClient；apply_cookie 写的是共享实例。
         let _ = observer.api();
+    }
+
+    #[test]
+    fn audio_quality_is_shared_between_clones_and_defaults_to_exhigh() {
+        let service = MusicService::new(None);
+        assert_eq!(service.audio_quality(), AudioQuality::Exhigh);
+        let observer = service.clone();
+        service.set_audio_quality(AudioQuality::Lossless);
+        assert_eq!(observer.audio_quality(), AudioQuality::Lossless);
     }
 
     #[test]

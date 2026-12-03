@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 use super::i18n::LocaleChoice;
 use super::state::ThemeChoice;
+use reyalpcisum_core::service::dto::AudioQuality;
 
 // 只保留设置页实际提供、且代码会读取的开关。
 // normalize/crossfade/history/clear-history/remember-close 此前既无 UI 也无读取方，
@@ -29,6 +30,7 @@ pub(super) struct StoredSettings {
     pub(super) tray_theme: ThemeChoice,
     pub(super) load_more_on_scroll: bool,
     pub(super) output_device: String,
+    pub(super) audio_quality: AudioQuality,
     pub(super) locale: LocaleChoice,
 }
 
@@ -46,6 +48,7 @@ impl StoredSettings {
             tray_theme: ThemeChoice::System,
             load_more_on_scroll: true,
             output_device: String::new(),
+            audio_quality: AudioQuality::default(),
             locale: LocaleChoice::En,
         }
     }
@@ -69,6 +72,7 @@ impl StoredSettings {
                     "tray-theme" => settings.tray_theme = theme_from_str(value),
                     "load-more" => settings.load_more_on_scroll = value != "button",
                     "output-device" => settings.output_device = value.to_string(),
+                    "audio-quality" => settings.audio_quality = AudioQuality::from_level(value),
                     "locale" => settings.locale = LocaleChoice::from_code(value),
                     _ => {}
                 }
@@ -103,6 +107,7 @@ impl StoredSettings {
             }
         ));
         lines.push(format!("output-device={}", self.output_device));
+        lines.push(format!("audio-quality={}", self.audio_quality.level()));
         lines.push(format!("locale={}", self.locale.code()));
         lines.sort();
         let _ = fs::write(path, lines.join("\n"));
@@ -173,6 +178,7 @@ mod tests {
             tray_theme: ThemeChoice::Light,
             load_more_on_scroll: false,
             output_device: "alsa_output.usb-headphones".to_string(),
+            audio_quality: AudioQuality::Lossless,
             locale: LocaleChoice::ZhCn,
         };
         original.save_to(&path);
@@ -183,6 +189,7 @@ mod tests {
         assert_eq!(loaded.tray_theme, ThemeChoice::Light);
         assert!(!loaded.load_more_on_scroll);
         assert_eq!(loaded.output_device, "alsa_output.usb-headphones");
+        assert_eq!(loaded.audio_quality, AudioQuality::Lossless);
         assert_eq!(loaded.locale, LocaleChoice::ZhCn);
     }
 

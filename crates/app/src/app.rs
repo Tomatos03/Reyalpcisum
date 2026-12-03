@@ -72,7 +72,7 @@ use reyalpcisum_core::service::catalog::{
 };
 use reyalpcisum_core::service::cookie::CookieStore;
 use reyalpcisum_core::service::dto::{
-    LikeRequest, PlaylistDetailRequest, ResolvedSongUrl, SearchRequest, SearchType,
+    AudioQuality, LikeRequest, PlaylistDetailRequest, ResolvedSongUrl, SearchRequest, SearchType,
 };
 use reyalpcisum_core::service::music::{MusicService, ServiceError};
 use reyalpcisum_core::service::profile::{CachedSession, ProfileStore};
@@ -213,6 +213,20 @@ fn load_more_items() -> Vec<i18n::ChoiceItem<bool>> {
     vec![
         i18n::ChoiceItem::key(true, "load_more.scroll"),
         i18n::ChoiceItem::key(false, "load_more.button"),
+    ]
+}
+
+fn audio_quality_items() -> Vec<i18n::ChoiceItem<AudioQuality>> {
+    vec![
+        i18n::ChoiceItem::key(AudioQuality::Standard, "audio_quality.standard"),
+        i18n::ChoiceItem::key(AudioQuality::Higher, "audio_quality.higher"),
+        i18n::ChoiceItem::key(AudioQuality::Exhigh, "audio_quality.exhigh"),
+        i18n::ChoiceItem::key(AudioQuality::Lossless, "audio_quality.lossless"),
+        i18n::ChoiceItem::key(AudioQuality::Hires, "audio_quality.hires"),
+        i18n::ChoiceItem::key(AudioQuality::Jyeffect, "audio_quality.jyeffect"),
+        i18n::ChoiceItem::key(AudioQuality::Sky, "audio_quality.sky"),
+        i18n::ChoiceItem::key(AudioQuality::Dolby, "audio_quality.dolby"),
+        i18n::ChoiceItem::key(AudioQuality::Jymaster, "audio_quality.jymaster"),
     ]
 }
 
@@ -634,6 +648,8 @@ impl AppView {
             )
         });
         let stored = StoredSettings::load();
+        // 播放请求由 core 服务发起，音质在服务层统一生效。
+        service.set_audio_quality(stored.audio_quality);
         let mv_output_device =
             Some(stored.output_device.clone()).filter(|device| !device.is_empty());
         let mv_player = cx.new(|cx| {
@@ -708,6 +724,7 @@ impl AppView {
         let theme_choice = stored.theme;
         let tray_theme_choice = stored.tray_theme;
         let load_more_on_scroll = stored.load_more_on_scroll;
+        let audio_quality = stored.audio_quality;
         let saved_booleans = stored.booleans;
         let output_device = stored.output_device;
         // 设备列表在首次打开设置页时才枚举，避免启动时加载 GStreamer 设备监视器。
@@ -737,6 +754,12 @@ impl AppView {
         let load_more_select = select_choices(
             load_more_items(),
             if load_more_on_scroll { 0 } else { 1 },
+            window,
+            cx,
+        );
+        let audio_quality_select = select_choices(
+            audio_quality_items(),
+            audio_quality.index(),
             window,
             cx,
         );
@@ -885,6 +908,19 @@ impl AppView {
                     this.playlist_detail.last_scroll_load = None;
                     this.search.last_scroll_load = None;
                     this.liked.last_load = None;
+                    this.save_settings();
+                    cx.notify();
+                }
+            },
+        );
+
+        let audio_quality_subscription = cx.subscribe(
+            &audio_quality_select,
+            |this, _, event: &SelectEvent<SearchableVec<i18n::ChoiceItem<AudioQuality>>>, cx| {
+                if let SelectEvent::Confirm(Some(value)) = event {
+                    this.settings_ui.audio_quality = *value;
+                    // 新音质对后续播放地址请求生效，正在播放的曲目不受影响。
+                    this.service.set_audio_quality(*value);
                     this.save_settings();
                     cx.notify();
                 }
@@ -1163,6 +1199,7 @@ impl AppView {
                 output_device_select,
                 locale_select,
                 load_more_select,
+                audio_quality_select,
                 transparency_slider,
                 base_color_picker,
                 active_color_picker,
@@ -1173,6 +1210,7 @@ impl AppView {
                 audio_devices_task: gpui::Task::ready(()),
                 output_device,
                 load_more_on_scroll,
+                audio_quality,
                 close_preference,
             },
             smooth_scroll,
@@ -1207,6 +1245,7 @@ impl AppView {
                 base_color_subscription,
                 active_color_subscription,
                 load_more_subscription,
+                audio_quality_subscription,
                 activation_subscription,
                 mv_subscription,
                 mv_release_subscription,
@@ -1401,6 +1440,7 @@ impl AppView {
         self.liked.reset();
         // 账号切换后立即清掉桌面歌词喜欢态；UI 从已清空的集合派生。
         reyalpcisum_desktop_lyrics::set_liked(false);
+        self.host.tray_set_favorite(false);
         self.albums_revision += 1;
         self.discover.reset();
         self.catalog.reset();
@@ -3896,12 +3936,14 @@ impl AppView {
         cx.notify();
     }
 
-    /// 把当前曲的喜欢状态同步给桌面歌词；播放条与沉浸页直接派生自同一集合。
+    /// 把当前曲的喜欢状态同步给桌面歌词与系统托盘；播放条与沉浸页直接派生自同一集合。
     fn sync_favorite(&mut self, song_id: Option<u64>) {
         let liked = favorite_for(song_id, &self.liked.song_ids);
         if reyalpcisum_desktop_lyrics::liked() != liked {
             reyalpcisum_desktop_lyrics::set_liked(liked);
         }
+        // 托盘“加入喜欢”在已收藏时置灰；窗口关闭时托盘保留最后一次状态。
+        self.host.tray_set_favorite(liked);
     }
 
     fn play_library_song(&mut self, song_id: u64, cx: &mut Context<Self>) {
@@ -5995,6 +6037,7 @@ impl AppView {
             tray_theme: self.settings_ui.tray_theme_choice,
             load_more_on_scroll: self.settings_ui.load_more_on_scroll,
             output_device: self.settings_ui.output_device.clone(),
+            audio_quality: self.settings_ui.audio_quality,
         }
         .save();
     }

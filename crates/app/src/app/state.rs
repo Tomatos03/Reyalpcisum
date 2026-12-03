@@ -22,7 +22,7 @@ use reyalpcisum_core::service::catalog::{
     AlbumDetail, AlbumDynamic, ArtistDetail, ArtistMv, CatalogAlbum, CatalogPlaylist,
     PlaylistCategory, UserDetail, UserProfile, UserSummary,
 };
-use reyalpcisum_core::service::dto::{Artist, SearchAlbum, SearchPlaylist, SearchUser};
+use reyalpcisum_core::service::dto::{Artist, AudioQuality, SearchAlbum, SearchPlaylist, SearchUser};
 use reyalpcisum_core::service::profile::ProfileStore;
 use reyalpcisum_desktop_lyrics::{project, OsdFrame, OsdMode, TimelineLine};
 use rust_i18n::t;
@@ -673,6 +673,8 @@ pub(super) struct SettingsUiState {
     pub(super) locale_select:
         Entity<SelectState<SearchableVec<i18n::ChoiceItem<i18n::LocaleChoice>>>>,
     pub(super) load_more_select: Entity<SelectState<SearchableVec<i18n::ChoiceItem<bool>>>>,
+    pub(super) audio_quality_select:
+        Entity<SelectState<SearchableVec<i18n::ChoiceItem<AudioQuality>>>>,
     pub(super) transparency_slider: Entity<SliderState>,
     pub(super) base_color_picker: Entity<ColorPickerState>,
     pub(super) active_color_picker: Entity<ColorPickerState>,
@@ -687,6 +689,8 @@ pub(super) struct SettingsUiState {
     pub(super) audio_devices_task: gpui::Task<()>,
     pub(super) output_device: String,
     pub(super) load_more_on_scroll: bool,
+    /// 播放音质；影响后续单曲播放地址请求。
+    pub(super) audio_quality: AudioQuality,
     pub(super) close_preference: CloseAction,
 }
 

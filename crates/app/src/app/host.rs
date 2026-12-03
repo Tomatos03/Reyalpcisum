@@ -112,6 +112,13 @@ impl AppHost {
         }
     }
 
+    /// 同步当前曲目的收藏状态，控制托盘“加入喜欢”项是否可点。
+    pub fn tray_set_favorite(&self, favorited: bool) {
+        if let Ok(tray) = self.tray.lock() {
+            tray.set_favorite(favorited);
+        }
+    }
+
     /// 语言切换后刷新托盘菜单文案。
     pub fn tray_refresh_labels(&self) {
         if let Ok(tray) = self.tray.lock() {

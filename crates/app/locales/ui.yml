@@ -121,6 +121,39 @@ settings.load_more:
 settings.load_more.hint:
   en: Auto-load on scroll, or use the button below the list. Pages with multiple sections always use the button.
   zh-CN: 滚动时自动加载，或使用列表下方的按钮。多区块页面始终使用按钮加载。
+settings.audio_quality:
+  en: Streaming quality
+  zh-CN: 播放音质
+settings.audio_quality.hint:
+  en: Requested quality for streaming. Higher levels may require a membership; the actual quality is decided by NetEase based on your account.
+  zh-CN: 请求的播放音质；更高档位可能需要会员，实际可用音质由网易云根据账号权限决定。
+audio_quality.standard:
+  en: Standard
+  zh-CN: 标准
+audio_quality.higher:
+  en: Higher
+  zh-CN: 较高
+audio_quality.exhigh:
+  en: Ex-high
+  zh-CN: 极高
+audio_quality.lossless:
+  en: Lossless
+  zh-CN: 无损
+audio_quality.hires:
+  en: Hi-Res
+  zh-CN: Hi-Res
+audio_quality.jyeffect:
+  en: Spatial surround
+  zh-CN: 高清环绕声
+audio_quality.sky:
+  en: Immersive surround
+  zh-CN: 沉浸环绕声
+audio_quality.dolby:
+  en: Dolby Atmos
+  zh-CN: 杜比全景声
+audio_quality.jymaster:
+  en: Master
+  zh-CN: 超清母带
 settings.on_window_close:
   en: On window close
   zh-CN: 关闭窗口时

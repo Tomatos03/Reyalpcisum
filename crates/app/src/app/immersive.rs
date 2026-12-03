@@ -30,7 +30,7 @@ use super::host::ActiveView;
 use super::metrics as m;
 use super::motion::{motion, set_hovered};
 use super::smooth_scroll::SmoothScroll;
-use super::state::{favorite_for, ProgressState, SharedState};
+use super::state::{favorite_for, ArtistRef, ProgressState, SharedState};
 
 /// 沉浸页辅助按钮的背景/前景色过渡时长（HTML `.overlay-icon-button` 等 180ms）。
 const ICON_MOTION_MS: u64 = 180;
@@ -1048,6 +1048,7 @@ impl super::AppView {
             .track()
             .map(|track| track.artist().to_string())
             .unwrap_or_default();
+        let artist_id = player.track().and_then(|track| track.artist_id());
         let initial = title
             .chars()
             .next()
@@ -1235,14 +1236,48 @@ impl super::AppView {
                                     .text_color(m::immersive_text())
                                     .child(title),
                             )
-                            .child(
-                                div()
+                            .child(match artist_id {
+                                Some(id) if !artist.is_empty() => {
+                                    let click_name = artist.clone();
+                                    div()
+                                        .id("immersive-artist-link")
+                                        .mt(scaled(6.0))
+                                        .truncate()
+                                        .text_size(text(13.0))
+                                        .text_color(m::alpha(0xFFFFFF9E))
+                                        .cursor_pointer()
+                                        .hover(|style| style.text_color(m::immersive_text()))
+                                        .active(|style| style.opacity(0.7))
+                                        // 左栏整体按下用于拖动窗口；链接自己吞掉避免误拖。
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            // 先收起沉浸覆盖层，再跳转到艺人页。
+                                            this.shared.update(cx, |shared, cx| {
+                                                shared.set_show_lyrics(false);
+                                                cx.notify();
+                                            });
+                                            this.go_to_artist(
+                                                ArtistRef {
+                                                    id,
+                                                    name: click_name.clone(),
+                                                    avatar_url: String::new(),
+                                                },
+                                                cx,
+                                            );
+                                        }))
+                                        .child(artist.clone())
+                                        .into_any_element()
+                                }
+                                _ => div()
                                     .mt(scaled(6.0))
                                     .truncate()
                                     .text_size(text(13.0))
                                     .text_color(m::alpha(0xFFFFFF9E))
-                                    .child(artist),
-                            ),
+                                    .child(artist)
+                                    .into_any_element(),
+                            }),
                     )
                     .child(
                         h_flex()
