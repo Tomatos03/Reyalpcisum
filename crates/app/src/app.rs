@@ -6329,12 +6329,21 @@ impl Render for AppView {
         let mut layout = metrics::Layout::from_window(window);
         // 「紧凑列表」只影响曲目行高，不缩放标题栏/hero 等版式。
         layout.compact_list = self.setting_enabled("settings-compact");
-        // 侧边栏折叠同理：窄窗口本来就折叠，宽窗口由设置项决定；
-        // 自动折叠不写回设置。宽度按参考稿曲线平滑过渡，文字与徽标同步淡入淡出。
+        // 侧边栏折叠：窄窗口自动紧凑，宽窗口由设置项决定；自动折叠不写回设置。
         let sidebar_collapsed = self.setting_enabled("settings-sidebar-collapsed");
-        let sidebar_expanded = transition(
-            ("sidebar-expanded", "value"),
-            if sidebar_collapsed { 0.0_f32 } else { 1.0_f32 },
+        // 页面几何使用未动画的侧栏宽度：折叠/展开过程中列数与行高保持稳定，
+        // 只有标题栏/侧栏/播放条跟随动画宽度。
+        let page_layout = layout.clone();
+        let sidebar_target_width = if sidebar_collapsed {
+            metrics::SIDEBAR_COLLAPSED_WIDTH
+        } else {
+            layout.sidebar_width
+        };
+        // 直接对侧栏宽度做过渡：窗口跨过断点触发自动紧凑时也走同一条 320ms
+        // 动画，而不是瞬间从 205 跳到 81。
+        layout.sidebar_width = transition(
+            ("sidebar-width", "value"),
+            sidebar_target_width,
             Transition::new(Duration::from_millis(320)).easing(Easing::CubicBezier {
                 x1: 0.25,
                 y1: 0.1,
@@ -6344,11 +6353,10 @@ impl Render for AppView {
             window,
             cx,
         );
-        // 页面几何使用未动画的侧栏宽度：折叠/展开过程中列数与行高保持稳定，
-        // 只有标题栏/侧栏/播放条跟随动画宽度。
-        let page_layout = layout.clone();
-        let sidebar_base_width = layout.sidebar_width;
-        layout.sidebar_width = 76.0 + (sidebar_base_width - 76.0) * sidebar_expanded;
+        // 文字/徽标透明度：紧凑档 81 为 0，中档 205 及以上为 1。
+        let sidebar_expanded = ((layout.sidebar_width - metrics::SIDEBAR_COMPACT_WIDTH)
+            / (metrics::SIDEBAR_MEDIUM_WIDTH - metrics::SIDEBAR_COMPACT_WIDTH))
+            .clamp(0.0, 1.0);
 
         // 长列表用「虚拟列表 + 游标」组合：内容不足一屏时的补页由列表的可见
         // 区间驱动，不再在外层滚动容器上逐帧填满，否则大歌单会一次拉完。

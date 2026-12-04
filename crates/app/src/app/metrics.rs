@@ -169,6 +169,8 @@ pub fn player_bar_height(viewport_width: f32) -> f32 {
 pub const SIDEBAR_COMPACT_WIDTH: f32 = 81.0;
 pub const SIDEBAR_MEDIUM_WIDTH: f32 = 205.0;
 pub const SIDEBAR_WIDE_WIDTH: f32 = 229.0;
+/// 用户手动折叠后的图标栏宽度：比自动紧凑档再窄 5px。
+pub const SIDEBAR_COLLAPSED_WIDTH: f32 = 76.0;
 
 // ---------------------------------------------------------------------------
 // 圆形头像资料卡（搜索页歌手/用户）
