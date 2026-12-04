@@ -9,7 +9,7 @@ use gpui::{
 use reyalpcisum_core::library::model::Song;
 use reyalpcisum_core::service::catalog::{CatalogAlbum, CatalogPlaylist, UserSummary};
 
-use super::super::metrics::sp as px;
+use super::super::metrics as m;
 use super::super::smooth_scroll::SmoothScroll;
 use super::super::state::{CollectionKind, FollowTarget, UserRef};
 use super::super::AppView;
@@ -18,11 +18,12 @@ use super::cover_card::{
 };
 use super::profile_card::{FollowState, ProfileCard};
 use super::virtual_list::{windowed_rows, RowGeometry, WindowedListSpec};
+use gpui::px;
 
-/// 封面网格的行间距（参考稿单位）：文字块与下一排封面之间保留充分留白。
+/// 封面网格的行间距（逻辑像素）：文字块与下一排封面之间保留充分留白。
 pub(crate) const COVER_GRID_ROW_GAP: f32 = 32.0;
 
-/// 相关推荐区块的行/列间距（参考稿单位）：比首页网格更紧凑。
+/// 相关推荐区块的行/列间距（逻辑像素）：比首页网格更紧凑。
 pub(crate) const COVER_GRID_COMPACT_GAP: f32 = 19.0;
 
 /// 逐行高度：每行 = 卡片宽度 + 该行最高文字块高度 + 行间距。
@@ -47,8 +48,8 @@ pub(crate) fn cover_grid_row_heights<T>(
                 .iter()
                 .map(|item| text_layout(item).height())
                 .fold(px(0.0), |tallest, height| tallest.max(height));
-            // 卡片宽度与行间距是参考稿单位，文字高度已是实际像素；
-            // 三者相加时不能再把文字高度经过一次 `sp` 缩放。
+            // 卡片宽度与行间距是逻辑像素，文字高度同样是实际像素；
+            // 三者直接相加即可。
             px(card_width) + max_text_height + px(row_gap)
         })
         .collect()
@@ -60,7 +61,7 @@ pub(crate) fn cover_grid_uniform_row_height(
     text_layout: CoverTextLayout,
     row_gap: f32,
 ) -> Pixels {
-    // 同 `cover_grid_row_heights`：文字高度已缩放，只换算宽度与行间距。
+    // 同 `cover_grid_row_heights`：文字高度已是实际像素，只换算宽度与行间距。
     px(card_width) + text_layout.height() + px(row_gap)
 }
 
@@ -87,6 +88,7 @@ fn virtual_cover_grid<T>(
     render_card: impl Fn(&AppView, &T, &mut Window, &mut Context<AppView>) -> AnyElement,
 ) -> AnyElement {
     let columns = spec.columns.max(1);
+    let max_width = spec.max_width;
     let row_heights = cover_grid_row_heights(
         items,
         columns,
@@ -112,8 +114,10 @@ fn virtual_cover_grid<T>(
                 .enumerate()
                 .filter(|(index, _)| visible_range.contains(index))
                 .map(|(_, chunk)| {
+                    let row_width = m::grid_width(chunk.len(), max_width, COVER_GRID_COMPACT_GAP);
                     h_flex()
-                        .w_full()
+                        .w(px(row_width))
+                        .mx_auto()
                         .min_w_0()
                         .items_start()
                         .gap(px(COVER_GRID_COMPACT_GAP))
@@ -376,8 +380,10 @@ pub(crate) fn virtual_album_grid(
                 .enumerate()
                 .filter(|(index, _)| visible_range.contains(index))
                 .map(|(_, chunk)| {
+                    let row_width = m::grid_width(chunk.len(), max_width, COVER_GRID_COMPACT_GAP);
                     h_flex()
-                        .w_full()
+                        .w(px(row_width))
+                        .mx_auto()
                         .min_w_0()
                         .items_start()
                         .gap(px(COVER_GRID_COMPACT_GAP))
@@ -436,8 +442,10 @@ pub(crate) fn virtual_discover_playlist_grid(
                 .enumerate()
                 .filter(|(index, _)| visible_range.contains(index))
                 .map(|(_, chunk)| {
+                    let row_width = m::grid_width(chunk.len(), max_width, COVER_GRID_COMPACT_GAP);
                     h_flex()
-                        .w_full()
+                        .w(px(row_width))
+                        .mx_auto()
                         .min_w_0()
                         .items_start()
                         .gap(px(COVER_GRID_COMPACT_GAP))
@@ -497,8 +505,10 @@ pub(crate) fn virtual_square_playlist_grid(
                 .enumerate()
                 .filter(|(index, _)| visible_range.contains(index))
                 .map(|(_, chunk)| {
+                    let row_width = m::grid_width(chunk.len(), max_width, COVER_GRID_COMPACT_GAP);
                     h_flex()
-                        .w_full()
+                        .w(px(row_width))
+                        .mx_auto()
                         .min_w_0()
                         .items_start()
                         .gap(px(COVER_GRID_COMPACT_GAP))
@@ -527,20 +537,17 @@ pub(crate) fn virtual_square_playlist_grid(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::metrics as m;
 
     #[test]
-    fn row_height_scales_card_width_and_gap_only_once() {
-        m::set_window_scale(1.25);
+    fn row_height_adds_card_width_gap_and_text_once() {
         let heights =
             cover_grid_row_heights(&[0u8], 1, 100.0, 20.0, |_| CoverTextLayout::playlist());
-        let expected = m::sp(100.0) + CoverTextLayout::playlist().height() + m::sp(20.0);
+        let expected = px(100.0) + CoverTextLayout::playlist().height() + px(20.0);
         assert_eq!(heights[0], expected);
     }
 
     #[test]
     fn row_height_uses_tallest_text_layout_in_the_row() {
-        m::set_window_scale(1.0);
         let items = [
             CoverTextLayout::playlist(),
             CoverTextLayout::album(),
@@ -548,7 +555,7 @@ mod tests {
             CoverTextLayout::playlist(),
         ];
         let heights = cover_grid_row_heights(&items, 4, 100.0, 20.0, |item| *item);
-        let expected = m::sp(100.0) + CoverTextLayout::album().height() + m::sp(20.0);
+        let expected = px(100.0) + CoverTextLayout::album().height() + px(20.0);
         assert_eq!(heights, vec![expected]);
     }
 }

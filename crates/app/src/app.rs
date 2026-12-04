@@ -80,9 +80,9 @@ use reyalpcisum_core::service::profile::{CachedSession, ProfileStore};
 use rust_i18n::t;
 
 use self::image_cache::BoundedImageCache;
-// 所有参考稿像素都经过窗口缩放，窗口全屏/缩小时整体等比变化。
-use self::metrics::sp as px;
+// 尺寸使用固定逻辑像素；响应式布局按断点和可用宽度调整。
 use self::presentation::SongRowCache;
+use gpui::px;
 
 use close_action::CloseAction;
 use host::AppHost;
@@ -4838,8 +4838,12 @@ impl AppView {
     }
 
     /// 歌单/专辑简介与艺人资料的全文阅读弹窗。
-    fn render_description_dialog(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let layout = metrics::Layout::from_window(window);
+    fn render_description_dialog(
+        &self,
+        layout: &metrics::Layout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let small = layout.small;
 
         let surface = match self.description_dialog {
@@ -5615,8 +5619,8 @@ impl AppView {
     /// 且接近底部才算数。页面与内部列表都不可滚动时，说明内容不足一屏，
     /// 允许补页，直到出现滚动或没有下一页。
     fn content_near_bottom(&self) -> bool {
-        // 阈值与参考稿一样随窗口缩放，偏移和 max 都是实际像素。
-        let threshold = metrics::scaled(LOAD_MORE_THRESHOLD);
+        // 阈值、偏移和 max 都是逻辑像素。
+        let threshold = LOAD_MORE_THRESHOLD;
         let page_max = self.scroll.content_scroll.max_offset().y.as_f32().max(0.0);
         let page_offset = self.scroll.content_scroll.offset().y.as_f32();
         if page_max > 0.0 && near_bottom(page_max, page_offset, threshold) {
@@ -6321,12 +6325,10 @@ impl Render for AppView {
             reyalpcisum_desktop_lyrics::set_system_dark(system_dark);
         }
 
-        // 本帧整体等比缩放：窗口全屏/变大时字号、间距与控件一起放大。
-        metrics::set_window_scale(metrics::window_scale(window));
+        // 尺寸全部使用逻辑像素；窗口变大时通过响应式布局适配。
         let mut layout = metrics::Layout::from_window(window);
-        // 窄窗口自动紧凑仍保留；窗口足够大时由设置项决定。
-        // 自动触发只作用于本帧 layout，不写回 settings，因此不会被持久化。
-        layout.small = layout.small || self.setting_enabled("settings-compact");
+        // 「紧凑列表」只影响曲目行高，不缩放标题栏/hero 等版式。
+        layout.compact_list = self.setting_enabled("settings-compact");
         // 侧边栏折叠同理：窄窗口本来就折叠，宽窗口由设置项决定；
         // 自动折叠不写回设置。宽度按参考稿曲线平滑过渡，文字与徽标同步淡入淡出。
         let sidebar_collapsed = self.setting_enabled("settings-sidebar-collapsed");
@@ -6342,6 +6344,9 @@ impl Render for AppView {
             window,
             cx,
         );
+        // 页面几何使用未动画的侧栏宽度：折叠/展开过程中列数与行高保持稳定，
+        // 只有标题栏/侧栏/播放条跟随动画宽度。
+        let page_layout = layout.clone();
         let sidebar_base_width = layout.sidebar_width;
         layout.sidebar_width = 76.0 + (sidebar_base_width - 76.0) * sidebar_expanded;
 
@@ -6492,7 +6497,7 @@ impl Render for AppView {
                                     .child(
                                         div()
                                             .w_full()
-                                            .child(self.render_page(window, cx))
+                                            .child(self.render_page(&page_layout, window, cx))
                                             // 对齐 HTML `.page`：320ms 淡入 + 5px 上移。
                                             .with_animation(
                                                 ElementId::Name(
@@ -6549,7 +6554,7 @@ impl Render for AppView {
                 el.child(self.render_create_playlist_dialog(cx))
             })
             .when(self.description_dialog != DescriptionDialog::Closed, |el| {
-                el.child(self.render_description_dialog(window, cx))
+                el.child(self.render_description_dialog(&page_layout, window, cx))
             })
             .when(confirm_dialog_open > 0.0, |el| {
                 el.child(self.render_logout_confirm_dialog(confirm_dialog_open, cx))
@@ -6587,10 +6592,10 @@ pub(crate) fn open_main_window(
 ) -> anyhow::Result<(gpui::WindowHandle<gpui::base::Root>, gpui::Entity<AppView>)> {
     let shared = host.shared.clone();
     let service = host.service.clone();
-    let bounds = Bounds::centered(None, size(px(1480.0), px(940.0)), cx);
+    let bounds = Bounds::centered(None, size(gpui::px(1480.0), gpui::px(940.0)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_min_size: Some(size(px(800.0), px(600.0))),
+        window_min_size: Some(size(gpui::px(800.0), gpui::px(600.0))),
         window_decorations: Some(WindowDecorations::Client),
         window_background: WindowBackgroundAppearance::Transparent,
         app_id: Some("reyalpcisum".to_string()),

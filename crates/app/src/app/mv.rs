@@ -514,16 +514,10 @@ impl Render for MvPlayerView {
             smooth.register_area("mv-page", scroll_handle);
         });
 
-        let s = m::ui_scale(window);
         let viewport = window.viewport_size();
         if self.video_fullscreen {
-            let stage = self.render_stage(
-                viewport.width.as_f32(),
-                s,
-                true,
-                viewport.width.as_f32(),
-                cx,
-            );
+            let stage =
+                self.render_stage(viewport.width.as_f32(), true, viewport.width.as_f32(), cx);
             return div()
                 .absolute()
                 .inset_0()
@@ -533,29 +527,23 @@ impl Render for MvPlayerView {
                 .child(stage)
                 .into_any_element();
         }
-        let padding_x = px(PAGE_PADDING_X * s).as_f32();
-        let available_width = (viewport.width.as_f32() - padding_x * 2.0).max(0.0);
-        let video_width = px(VIDEO_MAX_WIDTH * s)
+        let available_width = (viewport.width.as_f32() - PAGE_PADDING_X * 2.0).max(0.0);
+        let video_width = px(VIDEO_MAX_WIDTH)
             .as_f32()
             .min(available_width)
             .min(viewport.height.as_f32() * VIDEO_VIEWPORT_HEIGHT_RATIO * 16.0 / 9.0)
-            .max(px(VIDEO_MIN_WIDTH * s).as_f32());
-        let content_ref = if s > 0.0 {
-            video_width / s
-        } else {
-            VIDEO_MAX_WIDTH
-        };
+            .max(px(VIDEO_MIN_WIDTH).as_f32());
 
         let mut content = div()
             .w(px(video_width))
             .v_flex()
             .mx_auto()
-            .gap(px(CONTENT_SECTION_GAP * s))
-            .child(self.render_stage(video_width, s, false, video_width, cx));
-        if let Some(meta) = self.render_meta(s, cx) {
+            .gap(px(CONTENT_SECTION_GAP))
+            .child(self.render_stage(video_width, false, video_width, cx));
+        if let Some(meta) = self.render_meta(cx) {
             content = content.child(meta);
         }
-        content = content.child(self.render_related(content_ref, s, viewport.width.as_f32(), cx));
+        content = content.child(self.render_related(video_width, viewport.width.as_f32(), cx));
 
         let scroll = div()
             .id("mv-page-scroll")
@@ -571,13 +559,13 @@ impl Render for MvPlayerView {
                     .w_full()
                     .v_flex()
                     .items_center()
-                    .pt(px((TOP_BAR_HEIGHT + CONTENT_TOP_GAP) * s))
-                    .px(px(PAGE_PADDING_X * s))
-                    .pb(px(CONTENT_BOTTOM_GAP * s))
+                    .pt(px(TOP_BAR_HEIGHT + CONTENT_TOP_GAP))
+                    .px(px(PAGE_PADDING_X))
+                    .pb(px(CONTENT_BOTTOM_GAP))
                     .child(content),
             );
 
-        let top_bar = self.render_top_bar(s, cx);
+        let top_bar = self.render_top_bar(cx);
 
         div()
             .absolute()
@@ -594,10 +582,9 @@ impl Render for MvPlayerView {
 }
 
 impl MvPlayerView {
-    fn render_top_bar(&self, s: f32, cx: &mut Context<Self>) -> AnyElement {
-        let px = move |value: f32| gpui::px(value * s);
-        let text = move |value: f32| gpui::px(value * s + 3.0);
-        let line = move |value: f32| gpui::px((value * s + 3.0) * 1.3);
+    fn render_top_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let text = |value: f32| m::text_px(value);
+        let line = |value: f32| m::line_px(value);
         let title = match &self.detail {
             Some(detail) if !detail.name.is_empty() => detail.name.clone(),
             Some(_) => t!("common.unknown_title").to_string(),
@@ -653,14 +640,12 @@ impl MvPlayerView {
     fn render_stage(
         &self,
         width: f32,
-        s: f32,
         fullscreen: bool,
         controls_width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let px = move |value: f32| gpui::px(value * s);
-        let text = move |value: f32| gpui::px(value * s + 3.0);
-        let line = move |value: f32| gpui::px((value * s + 3.0) * 1.35);
+        let text = |value: f32| m::text_px(value);
+        let line = |value: f32| m::line_px(value);
 
         // 帧层由子 Entity 覆盖在封面上方；这里只准备低频的封面 / 占位。
         let content: AnyElement = if let Some(detail) = &self.detail {
@@ -716,7 +701,7 @@ impl MvPlayerView {
                             .text_color(m::alpha(0xFFFFFFD0))
                             .child(t!("mv.failed", message = message).to_string()),
                     )
-                    .child(retry_button("mv-retry", s, cx))
+                    .child(retry_button("mv-retry", cx))
                     .into_any_element(),
             ),
             MvPhase::Ready => (self.state != PlaybackState::Playing).then(|| {
@@ -770,22 +755,21 @@ impl MvPlayerView {
             stage
                 .w(px(width))
                 .aspect_ratio(16.0 / 9.0)
-                .rounded(gpui::px(m::radius_lg().as_f32() * s))
+                .rounded(m::radius_lg())
         };
         if let Some(overlay) = overlay {
             stage = stage.child(overlay);
         }
         if matches!(self.phase, MvPhase::Ready) {
-            stage = stage.child(self.render_controls(controls_width, s, cx));
+            stage = stage.child(self.render_controls(controls_width, cx));
         }
         stage.into_any_element()
     }
 
     /// 控制条只锚定在视频底部；`render_stage` 里以绝对定位叠加。
-    fn render_controls(&self, width: f32, s: f32, cx: &mut Context<Self>) -> AnyElement {
-        let px = move |value: f32| gpui::px(value * s);
-        let text = move |value: f32| gpui::px(value * s + 3.0);
-        let line = move |value: f32| gpui::px((value * s + 3.0) * 1.35);
+    fn render_controls(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let text = |value: f32| m::text_px(value);
+        let line = |value: f32| m::line_px(value);
 
         let position = if self.scrubbing {
             self.scrub_position
@@ -944,7 +928,6 @@ impl MvPlayerView {
                 0,
                 t!("mv.quality.auto").to_string(),
                 self.quality.is_none(),
-                s,
                 cx.listener(|this, _, _, cx| this.select_quality(None, cx)),
             ));
         for height in quality_heights {
@@ -952,7 +935,6 @@ impl MvPlayerView {
                 height as u64,
                 format!("{height}P"),
                 self.quality == Some(height),
-                s,
                 cx.listener(move |this, _, _, cx| this.select_quality(Some(height), cx)),
             ));
         }
@@ -1014,7 +996,7 @@ impl MvPlayerView {
                 .text_color(m::immersive_text()),
             );
 
-        let show_slider = width >= VOLUME_SLIDER_MIN_VIDEO_WIDTH * s;
+        let show_slider = width >= VOLUME_SLIDER_MIN_VIDEO_WIDTH;
 
         div()
             .absolute()
@@ -1054,11 +1036,10 @@ impl MvPlayerView {
             .into_any_element()
     }
 
-    fn render_meta(&self, s: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_meta(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let detail = self.detail.as_ref()?;
-        let px = move |value: f32| gpui::px(value * s);
-        let text = move |value: f32| gpui::px(value * s + 3.0);
-        let line = move |value: f32, factor: f32| gpui::px((value * s + 3.0) * factor);
+        let text = |value: f32| m::text_px(value);
+        let line = |value: f32, factor: f32| px((value + 3.0) * factor);
 
         let title = if detail.name.is_empty() {
             t!("common.unknown_title").to_string()
@@ -1115,9 +1096,9 @@ impl MvPlayerView {
                     .w_full()
                     .line_clamp(DESCRIPTION_MAX_LINES)
                     .text_ellipsis()
-                    .max_h(gpui::px(
-                        (DESCRIPTION_SIZE * s + 3.0) * 1.5 * DESCRIPTION_MAX_LINES as f32,
-                    ))
+                    .max_h(px((DESCRIPTION_SIZE + 3.0)
+                        * 1.5
+                        * DESCRIPTION_MAX_LINES as f32))
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|_, _, _, cx| {
@@ -1135,14 +1116,12 @@ impl MvPlayerView {
 
     fn render_related(
         &self,
-        content_ref: f32,
-        s: f32,
+        content_width: f32,
         viewport_width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let px = move |value: f32| gpui::px(value * s);
-        let text = move |value: f32| gpui::px(value * s + 3.0);
-        let line = move |value: f32, factor: f32| gpui::px((value * s + 3.0) * factor);
+        let text = |value: f32| m::text_px(value);
+        let line = |value: f32, factor: f32| px((value + 3.0) * factor);
 
         let heading = div()
             .w_full()
@@ -1178,7 +1157,7 @@ impl MvPlayerView {
                         .text_color(m::alpha(0xFFFFFF9E))
                         .child(t!("mv.more_failed").to_string()),
                 )
-                .child(retry_button("mv-related-retry", s, cx))
+                .child(retry_button("mv-related-retry", cx))
                 .into_any_element(),
             MvRelatedPhase::Ready => {
                 let current = self.mv_id;
@@ -1191,35 +1170,30 @@ impl MvPlayerView {
                 if items.is_empty() {
                     muted_text(t!("mv.more_empty").to_string())
                 } else {
-                    // 窄窗口与主内容页保持一致：≤900 降到 4 列，≤650 降到 2 列。
-                    let max_columns = if viewport_width <= 650.0 {
+                    // 窄窗口与主内容页保持一致：≤900 降到 4 列，≤800 降到 2 列。
+                    let max_columns = if viewport_width <= 800.0 {
                         2
                     } else if viewport_width <= 900.0 {
                         4
                     } else {
                         MORE_COLUMNS_MAX
                     };
-                    let columns = related_columns(content_ref, MORE_GAP, MORE_MIN_CARD)
+                    let columns = related_columns(content_width, MORE_GAP, MORE_MIN_CARD)
                         .min(max_columns)
                         .max(MORE_COLUMNS_MIN);
-                    // 内容宽度由 `ui_scale` 决定，而 `mv_card` 内部会再乘一次
-                    // `window_scale`；这里按实际像素反算参考稿宽度，避免两套缩放
-                    // 不一致时宽窗口提前掉列。
-                    let content_actual = content_ref * s;
-                    let gap_actual = MORE_GAP * s;
-                    let card_actual = ((content_actual
-                        - gap_actual * columns.saturating_sub(1) as f32)
+                    let card_width = ((content_width
+                        - MORE_GAP * columns.saturating_sub(1) as f32)
                         / columns as f32)
                         .max(1.0);
-                    let card_ref = card_actual / m::window_scale_amount().max(f32::EPSILON);
                     div()
                         .w_full()
                         .flex()
                         .flex_wrap()
+                        .justify_center()
                         .gap(px(MORE_GAP))
                         .children(items.into_iter().map(|mv| {
                             let id = mv.id;
-                            mv_card(&self.images, mv, card_ref, MvCardTone::Overlay)
+                            mv_card(&self.images, mv, card_width, MvCardTone::Overlay)
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(
                                     cx.listener(move |this, _, _, cx| this.open_related(id, cx)),
@@ -1240,9 +1214,8 @@ impl MvPlayerView {
     }
 }
 
-fn retry_button(id: &'static str, s: f32, cx: &mut Context<MvPlayerView>) -> AnyElement {
-    let px = move |value: f32| gpui::px(value * s);
-    let text = move |value: f32| gpui::px(value * s + 3.0);
+fn retry_button(id: &'static str, cx: &mut Context<MvPlayerView>) -> AnyElement {
+    let text = |value: f32| m::text_px(value);
     div()
         .id(id)
         .h(px(RETRY_HEIGHT))
@@ -1271,11 +1244,9 @@ fn quality_menu_item(
     id: u64,
     label: String,
     selected: bool,
-    s: f32,
     handler: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
-    let px = move |value: f32| gpui::px(value * s);
-    let text = move |value: f32| gpui::px(value * s + 3.0);
+    let text = |value: f32| m::text_px(value);
     div()
         .id(("mv-quality-option", id))
         .h(px(QUALITY_ITEM_HEIGHT))
@@ -2166,7 +2137,7 @@ fn mv_publish_date(raw: &str) -> Option<String> {
     Some(raw.to_string())
 }
 
-/// 「更多视频」列数：以参考稿单位计算，至少 2 列、最多 5 列。
+/// 「更多视频」列数：以逻辑像素计算，至少 2 列、最多 5 列。
 fn related_columns(content_width: f32, gap: f32, min_card: f32) -> usize {
     if content_width <= 0.0 || min_card <= 0.0 {
         return MORE_COLUMNS_MIN;

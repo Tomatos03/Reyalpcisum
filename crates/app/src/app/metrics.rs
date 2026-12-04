@@ -5,39 +5,27 @@ use std::cell::Cell;
 use gpui::{px, rgb, rgba, Hsla, Pixels, Rgba, Window};
 
 thread_local! {
-    /// 当前主窗口的等比缩放系数，由 `AppView::render` 每帧写入。
-    ///
-    /// GPUI 没有整棵子树的缩放变换，所以主窗口各模块统一用 `sp` 把参考稿
-    /// 像素换算成实际像素；`sp` 在这里读取本线程最后一次渲染的窗口尺寸。
-    static WINDOW_SCALE: Cell<f32> = Cell::new(1.0);
-
     /// 当前是否使用暗色主题；由 `AppView` 按「跟随系统」等设置切换。
     static DARK_THEME: Cell<bool> = const { Cell::new(false) };
 }
 
+#[derive(Clone)]
 pub struct Layout {
     pub fullscreen: bool,
-    /// 实际窗口宽度（用于参考稿的响应式断点）。
+    /// 实际窗口宽度（逻辑像素），同时用于响应式断点与内容宽度计算。
     pub viewport_width: f32,
-    /// 参考稿单位下的宽度（已除掉缩放系数）。
-    pub width: f32,
     pub sidebar_width: f32,
     pub titlebar_height: f32,
     pub content_padding_x: f32,
     pub content_padding_top: f32,
     /// 内容区底部留白 = 播放条当前高度 + `PLAYER_BOTTOM_GAP`。
     pub content_padding_bottom: f32,
-    /// 悬浮播放条的当前高度（参考稿单位），内容留白由它派生。
+    /// 悬浮播放条的当前高度（逻辑像素），内容留白由它派生。
     pub player_bar_height: f32,
-    pub album_columns: usize,
-    /// 艺人详情页的 MV 网格列数：宽窗口三列、窄窗口两列。
-    /// 独立于专辑列数，避免 4 列把 16:9 封面压得过小。
-    pub mv_columns: usize,
-    /// Discover 两个网格列数一致；窄窗口降到两列。
-    pub playlist_columns: usize,
-    pub quick_columns: usize,
-    /// 窄窗口（≤650）时切到单列/精简版式，对齐参考稿的媒体查询。
+    /// 窄窗口（≤800）时切到单列/精简版式，对齐参考稿的媒体查询。
     pub small: bool,
+    /// 用户设置：曲目列表使用紧凑行高。只影响列表密度，不缩放版式。
+    pub compact_list: bool,
 }
 
 impl Layout {
@@ -46,36 +34,43 @@ impl Layout {
         Self::from_size(viewport.width.as_f32(), window.is_fullscreen())
     }
 
-    /// 内容区可用宽度（参考稿单位，已扣除侧栏与左右留白）。
+    /// 内容区可用宽度（逻辑像素，已扣除侧栏与左右留白）。
     pub fn content_width(&self) -> f32 {
-        (self.width - self.sidebar_width - 2.0 * self.content_padding_x).max(0.0)
+        (self.viewport_width - self.sidebar_width - 2.0 * self.content_padding_x).max(0.0)
     }
 
-    /// 满列网格中单张卡片的宽度；条目不足一行时不会被拉伸成大图。
-    pub fn card_width(&self) -> f32 {
-        self.card_width_within(self.album_columns, f32::INFINITY)
+    /// 内容区可用宽度，再叠加页面的最大宽度。
+    pub fn content_width_capped(&self, max_content_width: f32) -> f32 {
+        self.content_width().min(max_content_width.max(0.0))
     }
 
-    /// 在指定最大内容宽度内计算卡片宽度。
-    pub fn card_width_within(&self, columns: usize, max_content_width: f32) -> f32 {
-        let columns = columns.max(1) as f32;
-        let content = self.content_width().min(max_content_width);
-        ((content - 19.0 * (columns - 1.0)) / columns).max(120.0)
+    /// 封面/歌单/快捷入口网格：固定卡片宽度，列数由可用宽度推导。
+    pub fn cover_grid(&self, max_content_width: f32) -> GridMetrics {
+        GridMetrics::fit(
+            self.content_width_capped(max_content_width),
+            COVER_CARD_WIDTH,
+            GRID_MAX_COLUMNS,
+        )
+    }
+
+    /// MV 网格：16:9 卡片比封面更宽，使用独立卡片 token。
+    pub fn mv_grid(&self, max_content_width: f32) -> GridMetrics {
+        GridMetrics::fit(
+            self.content_width_capped(max_content_width),
+            MV_CARD_WIDTH,
+            GRID_MAX_COLUMNS,
+        )
     }
 
     /// 按窗口尺寸计算版式。抽成纯函数方便验证参考稿的各个断点。
     pub fn from_size(viewport_width: f32, fullscreen: bool) -> Self {
         let compact_sidebar = viewport_width <= 900.0;
-        let small_window = viewport_width <= 650.0;
-        let scale = scale_for_width(viewport_width);
+        let small_window = viewport_width <= 800.0;
         let player_bar_height = player_bar_height(viewport_width);
 
         Self {
             fullscreen,
             viewport_width,
-            // 版式尺寸使用「参考稿单位」：窗口越大，缩放系数越大，
-            // 于是这里的 1480 宽仍然填满窗口，标题栏/播放条也按比例定位。
-            width: viewport_width / scale,
             sidebar_width: if compact_sidebar {
                 SIDEBAR_COMPACT_WIDTH
             } else if viewport_width <= 1120.0 {
@@ -103,44 +98,74 @@ impl Layout {
             // 底部留白永远跟着播放条走，避免悬浮条盖住最后一行内容。
             content_padding_bottom: player_bar_height + PLAYER_BOTTOM_GAP,
             player_bar_height,
-            album_columns: if small_window || compact_sidebar {
-                2
-            } else {
-                4
-            },
-            mv_columns: if small_window || compact_sidebar {
-                2
-            } else {
-                3
-            },
-            playlist_columns: if small_window || compact_sidebar {
-                2
-            } else {
-                4
-            },
-            quick_columns: if small_window { 2 } else { 3 },
             small: small_window,
+            compact_list: false,
+        }
+    }
+
+    /// 曲目行是否使用紧凑密度：窄窗口自动紧凑，或用户主动开启紧凑列表。
+    pub fn compact_song_rows(&self) -> bool {
+        self.small || self.compact_list
+    }
+}
+
+/// 播放条与内容区底部之间的固定安全间距（逻辑像素）。
+pub const PLAYER_BOTTOM_GAP: f32 = 12.0;
+
+/// 网格列间距（逻辑像素）。
+pub const GRID_GAP: f32 = 19.0;
+/// 封面类卡片（专辑/歌单/快捷入口）的固定宽度。
+pub const COVER_CARD_WIDTH: f32 = 240.0;
+/// MV 卡片的固定宽度。
+pub const MV_CARD_WIDTH: f32 = 300.0;
+/// 网格最大列数，避免超宽屏无限增列。
+pub const GRID_MAX_COLUMNS: usize = 8;
+/// 网格型页面的最大内容宽度；超过后只留白，不再增列。
+pub const PAGE_MAX_WIDTH: f32 = 1680.0;
+/// 详情页/个人页等文本页面的最大内容宽度。
+pub const DETAIL_MAX_WIDTH: f32 = 980.0;
+
+/// 一次网格布局：列数、固定卡片宽度与整体宽度。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GridMetrics {
+    pub columns: usize,
+    pub card_width: f32,
+    /// 所有列与间距的总宽度，用于把卡片簇居中。
+    pub width: f32,
+}
+
+impl GridMetrics {
+    /// 按可用宽度与固定卡片宽度推导列数；卡片宽度本身不随窗口变化。
+    pub fn fit(content_width: f32, card_width: f32, max_columns: usize) -> Self {
+        let content = content_width.max(0.0);
+        // 极端窄的可用宽度下让单卡收进内容区，正常窗口仍使用固定卡片宽度。
+        let card = card_width.max(1.0).min(content.max(1.0));
+        let columns = (((content + GRID_GAP) / (card + GRID_GAP)).floor() as usize)
+            .clamp(1, max_columns.max(1));
+        Self {
+            columns,
+            card_width: card,
+            width: grid_width(columns, card, GRID_GAP),
         }
     }
 }
 
-/// 播放条与内容区底部之间的固定安全间距（参考稿单位）。
-pub const PLAYER_BOTTOM_GAP: f32 = 12.0;
+/// 指定列数下的网格总宽度。
+pub fn grid_width(columns: usize, card_width: f32, gap: f32) -> f32 {
+    let columns = columns.max(1);
+    columns as f32 * card_width.max(1.0) + columns.saturating_sub(1) as f32 * gap.max(0.0)
+}
 
-/// 首页与专辑库共用的专辑网格卡片宽度（参考稿单位）。
-/// 原满列卡片宽度为 274.5，此处直接取缩小后的 192.15。
-pub const ALBUM_GRID_CARD_WIDTH: f32 = 192.15;
-
-/// 悬浮播放条的高度（参考稿单位）；渲染与内容底部留白共用这一个来源。
+/// 悬浮播放条的高度（逻辑像素）；渲染与内容底部留白共用这一个来源。
 pub fn player_bar_height(viewport_width: f32) -> f32 {
-    if viewport_width <= 650.0 {
+    if viewport_width <= 800.0 {
         76.0
     } else {
         84.0
     }
 }
 
-/// 侧栏三档宽度（参考稿单位），比参考稿各宽 5。
+/// 侧栏三档宽度（逻辑像素），比参考稿各宽 5。
 pub const SIDEBAR_COMPACT_WIDTH: f32 = 81.0;
 pub const SIDEBAR_MEDIUM_WIDTH: f32 = 205.0;
 pub const SIDEBAR_WIDE_WIDTH: f32 = 229.0;
@@ -161,7 +186,7 @@ pub const PROFILE_AVATAR_NAME_GAP: f32 = 14.0;
 pub const PROFILE_NAME_BUTTON_GAP: f32 = 14.0;
 /// 关注按钮高度。
 pub const PROFILE_BUTTON_HEIGHT: f32 = 30.0;
-/// 名称字号（参考稿单位）。
+/// 名称字号（逻辑像素）。
 pub const PROFILE_NAME_TEXT_SIZE: f32 = 15.0;
 
 /// 按最小列宽 140、水平间距 20 推导列数；至少 2 列。
@@ -193,12 +218,12 @@ pub fn profile_avatar_size(small: bool, card_width: f32) -> f32 {
 /// 组件内部的间距/字号必须引用上面同一组常量，虚拟滚动才不会错位。
 /// 末端的 `PROFILE_ROW_GAP` 是相邻两行卡片之间的实际留白。
 pub fn profile_card_row_height(small: bool, card_width: f32) -> Pixels {
-    sp(profile_avatar_size(small, card_width))
-        + sp(PROFILE_AVATAR_NAME_GAP)
+    px(profile_avatar_size(small, card_width))
+        + px(PROFILE_AVATAR_NAME_GAP)
         + line_px(PROFILE_NAME_TEXT_SIZE)
-        + sp(PROFILE_NAME_BUTTON_GAP)
-        + sp(PROFILE_BUTTON_HEIGHT)
-        + sp(PROFILE_ROW_GAP)
+        + px(PROFILE_NAME_BUTTON_GAP)
+        + px(PROFILE_BUTTON_HEIGHT)
+        + px(PROFILE_ROW_GAP)
 }
 
 pub fn color(hex: u32) -> Hsla {
@@ -553,61 +578,21 @@ pub fn radius_2xl() -> Pixels {
     px(RADIUS_2XL)
 }
 
-/// 以参考稿 1480×940 为基准的等比缩放系数（沉浸页用，两个方向都要装下）。
+/// 字号在参考稿基础上的整体抬高量（逻辑像素）。
 ///
-/// 窗口全屏/变大时整体等比放大（封面、字号、间距、控件），缩小时等比缩小，
-/// 避免全屏后内容仍按小窗尺寸绘制。上下限防止在超高分屏或极小窗口里失控。
-pub fn ui_scale(window: &Window) -> f32 {
-    let viewport = window.viewport_size();
-    (viewport.width.as_f32() / 1480.0)
-        .min(viewport.height.as_f32() / 940.0)
-        .clamp(0.82, 1.65)
-}
+/// 视觉验收需要统一调整字号时只改这一个常量。
+const FONT_BASE_BUMP: f32 = 3.0;
+/// 行高相对字号的倍率。
+const LINE_HEIGHT_RATIO: f32 = 1.35;
 
-/// 主窗口的等比缩放系数：只跟宽度走。
-///
-/// 内容区本身可纵向滚动，窗口变高时不需要放大字号；而横向变宽/变窄时，
-/// 标题栏、侧栏、内容网格、播放条应一起等比变化。
-pub fn window_scale(window: &Window) -> f32 {
-    scale_for_width(window.viewport_size().width.as_f32())
-}
-
-/// 宽度对应的缩放系数（纯函数，方便测试）。
-pub fn scale_for_width(width: f32) -> f32 {
-    (width / 1480.0).clamp(0.85, 1.6)
-}
-
-pub fn set_window_scale(scale: f32) {
-    WINDOW_SCALE.with(|cell| cell.set(scale));
-}
-
-pub fn window_scale_amount() -> f32 {
-    WINDOW_SCALE.with(Cell::get)
-}
-
-/// 参考稿像素 → 当前窗口缩放后的实际像素。
-///
-/// 各渲染模块用 `use super::metrics::sp as px;` 别名引入，这样沿用参考稿的
-/// `px(...)` 写法即可整体等比缩放，不需要逐个改尺寸。
-pub fn sp(value: f32) -> Pixels {
-    px(value * window_scale_amount())
-}
-
-/// 参考稿字号 → 当前窗口缩放后的实际像素，整体比参考稿放大 3px。
-///
-/// 只用于 `text_size`，不改变任何尺寸/间距；调用方传入的是参考稿字号。
+/// 参考稿字号 → 固定逻辑字号。
 pub fn text_px(value: f32) -> Pixels {
-    px((value + 3.0) * window_scale_amount())
+    px(value + FONT_BASE_BUMP)
 }
 
-/// 与 `text_px` 配套的行高：按放大后的字号留足上下行距，避免中文下行被裁。
+/// 与 `text_px` 配套的固定行高。
 pub fn line_px(value: f32) -> Pixels {
-    px((value + 3.0) * 1.35 * window_scale_amount())
-}
-
-/// 设计稿常量 → 缩放后的标量（用于事件换算等不走 `Pixels` 的地方）。
-pub fn scaled(value: f32) -> f32 {
-    value * window_scale_amount()
+    px((value + FONT_BASE_BUMP) * LINE_HEIGHT_RATIO)
 }
 
 #[cfg(test)]
@@ -622,50 +607,59 @@ mod tests {
     fn layout_breakpoints_match_the_reference() {
         let wide = layout(1480.0);
         assert_eq!(wide.sidebar_width, 229.0);
-        assert_eq!(wide.album_columns, 4);
-        assert_eq!(wide.mv_columns, 3);
-        assert_eq!(wide.playlist_columns, 4);
-        assert_eq!(wide.quick_columns, 3);
-        assert!((wide.width - 1480.0).abs() < 0.01);
+        assert!((wide.viewport_width - 1480.0).abs() < 0.01);
         assert!(!wide.small);
-        // 4 列时约 274 宽。
-        assert!((wide.card_width() - 274.5).abs() < 0.01);
 
         let medium = layout(1000.0);
         assert_eq!(medium.sidebar_width, 205.0);
-        assert_eq!(medium.album_columns, 4);
-        assert_eq!(medium.mv_columns, 3);
-        assert_eq!(medium.playlist_columns, 4);
         assert_eq!(medium.content_padding_x, 34.0);
 
         let compact = layout(900.0);
         assert_eq!(compact.sidebar_width, 81.0);
-        assert_eq!(compact.album_columns, 2);
-        assert_eq!(compact.mv_columns, 2);
-        assert_eq!(compact.playlist_columns, 2);
         assert_eq!(compact.content_padding_x, 25.0);
 
-        let small = layout(640.0);
+        let small = layout(800.0);
         assert_eq!(small.sidebar_width, 81.0);
-        assert_eq!(small.album_columns, 2);
-        assert_eq!(small.mv_columns, 2);
-        assert_eq!(small.playlist_columns, 2);
-        assert_eq!(small.quick_columns, 2);
         assert_eq!(small.titlebar_height, 50.0);
         assert_eq!(small.content_padding_x, 18.0);
         assert!(small.small);
     }
 
     #[test]
-    fn discover_grid_columns_and_card_width_match() {
-        for width in [1480.0, 1000.0, 900.0, 640.0] {
-            let grid = layout(width);
-            assert_eq!(grid.playlist_columns, grid.album_columns);
-            assert_eq!(
-                grid.card_width_within(grid.playlist_columns, f32::INFINITY),
-                grid.card_width()
-            );
-        }
+    fn grid_metrics_use_fixed_card_width_and_auto_columns() {
+        // 1480：内容宽 1155，封面 4 列；卡片宽度恒为 240。
+        let wide = layout(1480.0);
+        let cover = wide.cover_grid(PAGE_MAX_WIDTH);
+        assert_eq!(cover.columns, 4);
+        assert_eq!(cover.card_width, COVER_CARD_WIDTH);
+        assert_eq!(cover.width, 4.0 * 240.0 + 3.0 * GRID_GAP);
+
+        // 1920：内容宽 1595，增加到 6 列，卡片宽度不变。
+        let hd = layout(1920.0);
+        let cover_hd = hd.cover_grid(PAGE_MAX_WIDTH);
+        assert_eq!(cover_hd.columns, 6);
+        assert_eq!(cover_hd.card_width, COVER_CARD_WIDTH);
+
+        // 2560：内容受页面 cap 限制，列数不再增长。
+        let uhd = layout(2560.0).cover_grid(PAGE_MAX_WIDTH);
+        assert_eq!(uhd.columns, 6);
+
+        // 800：最小窗口仍有 2 列且不溢出。
+        let small = layout(800.0).cover_grid(PAGE_MAX_WIDTH);
+        assert_eq!(small.columns, 2);
+        assert!(small.width <= layout(800.0).content_width());
+
+        // 901：中等侧栏把内容压到 628，MV 网格仍能放下 2 列。
+        let medium = layout(901.0);
+        assert_eq!(medium.sidebar_width, 205.0);
+        let mv = medium.mv_grid(PAGE_MAX_WIDTH);
+        assert_eq!(mv.columns, 2);
+        assert!(mv.width <= medium.content_width());
+
+        // 极端窄的内容区：单卡收进可用宽度，不产生水平溢出。
+        let tiny = GridMetrics::fit(120.0, COVER_CARD_WIDTH, GRID_MAX_COLUMNS);
+        assert_eq!(tiny.columns, 1);
+        assert!(tiny.width <= 120.0);
     }
 
     #[test]
@@ -684,18 +678,14 @@ mod tests {
     }
 
     #[test]
-    fn window_scale_follows_width_and_clamps() {
-        assert!((scale_for_width(1480.0) - 1.0).abs() < 0.001);
-        assert!((scale_for_width(1920.0) - 1920.0 / 1480.0).abs() < 0.001);
-        assert_eq!(scale_for_width(600.0), 0.85);
-        assert_eq!(scale_for_width(4000.0), 1.6);
+    fn fixed_tokens_do_not_depend_on_window_width() {
+        assert_eq!(px(10.0), px(10.0));
+        assert_eq!(text_px(10.0), px(13.0));
+        assert_eq!(line_px(10.0), px(13.0 * 1.35));
     }
 
     #[test]
     fn profile_grid_metrics_follow_three_breakpoints() {
-        // 行高按参考稿单位断言，先把缩放固定为 1。
-        set_window_scale(1.0);
-
         // 宽屏：7 列左右，头像收敛到下限 100。
         let wide = layout(1480.0);
         let wide_columns = profile_columns(wide.content_width());

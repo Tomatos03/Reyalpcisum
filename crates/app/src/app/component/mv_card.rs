@@ -18,7 +18,7 @@ use crate::app::image_cache::BoundedImageCache;
 use crate::app::state::format_duration;
 
 use super::super::metrics as m;
-use super::super::metrics::sp as px;
+use gpui::px;
 
 /// 卡片所在页面：决定文字配色与元素 id 命名空间。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

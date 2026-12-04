@@ -8,10 +8,10 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _,
 };
 
-// 参考稿像素在渲染时按窗口大小等比缩放。
+// 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::super::metrics as m;
-use super::super::metrics::sp as px;
 use super::super::AppView;
+use gpui::px;
 
 pub(crate) fn setting_row(
     cx: &mut Context<AppView>,

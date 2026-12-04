@@ -24,14 +24,14 @@ use reyalpcisum_core::service::dto::{
 
 use crate::app::image_cache::BoundedImageCache;
 
-// 参考稿像素在渲染时按窗口大小等比缩放。
+// 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::super::metrics as m;
-use super::super::metrics::sp as px;
 use super::super::smooth_scroll::SmoothScroll;
 use super::super::state::{
     format_duration, ArtistRef, CollectionKind, FollowTarget, NavPage, SearchFilter, UserRef,
 };
 use super::super::{AppView, SearchStatus};
+use gpui::px;
 
 use crate::app::component::*;
 use crate::app::component::{FollowState, ProfileCard};
@@ -44,9 +44,11 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let small = layout.small;
+        let cover_grid = layout.cover_grid(m::PAGE_MAX_WIDTH);
         // 歌手/用户资料卡共用同一套几何，行高必须与组件实际高度一致。
-        let profile_columns = m::profile_columns(layout.content_width());
-        let profile_card_width = m::profile_card_width(layout.content_width(), profile_columns);
+        let profile_content_width = layout.content_width_capped(m::PAGE_MAX_WIDTH);
+        let profile_columns = m::profile_columns(profile_content_width);
+        let profile_card_width = m::profile_card_width(profile_content_width, profile_columns);
         let profile_avatar_size = m::profile_avatar_size(small, profile_card_width);
         let profile_row_height = m::profile_card_row_height(small, profile_card_width);
         // 视图模型只在搜索结果变化时转换一次；翻页后已加载数量变化也会失效。
@@ -251,7 +253,7 @@ impl AppView {
                 songs.clone(),
                 limit,
                 self.scroll.search_song_scroll.clone(),
-                small,
+                layout.compact_song_rows(),
             );
             let show_song_end = self.search.song_end_notice && !songs.is_empty();
             let song_section = div()
@@ -324,8 +326,8 @@ impl AppView {
                     cx,
                     &self.smooth_scroll,
                     window,
-                    layout.album_columns,
-                    layout.card_width(),
+                    cover_grid.columns,
+                    cover_grid.card_width,
                     album_views,
                     self.scroll.search_album_scroll.clone(),
                 ))
@@ -452,8 +454,8 @@ impl AppView {
                     cx,
                     &self.smooth_scroll,
                     window,
-                    layout.album_columns,
-                    layout.card_width(),
+                    cover_grid.columns,
+                    cover_grid.card_width,
                     playlist_views,
                     self.scroll.search_playlist_scroll.clone(),
                 ))
@@ -905,8 +907,10 @@ fn windowed_search_album_grid(
             views[start..end]
                 .chunks(columns)
                 .map(|chunk| {
+                    let row_width = m::grid_width(chunk.len(), max_width, COVER_GRID_COMPACT_GAP);
                     h_flex()
-                        .w_full()
+                        .w(px(row_width))
+                        .mx_auto()
                         .min_w_0()
                         .items_start()
                         .gap(px(COVER_GRID_COMPACT_GAP))
@@ -1082,8 +1086,10 @@ fn windowed_search_playlist_grid(
             views[start..end]
                 .chunks(columns)
                 .map(|chunk| {
+                    let row_width = m::grid_width(chunk.len(), max_width, COVER_GRID_COMPACT_GAP);
                     h_flex()
-                        .w_full()
+                        .w(px(row_width))
+                        .mx_auto()
                         .min_w_0()
                         .items_start()
                         .gap(px(COVER_GRID_COMPACT_GAP))

@@ -2,9 +2,9 @@
 
 use gpui::{div, FontWeight, IntoElement, ParentElement as _, Styled as _};
 
-// 参考稿像素在渲染时按窗口大小等比缩放。
+// 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::super::metrics as m;
-use super::super::metrics::sp as px;
+use gpui::px;
 
 pub(crate) fn symbol_square(size: f32, glyph: &str) -> impl IntoElement {
     let glyph = glyph.to_string();
@@ -15,11 +15,11 @@ pub(crate) fn symbol_square(size: f32, glyph: &str) -> impl IntoElement {
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(if size >= 90.0 {
-            m::radius_md().as_f32()
+        .rounded(if size >= 90.0 {
+            m::radius_md()
         } else {
-            m::radius_lg().as_f32()
-        }))
+            m::radius_lg()
+        })
         .bg(m::dark_surface())
         .text_size(m::text_px(size * 0.44))
         .font_weight(FontWeight(600.0))

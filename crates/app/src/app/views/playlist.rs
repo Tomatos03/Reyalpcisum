@@ -16,13 +16,13 @@ use gpui::{
 };
 use reyalpcisum_core::library::model::PlaylistUser;
 
-// 参考稿像素在渲染时按窗口大小等比缩放。
+// 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::super::format::{format_count, format_date};
 use super::super::image_cache::BoundedImageCache;
 use super::super::metrics as m;
-use super::super::metrics::sp as px;
 use super::super::state::{LazySection, UserRef};
 use super::super::{AppView, HomeLoadState};
+use gpui::px;
 
 use crate::app::component::*;
 
@@ -34,7 +34,7 @@ const DESCRIPTION_MAX_LINES: usize = 3;
 const PLAYLIST_COVER_SIZE: f32 = 248.0;
 const PLAYLIST_COVER_SIZE_SMALL: f32 = 200.0;
 
-/// 右列各行的高度与间距（参考稿单位）。除简介外都按固定行高预算，
+/// 右列各行的高度与间距（逻辑像素）。除简介外都按固定行高预算，
 /// 只有简介会在剩余高度里压缩，保证整列落在封面高度以内。
 const HERO_CREATOR_GAP: f32 = 6.0;
 const HERO_META_GAP: f32 = 8.0;
@@ -377,7 +377,7 @@ impl AppView {
 
         // 简介宽度按 hero 的实际可用宽度估算，再用 clamp_description 预裁剪，
         // 修复 line_clamp 不跨显式换行限行的问题。
-        let content_width = layout.content_width().min(980.0);
+        let content_width = layout.content_width_capped(m::DETAIL_MAX_WIDTH);
         let hero_padding = if small { 20.0 } else { 28.0 };
         let hero_gap = if small { 18.0 } else { 30.0 };
         let copy_width = if small {
@@ -511,7 +511,7 @@ impl AppView {
                     id: "playlist-songs-virtual",
                     id_prefix: "playlist-track",
                     scroll: self.scroll.playlist_song_scroll.clone(),
-                    small,
+                    small: layout.compact_song_rows(),
                     rows: self
                         .playlist_detail
                         .songs
@@ -594,6 +594,7 @@ impl AppView {
         // 详情就绪后才挂载推荐区块，避免详情加载中/失败时出现无意义的推荐骨架。
         if signed_in && matches!(self.playlist_detail.detail_state, HomeLoadState::Ready) {
             // 骨架/错误态不构建虚拟网格，避免在不可见数据上做窗口化计算。
+            let similar_grid = layout.cover_grid(m::DETAIL_MAX_WIDTH);
             let similar_content =
                 if matches!(self.playlist_detail.similar_state, HomeLoadState::Ready) {
                     virtual_song_grid(
@@ -604,8 +605,8 @@ impl AppView {
                         VirtualCoverGrid {
                             id: "playlist-similar-virtual",
                             id_prefix: "playlist-similar",
-                            columns: layout.album_columns,
-                            max_width: layout.card_width_within(layout.album_columns, 980.0),
+                            columns: similar_grid.columns,
+                            max_width: similar_grid.card_width,
                             scroll: self.scroll.playlist_similar_scroll.clone(),
                         },
                         &self.playlist_detail.similar_songs,
@@ -631,8 +632,9 @@ impl AppView {
                     retry_similar_songs,
                     self.playlist_detail.similar_songs.is_empty(),
                     ContentSkeleton::Grid {
-                        cards: layout.album_columns.max(1) * 2,
-                        columns: layout.album_columns,
+                        cards: similar_grid.columns.max(1) * 2,
+                        columns: similar_grid.columns,
+                        card_width: similar_grid.card_width,
                     },
                     similar_content,
                 ));

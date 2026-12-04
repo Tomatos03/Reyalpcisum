@@ -11,16 +11,23 @@ use gpui::{
 };
 
 use super::super::metrics as m;
-use super::super::metrics::sp as px;
 use super::super::{AppView, HomeLoadState};
 use super::button::link_button;
 use super::media::symbol_square;
 use super::song_table::{song_cover_size, song_row_height};
 use super::text::{note_text, section_heading};
+use gpui::px;
 
 pub(crate) enum ContentSkeleton {
-    Songs { rows: usize, small: bool },
-    Grid { cards: usize, columns: usize },
+    Songs {
+        rows: usize,
+        small: bool,
+    },
+    Grid {
+        cards: usize,
+        columns: usize,
+        card_width: f32,
+    },
 }
 
 /// 空态文案与动作由各页面提供，统一使用同一套留白与排版。
@@ -105,44 +112,54 @@ pub(crate) fn content_skeleton(
         ContentSkeleton::Songs { rows, small } => {
             root = root.children((0..rows.max(1)).map(|index| skeleton_song_row(index, small)));
         }
-        ContentSkeleton::Grid { cards, columns } => {
+        ContentSkeleton::Grid {
+            cards,
+            columns,
+            card_width,
+        } => {
             let indexes: Vec<usize> = (0..cards.max(1)).collect();
             for chunk in indexes.chunks(columns.max(1)) {
-                root = root.child(h_flex().w_full().min_w_0().gap(px(19.0)).children(
-                    chunk.iter().map(|index| {
-                        div()
-                            .id(("content-skeleton-card", *index))
-                            .flex_1()
-                            .min_w_0()
-                            .h(px(178.0))
-                            .p(px(12.0))
-                            .v_flex()
-                            .gap(px(10.0))
-                            .rounded(m::radius_md())
-                            .bg(m::surface_group())
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(px(112.0))
-                                    .rounded(m::radius_md())
-                                    .bg(m::surface_control()),
-                            )
-                            .child(
-                                div()
-                                    .w(px(110.0))
-                                    .h(px(9.0))
-                                    .rounded_full()
-                                    .bg(m::surface_soft()),
-                            )
-                            .child(
-                                div()
-                                    .w(px(76.0))
-                                    .h(px(8.0))
-                                    .rounded_full()
-                                    .bg(m::soft_black()),
-                            )
-                    }),
-                ));
+                let row_width = m::grid_width(chunk.len(), card_width, m::GRID_GAP);
+                root = root.child(
+                    h_flex()
+                        .w(px(row_width))
+                        .mx_auto()
+                        .min_w_0()
+                        .gap(px(m::GRID_GAP))
+                        .children(chunk.iter().map(|index| {
+                            div()
+                                .id(("content-skeleton-card", *index))
+                                .w(px(card_width))
+                                .flex_shrink_0()
+                                .h(px(card_width + 52.0))
+                                .p(px(12.0))
+                                .v_flex()
+                                .gap(px(10.0))
+                                .rounded(m::radius_md())
+                                .bg(m::surface_group())
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px((card_width - 24.0).max(1.0)))
+                                        .rounded(m::radius_md())
+                                        .bg(m::surface_control()),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(110.0))
+                                        .h(px(9.0))
+                                        .rounded_full()
+                                        .bg(m::surface_soft()),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(76.0))
+                                        .h(px(8.0))
+                                        .rounded_full()
+                                        .bg(m::soft_black()),
+                                )
+                        })),
+                );
             }
         }
     }

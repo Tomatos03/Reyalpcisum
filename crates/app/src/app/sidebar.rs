@@ -20,11 +20,11 @@ use gpui::{
 
 use super::format::format_count;
 use super::metrics as m;
-use super::metrics::sp as px;
 use super::motion::set_hovered;
 use super::state::{CollectionKind, CollectionRef, NavPage};
 use super::window_rounding;
 use super::AppView;
+use gpui::px;
 
 /// 参考 HTML `.nav-item`：背景 / 文字色 320ms 缓动。
 const NAV_MOTION: Duration = Duration::from_millis(320);

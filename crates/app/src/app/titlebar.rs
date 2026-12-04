@@ -19,11 +19,11 @@ use gpui::{
 };
 
 use super::metrics as m;
-use super::metrics::sp as px;
 use super::motion::{motion, set_hovered};
 use super::state::NavPage;
 use super::window_rounding;
 use super::AppView;
+use gpui::px;
 
 impl AppView {
     pub(super) fn render_titlebar(
@@ -172,16 +172,16 @@ impl AppView {
         // 搜索框在整条标题栏上居中，宽度上限与参考 HTML 一致。
         let compact = layout.titlebar_height <= 50.0;
         let search_width = if compact {
-            (layout.width - 285.0).max(0.0)
+            (layout.viewport_width - 285.0).max(0.0)
         } else if layout.sidebar_width <= m::SIDEBAR_COMPACT_WIDTH {
-            (layout.width * 0.4).min(300.0)
+            (layout.viewport_width * 0.4).min(300.0)
         } else {
-            (layout.width * 0.34).min(340.0)
+            (layout.viewport_width * 0.34).min(340.0)
         };
         let search_left = if compact {
             168.0
         } else {
-            (layout.width - search_width) / 2.0
+            (layout.viewport_width - search_width) / 2.0
         };
 
         let has_value = !self.query.read(cx).value().is_empty();

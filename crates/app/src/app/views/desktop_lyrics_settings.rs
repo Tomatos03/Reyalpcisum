@@ -17,9 +17,9 @@ use gpui::{
 };
 
 use super::super::metrics as m;
-use super::super::metrics::sp as px;
 use super::super::{i18n, state::ThemeChoice, AppView};
 use crate::app::component::*;
+use gpui::px;
 use reyalpcisum_desktop_lyrics as lyrics;
 
 const MODES: [(u8, &str); 2] = [(0, "lyrics.mode.two_line"), (1, "lyrics.mode.single")];

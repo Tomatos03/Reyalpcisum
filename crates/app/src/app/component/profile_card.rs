@@ -17,8 +17,8 @@ use gpui::{
 use crate::app::image_cache::BoundedImageCache;
 
 use super::super::metrics as m;
-use super::super::metrics::sp as px;
 use super::hover::{page_hover, page_hover_t};
+use gpui::px;
 
 /// 关注按钮的四种状态。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

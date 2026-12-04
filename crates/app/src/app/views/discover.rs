@@ -22,23 +22,23 @@ use gpui::{
 };
 use reyalpcisum_core::library::model::Song;
 
-// 参考稿像素在渲染时按窗口大小等比缩放。
+// 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::super::metrics as m;
-use super::super::metrics::sp as px;
+use gpui::px;
 
 use super::super::state::{CollectionKind, DiscoverTab};
 use super::super::{AppView, HomeLoadState};
 
 use crate::app::component::*;
 
-/// Discover 网格末尾到下一区块标题之间的留白（参考稿单位）。
+/// Discover 网格末尾到下一区块标题之间的留白（逻辑像素）。
 const DISCOVER_GRID_SECTION_GAP: f32 = 14.0;
 
 /// Hero 横幅高度上限：内容宽度的 23%，压矮横幅让下方「为你精选」露出首行网格。
 const DISCOVER_HERO_HEIGHT_RATIO: f32 = 0.23;
 /// Hero 横幅下限：宽度很窄时仍要放得下左侧文案。
 const DISCOVER_HERO_MIN_HEIGHT: f32 = 220.0;
-/// 曲风筛选菜单的最大高度（参考稿单位）：只露出少量选项，避免长列表铺满整屏。
+/// 曲风筛选菜单的最大高度（逻辑像素）：只露出少量选项，避免长列表铺满整屏。
 const DISCOVER_GENRE_MENU_MAX_HEIGHT: f32 = 180.0;
 /// 榜单速览最多展示的卡片数。
 const DISCOVER_CHART_LIMIT: usize = 3;
@@ -317,8 +317,9 @@ impl AppView {
             }
         };
 
-        let hero_height =
-            (layout.content_width() * DISCOVER_HERO_HEIGHT_RATIO).max(DISCOVER_HERO_MIN_HEIGHT);
+        let hero_height = (layout.content_width_capped(m::PAGE_MAX_WIDTH)
+            * DISCOVER_HERO_HEIGHT_RATIO)
+            .max(DISCOVER_HERO_MIN_HEIGHT);
         let genre_filter = self.discover_genre_filter(cx);
 
         let mut card = div()
@@ -432,18 +433,19 @@ impl AppView {
         };
 
         // 网格只展示两行，按当前列数封顶；加载/换一批后也不会多出第三行。
+        let playlist_grid = layout.cover_grid(m::PAGE_MAX_WIDTH);
         let visible_playlists = self
             .discover
             .playlists
             .len()
-            .min(layout.playlist_columns.max(1) * 2);
+            .min(playlist_grid.columns.max(1) * 2);
         let grid = virtual_discover_playlist_grid(
             self,
             cx,
             &self.smooth_scroll,
             window,
-            layout.playlist_columns,
-            layout.card_width(),
+            playlist_grid.columns,
+            playlist_grid.card_width,
             self.scroll.discover_playlist_scroll.clone(),
             visible_playlists,
         );
@@ -468,7 +470,8 @@ impl AppView {
             self.discover.playlists.is_empty(),
             ContentSkeleton::Grid {
                 cards: 6,
-                columns: layout.playlist_columns,
+                columns: playlist_grid.columns,
+                card_width: playlist_grid.card_width,
             },
             body.into_any_element(),
         );
@@ -507,11 +510,12 @@ impl AppView {
         };
 
         // 新碟初始只展示两行；「查看全部」加载后展示完整列表。
+        let album_grid = layout.cover_grid(m::PAGE_MAX_WIDTH);
         let album_count = self.discover.albums.len();
         let visible_albums = if self.discover.albums_expanded {
             album_count
         } else {
-            album_count.min(layout.album_columns.max(1) * 2)
+            album_count.min(album_grid.columns.max(1) * 2)
         };
         let grid = virtual_album_grid(
             self,
@@ -522,8 +526,8 @@ impl AppView {
                 id: "discover-albums-virtual",
                 id_prefix: "discover-albums",
                 source: VirtualAlbumSource::Discover,
-                columns: layout.album_columns,
-                max_width: layout.card_width(),
+                columns: album_grid.columns,
+                max_width: album_grid.card_width,
                 scroll: self.scroll.discover_album_scroll.clone(),
             },
             visible_albums,
@@ -549,7 +553,8 @@ impl AppView {
             self.discover.albums.is_empty(),
             ContentSkeleton::Grid {
                 cards: 6,
-                columns: layout.album_columns,
+                columns: album_grid.columns,
+                card_width: album_grid.card_width,
             },
             body.into_any_element(),
         );
@@ -573,14 +578,15 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let state = self.discover.charts_state.clone();
+        let grid_metrics = layout.cover_grid(m::PAGE_MAX_WIDTH);
         // 窄窗口单列，避免榜名被压得过窄；宽窗口最多三列，正好放下三张速览卡。
         let columns = if layout.small {
             1
         } else {
-            layout.playlist_columns.clamp(1, DISCOVER_CHART_MAX_COLUMNS)
+            grid_metrics.columns.clamp(1, DISCOVER_CHART_MAX_COLUMNS)
         };
-        // 卡片宽度沿用歌单网格的列宽：单列时也不把封面拉成整屏大图。
-        let card_width = layout.card_width_within(layout.playlist_columns, f32::INFINITY);
+        let card_width = grid_metrics.card_width;
+        let chart_grid_width = m::grid_width(columns, card_width, m::GRID_GAP);
 
         let visible = self.discover.charts.len().min(DISCOVER_CHART_LIMIT);
         let charts = &self.discover.charts[..visible];
@@ -588,7 +594,8 @@ impl AppView {
         for chunk in charts.chunks(columns) {
             grid = grid.child(
                 h_flex()
-                    .w_full()
+                    .w(px(chart_grid_width))
+                    .mx_auto()
                     .min_w_0()
                     .items_start()
                     .gap(px(COVER_GRID_COMPACT_GAP))
@@ -623,6 +630,7 @@ impl AppView {
             ContentSkeleton::Grid {
                 cards: DISCOVER_CHART_LIMIT,
                 columns,
+                card_width,
             },
             grid.into_any_element(),
         );

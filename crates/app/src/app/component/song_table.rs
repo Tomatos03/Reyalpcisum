@@ -22,13 +22,13 @@ use crate::app::image_cache::BoundedImageCache;
 use crate::app::presentation::{cover_mark, SongRowView};
 
 use super::super::metrics as m;
-use super::super::metrics::sp as px;
 use super::super::motion::hovered_page;
 use super::super::smooth_scroll::SmoothScroll;
 use super::super::state::{format_duration, ArtistRef};
 use super::super::{AppView, SongListSource};
 use super::hover::{page_hover, page_hover_t};
 use super::virtual_list::{windowed_rows, RowGeometry, WindowedListSpec};
+use gpui::px;
 
 /// 曲目行与骨架行共用的常规高度，虚拟列表按它构造尺寸表。
 const SONG_ROW_HEIGHT: f32 = 58.0;

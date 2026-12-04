@@ -27,7 +27,6 @@ use reyalpcisum_core::library::queue::RepeatMode;
 use reyalpcisum_core::player::controller::PlayerControllerCommand;
 
 use super::metrics as m;
-use super::metrics::sp as px;
 use super::motion::motion;
 use super::volume::{ratio_from_y, VolumeDragSource, VolumeState};
 use super::{
@@ -35,6 +34,7 @@ use super::{
     state::{favorite_for, format_duration, ArtistRef, NavPage, ProgressState, SharedState},
     window_rounding, HeartbeatState,
 };
+use gpui::px;
 
 /// 音量图标四级：0 静音、1..=33 低、34..=66 中、67..=100 高。
 /// 播放条的水杯与沉浸页共用，保证同一个音量在两处显示相同状态。
@@ -717,9 +717,9 @@ impl super::AppView {
             .unwrap_or('?')
             .to_string();
         let player_width = layout.viewport_width;
-        let icon_width = if player_width <= 650.0 { 52.2 } else { 57.6 };
+        let icon_width = if player_width <= 800.0 { 52.2 } else { 57.6 };
         // 三个区域等分播放条剩余空间，进度条只保留最小可读宽度。
-        let progress_min_width = if player_width <= 650.0 {
+        let progress_min_width = if player_width <= 800.0 {
             68.0
         } else if player_width <= 900.0 {
             80.0
@@ -728,7 +728,7 @@ impl super::AppView {
         };
         // 开关按钮宽高比固定 0.9 : 1（58 × 64，紧凑模式 52.2 × 58）。
         let lyrics_switch_width = icon_width;
-        let compact_player = player_width <= 650.0;
+        let compact_player = player_width <= 800.0;
         let artwork_width = if compact_player { 42.0 } else { 49.0 };
         let artwork_height = if compact_player { 48.0 } else { 49.0 };
 
@@ -1493,8 +1493,7 @@ impl super::AppView {
 
 /// 圆角矩形填充路径，用于杯壁与满杯时的水面。
 ///
-/// `bounds` 与 `radius` 都是实际像素（已含窗口缩放），所以这里直接用 gpui 的
-/// 原始 `px`，不能再用模块级的缩放别名（否则坐标会被二次放大）。
+/// `bounds` 与 `radius` 都是逻辑像素，所以这里直接用 gpui 的原始 `px`。
 fn rounded_rect_path(bounds: Bounds<Pixels>, radius: f32) -> Path<Pixels> {
     let px = gpui::px;
     let left = bounds.left().as_f32();
@@ -1555,8 +1554,6 @@ fn cup_water_edges(top: f32, bottom: f32, water_top: f32, radius: f32) -> (f32, 
 /// 水线落在上方或下方圆弧区时，顶边的两端按圆弧交点内缩。
 fn cup_water_path(bounds: Bounds<Pixels>, water_top: Pixels, radius: f32) -> Option<Path<Pixels>> {
     let px = gpui::px;
-    // 入参半径是参考稿单位，先换算成实际像素。
-    let radius = metrics::scaled(radius);
     let left = bounds.left().as_f32();
     let top = bounds.top().as_f32();
     let right = bounds.right().as_f32();
@@ -1634,7 +1631,6 @@ fn cup_water_path(bounds: Bounds<Pixels>, water_top: Pixels, radius: f32) -> Opt
 /// 水位以上的部分：底边就是水线，顶角沿用杯子圆角。
 fn cup_air_path(bounds: Bounds<Pixels>, water_top: Pixels, radius: f32) -> Option<Path<Pixels>> {
     let px = gpui::px;
-    let radius = metrics::scaled(radius);
     let left = bounds.left().as_f32();
     let top = bounds.top().as_f32();
     let right = bounds.right().as_f32();
@@ -1741,8 +1737,6 @@ fn progress_remaining_path(
     radius: f32,
 ) -> Option<Path<Pixels>> {
     let px = gpui::px;
-    // 入参半径是参考稿单位，先换算成实际像素（bounds 已是实际像素）。
-    let radius = metrics::scaled(radius);
     let left = bounds.left().as_f32();
     let top = bounds.top().as_f32();
     let right = bounds.right().as_f32();
@@ -1984,7 +1978,7 @@ fn register_volume_control_pointer(
         }
 
         // 参考 HTML：展开后底部 34px 是收起热区。
-        if event.position.y.as_f32() >= bottom - metrics::scaled(34.0) {
+        if event.position.y.as_f32() >= bottom - 34.0 {
             down_shared.update(cx, |shared, cx| {
                 shared.set_volume_expanded(false);
                 cx.notify();

@@ -14,12 +14,12 @@ use gpui::{
 };
 use reyalpcisum_core::service::catalog::{CatalogPlaylist, UserSummary};
 
-// 参考稿像素在渲染时按窗口大小等比缩放。
+// 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::super::format::format_count;
 use super::super::metrics as m;
-use super::super::metrics::sp as px;
 use super::super::state::{FollowTarget, UserTab};
 use super::super::{AppView, HomeLoadState};
+use gpui::px;
 
 use crate::app::component::*;
 
@@ -114,8 +114,9 @@ impl AppView {
                 retry_user,
                 false,
                 ContentSkeleton::Grid {
-                    cards: layout.album_columns.max(1) * 2,
-                    columns: layout.album_columns,
+                    cards: layout.cover_grid(m::DETAIL_MAX_WIDTH).columns * 2,
+                    columns: layout.cover_grid(m::DETAIL_MAX_WIDTH).columns,
+                    card_width: layout.cover_grid(m::DETAIL_MAX_WIDTH).card_width,
                 },
                 div().into_any_element(),
             ),
@@ -193,8 +194,7 @@ impl AppView {
 
         let hero_padding = if small { 20.0 } else { 28.0 };
         let hero_gap = if small { 18.0 } else { 32.0 };
-        let content_width =
-            (layout.width - layout.sidebar_width - 2.0 * layout.content_padding_x).min(980.0);
+        let content_width = layout.content_width_capped(m::DETAIL_MAX_WIDTH);
         let copy_width = (content_width - 2.0 * hero_padding - hero_gap - avatar_size).max(0.0);
         let description_width = copy_width.min(560.0);
         let signature = meta.signature.trim();
@@ -358,7 +358,8 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let columns = layout.playlist_columns.max(1);
+        let playlist_grid = layout.cover_grid(m::DETAIL_MAX_WIDTH);
+        let columns = playlist_grid.columns;
         let loaded = self.user.playlists.len();
         // 区块计数以实际渲染的歌单为准；资料里的 playlistCount 可能包含
         // 对当前查看者不可见的歌单，不应和网格数量不一致。
@@ -396,6 +397,7 @@ impl AppView {
                     ContentSkeleton::Grid {
                         cards: columns * 2,
                         columns,
+                        card_width: playlist_grid.card_width,
                     },
                     div().into_any_element(),
                 ))
@@ -412,7 +414,7 @@ impl AppView {
                 id: "user-playlists-virtual",
                 id_prefix: "user-playlists",
                 columns,
-                max_width: layout.card_width_within(columns, 980.0),
+                max_width: playlist_grid.card_width,
                 scroll: self.scroll.user_playlist_scroll.clone(),
             },
             playlists,
@@ -520,6 +522,9 @@ impl AppView {
             .into_any_element()
         });
         let heading = content_section_heading(people.heading, note);
+        let content_width = layout.content_width_capped(m::DETAIL_MAX_WIDTH);
+        let columns = m::profile_columns(content_width);
+        let card_width = m::profile_card_width(content_width, columns);
         if people.users.is_empty() {
             return div()
                 .v_flex()
@@ -539,18 +544,15 @@ impl AppView {
                     people.retry,
                     true,
                     ContentSkeleton::Grid {
-                        cards: layout.album_columns.max(1) * 2,
-                        columns: layout.album_columns,
+                        cards: columns * 2,
+                        columns,
+                        card_width,
                     },
                     div().into_any_element(),
                 ))
                 .into_any_element();
         }
 
-        let content_width =
-            (layout.width - layout.sidebar_width - 2.0 * layout.content_padding_x).min(980.0);
-        let columns = m::profile_columns(content_width);
-        let card_width = m::profile_card_width(content_width, columns);
         let grid = virtual_user_grid_from(
             self,
             cx,

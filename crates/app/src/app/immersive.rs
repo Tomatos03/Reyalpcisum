@@ -170,7 +170,6 @@ fn transition_lyric_row(
     role: LyricRowRole,
     active_font: f32,
     lyric_font: f32,
-    scale: f32,
     policy: &Transition,
     window: &mut Window,
     cx: &mut gpui::App,
@@ -199,7 +198,7 @@ fn transition_lyric_row(
                 ElementId::named_usize("immersive-lyric-shift", index),
                 "value",
             ),
-            if active { 4.0 * scale } else { 0.0 },
+            if active { 4.0 } else { 0.0 },
             policy.clone(),
             window,
             cx,
@@ -316,30 +315,26 @@ impl gpui::Render for ImmersiveLyricsView {
         self.smooth_scroll.update(cx, |smooth, _| {
             smooth.register_area("immersive-lyrics-lines", scroll);
         });
-        let s = m::ui_scale(window);
-        let scaled = move |value: f32| px(value * s);
-        let narrow = window.viewport_size().width.as_f32() <= 650.0;
+        let narrow = window.viewport_size().width.as_f32() <= 900.0;
         let position = self.progress.read(cx).position();
         // 借用的 guard 必须在这里释放，后面 transition 需要可变 cx。
         let lyric = self.shared.read(cx).player().lyric_arc();
         let line_texts = self.cached_line_texts(&lyric);
 
         let active_index = lyric.line_index_at(position);
-        let active_font = (window.viewport_size().width.as_f32() * 0.019).clamp(19.0 * s, 24.0 * s);
-        let lyric_font = (window.viewport_size().width.as_f32() * 0.0165).clamp(17.0 * s, 21.0 * s);
+        let active_font = 24.0;
+        let lyric_font = 21.0;
         let lyrics_max_height = if narrow {
-            (window.viewport_size().height.as_f32() * 0.5)
-                .min(480.0 * s)
-                .max(260.0 * s)
+            (window.viewport_size().height.as_f32() * 0.5).clamp(260.0, 480.0)
         } else {
-            (window.viewport_size().height.as_f32() * 0.68).min(570.0 * s)
+            (window.viewport_size().height.as_f32() * 0.68).min(570.0)
         };
         let line_count = lyric.lines().len();
         let metrics = LyricsRowMetrics {
-            inactive_height: lyric_font * 1.5 + 4.0 * s,
-            active_height: active_font * 1.5 + 4.0 * s,
-            gap: (if narrow { 17.0 } else { 19.0 }) * s,
-            padding: (if narrow { 4.0 } else { 280.0 }) * s,
+            inactive_height: lyric_font * 1.5 + 4.0,
+            active_height: active_font * 1.5 + 4.0,
+            gap: if narrow { 17.0 } else { 19.0 },
+            padding: if narrow { 4.0 } else { 280.0 },
             active_index,
             line_count,
         };
@@ -354,9 +349,9 @@ impl gpui::Render for ImmersiveLyricsView {
                 self.centered_lyric = Some(index);
                 // 与优化前完全一致的居中目标：窄布局的 line_base 仍取 0，
                 // 行间仍按 19 计算，避免改变既有滚动位置。
-                let line_base = if narrow { 0.0 } else { 280.0 * s };
+                let line_base = if narrow { 0.0 } else { 280.0 };
                 let line_center = line_base
-                    + index as f32 * (metrics.inactive_height + 19.0 * s)
+                    + index as f32 * (metrics.inactive_height + metrics.gap)
                     + metrics.active_height / 2.0;
                 let target = -((line_center - lyrics_max_height / 2.0).max(0.0));
                 self.follow_anim = Some(LyricsFollowAnim {
@@ -397,7 +392,6 @@ impl gpui::Render for ImmersiveLyricsView {
                 LyricRowRole::Active,
                 active_font,
                 lyric_font,
-                s,
                 &lyric_transition,
                 window,
                 cx,
@@ -408,7 +402,6 @@ impl gpui::Render for ImmersiveLyricsView {
                     LyricRowRole::Next,
                     active_font,
                     lyric_font,
-                    s,
                     &lyric_transition,
                     window,
                     cx,
@@ -420,7 +413,6 @@ impl gpui::Render for ImmersiveLyricsView {
                     LyricRowRole::Previous,
                     active_font,
                     lyric_font,
-                    s,
                     &lyric_transition,
                     window,
                     cx,
@@ -441,14 +433,13 @@ impl gpui::Render for ImmersiveLyricsView {
                 .v_flex()
                 .items_center()
                 .justify_center()
-                .pr(scaled(8.0))
+                .pr(px(8.0))
                 .overflow_y_scroll()
                 .track_scroll(self.scroll.base_handle())
-                .when(narrow, |el| el.pt(scaled(4.0)).pb(scaled(4.0)))
+                .when(narrow, |el| el.pt(px(4.0)).pb(px(4.0)))
                 .child(immersive_empty_state(
                     &t!("immersive.no_lyrics"),
                     &t!("immersive.no_lyrics_hint"),
-                    s,
                 ))
                 .into_any_element()
         } else {
@@ -496,9 +487,9 @@ impl gpui::Render for ImmersiveLyricsView {
                                     div()
                                         .id(id)
                                         .w_full()
-                                        .py(scaled(2.0))
+                                        .py(px(2.0))
                                         .pl(px(shift))
-                                        .rounded(px(m::radius_sm().as_f32() * s))
+                                        .rounded(m::radius_sm())
                                         .text_size(px(size + 3.0))
                                         .line_height(px(size * 1.5))
                                         .font_weight(FontWeight(weight))
@@ -522,7 +513,7 @@ impl gpui::Render for ImmersiveLyricsView {
             )
             .w_full()
             .h(px(list_height))
-            .pr(scaled(8.0))
+            .pr(px(8.0))
             .gap(px(metrics.gap))
             .overflow_x_hidden()
             .track_scroll(&self.scroll)
@@ -577,10 +568,8 @@ impl ImmersiveProgressView {
 }
 
 impl gpui::Render for ImmersiveProgressView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let s = m::ui_scale(window);
-        let scaled = move |value: f32| px(value * s);
-        let text = move |value: f32| px(value * s + 3.0);
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let text = |value: f32| m::text_px(value);
         let (position, duration, scrub) = {
             let progress = self.progress.read(cx);
             let scrub = self.shared.read(cx).scrub_preview();
@@ -600,14 +589,14 @@ impl gpui::Render for ImmersiveProgressView {
                 div()
                     .relative()
                     .w_full()
-                    .h(scaled(16.0))
+                    .h(px(16.0))
                     .child(
                         div()
                             .absolute()
                             .left_0()
                             .right_0()
-                            .top(scaled(6.0))
-                            .h(scaled(4.0))
+                            .top(px(6.0))
+                            .h(px(4.0))
                             .rounded_full()
                             .bg(m::alpha(0xFFFFFF30))
                             .child(
@@ -636,7 +625,7 @@ impl gpui::Render for ImmersiveProgressView {
             )
             .child(
                 div()
-                    .mt(scaled(7.0))
+                    .mt(px(7.0))
                     .w_full()
                     .flex()
                     .items_center()
@@ -718,40 +707,40 @@ fn register_immersive_volume_pointer(
 }
 
 /// 沉浸页统一空状态：曲目或歌词缺失时不填充演示内容，只给一句说明。
-fn immersive_empty_state(title: &str, detail: &str, s: f32) -> AnyElement {
+fn immersive_empty_state(title: &str, detail: &str) -> AnyElement {
     div()
         .w_full()
         .v_flex()
         .items_center()
         .justify_center()
         .text_center()
-        .gap(px(12.0 * s))
+        .gap(px(12.0))
         .child(
             div()
-                .w(px(68.0 * s))
-                .h(px(68.0 * s))
-                .rounded(px(m::radius_xl().as_f32() * s))
+                .w(px(68.0))
+                .h(px(68.0))
+                .rounded(m::radius_xl())
                 .flex()
                 .items_center()
                 .justify_center()
                 .bg(m::alpha(0xFFFFFF14))
                 .child(
                     Icon::new(IconName::Music2)
-                        .w(px(30.0 * s))
-                        .h(px(30.0 * s))
+                        .w(px(30.0))
+                        .h(px(30.0))
                         .text_color(m::alpha(0xFFFFFFB8)),
                 ),
         )
         .child(
             div()
-                .text_size(px(21.0 * s + 3.0))
+                .text_size(m::text_px(21.0))
                 .font_weight(FontWeight(650.0))
                 .text_color(m::immersive_text())
                 .child(title.to_string()),
         )
         .child(
             div()
-                .text_size(px(13.0 * s + 3.0))
+                .text_size(m::text_px(13.0))
                 .text_color(m::alpha(0xFFFFFF9E))
                 .child(detail.to_string()),
         )
@@ -842,10 +831,7 @@ impl ImmersiveVolumeView {
 
 impl gpui::Render for ImmersiveVolumeView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // 全屏/缩放时整体等比放大缩小（基准稿 1480×940）。
-        let s = m::ui_scale(window);
-        let scaled = move |value: f32| px(value * s);
-        let text = move |value: f32| px(value * s + 3.0);
+        let text = |value: f32| m::text_px(value);
         let (open, volume_fraction, percent) = {
             let shared = self.shared.read(cx);
             let volume = self.volume.read(cx);
@@ -874,8 +860,8 @@ impl gpui::Render for ImmersiveVolumeView {
         let toggle = immersive_icon_button(
             "immersive-volume-toggle",
             Icon::new(volume_icon(percent)),
-            19.0 * s,
-            36.0 * s,
+            19.0,
+            36.0,
             m::alpha(0xFFFFFFC2),
             false,
             t!("player.volume", volume = percent).to_string(),
@@ -905,16 +891,16 @@ impl gpui::Render for ImmersiveVolumeView {
                 el.child(
                     div()
                         .absolute()
-                        .left(px(-16.0 * s))
-                        .bottom(px(46.0 * s + (1.0 - popover_progress) * 6.0 * s))
-                        .w(px(68.0 * s))
+                        .left(px(-16.0))
+                        .bottom(px(46.0 + (1.0 - popover_progress) * 6.0))
+                        .w(px(68.0))
                         .v_flex()
                         .items_center()
-                        .gap(scaled(9.0))
-                        .p(scaled(8.0))
-                        .pt(scaled(12.0))
-                        .pb(scaled(9.0))
-                        .rounded(px(m::radius_lg().as_f32() * s))
+                        .gap(px(9.0))
+                        .p(px(8.0))
+                        .pt(px(12.0))
+                        .pb(px(9.0))
+                        .rounded(m::radius_lg())
                         .bg(m::color(0x2C2C2E))
                         .shadow_xs()
                         .opacity(popover_progress)
@@ -931,14 +917,14 @@ impl gpui::Render for ImmersiveVolumeView {
                         .child(
                             div()
                                 .relative()
-                                .w(px(18.0 * s))
-                                .h(px(VOLUME_TRACK_HEIGHT * s))
+                                .w(px(18.0))
+                                .h(px(VOLUME_TRACK_HEIGHT))
                                 .child(
                                     div()
                                         .absolute()
                                         .top(px(0.0))
-                                        .left(px(7.0 * s))
-                                        .w(px(4.0 * s))
+                                        .left(px(7.0))
+                                        .w(px(4.0))
                                         .h_full()
                                         .rounded_full()
                                         .bg(m::alpha(0xFFFFFF38)),
@@ -947,9 +933,9 @@ impl gpui::Render for ImmersiveVolumeView {
                                     div()
                                         .absolute()
                                         .bottom(px(0.0))
-                                        .left(px(7.0 * s))
-                                        .w(px(4.0 * s))
-                                        .h(px(VOLUME_TRACK_HEIGHT * s * volume_fraction))
+                                        .left(px(7.0))
+                                        .w(px(4.0))
+                                        .h(px(VOLUME_TRACK_HEIGHT * volume_fraction))
                                         .rounded_full()
                                         .bg(m::immersive_text()),
                                 )
@@ -957,12 +943,10 @@ impl gpui::Render for ImmersiveVolumeView {
                                     // 圆心落在水面线上（HTML `translate(-50%, 50%)`）。
                                     div()
                                         .absolute()
-                                        .left(px(3.0 * s))
-                                        .bottom(px(
-                                            VOLUME_TRACK_HEIGHT * s * volume_fraction - 6.0 * s
-                                        ))
-                                        .w(px(12.0 * s))
-                                        .h(px(12.0 * s))
+                                        .left(px(3.0))
+                                        .bottom(px(VOLUME_TRACK_HEIGHT * volume_fraction - 6.0))
+                                        .w(px(12.0))
+                                        .h(px(12.0))
                                         .rounded_full()
                                         .bg(m::immersive_text()),
                                 )
@@ -1028,13 +1012,11 @@ impl super::AppView {
         open_progress: f32,
         background: Hsla,
     ) -> impl IntoElement {
-        // 全屏/缩放时整体等比放大缩小（基准稿 1480×940）。
-        let s = m::ui_scale(window);
-        let scaled = move |value: f32| px(value * s);
-        // 参考稿字号整体放大 3px（实际像素，仍参与沉浸页自身缩放）。
-        let text = move |value: f32| px(value * s + 3.0);
-        // 参考稿 650px 断点：沉浸页从左右双栏改为上下堆叠。
-        let narrow = window.viewport_size().width.as_f32() <= 650.0;
+        let text = |value: f32| m::text_px(value);
+        // 参考稿 900px 断点：沉浸页从左右双栏改为上下堆叠。
+        let narrow = window.viewport_size().width.as_f32() <= 900.0;
+        // 窗口高度不足时收紧留白并允许滚动，避免宽屏布局被裁切。
+        let short = window.viewport_size().height.as_f32() < 720.0;
         let fullscreen_tooltip = if window.is_fullscreen() {
             t!("immersive.exit_fullscreen").to_string()
         } else {
@@ -1069,14 +1051,12 @@ impl super::AppView {
 
         // 封面：对齐 HTML 生成图的 400×400 构图（圆环 75%/47%，字 96px）。
         let art_side = px(if narrow {
-            400.0 * s
+            400.0
         } else {
-            (window.viewport_size().height.as_f32() * 0.56)
-                .min(400.0 * s)
-                .max(240.0 * s)
+            (window.viewport_size().height.as_f32() * 0.56).clamp(240.0, 400.0)
         });
         // 左栏宽 minmax(330, 440)，封面自身限宽 400 并居中。
-        let column_width = px((art_side.as_f32() + 40.0 * s).min(440.0 * s));
+        let column_width = px((art_side.as_f32() + 40.0).min(440.0));
         let ring = |fraction: f32, opacity: u32| -> AnyElement {
             div()
                 .absolute()
@@ -1085,7 +1065,7 @@ impl super::AppView {
                 .w(relative(fraction))
                 .h(relative(fraction))
                 .rounded_full()
-                .border(scaled(2.0))
+                .border(px(2.0))
                 .border_color(m::alpha(opacity))
                 .into_any_element()
         };
@@ -1108,7 +1088,7 @@ impl super::AppView {
         };
         let artwork_frame = {
             let side = art_side;
-            let radius = px(m::radius_lg().as_f32() * s);
+            let radius = m::radius_lg();
             move || {
                 div()
                     .relative()
@@ -1118,9 +1098,9 @@ impl super::AppView {
                     .rounded(radius)
                     .shadow(vec![BoxShadow {
                         color: m::alpha(0x00000029),
-                        blur_radius: px(14.0 * s),
+                        blur_radius: px(14.0),
                         spread_radius: px(0.0),
-                        offset: point(px(0.0), px(4.0 * s)),
+                        offset: point(px(0.0), px(4.0)),
                         inset: false,
                     }])
                     .overflow_hidden()
@@ -1144,7 +1124,7 @@ impl super::AppView {
                         .w_full()
                         .h_full()
                         // ContentMask 只支持矩形，图片自己也要带上圆角。
-                        .rounded(px(m::radius_lg().as_f32() * s))
+                        .rounded(m::radius_lg())
                         .object_fit(ObjectFit::Cover)
                         .with_fallback(monogram),
                 )
@@ -1173,7 +1153,7 @@ impl super::AppView {
         };
 
         let top_bar = div()
-            .h(scaled(if narrow { 62.0 } else { 68.0 }))
+            .h(px(if narrow { 62.0 } else { 68.0 }))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -1184,8 +1164,8 @@ impl super::AppView {
             .child(immersive_icon_button(
                 "immersive-expand",
                 Icon::new(IconName::Fullscreen),
-                19.0 * s,
-                38.0 * s,
+                19.0,
+                38.0,
                 m::alpha(0xFFFFFFB8),
                 false,
                 fullscreen_tooltip,
@@ -1199,8 +1179,8 @@ impl super::AppView {
             .child(immersive_icon_button(
                 "immersive-close",
                 Icon::new(IconName::ChevronDown),
-                19.0 * s,
-                38.0 * s,
+                19.0,
+                38.0,
                 m::alpha(0xFFFFFFB8),
                 false,
                 t!("immersive.collapse").to_string(),
@@ -1214,11 +1194,7 @@ impl super::AppView {
                 cx,
             ));
 
-        let gap = px(if narrow {
-            48.0 * s
-        } else {
-            (window.viewport_size().width.as_f32() * 0.08).clamp(54.0 * s, 112.0 * s)
-        });
+        let gap = px(if narrow || short { 48.0 } else { 64.0 });
         let left = div()
             .flex_shrink_0()
             // 对齐 HTML 网格第一列 minmax(330px, 440px)：封面/信息 400 居中。
@@ -1232,10 +1208,10 @@ impl super::AppView {
             .child(artwork)
             .child(
                 h_flex()
-                    .mt(scaled(24.0))
+                    .mt(px(24.0))
                     .w(art_side)
                     .items_center()
-                    .gap(scaled(16.0))
+                    .gap(px(16.0))
                     .child(
                         div()
                             .flex_1()
@@ -1253,7 +1229,7 @@ impl super::AppView {
                                     let click_name = artist.clone();
                                     div()
                                         .id("immersive-artist-link")
-                                        .mt(scaled(6.0))
+                                        .mt(px(6.0))
                                         .truncate()
                                         .text_size(text(13.0))
                                         .text_color(m::alpha(0xFFFFFF9E))
@@ -1283,7 +1259,7 @@ impl super::AppView {
                                         .into_any_element()
                                 }
                                 _ => div()
-                                    .mt(scaled(6.0))
+                                    .mt(px(6.0))
                                     .truncate()
                                     .text_size(text(13.0))
                                     .text_color(m::alpha(0xFFFFFF9E))
@@ -1294,12 +1270,12 @@ impl super::AppView {
                     .child(
                         h_flex()
                             .items_center()
-                            .gap(scaled(3.0))
+                            .gap(px(3.0))
                             .child(immersive_icon_button(
                                 "immersive-play-mode",
                                 Icon::new(playback_mode.icon()),
-                                19.0 * s,
-                                36.0 * s,
+                                19.0,
+                                36.0,
                                 m::alpha(0xFFFFFFC2),
                                 false,
                                 mode_tooltip,
@@ -1319,8 +1295,8 @@ impl super::AppView {
                             .child(
                                 self.immersive_volume.clone().cached(
                                     StyleRefinement::default()
-                                        .w(px(36.0 * s))
-                                        .h(px(36.0 * s))
+                                        .w(px(36.0))
+                                        .h(px(36.0))
                                         .flex_shrink_0(),
                                 ),
                             )
@@ -1333,8 +1309,8 @@ impl super::AppView {
                                     } else {
                                         Icon::new(IconName::Heart)
                                     },
-                                    19.0 * s,
-                                    36.0 * s,
+                                    19.0,
+                                    36.0,
                                     if favorite {
                                         m::immersive_text()
                                     } else {
@@ -1352,8 +1328,8 @@ impl super::AppView {
                             .child(immersive_icon_button(
                                 "immersive-add-to-queue",
                                 Icon::new(IconName::ListPlus),
-                                19.0 * s,
-                                36.0 * s,
+                                19.0,
+                                36.0,
                                 m::alpha(0xFFFFFFC2),
                                 !has_song,
                                 t!("immersive.add_to_queue").to_string(),
@@ -1382,22 +1358,22 @@ impl super::AppView {
             // 进度条与时间由独立 Entity 渲染，父视图不再读取 ProgressState。
             .child(
                 div()
-                    .mt(scaled(29.0))
+                    .mt(px(29.0))
                     .w(art_side)
                     .child(self.immersive_progress.clone()),
             )
             .child(
                 h_flex()
-                    .mt(scaled(22.0))
+                    .mt(px(22.0))
                     .w(art_side)
                     .items_center()
                     .justify_center()
-                    .gap(scaled(10.0))
+                    .gap(px(10.0))
                     .child(immersive_icon_button(
                         "immersive-seek-back",
                         Icon::new(IconName::Rewind),
-                        19.0 * s,
-                        36.0 * s,
+                        19.0,
+                        36.0,
                         m::alpha(0xFFFFFFA3),
                         !has_song,
                         t!("player.seek_back").to_string(),
@@ -1418,8 +1394,8 @@ impl super::AppView {
                     .child(immersive_icon_button(
                         "immersive-previous",
                         Icon::new(IconName::SkipBack),
-                        19.0 * s,
-                        36.0 * s,
+                        19.0,
+                        36.0,
                         m::alpha(0xFFFFFFA3),
                         !has_song,
                         t!("player.previous").to_string(),
@@ -1434,8 +1410,8 @@ impl super::AppView {
                     .child(immersive_icon_button(
                         "immersive-play-toggle",
                         Icon::new(play_icon),
-                        22.0 * s,
-                        52.0 * s,
+                        22.0,
+                        52.0,
                         m::immersive_text(),
                         !has_song,
                         play_tooltip,
@@ -1450,8 +1426,8 @@ impl super::AppView {
                     .child(immersive_icon_button(
                         "immersive-next",
                         Icon::new(IconName::SkipForward),
-                        19.0 * s,
-                        36.0 * s,
+                        19.0,
+                        36.0,
                         m::alpha(0xFFFFFFA3),
                         !has_song,
                         t!("player.next").to_string(),
@@ -1466,8 +1442,8 @@ impl super::AppView {
                     .child(immersive_icon_button(
                         "immersive-seek-forward",
                         Icon::new(IconName::FastForward),
-                        19.0 * s,
-                        36.0 * s,
+                        19.0,
+                        36.0,
                         m::alpha(0xFFFFFFA3),
                         !has_song,
                         t!("player.seek_forward").to_string(),
@@ -1503,9 +1479,9 @@ impl super::AppView {
             // 参考稿 `.immersive-lyrics`：窄窗口在封面下方另起一块，顶部细分割线。
             right
                 .w_full()
-                .pt(scaled(28.0))
-                .pb(scaled(10.0))
-                .border_t(scaled(1.0))
+                .pt(px(28.0))
+                .pb(px(10.0))
+                .border_t(px(1.0))
                 .border_color(m::alpha(0xFFFFFF29))
         } else {
             // 高度跟随布局行（而不是窗口视口），否则会超出覆盖层被裁掉。
@@ -1513,15 +1489,15 @@ impl super::AppView {
                 .flex_1()
                 .h_full()
                 .justify_center()
-                .py(scaled(12.0))
-                .pl(scaled(10.0))
+                .py(px(12.0))
+                .pl(px(10.0))
         };
         let right = right.child(lyrics_list);
 
         // 外层负责把限宽的内容块水平居中（相当于 HTML `margin: 0 auto`）。
         let mut content = div()
             .w_full()
-            .max_w(px(if narrow { 430.0 } else { 1160.0 } * s))
+            .max_w(px(if narrow { 430.0 } else { 1160.0 }))
             .flex();
         content = if narrow {
             content
@@ -1529,16 +1505,16 @@ impl super::AppView {
                 .items_center()
                 .justify_start()
                 .gap(gap)
-                .pt(scaled(18.0))
-                .pb(scaled(30.0))
+                .pt(px(18.0))
+                .pb(px(30.0))
         } else {
             content
                 .h_full()
                 .items_center()
                 .justify_center()
                 .gap(gap)
-                .pt(scaled(20.0))
-                .pb(scaled(34.0))
+                .pt(px(20.0))
+                .pb(px(34.0))
         };
 
         let overlay = div()
@@ -1552,16 +1528,14 @@ impl super::AppView {
             .h_full()
             .flex()
             .flex_col()
-            // 窄窗口内容比视口高时整页可滚动（对齐参考稿 `overflow: auto`）。
-            .when(narrow, |el| {
+            // 窄窗口或低高度时整页可滚动（对齐参考稿 `overflow: auto`）。
+            .when(narrow || short, |el| {
                 el.overflow_y_scroll()
                     .track_scroll(&self.scroll.fullscreen_overlay_scroll)
             })
-            .when(!narrow, |el| el.overflow_hidden())
+            .when(!(narrow || short), |el| el.overflow_hidden())
             // 对齐 HTML `.now-playing-overlay` 的水平内边距；里面的 1160 区块自己居中。
-            .px(px(
-                (window.viewport_size().width.as_f32() * 0.05).clamp(22.0 * s, 68.0 * s)
-            ))
+            .px(px(if narrow { 20.0 } else { 48.0 }))
             .bg(background)
             .text_color(m::immersive_text())
             // 遮住标题栏/侧边栏/内容/播放条，避免点击穿透到背后。
@@ -1585,7 +1559,6 @@ impl super::AppView {
                             .child(immersive_empty_state(
                                 &t!("player.nothing_playing"),
                                 &t!("immersive.choose_song"),
-                                s,
                             ))
                             .into_any_element()
                     }),

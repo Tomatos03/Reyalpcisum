@@ -20,23 +20,23 @@ use gpui::{
 };
 use reyalpcisum_core::service::catalog::CatalogAlbum;
 
-// 参考稿像素在渲染时按窗口大小等比缩放。
+// 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::super::format::format_count;
 use super::super::metrics as m;
-use super::super::metrics::sp as px;
 use super::super::state::{ArtistRef, LazySection};
 use super::super::{AppView, HomeLoadState};
+use gpui::px;
 
 use crate::app::component::*;
 
 /// 简介最多显示 4 行，超出部分用省略号收尾并通过按钮查看完整内容。
 const DESCRIPTION_MAX_LINES: usize = 4;
 
-/// 专辑详情封面在两种断点下的固定边长（参考稿单位，宽高保持一致）。
+/// 专辑详情封面在两种断点下的固定边长（逻辑像素，宽高保持一致）。
 const ALBUM_COVER_SIZE: f32 = 220.0;
 const ALBUM_COVER_SIZE_SMALL: f32 = 200.0;
 
-/// 右侧信息列的垂直间距（参考稿单位）。除简介外，各区块都保持固定高度，
+/// 右侧信息列的垂直间距（逻辑像素）。除简介外，各区块都保持固定高度，
 /// 这些间距为简介让出空间，同时保证标题/元信息/按钮之间的呼吸感。
 const HERO_ARTIST_GAP: f32 = 6.0;
 const HERO_META_GAP: f32 = 8.0;
@@ -115,6 +115,7 @@ impl AppView {
         )
         .into_any_element();
 
+        let grid_metrics = layout.cover_grid(m::PAGE_MAX_WIDTH);
         let grid = virtual_album_grid(
             self,
             cx,
@@ -124,8 +125,8 @@ impl AppView {
                 id: "library-albums-virtual",
                 id_prefix: "library-albums",
                 source: VirtualAlbumSource::Library,
-                columns: layout.album_columns,
-                max_width: m::ALBUM_GRID_CARD_WIDTH,
+                columns: grid_metrics.columns,
+                max_width: grid_metrics.card_width,
                 scroll: self.scroll.library_album_scroll.clone(),
             },
             self.library_albums.len(),
@@ -157,7 +158,8 @@ impl AppView {
                 self.library_albums.is_empty(),
                 ContentSkeleton::Grid {
                     cards: 6,
-                    columns: layout.album_columns,
+                    columns: grid_metrics.columns,
+                    card_width: grid_metrics.card_width,
                 },
                 grid,
             )
@@ -376,8 +378,7 @@ impl AppView {
 
         // 简介宽度按 hero 的实际可用宽度估算，再用 clamp_description 预裁剪，
         // 修复 line_clamp 不跨显式换行限行的问题。
-        let content_width =
-            (layout.width - layout.sidebar_width - 2.0 * layout.content_padding_x).min(980.0);
+        let content_width = layout.content_width_capped(m::DETAIL_MAX_WIDTH);
         let hero_padding = if small { 20.0 } else { 28.0 };
         let hero_gap = if small { 18.0 } else { 32.0 };
         let copy_width = (content_width - 2.0 * hero_padding - hero_gap - cover_size).max(0.0);
@@ -528,7 +529,7 @@ impl AppView {
                     id: "album-tracks-virtual",
                     id_prefix: "album-track",
                     scroll: self.scroll.playlist_song_scroll.clone(),
-                    small,
+                    small: layout.compact_song_rows(),
                     rows: self
                         .playlist_detail
                         .songs
@@ -624,6 +625,7 @@ impl AppView {
                 t!("album.more_by", artist = artist).to_string()
             };
             // 骨架/错误态不构建虚拟网格，避免缓存兜底列表参与窗口化计算。
+            let related_grid = layout.cover_grid(m::DETAIL_MAX_WIDTH);
             let related_content = if matches!(self.album_detail.similar_state, HomeLoadState::Ready)
             {
                 virtual_album_grid_from(
@@ -634,8 +636,8 @@ impl AppView {
                     VirtualCoverGrid {
                         id: "album-related-virtual",
                         id_prefix: "album-related",
-                        columns: layout.album_columns,
-                        max_width: layout.card_width_within(layout.album_columns, 980.0),
+                        columns: related_grid.columns,
+                        max_width: related_grid.card_width,
                         scroll: self.scroll.album_related_scroll.clone(),
                     },
                     &related,
@@ -661,8 +663,9 @@ impl AppView {
                     retry_album_related,
                     related.is_empty(),
                     ContentSkeleton::Grid {
-                        cards: layout.album_columns.max(1) * 2,
-                        columns: layout.album_columns,
+                        cards: related_grid.columns * 2,
+                        columns: related_grid.columns,
+                        card_width: related_grid.card_width,
                     },
                     related_content,
                 ));

@@ -12,8 +12,8 @@ use gpui::{
 };
 
 use super::super::metrics as m;
-use super::super::metrics::sp as px;
 use super::super::{AppView, SongListSource};
+use gpui::px;
 
 use crate::app::component::*;
 
@@ -78,7 +78,7 @@ impl AppView {
                 VirtualSongTable {
                     id: "recent-songs-virtual",
                     id_prefix: "recent",
-                    small,
+                    small: layout.compact_song_rows(),
                     source: SongListSource::Library,
                     limit: self.library.visible,
                     play: AppView::play_library_song,

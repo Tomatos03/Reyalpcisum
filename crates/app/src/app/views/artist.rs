@@ -17,12 +17,12 @@ use gpui::{
 
 use reyalpcisum_core::service::catalog::CatalogAlbum;
 
-// 参考稿像素在渲染时按窗口大小等比缩放。
+// 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::super::format::format_count;
 use super::super::metrics as m;
-use super::super::metrics::sp as px;
 use super::super::state::{ArtistTab, FollowTarget};
 use super::super::{AppView, HomeLoadState};
+use gpui::px;
 
 use crate::app::component::*;
 
@@ -192,8 +192,7 @@ impl AppView {
 
         let hero_padding = if small { 20.0 } else { 28.0 };
         let hero_gap = if small { 18.0 } else { 32.0 };
-        let content_width =
-            (layout.width - layout.sidebar_width - 2.0 * layout.content_padding_x).min(980.0);
+        let content_width = layout.content_width_capped(m::DETAIL_MAX_WIDTH);
         let copy_width = (content_width - 2.0 * hero_padding - hero_gap - cover_size).max(0.0);
         let description_width = copy_width.min(560.0);
         let brief = meta.brief_desc.trim();
@@ -423,7 +422,7 @@ impl AppView {
                     id: "artist-songs-virtual",
                     id_prefix: "artist-song",
                     scroll: self.scroll.artist_song_scroll.clone(),
-                    small,
+                    small: layout.compact_song_rows(),
                     rows: loaded,
                     songs: &self.artist.songs,
                     show_artist: false,
@@ -476,6 +475,7 @@ impl AppView {
             .into_any_element()
         });
         let heading = content_section_heading(&t!("artist.tab_albums"), note);
+        let album_grid = layout.cover_grid(m::DETAIL_MAX_WIDTH);
 
         if loaded == 0 {
             return div()
@@ -496,8 +496,9 @@ impl AppView {
                     retry_artist_albums,
                     true,
                     ContentSkeleton::Grid {
-                        cards: layout.album_columns.max(1) * 2,
-                        columns: layout.album_columns,
+                        cards: album_grid.columns.max(1) * 2,
+                        columns: album_grid.columns,
+                        card_width: album_grid.card_width,
                     },
                     div().into_any_element(),
                 ))
@@ -513,8 +514,8 @@ impl AppView {
             VirtualCoverGrid {
                 id: "artist-albums-virtual",
                 id_prefix: "artist-albums",
-                columns: layout.album_columns,
-                max_width: layout.card_width_within(layout.album_columns, 980.0),
+                columns: album_grid.columns,
+                max_width: album_grid.card_width,
                 scroll: self.scroll.artist_album_scroll.clone(),
             },
             albums,
@@ -555,6 +556,7 @@ impl AppView {
             .into_any_element()
         });
         let heading = content_section_heading(&t!("artist.tab_mvs"), note);
+        let mv_grid = layout.mv_grid(m::DETAIL_MAX_WIDTH);
 
         if loaded == 0 {
             return div()
@@ -575,31 +577,33 @@ impl AppView {
                     retry_artist_mvs,
                     true,
                     ContentSkeleton::Grid {
-                        cards: layout.mv_columns.max(1),
-                        columns: layout.mv_columns,
+                        cards: mv_grid.columns.max(1),
+                        columns: mv_grid.columns,
+                        card_width: mv_grid.card_width,
                     },
                     div().into_any_element(),
                 ))
                 .into_any_element();
         }
 
-        let card_width = layout.card_width_within(layout.mv_columns, 980.0);
-        let grid =
-            div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .gap(px(19.0))
-                .children(self.artist.mvs.iter().map(|mv| {
-                    let id = mv.id;
-                    mv_card(&self.images, mv, card_width, MvCardTone::Page).on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            // 让根视图持有焦点，MV 打开后 Esc 始终可用。
-                            this.focus_handle.focus(window, cx);
-                            this.open_mv(id, cx);
-                        },
-                    ))
-                }));
+        let card_width = mv_grid.card_width;
+        let grid = div()
+            .w(px(mv_grid.width))
+            .mx_auto()
+            .flex()
+            .flex_wrap()
+            .justify_center()
+            .gap(px(m::GRID_GAP))
+            .children(self.artist.mvs.iter().map(|mv| {
+                let id = mv.id;
+                mv_card(&self.images, mv, card_width, MvCardTone::Page).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        // 让根视图持有焦点，MV 打开后 Esc 始终可用。
+                        this.focus_handle.focus(window, cx);
+                        this.open_mv(id, cx);
+                    },
+                ))
+            }));
 
         div()
             .v_flex()

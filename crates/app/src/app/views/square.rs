@@ -8,9 +8,9 @@ use rust_i18n::t;
 use gpui::base::{h_flex, StyledExt as _};
 use gpui::{div, Context, ElementId, IntoElement, ParentElement as _, Styled as _, Window};
 
-// 参考稿像素在渲染时按窗口大小等比缩放。
+// 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::super::metrics as m;
-use super::super::metrics::sp as px;
+use gpui::px;
 
 use super::super::state::SquareTab;
 use super::super::AppView;
@@ -112,13 +112,14 @@ impl AppView {
                 row
             });
 
+        let grid_metrics = layout.cover_grid(m::PAGE_MAX_WIDTH);
         let grid = virtual_square_playlist_grid(
             self,
             cx,
             &self.smooth_scroll,
             window,
-            layout.playlist_columns,
-            layout.card_width(),
+            grid_metrics.columns,
+            grid_metrics.card_width,
             self.scroll.square_playlist_scroll.clone(),
         );
 
@@ -155,7 +156,8 @@ impl AppView {
             !has_playlists,
             ContentSkeleton::Grid {
                 cards: 6,
-                columns: layout.playlist_columns,
+                columns: grid_metrics.columns,
+                card_width: grid_metrics.card_width,
             },
             body.into_any_element(),
         );

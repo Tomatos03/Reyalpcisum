@@ -17,10 +17,10 @@ use reyalpcisum_core::library::model::Song;
 
 use crate::app::image_cache::BoundedImageCache;
 
-// 参考稿像素在渲染时按窗口大小等比缩放。
+// 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::super::metrics as m;
-use super::super::metrics::sp as px;
 use super::super::presentation::{cover_mark, SongRowCache};
+use gpui::px;
 
 use super::super::state::{AuthState, CollectionKind, NavPage};
 use super::super::{AppView, HomeLoadState};
@@ -296,7 +296,8 @@ impl AppView {
         };
 
         // 网格按行虚拟化：接口数据即使超量，也只为可见行创建卡片元素。
-        let recent_columns = layout.quick_columns.max(1);
+        let recent_grid_metrics = layout.cover_grid(m::PAGE_MAX_WIDTH);
+        let recent_columns = recent_grid_metrics.columns;
         let recent_rows = (self.home.recent.len() + recent_columns - 1) / recent_columns;
         let recent_row_height = px(64.0 + 14.0);
         let recent_scroll = self.scroll.home_recent_scroll.clone();
@@ -320,9 +321,12 @@ impl AppView {
                     .enumerate()
                     .filter(|(index, _)| visible_range.contains(index))
                     .map(|(_, chunk)| {
+                        let row_width =
+                            m::grid_width(chunk.len(), recent_grid_metrics.card_width, m::GRID_GAP);
                         h_flex()
-                            .w_full()
-                            .gap(px(12.0))
+                            .w(px(row_width))
+                            .mx_auto()
+                            .gap(px(m::GRID_GAP))
                             .children(
                                 chunk
                                     .iter()
@@ -352,8 +356,9 @@ impl AppView {
             recent_grid,
         );
 
-        let album_columns = layout.album_columns.max(1);
-        let card_width = m::ALBUM_GRID_CARD_WIDTH;
+        let album_grid_metrics = layout.cover_grid(m::PAGE_MAX_WIDTH);
+        let album_columns = album_grid_metrics.columns;
+        let card_width = album_grid_metrics.card_width;
         let album_rows = (self.home.albums.len() + album_columns - 1) / album_columns;
         let album_row_height =
             cover_grid_uniform_row_height(card_width, CoverTextLayout::album(), COVER_GRID_ROW_GAP);
@@ -376,8 +381,11 @@ impl AppView {
                     .enumerate()
                     .filter(|(index, _)| visible_range.contains(index))
                     .map(|(_, chunk)| {
+                        let row_width =
+                            m::grid_width(chunk.len(), card_width, COVER_GRID_COMPACT_GAP);
                         h_flex()
-                            .w_full()
+                            .w(px(row_width))
+                            .mx_auto()
                             .min_w_0()
                             .items_start()
                             .gap(px(COVER_GRID_COMPACT_GAP))
@@ -412,7 +420,8 @@ impl AppView {
             album_rows == 0,
             ContentSkeleton::Grid {
                 cards: 3,
-                columns: layout.album_columns,
+                columns: album_columns,
+                card_width,
             },
             album_grid,
         );

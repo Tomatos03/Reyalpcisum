@@ -11,11 +11,11 @@ use gpui::prelude::FluentBuilder as _;
 
 use gpui::{div, Context, FontWeight, IntoElement, ParentElement as _, Styled as _, Window};
 
-// 参考稿像素在渲染时按窗口大小等比缩放。
+// 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::super::format::format_count;
 use super::super::metrics as m;
-use super::super::metrics::sp as px;
 use super::super::{AppView, SongListSource};
+use gpui::px;
 
 use crate::app::component::*;
 
@@ -61,7 +61,7 @@ impl AppView {
                 VirtualSongTable {
                     id: "favorites-liked-virtual",
                     id_prefix: "favorites",
-                    small,
+                    small: layout.compact_song_rows(),
                     source: SongListSource::Liked,
                     limit: self.liked.visible,
                     play: AppView::play_liked_song,

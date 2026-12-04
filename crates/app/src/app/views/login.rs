@@ -13,10 +13,10 @@ use gpui::{
 };
 
 use super::super::metrics as m;
-use super::super::metrics::sp as px;
 use super::super::state::{LoginTab, QrStatus};
 use super::super::AppView;
 use crate::app::component::*;
+use gpui::px;
 
 impl AppView {
     pub(super) fn render_login_page(

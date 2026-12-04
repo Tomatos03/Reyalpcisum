@@ -12,7 +12,6 @@ use gpui::{
     ParentElement as _, Pixels, StatefulInteractiveElement as _, Styled as _, Window,
 };
 
-use super::super::metrics as m;
 use super::super::smooth_scroll::{self, SmoothScroll};
 use super::super::AppView;
 
@@ -74,9 +73,8 @@ pub(crate) fn virtual_rows(
 
 /// 网格行高固定时按行虚拟化：数据超过一屏也只构建可见行。
 pub(crate) fn virtual_grid_height(window: &Window, rows: usize, row_height: Pixels) -> Pixels {
-    // 260 是参考稿里标题/筛选占据的高度，必须和行高一样换算成实际像素；
-    // 行高本身已经过 m::sp，这里不能再走一次缩放，否则大窗口会多显示行。
-    let available = window.viewport_size().height.as_f32() - m::scaled(260.0);
+    // 260 是标题/筛选区域占用的固定高度，与行高一样都是逻辑像素。
+    let available = window.viewport_size().height.as_f32() - 260.0;
     let max_rows = (available / row_height.as_f32()).floor().clamp(2.0, 6.0) as usize;
     gpui::px(row_height.as_f32() * rows.min(max_rows).max(1) as f32)
 }
@@ -327,7 +325,7 @@ pub(crate) fn windowed_rows(
     let viewport_height = if has_viewport {
         viewport.size.height.as_f32()
     } else {
-        window.viewport_size().height.as_f32() - m::scaled(160.0)
+        window.viewport_size().height.as_f32() - 160.0
     };
 
     // 锚点 bounds 来自上一帧；补上这一帧页面滚动的位移得到当前列表顶部。
@@ -408,7 +406,7 @@ pub(crate) fn windowed_rows(
     };
 
     // 容器高度、绝对定位子项与每行实际高度必须使用同一套实际像素，
-    // 不能再经过一次 m::sp，否则缩放后会出现空白行或行重叠。
+    // 不能再经过一次换算，否则会出现空白行或行重叠。
     div()
         .id(spec.id)
         .relative()

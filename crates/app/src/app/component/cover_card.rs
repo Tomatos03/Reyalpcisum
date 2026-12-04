@@ -25,10 +25,10 @@ use crate::app::AppView;
 
 use super::super::format::format_count;
 use super::super::metrics as m;
-use super::super::metrics::sp as px;
 use super::hover::{page_hover, page_hover_t};
+use gpui::px;
 
-/// 封面文字块的排版 token（参考稿单位）：卡片渲染与网格行高共用。
+/// 封面文字块的排版 token（逻辑像素）：卡片渲染与网格行高共用。
 const COVER_TEXT_PADDING_TOP: f32 = 10.0;
 const COVER_TEXT_SIDE_PADDING: f32 = 2.0;
 const COVER_TITLE_TEXT_SIZE: f32 = 12.0;
@@ -39,7 +39,7 @@ const COVER_DETAIL_GAP: f32 = 4.0;
 const COVER_PLAY_BADGE_RATIO: f32 = 0.20;
 /// 播放/暂停图形在徽标内所占比例，徽标放大时图形同步缩放。
 const COVER_PLAY_GLYPH_RATIO: f32 = 0.38;
-/// 徽标到封面右边、底边的距离（参考稿单位）。
+/// 徽标到封面右边、底边的距离（逻辑像素）。
 const COVER_PLAY_BADGE_INSET: f32 = 16.0;
 
 /// 封面文字布局：标题与详情各自声明的行数。
@@ -74,15 +74,15 @@ impl CoverTextLayout {
         }
     }
 
-    /// 文字块实际高度：与渲染使用同一组 `m::sp` / `m::line_px` token。
+    /// 文字块实际高度：与渲染使用同一组固定逻辑像素 token。
     pub(crate) fn height(self) -> Pixels {
         let title = m::line_px(COVER_TITLE_TEXT_SIZE) * self.title_lines as f32;
         let detail = if self.detail_lines > 0 {
-            m::sp(COVER_DETAIL_GAP) + m::line_px(COVER_DETAIL_TEXT_SIZE) * self.detail_lines as f32
+            px(COVER_DETAIL_GAP) + m::line_px(COVER_DETAIL_TEXT_SIZE) * self.detail_lines as f32
         } else {
-            m::sp(0.0)
+            px(0.0)
         };
-        m::sp(COVER_TEXT_PADDING_TOP) + title + detail
+        px(COVER_TEXT_PADDING_TOP) + title + detail
     }
 }
 
@@ -445,8 +445,7 @@ fn cover_meta_text(meta: SharedString) -> AnyElement {
 /// 右下角按钮里的填充播放三角。
 ///
 /// 三角顶端与底端各留一点余量，并按视觉重心整体向右偏移，
-/// 避免在圆里显得偏左。`bounds` 已是实际像素，这里直接用 `gpui::px`，
-/// 不能再套项目的缩放别名。
+/// 避免在圆里显得偏左。`bounds` 已是实际像素，这里直接用 `gpui::px`。
 fn play_glyph_path(bounds: Bounds<Pixels>) -> Path<Pixels> {
     let px = gpui::px;
     let left = bounds.left().as_f32();
@@ -679,26 +678,24 @@ mod tests {
         COVER_TITLE_TEXT_SIZE,
     };
     use crate::app::metrics as m;
+    use gpui::px;
 
     #[test]
     fn playlist_text_block_is_shorter_than_album() {
-        m::set_window_scale(1.0);
         assert!(CoverTextLayout::playlist().height() < CoverTextLayout::album().height());
     }
 
     #[test]
     fn album_text_height_matches_line_tokens() {
-        m::set_window_scale(1.0);
-        let expected = m::sp(COVER_TEXT_PADDING_TOP)
+        let expected = px(COVER_TEXT_PADDING_TOP)
             + m::line_px(COVER_TITLE_TEXT_SIZE)
-            + m::sp(COVER_DETAIL_GAP)
+            + px(COVER_DETAIL_GAP)
             + m::line_px(COVER_DETAIL_TEXT_SIZE);
         assert_eq!(CoverTextLayout::album().height(), expected);
     }
 
     #[test]
     fn three_line_layout_is_taller_than_two_lines() {
-        m::set_window_scale(1.0);
         let three_lines = CoverTextLayout {
             title_lines: 1,
             detail_lines: 2,

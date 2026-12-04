@@ -24,11 +24,11 @@ use reyalpcisum_core::service::dto::ResolvedSongUrl;
 use super::super::format::format_count;
 use super::super::image_cache::BoundedImageCache;
 use super::super::metrics as m;
-use super::super::metrics::sp as px;
 use super::super::presentation::{cover_color, cover_mark, SongRowCache};
 use super::super::state::NavPage;
 use super::super::AppView;
 use crate::app::component::*;
+use gpui::px;
 
 const COVER_SIZE: f32 = 40.0;
 /// 列表按固定行高窗口化。
@@ -138,7 +138,7 @@ fn queue_visible_range(
     let viewport_height = if has_viewport {
         viewport.size.height.as_f32()
     } else {
-        window.viewport_size().height.as_f32() - m::scaled(160.0)
+        window.viewport_size().height.as_f32() - 160.0
     };
     let anchor = view.scroll.queue_song_scroll.base_handle().bounds();
     let previous_scroll = view.smooth_scroll.read(cx).previous_page_scroll_y.as_f32();

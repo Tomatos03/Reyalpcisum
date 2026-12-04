@@ -192,7 +192,7 @@ pub(super) fn confirm_dialog(
     confirm: impl IntoElement,
     progress: f32,
 ) -> AnyElement {
-    // 使用参考稿像素：对话框在窗口缩放时保持紧凑，不随内容一起放大。
+    // 使用固定逻辑像素：对话框始终紧凑，不随窗口尺寸放大。
     div()
         .absolute()
         .top(px(0.0))

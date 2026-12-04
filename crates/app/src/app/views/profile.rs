@@ -18,12 +18,12 @@ use gpui::{
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
 };
 
-// 参考稿像素在渲染时按窗口大小等比缩放。
+// 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::super::i18n;
 use super::super::metrics as m;
-use super::super::metrics::sp as px;
 use super::super::settings_store::AUTOPLAY_QUEUE_KEY;
 use super::super::AppView;
+use gpui::px;
 
 use super::desktop_lyrics_settings::appearance_rows;
 use crate::app::component::*;
