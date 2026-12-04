@@ -878,14 +878,10 @@ fn windowed_search_album_grid(
     scroll: VirtualListScrollHandle,
 ) -> AnyElement {
     let columns = columns.max(1);
-    let row_heights = cover_grid_row_heights(
-        views.as_slice(),
-        columns,
-        max_width,
-        COVER_GRID_ROW_GAP,
-        |_| CoverTextLayout::album(),
-    );
-    let geometry = RowGeometry::from_heights(row_heights);
+    let rows = views.len().div_ceil(columns);
+    let row_height =
+        cover_grid_uniform_row_height(max_width, CoverTextLayout::album(), COVER_GRID_ROW_GAP);
+    let geometry = RowGeometry::uniform(row_height, rows);
     windowed_rows(
         view,
         cx,
@@ -1056,14 +1052,10 @@ fn windowed_search_playlist_grid(
     scroll: VirtualListScrollHandle,
 ) -> AnyElement {
     let columns = columns.max(1);
-    let row_heights = cover_grid_row_heights(
-        views.as_slice(),
-        columns,
-        max_width,
-        COVER_GRID_ROW_GAP,
-        |_| CoverTextLayout::playlist(),
-    );
-    let geometry = RowGeometry::from_heights(row_heights);
+    let rows = views.len().div_ceil(columns);
+    let row_height =
+        cover_grid_uniform_row_height(max_width, CoverTextLayout::playlist(), COVER_GRID_ROW_GAP);
+    let geometry = RowGeometry::uniform(row_height, rows);
     windowed_rows(
         view,
         cx,

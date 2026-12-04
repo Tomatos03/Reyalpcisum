@@ -25,42 +25,15 @@ pub(crate) const COVER_GRID_ROW_GAP: f32 = 32.0;
 /// 相关推荐区块的行/列间距（逻辑像素）：比首页网格更紧凑。
 pub(crate) const COVER_GRID_COMPACT_GAP: f32 = 19.0;
 
-/// 逐行高度：每行 = 卡片宽度 + 该行最高文字块高度 + 行间距。
+/// 统一行高网格的单行高度：同一网格内所有卡片共享同一文字布局。
 ///
-/// 同一行内较矮的卡片底部留白，不拉伸；下一排与最高卡片底部之间
-/// 保持固定 `row_gap`。空列表返回空 Vec，最后一排不满列也按一行计算。
-pub(crate) fn cover_grid_row_heights<T>(
-    items: &[T],
-    columns: usize,
-    card_width: f32,
-    row_gap: f32,
-    text_layout: impl Fn(&T) -> CoverTextLayout,
-) -> Vec<Pixels> {
-    if items.is_empty() {
-        return Vec::new();
-    }
-    let columns = columns.max(1);
-    items
-        .chunks(columns)
-        .map(|chunk| {
-            let max_text_height = chunk
-                .iter()
-                .map(|item| text_layout(item).height())
-                .fold(px(0.0), |tallest, height| tallest.max(height));
-            // 卡片宽度与行间距是逻辑像素，文字高度同样是实际像素；
-            // 三者直接相加即可。
-            px(card_width) + max_text_height + px(row_gap)
-        })
-        .collect()
-}
-
-/// 统一行高网格（首页相册）的单行高度：同一屏卡片共享同一文字布局。
+/// 当前所有封面/歌单/歌曲网格的文字行数都固定，因此无需逐项遍历数据，
+/// 只按卡片宽度 + 文字块高度 + 行间距计算一次。
 pub(crate) fn cover_grid_uniform_row_height(
     card_width: f32,
     text_layout: CoverTextLayout,
     row_gap: f32,
 ) -> Pixels {
-    // 同 `cover_grid_row_heights`：文字高度已是实际像素，只换算宽度与行间距。
     px(card_width) + text_layout.height() + px(row_gap)
 }
 
@@ -83,18 +56,14 @@ fn virtual_cover_grid<T>(
     window: &mut Window,
     spec: VirtualCoverGrid,
     items: &[T],
-    text_layout: impl Fn(&T) -> CoverTextLayout,
+    text_layout: CoverTextLayout,
     render_card: impl Fn(&AppView, &T, &mut Window, &mut Context<AppView>) -> AnyElement,
 ) -> AnyElement {
     let columns = spec.columns.max(1);
-    let row_heights = cover_grid_row_heights(
-        items,
-        columns,
-        spec.max_width,
-        COVER_GRID_COMPACT_GAP,
-        text_layout,
-    );
-    let geometry = RowGeometry::from_heights(row_heights);
+    let rows = items.len().div_ceil(columns);
+    let row_height =
+        cover_grid_uniform_row_height(spec.max_width, text_layout, COVER_GRID_COMPACT_GAP);
+    let geometry = RowGeometry::uniform(row_height, rows);
     windowed_rows(
         view,
         cx,
@@ -143,7 +112,7 @@ pub(crate) fn virtual_album_grid_from(
         window,
         spec,
         albums,
-        |_| CoverTextLayout::album(),
+        CoverTextLayout::album(),
         move |this, album, _window, cx| {
             let playing = this.is_collection_playing(CollectionKind::Album, album.id, cx);
             content_album_card(cx, &this.images, album, id_prefix, max_width, playing)
@@ -170,7 +139,7 @@ pub(crate) fn virtual_song_grid(
         window,
         spec,
         songs,
-        |_| CoverTextLayout::song(),
+        CoverTextLayout::song(),
         move |this, song, _window, cx| {
             content_song_card(cx, &this.images, song, id_prefix, max_width).into_any_element()
         },
@@ -195,7 +164,7 @@ pub(crate) fn virtual_playlist_grid_from(
         window,
         spec,
         playlists,
-        |_| CoverTextLayout::playlist(),
+        CoverTextLayout::playlist(),
         move |this, playlist, _window, cx| {
             let playing = this.is_collection_playing(CollectionKind::Playlist, playlist.id, cx);
             content_playlist_card(cx, &this.images, playlist, id_prefix, max_width, playing)
@@ -354,11 +323,10 @@ pub(crate) fn virtual_album_grid(
         VirtualAlbumSource::Discover => &view.discover.albums,
     };
     let albums = &albums[..album_count.min(albums.len())];
-    let row_heights =
-        cover_grid_row_heights(albums, columns, max_width, COVER_GRID_ROW_GAP, |_| {
-            CoverTextLayout::album()
-        });
-    let geometry = RowGeometry::from_heights(row_heights);
+    let rows = albums.len().div_ceil(columns);
+    let row_height =
+        cover_grid_uniform_row_height(max_width, CoverTextLayout::album(), COVER_GRID_ROW_GAP);
+    let geometry = RowGeometry::uniform(row_height, rows);
     windowed_rows(
         view,
         cx,
@@ -414,11 +382,10 @@ pub(crate) fn virtual_discover_playlist_grid(
 ) -> AnyElement {
     let columns = columns.max(1);
     let playlists = &view.discover.playlists[..playlist_count.min(view.discover.playlists.len())];
-    let row_heights =
-        cover_grid_row_heights(playlists, columns, max_width, COVER_GRID_ROW_GAP, |_| {
-            CoverTextLayout::playlist()
-        });
-    let geometry = RowGeometry::from_heights(row_heights);
+    let rows = playlists.len().div_ceil(columns);
+    let row_height =
+        cover_grid_uniform_row_height(max_width, CoverTextLayout::playlist(), COVER_GRID_ROW_GAP);
+    let geometry = RowGeometry::uniform(row_height, rows);
     windowed_rows(
         view,
         cx,
@@ -475,11 +442,10 @@ pub(crate) fn virtual_square_playlist_grid(
 ) -> AnyElement {
     let columns = columns.max(1);
     let playlists = &view.square.playlists;
-    let row_heights =
-        cover_grid_row_heights(playlists, columns, max_width, COVER_GRID_ROW_GAP, |_| {
-            CoverTextLayout::playlist()
-        });
-    let geometry = RowGeometry::from_heights(row_heights);
+    let rows = playlists.len().div_ceil(columns);
+    let row_height =
+        cover_grid_uniform_row_height(max_width, CoverTextLayout::playlist(), COVER_GRID_ROW_GAP);
+    let geometry = RowGeometry::uniform(row_height, rows);
     windowed_rows(
         view,
         cx,
@@ -529,23 +495,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn row_height_adds_card_width_gap_and_text_once() {
-        let heights =
-            cover_grid_row_heights(&[0u8], 1, 100.0, 20.0, |_| CoverTextLayout::playlist());
-        let expected = px(100.0) + CoverTextLayout::playlist().height() + px(20.0);
-        assert_eq!(heights[0], expected);
-    }
+    fn uniform_row_height_adds_card_width_gap_and_text_once() {
+        let playlist = cover_grid_uniform_row_height(100.0, CoverTextLayout::playlist(), 20.0);
+        assert_eq!(
+            playlist,
+            px(100.0) + CoverTextLayout::playlist().height() + px(20.0)
+        );
 
-    #[test]
-    fn row_height_uses_tallest_text_layout_in_the_row() {
-        let items = [
-            CoverTextLayout::playlist(),
-            CoverTextLayout::album(),
-            CoverTextLayout::playlist(),
-            CoverTextLayout::playlist(),
-        ];
-        let heights = cover_grid_row_heights(&items, 4, 100.0, 20.0, |item| *item);
-        let expected = px(100.0) + CoverTextLayout::album().height() + px(20.0);
-        assert_eq!(heights, vec![expected]);
+        let album = cover_grid_uniform_row_height(100.0, CoverTextLayout::album(), 20.0);
+        assert_eq!(
+            album,
+            px(100.0) + CoverTextLayout::album().height() + px(20.0)
+        );
     }
 }

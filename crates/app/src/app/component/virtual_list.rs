@@ -106,6 +106,9 @@ enum RowGeometryKind {
         height: f32,
         rows: usize,
     },
+    /// 逐行独立高度：当前生产路径只使用统一行高，保留给混合高度列表与
+    /// 滚动补偿的回归测试。
+    #[allow(dead_code)]
     Explicit {
         heights: Rc<[f32]>,
         offsets: Rc<[f32]>,
@@ -133,6 +136,8 @@ impl RowGeometry {
     }
 
     /// 逐行高度网格：高度按渲染顺序给出，内部做最小安全值处理。
+    /// 生产网格已统一行高，保留给混合高度场景与测试。
+    #[allow(dead_code)]
     pub(crate) fn from_heights(heights: impl IntoIterator<Item = Pixels>) -> Self {
         let mut values = Vec::new();
         let mut offsets = Vec::with_capacity(1);

@@ -4,6 +4,11 @@
 //! 解码会占 8.5 MiB/张，并很快撑爆有界图片缓存的字节预算。`?param=WxH`
 //! 让服务端返回刚好够显示的版本，兼顾 2× 像素密度与解码内存。
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use gpui::SharedString;
+
 const AVATAR_PX: u32 = 240;
 const ROW_PX: u32 = 120;
 const CARD_PX: u32 = 320;
@@ -13,6 +18,29 @@ const MV_COVER_WIDTH: u32 = 600;
 const MV_COVER_HEIGHT: u32 = 338;
 const MV_HERO_WIDTH: u32 = 1280;
 const MV_HERO_HEIGHT: u32 = 720;
+
+/// 网格卡片每帧重绘，缩略图 URL 只按原图缓存一次，避免逐帧拼接字符串。
+const CARD_URL_CACHE_LIMIT: usize = 512;
+thread_local! {
+    static CARD_URLS: RefCell<HashMap<SharedString, SharedString>> =
+        RefCell::new(HashMap::new());
+}
+
+/// 卡片缩略图 URL（带 UI 线程缓存）。
+pub(crate) fn card_shared(url: &str) -> SharedString {
+    CARD_URLS.with(|cache| {
+        if let Some(value) = cache.borrow().get(url) {
+            return value.clone();
+        }
+        let value: SharedString = card(url).into();
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= CARD_URL_CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(SharedString::from(url), value.clone());
+        value
+    })
+}
 
 /// 头像（标题栏 29px、设置页 46px、首页 66px；2× 下最高约 240px）。
 pub(crate) fn avatar(url: impl AsRef<str>) -> String {
@@ -155,6 +183,14 @@ mod tests {
             mv_hero(COVER),
             format!("{COVER}?param={MV_HERO_WIDTH}y{MV_HERO_HEIGHT}")
         );
+    }
+
+    #[test]
+    fn card_shared_matches_card_and_reuses_cache() {
+        let first = card_shared(COVER);
+        let second = card_shared(COVER);
+        assert_eq!(first, second);
+        assert_eq!(first.as_ref(), card(COVER));
     }
 
     #[test]

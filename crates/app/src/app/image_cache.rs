@@ -98,6 +98,7 @@ impl BoundedImageCache {
     /// GPUI 的 ImageCache 契约要求实现者负责 `drop_image`。
     fn remove(&mut self, key: u64, window: &mut Window, cx: &mut App) {
         if let Some(entry) = self.entries.remove(&key) {
+            super::perf::note_image_eviction();
             self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
             if let Some(Ok(image)) = entry.item.get() {
                 cx.drop_image(image, Some(window));
@@ -177,6 +178,8 @@ impl ImageCache for BoundedImageCache {
             self.total_bytes += added;
             self.touch(key, now);
             self.evict(now, window, cx);
+            super::perf::note_image_hit();
+            super::perf::set_image_cache_state(self.entries.len(), self.total_bytes);
             return result;
         }
 
@@ -194,6 +197,8 @@ impl ImageCache for BoundedImageCache {
             },
         );
         self.evict(now, window, cx);
+        super::perf::note_image_miss();
+        super::perf::set_image_cache_state(self.entries.len(), self.total_bytes);
 
         let result = self
             .entries

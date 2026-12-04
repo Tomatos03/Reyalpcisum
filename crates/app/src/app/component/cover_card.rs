@@ -5,6 +5,9 @@
 
 use rust_i18n::t;
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use gpui::base::StyledExt as _;
 use gpui::component::tooltip::Tooltip;
 use gpui::component::ActiveTheme;
@@ -41,6 +44,28 @@ const COVER_PLAY_BADGE_RATIO: f32 = 0.20;
 const COVER_PLAY_GLYPH_RATIO: f32 = 0.38;
 /// 徽标到封面右边、底边的距离（逻辑像素）。
 const COVER_PLAY_BADGE_INSET: f32 = 16.0;
+
+/// 卡片 hover key 每帧复用：同一 `(prefix, id)` 只格式化一次。
+const COVER_KEY_CACHE_LIMIT: usize = 1024;
+thread_local! {
+    static COVER_KEYS: RefCell<HashMap<(&'static str, u64), SharedString>> =
+        RefCell::new(HashMap::new());
+}
+
+fn cover_key(prefix: &'static str, id: u64) -> SharedString {
+    COVER_KEYS.with(|cache| {
+        if let Some(key) = cache.borrow().get(&(prefix, id)) {
+            return key.clone();
+        }
+        let key: SharedString = format!("{prefix}-{id}").into();
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= COVER_KEY_CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert((prefix, id), key.clone());
+        key
+    })
+}
 
 /// 封面文字布局：标题与详情各自声明的行数。
 ///
@@ -191,7 +216,7 @@ impl RenderOnce for CoverCard {
             on_play_click,
         } = self;
 
-        let key = format!("{prefix}-{id}");
+        let key = cover_key(prefix, id);
         let t = page_hover_t(&key, window, cx, 240);
         let clickable = on_click.is_some();
         let mark = cover_mark(name.as_ref(), fallback);
@@ -221,7 +246,7 @@ impl RenderOnce for CoverCard {
                 .bg(color)
                 .child(placeholder())
                 .into_any_element(),
-            url => img(crate::app::image_url::card(url))
+            url => img(crate::app::image_url::card_shared(url))
                 .image_cache(&images)
                 .id(ElementId::NamedInteger(prefix.into(), id))
                 .w_full()
@@ -383,7 +408,7 @@ impl RenderOnce for CoverCard {
         }
 
         let mut card = div()
-            .id(format!("{prefix}-card-{id}"))
+            .id(ElementId::NamedInteger(prefix.into(), id))
             .flex_1()
             .min_w_0()
             .max_w(px(max_width))

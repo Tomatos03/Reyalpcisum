@@ -25,6 +25,7 @@ mod immersive;
 mod metrics;
 mod motion;
 mod mv;
+mod perf;
 mod playback;
 mod player;
 mod presentation;
@@ -6299,6 +6300,7 @@ impl AppView {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let perf_frame = perf::begin_frame();
         self.sync_smooth_scroll(cx);
         self.register_scroll_areas(cx);
         let page_scroll_y = self.scroll.content_scroll.offset().y;
@@ -6601,6 +6603,7 @@ impl Render for AppView {
             ));
         // 缩放手柄最后追加：盖在内容与捕获层之上，命中时先于任何内容处理。
         let root = root.child(Self::render_resize_handles(window));
+        perf::end_frame(perf_frame);
         window_rounding::round_untiled(root, window)
     }
 }
