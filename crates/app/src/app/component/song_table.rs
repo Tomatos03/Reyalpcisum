@@ -7,7 +7,7 @@ use rust_i18n::t;
 
 use std::ops::Range;
 
-use gpui::base::{h_flex, VirtualListScrollHandle};
+use gpui::base::{h_flex, StyledExt as _, VirtualListScrollHandle};
 use gpui::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui::component::ActiveTheme;
 use gpui::prelude::FluentBuilder as _;
@@ -36,6 +36,8 @@ const SONG_ROW_HEIGHT: f32 = 58.0;
 const COMPACT_SONG_ROW_HEIGHT: f32 = 44.0;
 /// 详情页编号曲目行的固定高度。
 const DETAIL_SONG_ROW_HEIGHT: f32 = 56.0;
+
+type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
 pub(crate) fn song_row_height(small: bool) -> f32 {
     if small {
@@ -75,7 +77,8 @@ struct SongRow {
     view: crate::app::presentation::SongRowView,
     small: bool,
     images: Entity<BoundedImageCache>,
-    on_play: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
+    on_play: Option<ClickHandler>,
+    on_artist: Option<ClickHandler>,
 }
 
 impl SongRow {
@@ -91,12 +94,23 @@ impl SongRow {
             small,
             images,
             on_play: None,
+            on_artist: None,
         }
     }
 
     /// 保留调用方原有的 `.on_click(cx.listener(...))` 写法。
     fn on_play(mut self, listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
         self.on_play = Some(Box::new(listener));
+        self
+    }
+
+    /// 艺人点击回调由调用方预绑定，因为本组件在 `&mut App` 上渲染，
+    /// 无法直接调用需要 `Context<AppView>` 的 `go_to_artist`。
+    fn on_artist(
+        mut self,
+        listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_artist = Some(Box::new(listener));
         self
     }
 }
@@ -109,6 +123,7 @@ impl RenderOnce for SongRow {
             small,
             images,
             on_play,
+            on_artist,
         } = self;
 
         let key = view.key.clone();
@@ -138,6 +153,33 @@ impl RenderOnce for SongRow {
             view.album.clone()
         };
         let color = view.color;
+        let artist_element: AnyElement = match on_artist {
+            Some(on_artist) if !view.artist.is_empty() => div()
+                .id(ElementId::Name(format!("{}-artist", view.key).into()))
+                .mt(px(4.0))
+                .max_w_full()
+                .truncate()
+                .text_size(m::text_px(10.0))
+                .text_color(m::muted())
+                .cursor_pointer()
+                .hover(|style| style.text_color(m::blue()))
+                .active(|style| style.opacity(0.7))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |event, window, cx| {
+                    cx.stop_propagation();
+                    on_artist(event, window, cx);
+                })
+                .child(artist)
+                .into_any_element(),
+            _ => div()
+                .mt(px(4.0))
+                .w_full()
+                .truncate()
+                .text_size(m::text_px(10.0))
+                .text_color(m::muted())
+                .child(artist)
+                .into_any_element(),
+        };
         let mark: SharedString = if view.title.is_empty() {
             cover_mark(title.as_ref(), '♪').into()
         } else {
@@ -189,6 +231,8 @@ impl RenderOnce for SongRow {
                     div()
                         .min_w_0()
                         .flex_1()
+                        .v_flex()
+                        .items_start()
                         .child(
                             div()
                                 .w_full()
@@ -197,15 +241,7 @@ impl RenderOnce for SongRow {
                                 .font_weight(FontWeight(650.0))
                                 .child(title.clone()),
                         )
-                        .child(
-                            div()
-                                .mt(px(4.0))
-                                .w_full()
-                                .truncate()
-                                .text_size(m::text_px(10.0))
-                                .text_color(m::muted())
-                                .child(artist),
-                        ),
+                        .child(artist_element),
                 ),
         );
         if !small {
@@ -297,12 +333,32 @@ pub(crate) fn song_virtual_table(
                     let song_id = song.id();
                     let view = this.song_row_cache.get_or_insert(id_prefix, song);
                     let images = this.images.clone();
-                    SongRow::new(song_id, view, small, images)
-                        .on_play(cx.listener(move |this, _, _, cx| {
+                    let artist_click =
+                        song.artist_id()
+                            .filter(|_| !song.artist().is_empty())
+                            .map(|artist_id| {
+                                let artist_name = song.artist().to_string();
+                                cx.listener(move |this, _, _, cx| {
+                                    this.go_to_artist(
+                                        ArtistRef {
+                                            id: artist_id,
+                                            name: artist_name.clone(),
+                                            avatar_url: String::new(),
+                                        },
+                                        cx,
+                                    );
+                                })
+                            });
+                    let mut row = SongRow::new(song_id, view, small, images).on_play(cx.listener(
+                        move |this, _, _, cx| {
                             play(this, song_id, cx);
                             cx.notify();
-                        }))
-                        .into_any_element()
+                        },
+                    ));
+                    if let Some(artist_click) = artist_click {
+                        row = row.on_artist(artist_click);
+                    }
+                    row.into_any_element()
                 })
                 .collect()
         },
@@ -445,7 +501,7 @@ fn numbered_song_row(
                     format!("{id_prefix}-artist-{song_id}").into(),
                 ))
                 .mt(px(4.0))
-                .w_full()
+                .max_w_full()
                 .truncate()
                 .text_size(m::text_px(10.0))
                 .text_color(cx.theme().muted_foreground)
@@ -507,6 +563,8 @@ fn numbered_song_row(
             div()
                 .min_w_0()
                 .flex_1()
+                .v_flex()
+                .items_start()
                 .child(
                     div()
                         .w_full()

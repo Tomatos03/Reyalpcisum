@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use image::{GenericImageView as _, ImageFormat};
 use ksni::blocking::{Handle as TrayHandle, TrayMethods as _};
-use ksni::menu::StandardItem;
+use ksni::menu::{CheckmarkItem, StandardItem};
 use ksni::{Category, Icon, MenuItem, Status, ToolTip};
 use reyalpcisum_core::library::queue::RepeatMode;
 use rust_i18n::t;
@@ -64,6 +64,7 @@ pub enum TrayCommand {
     Next,
     ToggleRepeat,
     AddFavorite,
+    ToggleDesktopLyrics,
     Quit,
 }
 
@@ -84,6 +85,8 @@ struct TrayState {
     dark_icon: bool,
     /// 当前曲目是否已在“我喜欢的音乐”中；已收藏时菜单项置灰不可点。
     favorited: bool,
+    /// 桌面歌词是否开启；真源在 `SharedState`，这里只是菜单渲染缓存。
+    osd_enabled: bool,
     commands: UnboundedSender<TrayCommand>,
 }
 
@@ -207,6 +210,18 @@ impl ksni::Tray for TrayState {
                 ..Default::default()
             }
             .into(),
+            // 文案固定，勾选态反映 `SharedState` 的真源；点击只发命令，
+            // 由同步路径回写，避免托盘内出现第二份状态。
+            CheckmarkItem {
+                label: t!("tray.desktop_lyrics").to_string(),
+                icon_name: "text-x-generic-symbolic".into(),
+                checked: self.osd_enabled,
+                activate: Box::new(|tray: &mut Self| {
+                    let _ = tray.commands.send(TrayCommand::ToggleDesktopLyrics);
+                }),
+                ..Default::default()
+            }
+            .into(),
             StandardItem {
                 label: t!("tray.add_favorite").to_string(),
                 icon_name: "non-starred-symbolic".into(),
@@ -235,6 +250,7 @@ impl ksni::Tray for TrayState {
 pub struct AppTray {
     handle: Option<TrayHandle<TrayState>>,
     dark_icon: bool,
+    osd_enabled: bool,
 }
 
 impl AppTray {
@@ -248,6 +264,7 @@ impl AppTray {
                 repeat: RepeatMode::All,
                 dark_icon: false,
                 favorited: false,
+                osd_enabled: false,
                 commands,
             };
             let result = state.spawn().map_err(|error| error.to_string());
@@ -258,12 +275,14 @@ impl AppTray {
             Ok(Ok(handle)) => Self {
                 handle: Some(handle),
                 dark_icon: false,
+                osd_enabled: false,
             },
             Ok(Err(error)) => {
                 eprintln!("Starting system tray failed: {error}");
                 Self {
                     handle: None,
                     dark_icon: false,
+                    osd_enabled: false,
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -271,6 +290,7 @@ impl AppTray {
                 Self {
                     handle: None,
                     dark_icon: false,
+                    osd_enabled: false,
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -278,6 +298,7 @@ impl AppTray {
                 Self {
                     handle: None,
                     dark_icon: false,
+                    osd_enabled: false,
                 }
             }
         }
@@ -321,6 +342,17 @@ impl AppTray {
         }
     }
 
+    /// 同步桌面歌词勾选态；只在值变化时更新，避免无意义的 D-Bus 往返。
+    pub fn set_osd_enabled(&mut self, enabled: bool) {
+        if self.osd_enabled == enabled {
+            return;
+        }
+        self.osd_enabled = enabled;
+        if let Some(handle) = &self.handle {
+            handle.update(|state| state.osd_enabled = enabled);
+        }
+    }
+
     pub fn shutdown(&self) {
         if let Some(handle) = &self.handle {
             handle.shutdown().wait();
@@ -354,6 +386,7 @@ mod tests {
             repeat: RepeatMode::All,
             dark_icon: false,
             favorited: false,
+            osd_enabled: false,
             commands,
         }
     }
@@ -374,13 +407,15 @@ mod tests {
     #[test]
     fn tray_menu_icons_are_monochrome_symbolic() {
         for item in test_state(false).menu() {
-            if let MenuItem::Standard(item) = item {
-                assert!(
-                    item.icon_name.ends_with("-symbolic"),
-                    "menu icon should be symbolic: {}",
-                    item.icon_name
-                );
-            }
+            let icon_name = match item {
+                MenuItem::Standard(item) => item.icon_name,
+                MenuItem::Checkmark(item) => item.icon_name,
+                _ => continue,
+            };
+            assert!(
+                icon_name.ends_with("-symbolic"),
+                "menu icon should be symbolic: {icon_name}"
+            );
         }
     }
 
@@ -391,6 +426,7 @@ mod tests {
             .iter()
             .filter_map(|item| match item {
                 MenuItem::Standard(item) => Some(item.label.as_str()),
+                MenuItem::Checkmark(item) => Some(item.label.as_str()),
                 _ => None,
             })
             .collect();
@@ -402,6 +438,7 @@ mod tests {
                 "Previous",
                 "Next",
                 "Repeat: All",
+                "Desktop Lyrics",
                 "Add to Favorites",
                 "Quit",
             ]
@@ -409,11 +446,67 @@ mod tests {
     }
 
     #[test]
+    fn desktop_lyrics_item_reflects_osd_state() {
+        let off = test_state(false)
+            .menu()
+            .into_iter()
+            .find_map(|item| match item {
+                MenuItem::Checkmark(item) => Some(item),
+                _ => None,
+            })
+            .expect("desktop lyrics checkmark item");
+        assert!(!off.checked);
+
+        let mut state = test_state(false);
+        state.osd_enabled = true;
+        let on = state
+            .menu()
+            .into_iter()
+            .find_map(|item| match item {
+                MenuItem::Checkmark(item) => Some(item),
+                _ => None,
+            })
+            .expect("desktop lyrics checkmark item");
+        assert!(on.checked);
+    }
+
+    #[test]
+    fn desktop_lyrics_item_sends_toggle_command() {
+        let (commands, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = TrayState {
+            playing: false,
+            title: "Reyalpcisum".into(),
+            repeat: RepeatMode::All,
+            dark_icon: false,
+            favorited: false,
+            osd_enabled: false,
+            commands,
+        };
+        let item = state
+            .menu()
+            .into_iter()
+            .find_map(|item| match item {
+                MenuItem::Checkmark(item) => Some(item),
+                _ => None,
+            })
+            .expect("desktop lyrics checkmark item");
+        (item.activate)(&mut state);
+        assert_eq!(rx.try_recv(), Ok(TrayCommand::ToggleDesktopLyrics));
+    }
+
+    #[test]
     fn every_standard_item_has_text_and_icon() {
         for item in test_state(false).menu() {
-            if let MenuItem::Standard(item) = item {
-                assert!(!item.label.is_empty(), "menu item needs text");
-                assert!(!item.icon_name.is_empty(), "menu item needs icon");
+            match item {
+                MenuItem::Standard(item) => {
+                    assert!(!item.label.is_empty(), "menu item needs text");
+                    assert!(!item.icon_name.is_empty(), "menu item needs icon");
+                }
+                MenuItem::Checkmark(item) => {
+                    assert!(!item.label.is_empty(), "checkmark item needs text");
+                    assert!(!item.icon_name.is_empty(), "checkmark item needs icon");
+                }
+                _ => {}
             }
         }
     }

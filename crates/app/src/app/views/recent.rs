@@ -7,11 +7,13 @@ use gpui::component::ActiveTheme;
 use gpui::prelude::FluentBuilder as _;
 
 use gpui::{
-    div, img, point, AnyElement, BoxShadow, Context, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement, ObjectFit, ParentElement as _, Styled as _, StyledImage as _, Window,
+    div, img, point, AnyElement, BoxShadow, Context, ElementId, FontWeight, Hsla,
+    InteractiveElement as _, IntoElement, MouseButton, ObjectFit, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
 };
 
 use super::super::metrics as m;
+use super::super::state::ArtistRef;
 use super::super::{AppView, SongListSource};
 use gpui::px;
 
@@ -144,19 +146,58 @@ impl AppView {
     ) -> AnyElement {
         let cover_size = if small { 62.0 } else { 76.0 };
         let first_id = first.map(|song| song.id());
-        let (title, detail) = match first {
+        let (title, detail, artist_id) = match first {
             Some(song) => {
                 let artist = if song.artist().is_empty() {
                     t!("common.unknown_artist").to_string()
                 } else {
                     song.artist().to_string()
                 };
-                (song.title().to_string(), artist)
+                let artist_id = song.artist_id().filter(|_| !song.artist().is_empty());
+                (song.title().to_string(), artist, artist_id)
             }
             None => (
                 t!("home.no_recent").to_string(),
                 t!("home.no_recent_hint").to_string(),
+                None,
             ),
+        };
+        let detail_element: AnyElement = match artist_id {
+            Some(artist_id) => {
+                let click_name = detail.clone();
+                div()
+                    .id(ElementId::Name("recent-hero-artist".into()))
+                    .mt(px(6.0))
+                    .max_w_full()
+                    .truncate()
+                    .text_size(m::text_px(11.0))
+                    .text_color(cx.theme().muted_foreground)
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(m::blue()))
+                    .active(|style| style.opacity(0.7))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.go_to_artist(
+                            ArtistRef {
+                                id: artist_id,
+                                name: click_name.clone(),
+                                avatar_url: String::new(),
+                            },
+                            cx,
+                        );
+                    }))
+                    .child(detail.clone())
+                    .into_any_element()
+            }
+            None => div()
+                .mt(px(6.0))
+                .w_full()
+                .truncate()
+                .text_size(m::text_px(11.0))
+                .text_color(cx.theme().muted_foreground)
+                .child(detail.clone())
+                .into_any_element(),
         };
         let mark = cover_mark(&title, '♪');
         let color = cover_color(first_id.unwrap_or(0));
@@ -232,6 +273,8 @@ impl AppView {
                     .child(
                         div()
                             .min_w_0()
+                            .v_flex()
+                            .items_start()
                             .child(
                                 div()
                                     .text_size(m::text_px(11.0))
@@ -241,20 +284,14 @@ impl AppView {
                             .child(
                                 div()
                                     .mt(px(8.0))
+                                    .w_full()
                                     .truncate()
                                     .text_size(m::text_px(19.0))
                                     .font_weight(FontWeight(680.0))
                                     .text_color(cx.theme().foreground)
                                     .child(title),
                             )
-                            .child(
-                                div()
-                                    .mt(px(6.0))
-                                    .truncate()
-                                    .text_size(m::text_px(11.0))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(detail),
-                            ),
+                            .child(detail_element),
                     ),
             )
             .child(play)

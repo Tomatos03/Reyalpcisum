@@ -22,7 +22,9 @@ use reyalpcisum_core::service::catalog::{
     AlbumDetail, AlbumDynamic, ArtistDetail, ArtistMv, CatalogAlbum, CatalogPlaylist,
     PlaylistCategory, UserDetail, UserProfile, UserSummary,
 };
-use reyalpcisum_core::service::dto::{Artist, AudioQuality, SearchAlbum, SearchPlaylist, SearchUser};
+use reyalpcisum_core::service::dto::{
+    Artist, AudioQuality, SearchAlbum, SearchPlaylist, SearchUser,
+};
 use reyalpcisum_core::service::profile::ProfileStore;
 use reyalpcisum_desktop_lyrics::{project, OsdFrame, OsdMode, TimelineLine};
 use rust_i18n::t;
@@ -1738,12 +1740,7 @@ mod tests {
     }
 
     fn liked_song(id: u64) -> Song {
-        Song::new(
-            id,
-            format!("song {id}"),
-            "artist",
-            Duration::from_secs(60),
-        )
+        Song::new(id, format!("song {id}"), "artist", Duration::from_secs(60))
     }
 
     /// 已完整展开的喜欢列表；`visible` 与游标都与行数一致。

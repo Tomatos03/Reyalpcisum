@@ -24,6 +24,21 @@ pub(crate) const PROJECT_URL: &str = "https://github.com/Tomatos03/Reyalpcisum";
 pub(crate) const PROJECT_AUTHOR: &str = "Tomatos03";
 
 fn main() {
+    // 每帧 3.7–8.3 MiB 的临时帧缓冲会把 glibc 动态 mmap 阈值推高，free 后
+    // 仍常驻堆里。固定大块分配阈值，让这些缓冲走 mmap，释放即归还内核。
+    // 主进程与 helper 都受益。
+    // SAFETY: mallopt 只调整当前进程的分配策略，没有内存安全前提。
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+    }
+
+    // `--mv-helper` 是 MV 解码子进程入口：必须在单实例仲裁、tokio 与 GPUI
+    // 初始化之前分流，否则会抢主实例锁或创建窗口。
+    if std::env::args().nth(1).as_deref() == Some("--mv-helper") {
+        app::mv_helper::run();
+        return;
+    }
+
     // 单实例仲裁必须在创建 tokio runtime 之前：zbus 自己管理运行时，
     // 第二实例只需转交请求后立刻退出。
     let (instance, show_requests) = match app::single_instance::acquire() {

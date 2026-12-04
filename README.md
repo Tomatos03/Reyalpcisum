@@ -71,11 +71,16 @@ Apple 灰背景 + 黑/灰文字 + Apple 蓝强调；去掉主色渐变和频谱�
 ### 9. MV 播放（MVP）
 
 艺人详情页的 MV 卡片不再打开系统浏览器，而是在主窗口内用独立覆盖层播放。
-视频与音频共用同一个 GStreamer `playbin`；视频分支为
-`videoconvert ! videoscale ! capsfilter(BGRA, ≤1920×1080) ! appsink`。默认自动
-选择 720p；用户主动选择 1080P 时管线会输出更大帧，内存会相应上升。应用侧的
-`appsink` 只保留 2 帧，Rust 帧通道容量也是 2，UI 最多同时持有
-current + retiring 两张 `RenderImage`，队列满时直接丢帧而不是阻塞解码。
+GStreamer 音视频管线运行在 `reyalpcisum --mv-helper` 子进程中：主进程只负责
+网络解析、覆盖层 UI 与共享内存帧拷贝。视频分支为
+`videoconvert ! videoscale ! capsfilter(BGRA, ≤1920×1080) ! appsink`，默认自动
+选择 720p；用户主动选择 1080P 时管线会输出更大帧，内存会相应上升。
+
+解码必须放在子进程：GStreamer 视频插件（libav、VA-API、Mesa 等）一旦加载就
+不会在当前进程内卸载，`set_state(Null)` 与 drop 播放器只能结束管线，无法归还
+这部分映射。主进程创建 3 个 1080p 共享内存槽位并通过 NDJSON 控制子进程；helper
+在没有空闲槽位时丢帧，UI 最多同时持有 current + retiring 两张 `RenderImage`。
+关闭覆盖层或主窗口时直接终止 helper，插件、解码缓冲与驱动分配由内核一次性回收。
 
 运行时 GStreamer 插件依赖（Debian/Ubuntu 包名）：
 
@@ -84,8 +89,8 @@ current + retiring 两张 `RenderImage`，队列满时直接丢帧而不是阻�
 - `gstreamer1.0-libav`、`gstreamer1.0-plugins-bad`：H.264/H.265 等 MV 编码
 
 可用 `gst-inspect-1.0 playbin` 与 `gst-inspect-1.0 appsink` 检查插件是否安装。
-MV 覆盖层关闭后会释放播放器与帧纹理；目标是在 720p 自动清晰度下 MV 相关额外
-RSS 控制在约 100 MiB 以内，且长时间播放不单调增长；主动选择 1080P 时内存会上升。
+MV 关闭后主进程 RSS 应回落到打开前的水平（仅保留 atlas 中最多两张帧纹理）。
+音乐播放仍使用主进程内的音频管线；helper 只承载 MV。
 
 ## 下一步从这里开始
 

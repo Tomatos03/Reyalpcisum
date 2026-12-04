@@ -128,6 +128,13 @@ impl AppHost {
         }
     }
 
+    /// 同步桌面歌词勾选态；只写菜单缓存，不触碰视图，无主窗口时同样生效。
+    pub fn tray_set_osd_enabled(&self, enabled: bool) {
+        if let Ok(mut tray) = self.tray.lock() {
+            tray.set_osd_enabled(enabled);
+        }
+    }
+
     /// 语言切换后刷新托盘菜单文案。
     pub fn tray_refresh_labels(&self) {
         if let Ok(tray) = self.tray.lock() {
@@ -204,6 +211,9 @@ impl AppHost {
             shared.set_osd_enabled(enabled);
             cx.notify();
         });
+        // 单一真源在 `SharedState`：所有入口（托盘 / 播放条 / OSD 关闭）
+        // 都经这里写入，并统一回写托盘勾选态。
+        self.tray_set_osd_enabled(enabled);
         self.osd_epoch.fetch_add(1, Ordering::AcqRel);
         self.osd_wakeup.notify_one();
     }
@@ -352,6 +362,10 @@ fn spawn_tray(host: AppHost, mut commands: UnboundedReceiver<tray::TrayCommand>,
                     if let Some(view) = view {
                         let _ = view.update_in(cx, |view, _window, cx| view.add_favorite(cx));
                     }
+                }
+                // 桌面歌词不依赖主窗口：窗口关闭到托盘时也必须生效。
+                tray::TrayCommand::ToggleDesktopLyrics => {
+                    let _ = cx.update(|cx| host.toggle_desktop_lyrics(cx));
                 }
             }
         }

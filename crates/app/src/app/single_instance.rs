@@ -98,9 +98,9 @@ pub fn acquire() -> Acquired {
 
     match ready_rx.recv_timeout(READY_TIMEOUT) {
         Ok(acquired) => acquired,
-        Err(RecvTimeoutError::Timeout) => Acquired::Failed(anyhow::anyhow!(
-            "等待 {BUS_NAME} 的 D-Bus 仲裁超时"
-        )),
+        Err(RecvTimeoutError::Timeout) => {
+            Acquired::Failed(anyhow::anyhow!("等待 {BUS_NAME} 的 D-Bus 仲裁超时"))
+        }
         Err(RecvTimeoutError::Disconnected) => Acquired::Failed(anyhow::anyhow!(
             "D-Bus 仲裁线程在报告结果前退出（{BUS_NAME}）"
         )),
@@ -214,7 +214,9 @@ async fn activate(connection: &zbus::Connection, token: Option<&str>) -> anyhow:
         );
     }
 
-    proxy.call::<_, _, ()>("Activate", &(platform_data,)).await?;
+    proxy
+        .call::<_, _, ()>("Activate", &(platform_data,))
+        .await?;
     Ok(())
 }
 
@@ -254,16 +256,14 @@ impl ApplicationActivation {
         self.requests
             .send(ShowRequest { token, ack })
             .map_err(|_| zbus::fdo::Error::Failed("UI is not accepting requests".into()))?;
-        shown.await.map_err(|_| {
-            zbus::fdo::Error::Failed("UI stopped before showing the window".into())
-        })
+        shown
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("UI stopped before showing the window".into()))
     }
 }
 
 /// 从 platform data 读取 activation token；缺失、类型不符或空白都视为无 token。
-fn token_from_platform_data(
-    platform_data: &HashMap<String, zbus::OwnedVariant>,
-) -> Option<String> {
+fn token_from_platform_data(platform_data: &HashMap<String, zbus::OwnedVariant>) -> Option<String> {
     platform_data
         .get(ACTIVATION_TOKEN_KEY)
         .and_then(|value| String::try_from(value.clone()).ok())
@@ -357,7 +357,9 @@ mod tests {
                 }
                 Err(error) => panic!("claim bus name: {error}"),
             };
-            let client = zbus::Connection::session().await.expect("client connection");
+            let client = zbus::Connection::session()
+                .await
+                .expect("client connection");
 
             let introspectable = zbus::Proxy::new(
                 &client,
@@ -379,7 +381,9 @@ mod tests {
                 let mut platform_data: HashMap<String, zbus::OwnedVariant> = HashMap::new();
                 platform_data.insert(
                     ACTIVATION_TOKEN_KEY.to_string(),
-                    zbus::Variant::from("live-token").try_into_owned().expect("token"),
+                    zbus::Variant::from("live-token")
+                        .try_into_owned()
+                        .expect("token"),
                 );
                 let result: zbus::Result<()> = proxy.call("Activate", &(platform_data,)).await;
                 result.expect("Activate returns after ack")
@@ -416,7 +420,10 @@ mod tests {
             token_from_platform_data(&platform_data(ACTIVATION_TOKEN_KEY, "  ")),
             None
         );
-        assert_eq!(token_from_platform_data(&platform_data("other", "token")), None);
+        assert_eq!(
+            token_from_platform_data(&platform_data("other", "token")),
+            None
+        );
         assert_eq!(token_from_platform_data(&HashMap::new()), None);
     }
 }

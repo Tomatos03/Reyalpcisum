@@ -600,7 +600,7 @@ impl AppView {
                     move |this, _, window, cx| {
                         // 让根视图持有焦点，MV 打开后 Esc 始终可用。
                         this.focus_handle.focus(window, cx);
-                        this.open_mv(id, cx);
+                        this.open_mv(id, window, cx);
                     },
                 ))
             }));

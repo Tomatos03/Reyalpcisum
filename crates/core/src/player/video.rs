@@ -245,7 +245,7 @@ impl MvVideoPlayer {
 impl Drop for MvVideoPlayer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        // bus worker 阻塞在 pop_filtered 上；flush 让它立即返回。
+        // bus worker 阻塞在 pop_filtered 上；flush 让它尽快返回。
         self.bus.set_flushing(true);
         let _ = self.pipeline.set_state(gst::State::Null);
         if let Some(worker) = self.app_sink_worker.take() {
@@ -424,8 +424,11 @@ fn spawn_bus_worker(
         let pipeline_object: gst::Object = pipeline.clone().upcast();
 
         while !stop.load(Ordering::Relaxed) {
-            let Some(message) = bus.timed_pop_filtered(gst::ClockTime::NONE, watched) else {
-                break;
+            // 带超时轮询而不是永久阻塞：`gst_bus_set_flushing` 在部分版本不会
+            // 唤醒 `timed_pop_filtered(NONE, ..)`，Drop 时会卡在 join 上。
+            let Some(message) = bus.timed_pop_filtered(gst::ClockTime::from_mseconds(100), watched)
+            else {
+                continue;
             };
 
             match message.view() {

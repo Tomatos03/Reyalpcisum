@@ -25,6 +25,9 @@ mod immersive;
 mod metrics;
 mod motion;
 mod mv;
+mod mv_client;
+pub(crate) mod mv_helper;
+mod mv_proto;
 mod perf;
 mod playback;
 mod player;
@@ -690,8 +693,8 @@ impl AppView {
         let mv_subscription = cx.subscribe_in(
             &mv_player,
             window,
-            |this, _, event: &mv::MvPlayerEvent, _, cx| match event {
-                mv::MvPlayerEvent::CloseRequested => this.close_mv(cx),
+            |this, _, event: &mv::MvPlayerEvent, window, cx| match event {
+                mv::MvPlayerEvent::CloseRequested => this.close_mv(window, cx),
                 mv::MvPlayerEvent::OpenDescription => {
                     this.description_dialog = DescriptionDialog::Mv;
                     cx.notify();
@@ -781,12 +784,8 @@ impl AppView {
             window,
             cx,
         );
-        let audio_quality_select = select_choices(
-            audio_quality_items(),
-            audio_quality.index(),
-            window,
-            cx,
-        );
+        let audio_quality_select =
+            select_choices(audio_quality_items(), audio_quality.index(), window, cx);
         let theme_subscription = cx.subscribe(
             &theme_select,
             |this, _, event: &SelectEvent<SearchableVec<i18n::ChoiceItem<ThemeChoice>>>, cx| {
@@ -1304,7 +1303,7 @@ impl AppView {
     }
 
     /// 从艺人页 MV 卡片进入应用内播放层。
-    pub(super) fn open_mv(&mut self, id: u64, cx: &mut Context<Self>) {
+    pub(super) fn open_mv(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         // 沉浸歌词覆盖层与 MV 不能黑盒叠加：先收起歌词。
         if self.shared.read(cx).show_lyrics() {
             self.shared.update(cx, |shared, cx| {
@@ -1318,18 +1317,19 @@ impl AppView {
             .mv_active
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.mv_open = true;
-        self.mv_player.update(cx, |view, cx| view.open(id, cx));
+        self.mv_player
+            .update(cx, |view, cx| view.open(id, window, cx));
         cx.notify();
     }
 
-    pub(super) fn close_mv(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close_mv(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.mv_open {
             return;
         }
         self.host
             .mv_active
             .store(false, std::sync::atomic::Ordering::Relaxed);
-        self.mv_player.update(cx, |view, cx| view.close(cx));
+        self.mv_player.update(cx, |view, cx| view.close(window, cx));
         self.mv_open = false;
         if matches!(self.description_dialog, DescriptionDialog::Mv) {
             self.description_dialog = DescriptionDialog::Closed;
@@ -3424,6 +3424,7 @@ impl AppView {
                                 } else {
                                     this.album_detail.meta.artist.clone()
                                 },
+                                artist_id: this.album_detail.meta.artist_id,
                                 cover_url: if this.album_detail.meta.cover_url.is_empty() {
                                     this.navigation.playlist_cover.clone()
                                 } else {
@@ -6497,14 +6498,14 @@ impl Render for AppView {
             .flex()
             .flex_col()
             .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if this.mv_open && event.keystroke.key == "escape" {
                     let video_fullscreen = this.mv_player.read(cx).is_video_fullscreen();
                     if video_fullscreen {
                         this.mv_player
                             .update(cx, |view, cx| view.exit_video_fullscreen(cx));
                     } else {
-                        this.close_mv(cx);
+                        this.close_mv(window, cx);
                     }
                     cx.stop_propagation();
                 }

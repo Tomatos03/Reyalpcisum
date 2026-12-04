@@ -305,10 +305,7 @@ impl MusicService {
             return;
         }
         let ids: Vec<u64> = result.songs.iter().map(|song| song.id).collect();
-        let details = match self
-            .song_details(&SongDetailsRequest::new(ids))
-            .await
-        {
+        let details = match self.song_details(&SongDetailsRequest::new(ids)).await {
             Ok(details) => details,
             Err(error) => {
                 eprintln!("搜索结果补充歌曲详情失败：{error}");

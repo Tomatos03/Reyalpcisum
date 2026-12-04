@@ -12,8 +12,9 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::rgb;
 
 use gpui::{
-    div, img, AnyElement, Context, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ObjectFit, ParentElement as _, Pixels, SharedString, Styled as _, StyledImage as _, Window,
+    div, img, AnyElement, Context, ElementId, Entity, FontWeight, Hsla, InteractiveElement as _,
+    IntoElement, MouseButton, ObjectFit, ParentElement as _, Pixels, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
 };
 
 use reyalpcisum_core::library::model::Song as CoreSong;
@@ -536,6 +537,7 @@ pub(crate) struct SearchSong {
     id: u64,
     title: SharedString,
     artist: SharedString,
+    artist_id: Option<u64>,
     album: SharedString,
     published: SharedString,
     thumbnail_url: Option<SharedString>,
@@ -593,6 +595,7 @@ fn search_song_view(song: &CoreSong) -> SearchSong {
         color: cover_color(song.id()),
         title: title.clone().into(),
         artist: song.artist().into(),
+        artist_id: song.artist_id(),
         album: if song.album().is_empty() {
             "—".into()
         } else {
@@ -617,6 +620,7 @@ fn search_album_view(album: &CoreSearchAlbum) -> CatalogAlbum {
         id: album.id,
         name: album.name.clone(),
         artist: album.artist.name.clone(),
+        artist_id: album.artist.id,
         cover_url: album.cover_url.clone().unwrap_or_default(),
         track_count: album.track_count,
     }
@@ -708,6 +712,45 @@ fn search_song_row(
     let label = t!("common.play_title", title = song.title.as_ref()).to_string();
     let cover_color = song.color;
     let cover_mark = song.mark.clone();
+    let artist_element: AnyElement = match song.artist_id.filter(|_| !song.artist.is_empty()) {
+        Some(artist_id) => {
+            let click_name = song.artist.to_string();
+            div()
+                .id(ElementId::Name(
+                    format!("search-song-artist-{}", song.id).into(),
+                ))
+                .mt(px(4.0))
+                .max_w_full()
+                .truncate()
+                .text_size(m::text_px(10.0))
+                .text_color(m::muted())
+                .cursor_pointer()
+                .hover(|style| style.text_color(m::blue()))
+                .active(|style| style.opacity(0.7))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.go_to_artist(
+                        ArtistRef {
+                            id: artist_id,
+                            name: click_name.clone(),
+                            avatar_url: String::new(),
+                        },
+                        cx,
+                    );
+                }))
+                .child(song.artist.clone())
+                .into_any_element()
+        }
+        None => div()
+            .mt(px(4.0))
+            .w_full()
+            .truncate()
+            .text_size(m::text_px(10.0))
+            .text_color(m::muted())
+            .child(song.artist.clone())
+            .into_any_element(),
+    };
 
     let mut row = h_flex().w_full().items_center().gap(px(15.0)).child(
         h_flex()
@@ -761,6 +804,8 @@ fn search_song_row(
                 div()
                     .min_w_0()
                     .flex_1()
+                    .v_flex()
+                    .items_start()
                     .child(
                         div()
                             .w_full()
@@ -769,15 +814,7 @@ fn search_song_row(
                             .font_weight(FontWeight(650.0))
                             .child(song.title.clone()),
                     )
-                    .child(
-                        div()
-                            .mt(px(4.0))
-                            .w_full()
-                            .truncate()
-                            .text_size(m::text_px(10.0))
-                            .text_color(m::muted())
-                            .child(song.artist.clone()),
-                    ),
+                    .child(artist_element),
             ),
     );
     if !small {
@@ -1226,6 +1263,7 @@ mod search_album_cache_tests {
             id,
             name: format!("专辑 {id}"),
             artist: "艺人".to_string(),
+            artist_id: 0,
             cover_url: String::new(),
             track_count: 0,
         }

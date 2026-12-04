@@ -23,7 +23,7 @@ use reyalpcisum_core::service::catalog::{CatalogAlbum, CatalogPlaylist};
 
 use crate::app::image_cache::BoundedImageCache;
 use crate::app::presentation::{cover_color, cover_mark};
-use crate::app::state::{CollectionRef, NavPage};
+use crate::app::state::{ArtistRef, CollectionRef, NavPage};
 use crate::app::AppView;
 
 use super::super::format::format_count;
@@ -37,6 +37,8 @@ const COVER_TEXT_SIDE_PADDING: f32 = 2.0;
 const COVER_TITLE_TEXT_SIZE: f32 = 12.0;
 const COVER_DETAIL_TEXT_SIZE: f32 = 10.0;
 const COVER_DETAIL_GAP: f32 = 4.0;
+
+type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
 /// 右下角播放徽标直径占方形封面边长的比例。
 const COVER_PLAY_BADGE_RATIO: f32 = 0.20;
@@ -138,8 +140,9 @@ struct CoverCard {
     text_layout: CoverTextLayout,
     images: Entity<BoundedImageCache>,
     playing: bool,
-    on_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
-    on_play_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
+    on_click: Option<ClickHandler>,
+    on_play_click: Option<ClickHandler>,
+    on_detail_click: Option<ClickHandler>,
 }
 
 impl CoverCard {
@@ -172,6 +175,7 @@ impl CoverCard {
             playing: false,
             on_click: None,
             on_play_click: None,
+            on_detail_click: None,
         }
     }
 
@@ -195,6 +199,15 @@ impl CoverCard {
         self.on_play_click = Some(Box::new(listener));
         self
     }
+
+    /// 副标题自己的点击回调；用于专辑/歌曲卡片上的作者链接。
+    fn on_detail_click(
+        mut self,
+        listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_detail_click = Some(Box::new(listener));
+        self
+    }
 }
 
 impl RenderOnce for CoverCard {
@@ -214,6 +227,7 @@ impl RenderOnce for CoverCard {
             playing,
             on_click,
             on_play_click,
+            on_detail_click,
         } = self;
 
         let key = cover_key(prefix, id);
@@ -374,7 +388,8 @@ impl RenderOnce for CoverCard {
         let mut copy = div()
             .pt(px(COVER_TEXT_PADDING_TOP))
             .px(px(COVER_TEXT_SIDE_PADDING))
-            .v_flex();
+            .v_flex()
+            .items_start();
         if text_layout.title_lines > 0 {
             let title = div()
                 .w_full()
@@ -393,7 +408,6 @@ impl RenderOnce for CoverCard {
             let detail_text = card_text(&detail);
             let detail_row = div()
                 .mt(px(COVER_DETAIL_GAP))
-                .w_full()
                 .line_height(m::line_px(COVER_DETAIL_TEXT_SIZE))
                 .text_size(m::text_px(COVER_DETAIL_TEXT_SIZE))
                 .text_color(cx.theme().muted_foreground);
@@ -404,7 +418,23 @@ impl RenderOnce for CoverCard {
                     .line_clamp(text_layout.detail_lines)
                     .text_ellipsis()
             };
-            copy = copy.child(detail_row.child(detail_text));
+            let detail_row: AnyElement = match on_detail_click {
+                Some(on_detail_click) => detail_row
+                    .id(ElementId::Name(format!("{prefix}-artist-{id}").into()))
+                    .max_w_full()
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(m::blue()))
+                    .active(|style| style.opacity(0.7))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |event, window, cx| {
+                        cx.stop_propagation();
+                        on_detail_click(event, window, cx);
+                    })
+                    .child(detail_text)
+                    .into_any_element(),
+                None => detail_row.w_full().child(detail_text).into_any_element(),
+            };
+            copy = copy.child(detail_row);
         }
 
         let mut card = div()
@@ -565,7 +595,7 @@ pub(crate) fn content_album_card(
             .to_string(),
         )
     });
-    CoverCard::new(
+    let mut card = CoverCard::new(
         album.id,
         name.clone().into(),
         detail.into(),
@@ -597,7 +627,22 @@ pub(crate) fn content_album_card(
             cx,
         );
         cx.notify();
-    }))
+    }));
+    if album.artist_id != 0 && !album.artist.is_empty() {
+        let artist_id = album.artist_id;
+        let click_artist = album.artist.clone();
+        card = card.on_detail_click(cx.listener(move |this, _, _, cx| {
+            this.go_to_artist(
+                ArtistRef {
+                    id: artist_id,
+                    name: click_artist.clone(),
+                    avatar_url: String::new(),
+                },
+                cx,
+            );
+        }));
+    }
+    card
 }
 
 /// 相似歌曲卡片：点击卡片或播放徽标都直接以该歌曲为种子继续播放相似歌曲。
@@ -614,7 +659,7 @@ pub(crate) fn content_song_card(
     } else {
         song.artist().to_string()
     };
-    CoverCard::new(
+    let mut card = CoverCard::new(
         id,
         song.title().to_string().into(),
         detail.into(),
@@ -635,7 +680,23 @@ pub(crate) fn content_song_card(
     .on_play_click(cx.listener(move |this, _, _, cx| {
         this.play_similar_song(id, cx);
         cx.notify();
-    }))
+    }));
+    if let Some(artist_id) = song.artist_id() {
+        if !song.artist().is_empty() {
+            let click_artist = song.artist().to_string();
+            card = card.on_detail_click(cx.listener(move |this, _, _, cx| {
+                this.go_to_artist(
+                    ArtistRef {
+                        id: artist_id,
+                        name: click_artist.clone(),
+                        avatar_url: String::new(),
+                    },
+                    cx,
+                );
+            }));
+        }
+    }
+    card
 }
 
 /// 推荐歌单卡片；点击跳转到真实歌单详情。

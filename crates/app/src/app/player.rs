@@ -990,8 +990,10 @@ impl super::AppView {
                                     .min_w_0()
                                     .pl(px(11.0))
                                     .v_flex()
+                                    .items_start()
                                     .child(
                                         div()
+                                            .w_full()
                                             .truncate()
                                             .text_size(metrics::text_px(12.0))
                                             .font_weight(FontWeight(670.0))
@@ -1004,6 +1006,7 @@ impl super::AppView {
                                             div()
                                                 .id("player-artist-link")
                                                 .mt(px(4.0))
+                                                .max_w_full()
                                                 .truncate()
                                                 .text_size(metrics::text_px(10.0))
                                                 .text_color(metrics::muted())
@@ -1025,6 +1028,7 @@ impl super::AppView {
                                         }
                                         None => div()
                                             .mt(px(4.0))
+                                            .max_w_full()
                                             .truncate()
                                             .text_size(metrics::text_px(10.0))
                                             .text_color(metrics::muted())

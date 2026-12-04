@@ -1,12 +1,12 @@
 //! 应用内 MV 播放层。
 //!
-//! 覆盖层是跟随主窗口生命周期的独立 `Entity`：异步加载、GStreamer 命令与
-//! 帧转换为 `RenderImage` 都由这里的前台任务驱动。高频帧只保留 current +
-//! retiring 两张，且由独立的 `MvFrameView` 持有：帧更新只重建一层 `img`，
-//! 不会把标题、控制条与相关视频列表一起标脏。
+//! 覆盖层是跟随主窗口生命周期的独立 `Entity`。GStreamer 解码运行在
+//! `--mv-helper` 子进程里，这里只负责控制协议、共享内存帧拷贝与 `RenderImage`
+//! 转换。高频帧只保留 current + retiring 两张，且由独立的 `MvFrameView` 持有：
+//! 帧更新只重建一层 `img`，不会把标题、控制条与相关视频列表一起标脏。
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui::assets::IconName;
 use gpui::base::StyledExt as _;
@@ -23,27 +23,25 @@ use gpui::{
 };
 use reyalpcisum_core::player::controller::PlayerControllerCommand;
 use reyalpcisum_core::player::model::PlaybackState;
-use reyalpcisum_core::player::video::{
-    MvVideoCommand, MvVideoEvent, MvVideoFrame, MvVideoPlayer, MV_AUTO_MAX_HEIGHT,
-};
+use reyalpcisum_core::player::video::MV_AUTO_MAX_HEIGHT;
 use reyalpcisum_core::service::catalog::{
     ArtistMv, MvDetail, MvDetailRequest, MvStream, MvUrlRequest, SimiMvRequest,
 };
 use reyalpcisum_core::service::music::MusicService;
 use rust_i18n::t;
-use tokio::sync::mpsc::{self, Receiver, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use super::component::{mv_card, MvCardTone};
 use super::format::{format_count, format_date};
 use super::image_cache::BoundedImageCache;
 use super::metrics as m;
+use super::mv_client::{MvClient, MvEventReceiver};
+use super::mv_proto::{MvIpcCommand, MvIpcEvent};
 use super::player::volume_icon;
 use super::runtime;
 use super::smooth_scroll::SmoothScroll;
 use super::state::format_duration;
 use super::volume::{VolumeDragSource, VolumeState};
-
-const POSITION_INTERVAL: Duration = Duration::from_millis(100);
 
 const PAGE_PADDING_X: f32 = 48.0;
 const VIDEO_MAX_WIDTH: f32 = 980.0;
@@ -189,12 +187,14 @@ impl MvFrameView {
         }
     }
 
-    fn clear(&mut self, cx: &mut Context<Self>) {
+    /// 释放帧纹理。关闭覆盖层时窗口仍然存在，必须把窗口传进来；否则
+    /// `App::drop_image(.., None)` 会跳过当前窗口，atlas tile 不会回收。
+    fn clear(&mut self, mut window: Option<&mut Window>, cx: &mut Context<Self>) {
         if let Some(image) = self.retiring_frame.take() {
-            cx.drop_image(image, None);
+            cx.drop_image(image, window.as_deref_mut());
         }
         if let Some(image) = self.frame.take() {
-            cx.drop_image(image, None);
+            cx.drop_image(image, window.as_deref_mut());
         }
         cx.notify();
     }
@@ -305,12 +305,14 @@ impl MvPlayerView {
             _task: Task::ready(()),
         };
         view._task = cx.spawn(async move |this, cx| {
-            run(this, cx, service, volume, command_rx, command_tx).await;
+            // 子进程 IO、tokio 定时器与超时都需要 runtime 上下文；GPUI 前台
+            // 的 future 默认不在 tokio 上下文里 poll。
+            runtime::scope(run(this, cx, service, volume, command_rx, command_tx)).await;
         });
         view
     }
 
-    pub(super) fn open(&mut self, id: u64, cx: &mut Context<Self>) {
+    pub(super) fn open(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         // 双保险：即使调用方漏发 Stop，也不让音乐继续发声。
         let _ = self.music_commands.send(PlayerControllerCommand::Stop);
         let first_open = matches!(self.phase, MvPhase::Closed);
@@ -337,7 +339,7 @@ impl MvPlayerView {
             .smooth_scroll
             .update(cx, |smooth, _| smooth.cancel_animation("mv-page"));
         self.scroll.set_offset(point(px(0.0), px(0.0)));
-        self.clear_frames(cx);
+        self.clear_frames(Some(window), cx);
         let _ = self.commands.send(MvCommand::Open {
             id,
             generation,
@@ -347,7 +349,7 @@ impl MvPlayerView {
         cx.notify();
     }
 
-    pub(super) fn close(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.request_generation = self.request_generation.wrapping_add(1);
         let _ = self.commands.send(MvCommand::Close);
         self.phase = MvPhase::Closed;
@@ -368,7 +370,7 @@ impl MvPlayerView {
             .smooth_scroll
             .update(cx, |smooth, _| smooth.cancel_animation("mv-page"));
         self.scroll.set_offset(point(px(0.0), px(0.0)));
-        self.clear_frames(cx);
+        self.clear_frames(Some(window), cx);
         cx.notify();
     }
 
@@ -433,17 +435,17 @@ impl MvPlayerView {
         cx.notify();
     }
 
-    fn retry(&mut self, cx: &mut Context<Self>) {
+    fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.mv_id {
-            self.open(id, cx);
+            self.open(id, window, cx);
         }
     }
 
-    fn open_related(&mut self, id: u64, cx: &mut Context<Self>) {
+    fn open_related(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         if self.mv_id == Some(id) && matches!(self.phase, MvPhase::Ready) {
             return;
         }
-        self.open(id, cx);
+        self.open(id, window, cx);
     }
 
     fn reload_related(&mut self, cx: &mut Context<Self>) {
@@ -464,8 +466,9 @@ impl MvPlayerView {
         });
     }
 
-    fn clear_frames(&mut self, cx: &mut Context<Self>) {
-        self.frame_view.update(cx, |frame, cx| frame.clear(cx));
+    fn clear_frames(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.frame_view
+            .update(cx, |frame, cx| frame.clear(window, cx));
     }
 
     fn set_frame(&mut self, image: Arc<RenderImage>, cx: &mut Context<Self>) {
@@ -736,6 +739,7 @@ impl MvPlayerView {
                             .active(|style| style.opacity(0.86))
                             .aria_label(label)
                             .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
                                 this.toggle_playback();
                                 cx.notify();
                             }))
@@ -752,11 +756,24 @@ impl MvPlayerView {
         };
 
         let mut stage = div()
+            .id("mv-stage")
             .relative()
             .flex_shrink_0()
             .overflow_hidden()
             .bg(m::color(0x000000))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                if !matches!(this.phase, MvPhase::Ready)
+                    || !matches!(
+                        this.state,
+                        PlaybackState::Playing | PlaybackState::Paused | PlaybackState::Ended
+                    )
+                {
+                    return;
+                }
+                this.toggle_playback();
+                cx.notify();
+            }))
             .child(content)
             // 高频帧层：只有它会在每个视频帧重绘，父页面保持缓存。
             .child(div().absolute().inset_0().child(self.frame_view.clone()));
@@ -1010,6 +1027,7 @@ impl MvPlayerView {
         let show_slider = width >= VOLUME_SLIDER_MIN_VIDEO_WIDTH;
 
         div()
+            .id("mv-controls")
             .absolute()
             .left_0()
             .right_0()
@@ -1021,6 +1039,7 @@ impl MvPlayerView {
             .gap(px(CONTROL_BAR_GAP))
             .bg(m::alpha(0x000000A6))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
             .child(play)
             .child(time_style.child(format_duration(position)))
             .child(track)
@@ -1208,8 +1227,8 @@ impl MvPlayerView {
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation()
                                         })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.open_related(id, cx)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_related(id, window, cx)
                                         }))
                                 }),
                             )
@@ -1247,9 +1266,9 @@ fn retry_button(id: &'static str, cx: &mut Context<MvPlayerView>) -> AnyElement 
         .cursor_pointer()
         .active(|style| style.opacity(0.86))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(move |this, _, _, cx| match id {
+        .on_click(cx.listener(move |this, _, window, cx| match id {
             "mv-related-retry" => this.reload_related(cx),
-            _ => this.retry(cx),
+            _ => this.retry(window, cx),
         }))
         .child(t!("mv.retry").to_string())
         .into_any_element()
@@ -1422,41 +1441,6 @@ fn register_mv_volume_pointer(window: &mut Window, volume: &Entity<VolumeState>,
     });
 }
 
-/// 旧播放器必须在后台线程释放：`MvVideoPlayer::Drop` 会停止管线并 join worker，
-/// 不能发生在 GPUI 前台任务里。这里只负责把所有权移出主线程，不等待 drop 完成。
-struct PlayerSlot(Option<MvVideoPlayer>);
-
-impl PlayerSlot {
-    fn new() -> Self {
-        Self(None)
-    }
-
-    fn as_ref(&self) -> Option<&MvVideoPlayer> {
-        self.0.as_ref()
-    }
-
-    fn replace(&mut self, player: MvVideoPlayer) {
-        release_player_async(self.0.replace(player));
-    }
-
-    fn release(&mut self) {
-        release_player_async(self.0.take());
-    }
-}
-
-impl Drop for PlayerSlot {
-    fn drop(&mut self) {
-        release_player_async(self.0.take());
-    }
-}
-
-fn release_player_async(player: Option<MvVideoPlayer>) {
-    let Some(player) = player else {
-        return;
-    };
-    std::thread::spawn(move || drop(player));
-}
-
 async fn run(
     this: WeakEntity<MvPlayerView>,
     cx: &mut AsyncApp,
@@ -1465,55 +1449,17 @@ async fn run(
     mut commands: UnboundedReceiver<MvCommand>,
     command_tx: UnboundedSender<MvCommand>,
 ) {
-    let mut player = PlayerSlot::new();
-    let mut events: Option<UnboundedReceiver<MvVideoEvent>> = None;
-    let mut frames: Option<Receiver<MvVideoFrame>> = None;
+    let mut client: Option<MvClient> = None;
+    let mut events: Option<MvEventReceiver> = None;
     let mut generation = 0u64;
+    // 每次 Load/Switch 递增；helper 回传的事件按它过滤，避免旧 MV 的帧与状态闪回。
+    let mut active_request = 0u64;
     let mut current_id: Option<u64> = None;
     let mut state = PlaybackState::Idle;
     let mut last_position = Duration::ZERO;
-    let mut last_duration = Duration::ZERO;
-    // seek 后 FLUSH 完成前 query_position 仍可能返回旧值；短暂保持目标位置，避免进度条回跳。
-    let mut seek_target: Option<(Duration, Instant)> = None;
     let mut output_device: Option<String> = None;
-    // 进度 deadline 跨循环保留：视频帧会频繁唤醒 select 并取消定时器，
-    // 只在最长 33ms 后重建会让 100ms 的 tick 永远无法到期。
-    let mut next_tick: Option<Instant> = None;
 
     loop {
-        if state.is_playing() {
-            let now = Instant::now();
-            match next_tick {
-                None => next_tick = Some(now + POSITION_INTERVAL),
-                Some(deadline) if now >= deadline => {
-                    if let Some(player) = player.as_ref() {
-                        publish_position(
-                            &this,
-                            cx,
-                            generation,
-                            player,
-                            &mut last_position,
-                            &mut last_duration,
-                            &mut seek_target,
-                        );
-                    }
-                    next_tick = Some(now + POSITION_INTERVAL);
-                }
-                _ => {}
-            }
-        } else {
-            next_tick = None;
-        }
-
-        let tick = if state.is_playing() {
-            next_tick.map(|deadline| {
-                cx.background_executor()
-                    .timer(deadline.saturating_duration_since(Instant::now()))
-            })
-        } else {
-            None
-        };
-
         tokio::select! {
             command = commands.recv() => {
                 let Some(command) = command else { break };
@@ -1522,24 +1468,23 @@ async fn run(
                         generation = next_generation;
                         current_id = Some(id);
                         output_device = device;
-                        player.release();
-                        events = None;
-                        frames = None;
                         state = PlaybackState::Loading;
                         last_position = Duration::ZERO;
-                        last_duration = Duration::ZERO;
-                        seek_target = None;
+                        // 立即停掉上一个 MV 的声音；子进程保留，Loaded 后再通过 Load 重建管线。
+                        active_request = active_request.wrapping_add(1);
+                        if let Some(client) = client.as_mut() {
+                            let _ = client.send(&MvIpcCommand::Stop).await;
+                        }
                         spawn_load(cx, service.clone(), command_tx.clone(), id, generation, quality);
                         spawn_load_related(cx, service.clone(), command_tx.clone(), id, generation);
                     }
                     MvCommand::Close => {
                         generation = 0;
+                        active_request = 0;
                         current_id = None;
-                        player.release();
-                        events = None;
-                        frames = None;
-                        seek_target = None;
+                        release_client(&mut client, &mut events);
                         state = PlaybackState::Idle;
+                        last_position = Duration::ZERO;
                     }
                     MvCommand::SetQuality { resolution, generation: request } => {
                         let Some(id) = current_id else { continue };
@@ -1553,16 +1498,8 @@ async fn run(
                             .unwrap_or_default();
                         if candidates.is_empty() {
                             let message = t!("mv.error_no_resolution").to_string();
-                            player.release();
-                            events = None;
-                            frames = None;
-                            state = PlaybackState::Failed(message.clone());
-                            update_view(&this, cx, generation, |view, cx| {
-                                view.phase = MvPhase::Failed(message.clone());
-                                view.error = Some(message.clone());
-                                view.state = PlaybackState::Failed(message);
-                                cx.notify();
-                            });
+                            release_client(&mut client, &mut events);
+                            report_failure(&this, cx, generation, message);
                             continue;
                         }
                         spawn_quality_load(
@@ -1599,29 +1536,23 @@ async fn run(
                         match result {
                             Ok(stream) => {
                                 state = PlaybackState::Loading;
-                                let switched = player
-                                    .as_ref()
-                                    .ok_or_else(|| "MV 播放器不可用".to_string())
-                                    .and_then(|player| {
-                                        player
-                                            .handle(&MvVideoCommand::Switch {
+                                let sent = match client.as_mut() {
+                                    Some(client) => {
+                                        active_request = active_request.wrapping_add(1);
+                                        client
+                                            .send(&MvIpcCommand::Switch {
+                                                request: active_request,
                                                 url: stream.url,
-                                                position,
+                                                position_ms: to_millis(position),
                                                 autoplay,
                                             })
-                                            .map_err(|error| error.to_string())
-                                    });
-                                match switched {
+                                            .await
+                                    }
+                                    None => Err(t!("mv.error_helper_unavailable").to_string()),
+                                };
+                                match sent {
                                     Ok(()) => {
                                         last_position = position;
-                                        seek_target = if position.is_zero() {
-                                            None
-                                        } else {
-                                            Some((
-                                                position,
-                                                Instant::now() + Duration::from_secs(1),
-                                            ))
-                                        };
                                         update_view(&this, cx, generation, |view, cx| {
                                             view.position = position;
                                             view.error = None;
@@ -1631,9 +1562,7 @@ async fn run(
                                         });
                                     }
                                     Err(message) => {
-                                        player.release();
-                                        events = None;
-                                        frames = None;
+                                        release_client(&mut client, &mut events);
                                         state = PlaybackState::Failed(message.clone());
                                         update_view(&this, cx, generation, |view, cx| {
                                             view.phase = MvPhase::Failed(message.clone());
@@ -1645,9 +1574,7 @@ async fn run(
                                 }
                             }
                             Err(message) => {
-                                player.release();
-                                events = None;
-                                frames = None;
+                                release_client(&mut client, &mut events);
                                 state = PlaybackState::Failed(message.clone());
                                 update_view(&this, cx, generation, |view, cx| {
                                     view.phase = MvPhase::Failed(message.clone());
@@ -1700,39 +1627,64 @@ async fn run(
                             Ok((detail, stream)) => {
                                 let initial_volume = volume
                                     .read_with(cx, |state, _| state.percent());
-                                match MvVideoPlayer::new(initial_volume, output_device.clone()) {
-                                    Ok((new_player, event_receiver, frame_receiver)) => {
-                                        if let Err(error) = new_player.handle(&MvVideoCommand::Load {
-                                            url: stream.url,
-                                        }) {
-                                            let message = error.to_string();
-                                            release_player_async(Some(new_player));
-                                            update_view(&this, cx, generation, |view, cx| {
-                                                view.phase = MvPhase::Failed(message.clone());
-                                                view.error = Some(message.clone());
-                                                view.state = PlaybackState::Failed(message);
-                                                cx.notify();
-                                            });
+                                if client.is_none() {
+                                    // 首次打开或上次失败后重试：拉起解码子进程。
+                                    // 握手很短；超时与失败都回到 Failed 状态。
+                                    match MvClient::spawn().await {
+                                        Ok((new_client, receiver)) => {
+                                            client = Some(new_client);
+                                            events = Some(receiver);
+                                        }
+                                        Err(error) => {
+                                            let message = format!(
+                                                "{}: {error}",
+                                                t!("mv.error_helper_unavailable")
+                                            );
+                                            report_failure(&this, cx, generation, message);
                                             continue;
                                         }
-                                        player.replace(new_player);
-                                        events = Some(event_receiver);
-                                        frames = Some(frame_receiver);
+                                    }
+                                }
+                                // 拉起子进程可能耗时；期间用户可能已关闭或切换 MV。
+                                let still_current = this
+                                    .read_with(cx, |view, _| {
+                                        view.request_generation == loaded_generation
+                                    })
+                                    .unwrap_or(false);
+                                if !still_current {
+                                    continue;
+                                }
+                                active_request = active_request.wrapping_add(1);
+                                let sent = match client.as_mut() {
+                                    Some(client) => {
+                                        client
+                                            .send(&MvIpcCommand::Load {
+                                                request: active_request,
+                                                url: stream.url,
+                                                volume: initial_volume,
+                                                device: output_device.clone(),
+                                            })
+                                            .await
+                                    }
+                                    None => Err(t!("mv.error_helper_unavailable").to_string()),
+                                };
+                                match sent {
+                                    Ok(()) => {
                                         state = PlaybackState::Loading;
                                         last_position = Duration::ZERO;
-                                        last_duration = Duration::from_millis(detail.duration_ms);
-                                        seek_target = None;
+                                        let duration = Duration::from_millis(detail.duration_ms);
                                         update_view(&this, cx, generation, |view, cx| {
                                             view.phase = MvPhase::Ready;
                                             view.detail = Some(detail);
-                                            view.duration = last_duration;
+                                            view.duration = duration;
                                             view.error = None;
                                             view.state = PlaybackState::Loading;
                                             cx.notify();
                                         });
                                     }
-                                    Err(error) => {
-                                        let message = error.to_string();
+                                    Err(message) => {
+                                        release_client(&mut client, &mut events);
+                                        state = PlaybackState::Failed(message.clone());
                                         update_view(&this, cx, generation, |view, cx| {
                                             view.phase = MvPhase::Failed(message.clone());
                                             view.error = Some(message.clone());
@@ -1743,6 +1695,7 @@ async fn run(
                                 }
                             }
                             Err(message) => {
+                                release_client(&mut client, &mut events);
                                 update_view(&this, cx, generation, |view, cx| {
                                     view.phase = MvPhase::Failed(message.clone());
                                     view.error = Some(message.clone());
@@ -1756,44 +1709,50 @@ async fn run(
                         if target_generation != generation {
                             continue;
                         }
-                        let Some(player) = player.as_ref() else { continue };
+                        let Some(client) = client.as_mut() else { continue };
+                        let request = active_request;
                         match state {
                             PlaybackState::Playing => {
-                                if let Err(error) = player.handle(&MvVideoCommand::Pause) {
-                                    report_failure(&this, cx, generation, error.to_string());
-                                } else {
-                                    state = PlaybackState::Paused;
-                                    update_view(&this, cx, generation, |view, cx| {
-                                        view.state = PlaybackState::Paused;
-                                        cx.notify();
-                                    });
+                                match client.send(&MvIpcCommand::Pause { request }).await {
+                                    Ok(()) => {
+                                        state = PlaybackState::Paused;
+                                        update_view(&this, cx, generation, |view, cx| {
+                                            view.state = PlaybackState::Paused;
+                                            cx.notify();
+                                        });
+                                    }
+                                    Err(message) => {
+                                        report_failure(&this, cx, generation, message);
+                                    }
                                 }
                             }
                             PlaybackState::Paused | PlaybackState::Loading => {
-                                if let Err(error) = player.handle(&MvVideoCommand::Play) {
-                                    report_failure(&this, cx, generation, error.to_string());
-                                } else {
-                                    state = PlaybackState::Playing;
-                                    update_view(&this, cx, generation, |view, cx| {
-                                        view.state = PlaybackState::Playing;
-                                        cx.notify();
-                                    });
+                                match client.send(&MvIpcCommand::Play { request }).await {
+                                    Ok(()) => {
+                                        state = PlaybackState::Playing;
+                                        update_view(&this, cx, generation, |view, cx| {
+                                            view.state = PlaybackState::Playing;
+                                            cx.notify();
+                                        });
+                                    }
+                                    Err(message) => {
+                                        report_failure(&this, cx, generation, message);
+                                    }
                                 }
                             }
                             PlaybackState::Ended => {
-                                let seek = player.handle(&MvVideoCommand::Seek {
-                                    position: Duration::ZERO,
-                                });
-                                let play = player.handle(&MvVideoCommand::Play);
-                                if let Err(error) = seek.and(play) {
-                                    report_failure(&this, cx, generation, error.to_string());
+                                let seek = client
+                                    .send(&MvIpcCommand::Seek {
+                                        request,
+                                        position_ms: 0,
+                                    })
+                                    .await;
+                                let play = client.send(&MvIpcCommand::Play { request }).await;
+                                if let Err(message) = seek.and(play) {
+                                    report_failure(&this, cx, generation, message);
                                 } else {
                                     state = PlaybackState::Playing;
                                     last_position = Duration::ZERO;
-                                    seek_target = Some((
-                                        Duration::ZERO,
-                                        Instant::now() + Duration::from_secs(1),
-                                    ));
                                     update_view(&this, cx, generation, |view, cx| {
                                         view.position = Duration::ZERO;
                                         view.state = PlaybackState::Playing;
@@ -1808,30 +1767,53 @@ async fn run(
                         if target_generation != generation {
                             continue;
                         }
-                        let Some(player) = player.as_ref() else { continue };
-                        if let Err(error) = player.handle(&MvVideoCommand::Seek { position }) {
-                            report_failure(&this, cx, generation, error.to_string());
-                        } else {
-                            last_position = position;
-                            seek_target = Some((
-                                position,
-                                Instant::now() + Duration::from_secs(1),
-                            ));
-                            update_view(&this, cx, generation, |view, cx| {
-                                view.position = position;
-                                cx.notify();
-                            });
+                        let Some(client) = client.as_mut() else { continue };
+                        match client
+                            .send(&MvIpcCommand::Seek {
+                                request: active_request,
+                                position_ms: to_millis(position),
+                            })
+                            .await
+                        {
+                            Ok(()) => {
+                                last_position = position;
+                                update_view(&this, cx, generation, |view, cx| {
+                                    view.position = position;
+                                    cx.notify();
+                                });
+                            }
+                            Err(message) => report_failure(&this, cx, generation, message),
                         }
                     }
                 }
             }
-            event = next_event(&mut events) => {
+            event = next_client_event(&mut events) => {
                 let Some(event) = event else {
                     events = None;
                     continue;
                 };
                 match event {
-                    MvVideoEvent::StateChanged { state: next } => {
+                    Err(message) => {
+                        release_client(&mut client, &mut events);
+                        report_failure(&this, cx, generation, message);
+                    }
+                    Ok(MvIpcEvent::Ready { .. }) => {}
+                    Ok(MvIpcEvent::Bye) => {
+                        release_client(&mut client, &mut events);
+                        if current_id.is_some() {
+                            report_failure(
+                                &this,
+                                cx,
+                                generation,
+                                t!("mv.error_helper_exited").to_string(),
+                            );
+                        }
+                    }
+                    Ok(MvIpcEvent::StateChanged { request, state: next }) => {
+                        if request != active_request {
+                            continue;
+                        }
+                        let next: PlaybackState = next.into();
                         // Load 先 set_state(Null) 会短暂发 Idle；加载期间忽略它，避免闪回。
                         if matches!(state, PlaybackState::Loading)
                             && matches!(next, PlaybackState::Idle)
@@ -1841,113 +1823,109 @@ async fn run(
                         if next == state {
                             continue;
                         }
+                        let failed = matches!(next, PlaybackState::Failed(_));
                         state = next.clone();
                         update_view(&this, cx, generation, |view, cx| {
+                            if let PlaybackState::Failed(message) = &next {
+                                view.phase = MvPhase::Failed(message.clone());
+                                view.error = Some(message.clone());
+                            }
                             view.state = next;
                             cx.notify();
                         });
+                        if failed {
+                            // helper 已经释放管线；杀掉进程可以立刻归还插件与解码内存。
+                            release_client(&mut client, &mut events);
+                        }
                     }
-                    MvVideoEvent::EndOfStream => {
+                    Ok(MvIpcEvent::EndOfStream { request }) => {
+                        if request != active_request {
+                            continue;
+                        }
                         state = PlaybackState::Ended;
                         update_view(&this, cx, generation, |view, cx| {
                             view.state = PlaybackState::Ended;
                             cx.notify();
                         });
                     }
-                    MvVideoEvent::Failed { message } => {
-                        player.release();
-                        events = None;
-                        frames = None;
-                        state = PlaybackState::Failed(message.clone());
+                    Ok(MvIpcEvent::Duration { request, ms }) => {
+                        if request != active_request {
+                            continue;
+                        }
+                        let duration = Duration::from_millis(ms);
                         update_view(&this, cx, generation, |view, cx| {
-                            view.phase = MvPhase::Failed(message.clone());
-                            view.error = Some(message.clone());
-                            view.state = PlaybackState::Failed(message);
-                            cx.notify();
+                            let next = view.duration.max(duration);
+                            if next != view.duration {
+                                view.duration = next;
+                                cx.notify();
+                            }
+                        });
+                    }
+                    Ok(MvIpcEvent::Position { request, ms }) => {
+                        if request != active_request {
+                            continue;
+                        }
+                        let position = Duration::from_millis(ms);
+                        last_position = position;
+                        update_view(&this, cx, generation, |view, cx| {
+                            if view.position != position {
+                                view.position = position;
+                                cx.notify();
+                            }
+                        });
+                    }
+                    Ok(MvIpcEvent::Frame { request, slot, width, height, .. }) => {
+                        // 槽位必须尽快归还，即使这一帧属于已经过期的请求。
+                        let bytes = client
+                            .as_ref()
+                            .and_then(|client| client.copy_frame(slot, width, height));
+                        if let Some(client) = client.as_mut() {
+                            let _ = client.send(&MvIpcCommand::Ack { slot }).await;
+                        }
+                        if request != active_request {
+                            continue;
+                        }
+                        let Some(bytes) = bytes else { continue };
+                        let Some(image) = frame_to_image(width, height, bytes) else {
+                            continue;
+                        };
+                        let _ = this.update(cx, |view, cx| {
+                            if view.request_generation == generation {
+                                view.set_frame(image, cx);
+                            } else {
+                                cx.drop_image(image, None);
+                            }
                         });
                     }
                 }
             }
-            frame = next_frame(&mut frames) => {
-                let Some(frame) = frame else {
-                    frames = None;
-                    continue;
-                };
-                let Some(image) = frame_to_image(frame) else {
-                    continue;
-                };
-                let _ = this.update(cx, |view, cx| {
-                    if view.request_generation == generation {
-                        view.set_frame(image, cx);
-                    } else {
-                        cx.drop_image(image, None);
-                    }
-                });
-            }
-            _ = tick_or_pending(tick) => {
-                if !state.is_playing() {
-                    next_tick = None;
-                    continue;
-                }
-                let now = Instant::now();
-                if next_tick.is_some_and(|deadline| now < deadline) {
-                    continue;
-                }
-                next_tick = Some(now + POSITION_INTERVAL);
-                let Some(player) = player.as_ref() else { continue };
-                publish_position(
-                    &this,
-                    cx,
-                    generation,
-                    player,
-                    &mut last_position,
-                    &mut last_duration,
-                    &mut seek_target,
-                );
-            }
         }
+    }
+
+    release_client(&mut client, &mut events);
+}
+
+fn release_client(client: &mut Option<MvClient>, events: &mut Option<MvEventReceiver>) {
+    *events = None;
+    if let Some(client) = client.take() {
+        // shutdown 会等子进程退出；放到 tokio worker，UI 线程不阻塞。
+        runtime::handle().spawn(async move {
+            client.shutdown().await;
+        });
     }
 }
 
-fn publish_position(
-    this: &WeakEntity<MvPlayerView>,
-    cx: &mut AsyncApp,
-    generation: u64,
-    player: &MvVideoPlayer,
-    last_position: &mut Duration,
-    last_duration: &mut Duration,
-    seek_target: &mut Option<(Duration, Instant)>,
-) {
-    let raw_position = player.position().unwrap_or(*last_position);
-    let position = match *seek_target {
-        Some((target, until)) if Instant::now() < until => {
-            if raw_position.abs_diff(target) <= Duration::from_millis(400) {
-                *seek_target = None;
-                raw_position
-            } else {
-                target
-            }
-        }
-        Some(_) => {
-            *seek_target = None;
-            raw_position
-        }
-        None => raw_position,
-    };
-    let duration = player
-        .duration()
-        .unwrap_or(*last_duration)
-        .max(*last_duration);
-    if position == *last_position && duration == *last_duration {
-        return;
+async fn next_client_event(
+    receiver: &mut Option<MvEventReceiver>,
+) -> Option<Result<MvIpcEvent, String>> {
+    match receiver {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
     }
-    *last_position = position;
-    *last_duration = duration;
-    update_view(this, cx, generation, |view, cx| {
-        view.position = position;
-        view.duration = duration;
-        cx.notify();
-    });
+}
+
+fn to_millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 fn spawn_load(
@@ -2096,32 +2074,8 @@ fn report_failure(
     });
 }
 
-async fn next_event(
-    receiver: &mut Option<UnboundedReceiver<MvVideoEvent>>,
-) -> Option<MvVideoEvent> {
-    match receiver {
-        Some(receiver) => receiver.recv().await,
-        None => std::future::pending().await,
-    }
-}
-
-async fn next_frame(receiver: &mut Option<Receiver<MvVideoFrame>>) -> Option<MvVideoFrame> {
-    match receiver {
-        Some(receiver) => receiver.recv().await,
-        None => std::future::pending().await,
-    }
-}
-
-async fn tick_or_pending(timer: Option<Task<()>>) {
-    match timer {
-        Some(timer) => timer.await,
-        None => std::future::pending().await,
-    }
-}
-
-fn frame_to_image(frame: MvVideoFrame) -> Option<Arc<RenderImage>> {
-    let buffer =
-        image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(frame.width, frame.height, frame.bytes)?;
+fn frame_to_image(width: u32, height: u32, bytes: Vec<u8>) -> Option<Arc<RenderImage>> {
+    let buffer = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(width, height, bytes)?;
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
 }
 

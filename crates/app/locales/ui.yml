@@ -1144,6 +1144,9 @@ tray.repeat_all:
 tray.repeat_one:
   en: One
   zh-CN: 单曲
+tray.desktop_lyrics:
+  en: Desktop Lyrics
+  zh-CN: 桌面歌词
 tray.quit:
   en: Quit
   zh-CN: 退出
@@ -1391,6 +1394,12 @@ mv.error_empty_url:
 mv.error_no_resolution:
   en: No playable resolution is available for this MV.
   zh-CN: 该 MV 没有可用的清晰度。
+mv.error_helper_unavailable:
+  en: The MV playback component is unavailable. Restart the app and try again.
+  zh-CN: MV 播放组件不可用，请重启应用后重试。
+mv.error_helper_exited:
+  en: The MV playback component stopped unexpectedly.
+  zh-CN: MV 播放组件意外退出。
 mv.quality:
   en: Quality
   zh-CN: 清晰度

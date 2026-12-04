@@ -416,7 +416,7 @@ impl AppView {
             )
         };
 
-        let mut hero_copy = div().min_w_0().flex_1().v_flex().child(
+        let mut hero_copy = div().min_w_0().flex_1().v_flex().items_start().child(
             div()
                 .min_w_0()
                 .truncate()
@@ -433,6 +433,7 @@ impl AppView {
                 // 有真实艺人 ID 时才提供入口；头像由艺人详情补齐。
                 div()
                     .id("album-artist-link")
+                    .max_w_full()
                     .truncate()
                     .mt(px(HERO_ARTIST_GAP))
                     .text_size(m::text_px(if small { 12.0 } else { 15.0 }))
@@ -742,6 +743,7 @@ impl AppView {
                 id: album.id,
                 name: album.name.clone(),
                 artist: album.artist.name.clone(),
+                artist_id: album.artist.id,
                 cover_url: album.cover_url.clone().unwrap_or_default(),
                 track_count: album.track_count,
             });

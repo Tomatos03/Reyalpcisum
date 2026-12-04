@@ -1226,8 +1226,11 @@ impl super::AppView {
                         div()
                             .flex_1()
                             .min_w_0()
+                            .v_flex()
+                            .items_start()
                             .child(
                                 div()
+                                    .w_full()
                                     .truncate()
                                     .text_size(text(23.0))
                                     .font_weight(FontWeight(650.0))
@@ -1240,6 +1243,7 @@ impl super::AppView {
                                     div()
                                         .id("immersive-artist-link")
                                         .mt(px(6.0))
+                                        .max_w_full()
                                         .truncate()
                                         .text_size(text(13.0))
                                         .text_color(m::alpha(0xFFFFFF9E))
@@ -1270,6 +1274,7 @@ impl super::AppView {
                                 }
                                 _ => div()
                                     .mt(px(6.0))
+                                    .max_w_full()
                                     .truncate()
                                     .text_size(text(13.0))
                                     .text_color(m::alpha(0xFFFFFF9E))

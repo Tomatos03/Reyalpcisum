@@ -49,6 +49,8 @@ pub struct CatalogAlbum {
     pub id: u64,
     pub name: String,
     pub artist: String,
+    /// 首位艺人的 ID；`0` 表示接口未提供，无法跳转艺人页。
+    pub artist_id: u64,
     pub cover_url: String,
     /// 曲目数；`0` 表示接口未提供，不代表专辑为空。
     pub track_count: u64,
@@ -1070,10 +1072,16 @@ impl MusicService {
         let body: Value = decode(response.body)?;
         let mut albums = albums_from(&body, &["hotAlbums"]);
         let artist = text_at(&body, &["artist", "name"]);
-        if !artist.is_empty() {
+        let artist_id = nested(&body, &["artist", "id"])
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if !artist.is_empty() || artist_id != 0 {
             for album in &mut albums {
                 if album.artist.is_empty() {
                     album.artist = artist.clone();
+                }
+                if album.artist_id == 0 {
+                    album.artist_id = artist_id;
                 }
             }
         }
@@ -1736,6 +1744,26 @@ fn album_artist_name(item: &Value) -> String {
     item.get("album").map(album_artist_name).unwrap_or_default()
 }
 
+/// 与 [`album_artist_name`] 对称地读取首位艺人 ID；缺少时返回 `0`。
+fn album_artist_id(item: &Value) -> u64 {
+    if let Some(id) = nested(item, &["artist", "id"]).and_then(Value::as_u64) {
+        return id;
+    }
+    if let Some(id) = item.get("artist").and_then(Value::as_u64) {
+        return id;
+    }
+    if let Some(id) = item
+        .get("artists")
+        .and_then(Value::as_array)
+        .and_then(|artists| artists.first())
+        .and_then(|artist| artist.get("id"))
+        .and_then(Value::as_u64)
+    {
+        return id;
+    }
+    item.get("album").map(album_artist_id).unwrap_or(0)
+}
+
 fn first_bool(value: &Value, paths: &[&[&str]]) -> Option<bool> {
     paths
         .iter()
@@ -1784,6 +1812,7 @@ fn albums_from(body: &Value, path: &[&str]) -> Vec<CatalogAlbum> {
                     id: id_at(item, "id"),
                     name: text_at(item, &["name"]),
                     artist: album_artist_name(item),
+                    artist_id: album_artist_id(item),
                     cover_url: text_at(item, &["picUrl"]),
                     track_count: first_u64(item, &[&["size"], &["songCount"], &["trackCount"]]),
                 })
@@ -2286,6 +2315,17 @@ mod tests {
         assert!(albums[0].artist.is_empty());
         albums[0].artist = text_at(&body, &["artist", "name"]);
         assert_eq!(albums[0].artist, "Frank Ocean");
+    }
+
+    #[test]
+    fn album_artist_id_reads_object_array_and_missing_shapes() {
+        let object = serde_json::json!({"artist":{"id":27,"name":"Frank Ocean"}});
+        let array = serde_json::json!({"artists":[{"id":31,"name":"SZA"}]});
+        let missing = serde_json::json!({"artist":"Frank Ocean"});
+
+        assert_eq!(album_artist_id(&object), 27);
+        assert_eq!(album_artist_id(&array), 31);
+        assert_eq!(album_artist_id(&missing), 0);
     }
 
     #[test]

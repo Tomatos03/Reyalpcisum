@@ -10,8 +10,8 @@ use gpui::component::ActiveTheme;
 
 use gpui::{
     div, img, AnyElement, Context, ElementId, Entity, FontWeight, InteractiveElement as _,
-    IntoElement, ObjectFit, ParentElement as _, SharedString, Styled as _, StyledImage as _,
-    Window,
+    IntoElement, MouseButton, ObjectFit, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
 };
 use reyalpcisum_core::library::model::Song;
 
@@ -22,7 +22,7 @@ use super::super::metrics as m;
 use super::super::presentation::{cover_mark, SongRowCache};
 use gpui::px;
 
-use super::super::state::{AuthState, CollectionKind, NavPage};
+use super::super::state::{ArtistRef, AuthState, CollectionKind, NavPage};
 use super::super::{AppView, HomeLoadState};
 
 use crate::app::component::*;
@@ -76,6 +76,43 @@ fn recent_song_tile(
         t!("common.unknown_artist").into()
     } else {
         row.artist.clone()
+    };
+    let artist_element: AnyElement = match row.artist_id.filter(|_| !row.artist.is_empty()) {
+        Some(artist_id) => {
+            let artist_name = row.artist.to_string();
+            div()
+                .id(ElementId::Name(format!("{}-artist", row.key).into()))
+                .mt(px(4.0))
+                .max_w_full()
+                .truncate()
+                .text_size(m::text_px(10.0))
+                .text_color(cx.theme().muted_foreground)
+                .cursor_pointer()
+                .hover(|style| style.text_color(m::blue()))
+                .active(|style| style.opacity(0.7))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.go_to_artist(
+                        ArtistRef {
+                            id: artist_id,
+                            name: artist_name.clone(),
+                            avatar_url: String::new(),
+                        },
+                        cx,
+                    );
+                }))
+                .child(artist)
+                .into_any_element()
+        }
+        None => div()
+            .mt(px(4.0))
+            .w_full()
+            .truncate()
+            .text_size(m::text_px(10.0))
+            .text_color(cx.theme().muted_foreground)
+            .child(artist)
+            .into_any_element(),
     };
     let color = row.color;
     let mark = row.mark.clone();
@@ -135,6 +172,8 @@ fn recent_song_tile(
                     div()
                         .min_w_0()
                         .flex_1()
+                        .v_flex()
+                        .items_start()
                         .child(
                             div()
                                 .w_full()
@@ -143,15 +182,7 @@ fn recent_song_tile(
                                 .font_weight(FontWeight(650.0))
                                 .child(title),
                         )
-                        .child(
-                            div()
-                                .mt(px(4.0))
-                                .w_full()
-                                .truncate()
-                                .text_size(m::text_px(10.0))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(artist),
-                        ),
+                        .child(artist_element),
                 ),
         )
 }

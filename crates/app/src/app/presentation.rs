@@ -159,6 +159,7 @@ pub(super) struct SongRowView {
     pub key: SharedString,
     pub title: SharedString,
     pub artist: SharedString,
+    pub artist_id: Option<u64>,
     pub album: SharedString,
     pub duration: SharedString,
     pub thumbnail_url: Option<SharedString>,
@@ -178,6 +179,7 @@ fn song_row_view(prefix: &'static str, song: &Song) -> SongRowView {
         key: format!("{prefix}-{id}").into(),
         title: song.title().into(),
         artist: song.artist().into(),
+        artist_id: song.artist_id(),
         album: song.album().into(),
         duration: super::state::format_duration(song.duration()).into(),
         thumbnail_url: song
