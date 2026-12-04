@@ -492,33 +492,40 @@ impl WgpuContext {
     }
 
     /// 交互窗口的后端尝试顺序。默认先只建 Vulkan 实例：GL 后端会额外映射
-    /// Mesa 的 gallium/EGL（约 8-12MB），而实际渲染通常走 Vulkan；失败再回退。
+    /// Mesa 的 gallium/EGL，而实际渲染通常走 Vulkan；失败再回退。
     #[cfg(not(target_family = "wasm"))]
     pub fn preferred_backends() -> Vec<wgpu::Backends> {
-        let mut backends = Self::backends_from_env().unwrap_or_else(|| {
-            vec![
-                wgpu::Backends::VULKAN,
-                wgpu::Backends::GL,
-                wgpu::Backends::VULKAN | wgpu::Backends::GL,
-            ]
-        });
-        backends.dedup();
-        if backends.is_empty() {
-            backends.push(wgpu::Backends::VULKAN | wgpu::Backends::GL);
-        }
-        backends
+        Self::preferred_backends_with_source().0
     }
 
-    /// 显式设置了 `GPUI_WGPU_BACKENDS` 时返回对应后端列表；`auto` 或非法值返回 `None`。
+    /// 返回后端尝试顺序以及是否由 `GPUI_WGPU_BACKENDS` 显式指定。
+    /// 显式指定时没有自动回退，调用方应保留原来的软件 adapter 策略。
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn preferred_backends_with_source() -> (Vec<wgpu::Backends>, bool) {
+        match Self::backends_from_env() {
+            Some(backends) => (backends, true),
+            None => (
+                vec![
+                    wgpu::Backends::VULKAN,
+                    wgpu::Backends::GL,
+                    wgpu::Backends::VULKAN | wgpu::Backends::GL,
+                ],
+                false,
+            ),
+        }
+    }
+
+    /// 显式设置了有效的 `GPUI_WGPU_BACKENDS=vulkan|gl` 时返回对应后端列表；
+    /// `auto`、未设置或非法值返回 `None`，由调用方使用默认回退顺序。
     #[cfg(not(target_family = "wasm"))]
     fn backends_from_env() -> Option<Vec<wgpu::Backends>> {
         static WARNED: Once = Once::new();
         let value = std::env::var_os("GPUI_WGPU_BACKENDS")?;
         let value = value.to_string_lossy();
         match value.trim().to_ascii_lowercase().as_str() {
-            "auto" => None,
             "vulkan" => Some(vec![wgpu::Backends::VULKAN]),
             "gl" => Some(vec![wgpu::Backends::GL]),
+            "auto" => None,
             other => {
                 WARNED.call_once(|| {
                     eprintln!(
@@ -528,11 +535,6 @@ impl WgpuContext {
                 None
             }
         }
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn backends_env_is_set() -> bool {
-        std::env::var_os("GPUI_WGPU_BACKENDS").is_some()
     }
 
     pub fn check_compatible_with_surface(&self, surface: &wgpu::Surface<'_>) -> anyhow::Result<()> {

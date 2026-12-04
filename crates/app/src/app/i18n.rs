@@ -113,11 +113,19 @@ pub(crate) fn osd_hints() -> OsdHints {
 }
 
 #[cfg(test)]
+/// 全局 locale 是进程级状态；所有会修改/断言具体语言的测试都要串行。
+pub(crate) fn locale_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn choice_title_follows_global_locale() {
+        let _guard = locale_test_lock();
         let item = ChoiceItem::key(0u8, "theme.light");
         apply(LocaleChoice::En);
         assert_eq!(item.title(), "Light");

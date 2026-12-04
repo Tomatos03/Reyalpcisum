@@ -4,7 +4,7 @@
 //! 其余字段由 `serde` 忽略，避免把不稳定的完整接口结构写死。
 
 use ncm_api_rs::Query;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::library::model::Song;
@@ -117,7 +117,7 @@ impl From<&SongDetailsRequest> for Query {
 ///
 /// 从低到高排列；默认「极高」在非会员下也能获得较好质量，需要 VIP 的音质
 /// 由网易云自动降级或返回试听片段。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AudioQuality {
     Standard,
     Higher,
@@ -646,7 +646,7 @@ impl SongUrlData {
 }
 
 /// 已解析的播放地址与试听标记；UI 已持有地址时一并传给控制器，避免漏判。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedSongUrl {
     pub url: String,
     pub trial: bool,

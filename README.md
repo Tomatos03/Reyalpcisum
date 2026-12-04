@@ -68,7 +68,26 @@ Apple 灰背景 + 黑/灰文字 + Apple 蓝强调；去掉主色渐变和频谱�
 
 `cargo run -p reyalpcisum-app --release`；用 `/usr/bin/time -v` 与 `smaps_rollup` 记录 RSS；压缩图片缓存与列表渲染后复测。
 
-wgpu 默认只初始化 Vulkan，初始化失败时自动回退 GL（GL 后端会额外映射 Mesa 的 gallium/EGL，约 8–12MB）；可用 `GPUI_WGPU_BACKENDS=gl|vulkan` 强制测试，`REYALPCISUM_TRACE_WGPU=1` 打印最终选择的后端。
+wgpu 默认优先只初始化硬件 Vulkan；无可用硬件 Vulkan 时回退硬件 GL，最后才允许软件 adapter 兜底。GL 后端会额外映射 Mesa 的 gallium/EGL，部分驱动还会加载 libLLVM，实际内存请用 `smaps_rollup` 复测。可用 `GPUI_WGPU_BACKENDS=auto|vulkan|gl` 强制测试，`REYALPCISUM_TRACE_WGPU=1` 打印最终选择的后端。
+
+#### 进程拆分（默认）
+
+默认启动即为拆分架构：service 只保留托盘、播放、MPRIS、桌面歌词与单实例仲裁，主窗口在 `--ui` 子进程：
+
+```sh
+cargo run -p reyalpcisum-app --release
+```
+
+- 关闭窗口到托盘时 UI 子进程直接退出，Mesa/LLVM、wgpu、字体映射与全部 GUI 堆由内核回收；托盘再次显示窗口时 service 重新拉起子进程。
+- 播放状态、进度、音量、歌词与队列通过 `$XDG_RUNTIME_DIR/reyalpcisum/ui.sock` 同步；socket 仅同 UID 可连。
+- service 使用 `NoopTextSystem` 且 GPUI worker 固定为 2，不会把系统字体数据库映射进后台进程。
+- `REYALPCISUM_PERF=1` 会打印 `rss/anon/file/threads`（UI 每秒、service 每 5 秒），用于对比拆分前后；验收时确认 service 的 `/proc/<pid>/maps` 不含 `libLLVM`、`libgallium`、`libvulkan_radeon`、`libEGL`。
+
+本机 release 隔离冒烟（私有 D-Bus、无 OSD、未播放）：service RSS ≈ 33MB、14 线程，`maps` 不含 `libLLVM/libgallium/libvulkan/libEGL/libwayland`；播放解码后会随 GStreamer 编解码插件上升，但 GUI 部分在关闭窗口后仍会整体回收。
+
+线程数显式配置，不跟随核数：service tokio=3 / GPUI=2，UI tokio=6 / GPUI=6，阻塞池上限 16。16 核实测：12 个并发 SDK 请求在 4 worker 为 313ms、16 worker 为 278ms，4 是拐点，取 6 留余量；24 张 512² PNG 解码在 4/6/8/16 worker 下为 367/324/297/215ms，16 多占约 10MB，取 6 兼顾突发封面。
+
+`--service` 与 `--ui` 是内部进程入口，不需要手动组合调用。
 
 ### 9. MV 播放（MVP）
 

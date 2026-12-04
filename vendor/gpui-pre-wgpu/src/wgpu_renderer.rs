@@ -2537,15 +2537,19 @@ fn create_context_with_fallback<W>(
 where
     W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
 {
-    let candidates = WgpuContext::preferred_backends();
-    let explicit = WgpuContext::backends_env_is_set();
+    let (candidates, explicit) = WgpuContext::preferred_backends_with_source();
     let trace = std::env::var_os("REYALPCISUM_TRACE_WGPU")
         .is_some_and(|value| value.to_string_lossy() == "1");
     let mut failures = Vec::new();
     let mut last_error = None;
 
     for (index, backends) in candidates.iter().copied().enumerate() {
-        // RawWindowHandle 不保证 Copy，且失败实例的 surface 必须先于实例丢弃，
+        // 自动回退时前两次只接受硬件 adapter，最后组合尝试才允许软件渲染器兜底。
+        // 显式 GPUI_WGPU_BACKENDS=vulkan|gl 时没有回退，保留调用方的软件策略。
+        let reject_software_for_attempt =
+            reject_software || (!explicit && index + 1 < candidates.len());
+
+        // RawWindowHandle 不保证 Copy，且每次失败尝试都要释放旧实例与 surface，
         // 所以每次尝试都重新取 handle、重新建实例。
         let window_handle = window
             .window_handle()
@@ -2554,8 +2558,12 @@ where
             WgpuContext::instance_with_backends(Some(Box::new(window.clone())), backends);
         let attempt = (|| -> anyhow::Result<_> {
             let surface = create_surface(&instance, window_handle.as_raw())?;
-            let context =
-                WgpuContext::new_with_options(instance, &surface, compositor_gpu, reject_software)?;
+            let context = WgpuContext::new_with_options(
+                instance,
+                &surface,
+                compositor_gpu,
+                reject_software_for_attempt,
+            )?;
             Ok((surface, context))
         })();
 

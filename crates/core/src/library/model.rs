@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 /// 一首歌的纯数据表示；字段私有，只能通过构造器与读取器访问。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Song {
@@ -205,7 +207,7 @@ impl Playlist {
 }
 
 /// 一行歌词：时间点 + 文本。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LyricLine {
     time: Duration,
     text: String,
@@ -229,7 +231,7 @@ impl LyricLine {
 }
 
 /// 歌词按时间排序；`line_at` 取不晚于给定时刻的最后一行。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lyric {
     lines: Vec<LyricLine>,
 }

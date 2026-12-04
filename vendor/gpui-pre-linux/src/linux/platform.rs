@@ -122,8 +122,16 @@ impl LinuxCommon {
         let (main_sender, main_receiver) = PriorityQueueCalloopReceiver::new();
         let (power_sender, power_receiver) = calloop::channel::channel();
 
+        // 后台 service 永不创建窗口，不需要系统字体数据库；保留 CosmicTextSystem
+        // 会把全部 CJK 字体映射进 service 进程，抵消 GUI 子进程化的收益。
         #[cfg(any(feature = "wayland", feature = "x11"))]
-        let text_system = Arc::new(crate::linux::CosmicTextSystem::new("IBM Plex Sans"));
+        let text_system: Arc<dyn PlatformTextSystem> = if std::env::var_os("REYALPCISUM_SERVICE")
+            .is_some_and(|value| value.to_string_lossy() != "0")
+        {
+            Arc::new(gpui::NoopTextSystem::new())
+        } else {
+            Arc::new(crate::linux::CosmicTextSystem::new("IBM Plex Sans"))
+        };
         #[cfg(not(any(feature = "wayland", feature = "x11")))]
         let text_system = Arc::new(gpui::NoopTextSystem::new());
 

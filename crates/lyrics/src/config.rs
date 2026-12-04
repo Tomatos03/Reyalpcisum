@@ -87,6 +87,8 @@ static WINDOW_Y: AtomicI32 = AtomicI32::new(i32::MIN);
 
 static INIT: OnceLock<()> = OnceLock::new();
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
+/// UI 子进程不写配置文件：外观快照由 service 统一落盘，避免覆盖 OSD 位置等运行时状态。
+static PERSIST: AtomicBool = AtomicBool::new(true);
 /// 外观配置版本号：任何会改变渲染结果的 setter 都会递增并唤醒 OSD。
 /// 主循环比较版本号即可感知设置页改动，无需每个调用点单独推送命令。
 static REVISION: AtomicU32 = AtomicU32::new(0);
@@ -236,6 +238,9 @@ fn bump_revision() {
 
 fn save() {
     bump_revision();
+    if !PERSIST.load(Ordering::Acquire) {
+        return;
+    }
     let _guard = match SAVE_LOCK.lock() {
         Ok(guard) => guard,
         Err(_) => return,
@@ -301,6 +306,15 @@ pub(crate) fn color_test_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
+/// 控制本进程是否把设置写回磁盘。
+///
+/// 拆分模式下 UI 只修改本地原子值并把快照发给 service；唯一写盘方是 service，
+/// 否则 UI 的旧 `window_x/window_y` 会覆盖 OSD 刚保存的位置。
+/// 必须在任何 setter 之前调用。
+pub fn set_persist(value: bool) {
+    PERSIST.store(value, Ordering::Release);
+}
+
 pub fn font_size() -> f32 {
     ensure_init();
     FONT_SIZE.load(Ordering::Acquire) as f32
@@ -384,6 +398,20 @@ pub fn active_color() -> (u8, u8, u8, u8) {
 pub fn set_active_color(rgba: (u8, u8, u8, u8)) {
     ensure_init();
     ACTIVE_RGBA.store(pack_rgba(rgba), Ordering::Release);
+    save();
+}
+
+/// 一次性应用设置页快照。
+///
+/// 拆分进程后 UI 是唯一的外观写端，service 收到整份快照后只落盘一次；
+/// 拖动透明度滑块时避免每帧多次重写配置文件。
+/// OSD 位置/锁定/校准等运行时状态仍由 service 私有，不在此快照内。
+pub fn apply_appearance(theme: u8, opacity: u8, base: (u8, u8, u8, u8), active: (u8, u8, u8, u8)) {
+    ensure_init();
+    THEME.store(theme.min(2), Ordering::Release);
+    OPACITY.store(opacity.min(100), Ordering::Release);
+    BASE_RGBA.store(pack_rgba(base), Ordering::Release);
+    ACTIVE_RGBA.store(pack_rgba(active), Ordering::Release);
     save();
 }
 pub fn offset_ms() -> i32 {

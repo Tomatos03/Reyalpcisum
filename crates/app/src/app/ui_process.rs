@@ -1,0 +1,371 @@
+//! `--ui`：GUI 子进程。
+//!
+//! 播放、托盘、MPRIS 与桌面歌词都在 service 进程；这里只保留窗口所需的 GPUI
+//! 实体，通过 `$XDG_RUNTIME_DIR/reyalpcisum/ui.sock` 接收状态、发送命令。
+//! 关闭到托盘时本进程直接退出，Mesa/wgpu/字体映射与全部 GUI 堆由内核回收。
+
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use reyalpcisum_core::player::controller::PlayerControllerEvent;
+use tokio::sync::mpsc;
+
+use super::host::AppHost;
+use super::runtime;
+use super::service_ipc::{
+    self, PlayerStateIpc, ProgressIpc, ServiceEvent, UiCommand, PROTOCOL_VERSION,
+};
+use super::state::NavPage;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// service 在拉起本进程时附带的显示意图。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Launch {
+    pub token: Option<String>,
+    pub open_settings: bool,
+    pub close_dialog: bool,
+}
+
+impl Launch {
+    pub(crate) fn parse(args: &[String]) -> Self {
+        let mut launch = Self::default();
+        for arg in args {
+            if let Some(token) = arg.strip_prefix("--token=") {
+                launch.token = (!token.is_empty()).then(|| token.to_string());
+            } else if arg == "--settings" {
+                launch.open_settings = true;
+            } else if arg == "--close-dialog" {
+                launch.close_dialog = true;
+            }
+        }
+        launch
+    }
+}
+
+/// 首帧快照；窗口创建前先写入本地实体。
+pub(crate) struct Snapshot {
+    pub player: PlayerStateIpc,
+    pub progress: ProgressIpc,
+    pub volume: u32,
+    pub osd_enabled: bool,
+}
+
+/// UI 进程通往 service 的唯一写端。
+pub(crate) struct HostIpc {
+    outbound: mpsc::UnboundedSender<Outbound>,
+}
+
+enum Outbound {
+    Command(UiCommand),
+    /// 控制消息必须落盘后才能退出进程（Quit/Detach）。
+    Flush(UiCommand, std::sync::mpsc::SyncSender<()>),
+}
+
+impl HostIpc {
+    pub(crate) fn send(&self, command: UiCommand) {
+        let _ = self.outbound.send(Outbound::Command(command));
+    }
+
+    pub(crate) fn send_blocking(&self, command: UiCommand) {
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        if self.outbound.send(Outbound::Flush(command, ack_tx)).is_ok() {
+            let _ = ack_rx.recv_timeout(Duration::from_secs(1));
+        }
+    }
+
+    /// 窗口已创建；service 据此回复等待中的第二实例。
+    pub(crate) fn ready(&self) {
+        self.send(UiCommand::Ready);
+    }
+}
+
+pub(crate) struct Connection {
+    pub snapshot: Snapshot,
+    pub ipc: Arc<HostIpc>,
+    pub events: mpsc::UnboundedReceiver<ServiceEvent>,
+}
+
+/// 连接 service 并完成 Hello/Snapshot 握手。只在创建 GPUI 应用之前调用。
+pub(crate) fn connect() -> anyhow::Result<Connection> {
+    let path = service_ipc::socket_path()
+        .ok_or_else(|| anyhow::anyhow!("XDG_RUNTIME_DIR 不可用，无法连接 service"))?;
+
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    let mut stream = loop {
+        match std::os::unix::net::UnixStream::connect(&path) {
+            Ok(stream) => break stream,
+            Err(error) if Instant::now() >= deadline => {
+                return Err(anyhow::anyhow!("连接 service IPC 失败: {error}"))
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
+
+    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    service_ipc::write_frame_blocking(
+        &mut stream,
+        &UiCommand::Hello {
+            protocol: PROTOCOL_VERSION,
+        },
+    )?;
+    let snapshot = match service_ipc::read_frame_blocking::<_, ServiceEvent>(&mut stream)? {
+        Some(ServiceEvent::Snapshot {
+            player,
+            progress,
+            volume,
+            osd_enabled,
+        }) => Snapshot {
+            player,
+            progress,
+            volume,
+            osd_enabled,
+        },
+        _ => anyhow::bail!("service 未返回首帧快照"),
+    };
+    stream.set_read_timeout(None)?;
+    stream.set_nonblocking(true)?;
+
+    let stream = tokio::net::UnixStream::from_std(stream)?;
+    let (reader, writer) = tokio::io::split(stream);
+    let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+
+    spawn_writer(writer, outbound_rx);
+    spawn_socket_reader(reader, event_tx);
+
+    Ok(Connection {
+        snapshot,
+        ipc: Arc::new(HostIpc {
+            outbound: outbound_tx,
+        }),
+        events: event_rx,
+    })
+}
+
+fn spawn_writer(
+    mut writer: tokio::io::WriteHalf<tokio::net::UnixStream>,
+    mut outbound: mpsc::UnboundedReceiver<Outbound>,
+) {
+    runtime::handle().spawn(async move {
+        while let Some(message) = outbound.recv().await {
+            match message {
+                Outbound::Command(command) => {
+                    if service_ipc::write_frame(&mut writer, &command)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Outbound::Flush(command, ack) => {
+                    let result = service_ipc::write_frame(&mut writer, &command).await;
+                    let _ = ack.send(());
+                    if result.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn spawn_socket_reader(
+    mut reader: tokio::io::ReadHalf<tokio::net::UnixStream>,
+    events: mpsc::UnboundedSender<ServiceEvent>,
+) {
+    runtime::handle().spawn(async move {
+        loop {
+            match service_ipc::read_frame::<_, ServiceEvent>(&mut reader).await {
+                Ok(Some(event)) => {
+                    if events.send(event).is_err() {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+    });
+}
+
+/// 在 GPUI 前台循环里消费 service 事件；连接断开即退出 UI 进程。
+pub(crate) fn spawn_reader(
+    cx: &mut gpui::App,
+    host: AppHost,
+    mut events: mpsc::UnboundedReceiver<ServiceEvent>,
+) {
+    let task = cx.spawn(async move |cx| {
+        while let Some(event) = runtime::scope(events.recv()).await {
+            if !apply_event(&host, event, cx) {
+                break;
+            }
+        }
+        // service 已退出或 socket 断开：没有播放内核与托盘，窗口不应继续存在。
+        let _ = cx.update(|cx| cx.quit());
+    });
+    task.detach();
+}
+
+fn apply_event(host: &AppHost, event: ServiceEvent, cx: &mut gpui::AsyncApp) -> bool {
+    match event {
+        ServiceEvent::Snapshot {
+            player,
+            progress,
+            volume,
+            osd_enabled,
+        } => {
+            apply_player(host, player, cx);
+            apply_progress(host, progress, cx);
+            let _ = cx.update(|cx| {
+                host.volume
+                    .update(cx, |state, cx| state.apply_returned(volume, cx))
+            });
+            let _ = cx.update(|cx| {
+                host.shared.update(cx, |shared, cx| {
+                    if shared.osd_enabled() != osd_enabled {
+                        shared.set_osd_enabled(osd_enabled);
+                        cx.notify();
+                    }
+                })
+            });
+        }
+        ServiceEvent::Player(player) => apply_player(host, player, cx),
+        ServiceEvent::Progress(progress) => apply_progress(host, progress, cx),
+        ServiceEvent::Volume(volume) => {
+            let _ = cx.update(|cx| {
+                host.volume
+                    .update(cx, |state, cx| state.apply_returned(volume, cx))
+            });
+        }
+        ServiceEvent::OsdEnabled(enabled) => {
+            let _ = cx.update(|cx| {
+                host.shared.update(cx, |shared, cx| {
+                    if shared.osd_enabled() != enabled {
+                        shared.set_osd_enabled(enabled);
+                        cx.notify();
+                    }
+                })
+            });
+        }
+        ServiceEvent::Activate {
+            token,
+            open_settings,
+        } => activate_window(host, token, open_settings, cx),
+        ServiceEvent::ToggleLike => {
+            let view = host.active_view.lock().ok().and_then(|guard| guard.clone());
+            if let Some(view) = view {
+                let _ = cx.update(|cx| view.update(cx, |view, cx| view.toggle_like(cx)));
+            }
+        }
+        ServiceEvent::OpenCloseDialog => {
+            let _ = cx.update(|cx| host.open_close_dialog(cx));
+        }
+        ServiceEvent::Shutdown => return false,
+    }
+    true
+}
+
+fn apply_player(host: &AppHost, player: PlayerStateIpc, cx: &mut gpui::AsyncApp) {
+    // revision 单调递增；重复或旧快照直接丢弃。
+    let current = host.player_revision.load(Ordering::Acquire);
+    if player.revision != 0 && player.revision <= current {
+        return;
+    }
+    host.player_revision
+        .store(player.revision, Ordering::Release);
+
+    let mut notify_shared = false;
+    for event in &player.events {
+        let changed = cx.update(|cx| {
+            host.shared.update(cx, |shared, cx| {
+                let changed = shared.apply_playback_event(event);
+                if changed {
+                    cx.notify();
+                }
+                changed
+            })
+        });
+        notify_shared |= changed;
+
+        let view = host.active_view.lock().ok().and_then(|guard| guard.clone());
+        if let Some(view) = view {
+            let _ = cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    let changed = view.apply_playback_event(event, cx);
+                    // 根视图直接读 SharedState（播放条/播放状态），快照变化也必须重绘。
+                    if changed || notify_shared {
+                        cx.notify();
+                    }
+                })
+            });
+        }
+    }
+    if notify_shared {
+        let _ = cx.update(|cx| host.shared.update(cx, |_, cx| cx.notify()));
+    }
+}
+
+fn apply_progress(host: &AppHost, progress: ProgressIpc, cx: &mut gpui::AsyncApp) {
+    let _ = cx.update(|cx| {
+        host.progress.update(cx, |state, cx| {
+            let changed = state.apply(&PlayerControllerEvent::PositionChanged {
+                position: Duration::from_millis(progress.position_ms),
+            });
+            let changed = state.apply(&PlayerControllerEvent::DurationChanged {
+                duration: Duration::from_millis(progress.duration_ms),
+            }) || changed;
+            if changed {
+                cx.notify();
+            }
+        })
+    });
+}
+
+/// 托盘/第二实例激活：注入 token、聚焦主窗口，必要时切到设置页。
+fn activate_window(
+    host: &AppHost,
+    token: Option<String>,
+    open_settings: bool,
+    cx: &mut gpui::AsyncApp,
+) {
+    let view = host.active_view.lock().ok().and_then(|guard| guard.clone());
+    let Some(view) = view else {
+        return;
+    };
+    let _ = cx.update(|cx| {
+        view.update_in(cx, |view, window, cx| {
+            if let Some(token) = token {
+                window.set_activation_token(token);
+            }
+            window.activate_window();
+            view.focus_handle.focus(window, cx);
+            if open_settings {
+                view.go_to_view(NavPage::Profile, None, None, cx);
+            }
+        })
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn launch_args_round_trip() {
+        let launch = Launch::parse(&args(&["--token=abc123", "--settings", "--close-dialog"]));
+        assert_eq!(launch.token.as_deref(), Some("abc123"));
+        assert!(launch.open_settings);
+        assert!(launch.close_dialog);
+
+        let empty = Launch::parse(&args(&[]));
+        assert!(empty.token.is_none());
+        assert!(!empty.open_settings);
+        assert!(!empty.close_dialog);
+    }
+}

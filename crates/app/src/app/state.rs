@@ -347,6 +347,8 @@ pub struct PlayerSnapshot {
     /// 歌词生命周期；`lyric` 是它在 `Ready` 时的快照。
     lyric_state: LyricState,
     error: Option<String>,
+    /// 低频状态的单调版本号；IPC 用它跳过重复快照。
+    revision: u64,
 }
 
 impl PlayerSnapshot {
@@ -363,6 +365,7 @@ impl PlayerSnapshot {
             lyric: Arc::new(Lyric::default()),
             lyric_state: LyricState::Empty,
             error: None,
+            revision: 0,
         }
     }
 
@@ -409,6 +412,11 @@ impl PlayerSnapshot {
     /// 给渲染子实体一份廉价句柄，避免持有整个 SharedState 的借用跨越动画。
     pub fn lyric_arc(&self) -> Arc<Lyric> {
         self.lyric.clone()
+    }
+
+    /// 低频状态的单调版本号；只在 `apply` 真正改动快照时自增。
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// 播放控制器的唯一事件入口；返回快照是否真正发生变化。
@@ -497,6 +505,7 @@ impl PlayerSnapshot {
                 self.error = Some(message);
             }
         }
+        self.revision = self.revision.wrapping_add(1);
         true
     }
 }
@@ -1392,6 +1401,11 @@ impl SharedState {
         &self.player
     }
 
+    /// service 侧快照版本；UI 子进程据此跳过重复状态。
+    pub fn player_revision(&self) -> u64 {
+        self.player.revision()
+    }
+
     pub fn show_lyrics(&self) -> bool {
         self.show_lyrics
     }
@@ -1662,6 +1676,27 @@ mod tests {
         }
         assert_eq!(shared.player().song_id(), None);
         assert_eq!(shared.player().track(), None);
+    }
+
+    #[test]
+    fn player_revision_advances_only_on_real_changes() {
+        let mut player = PlayerSnapshot::new();
+        let start = player.revision();
+        // 高频事件不进入快照，也不应让 IPC 重发整份状态。
+        assert!(!player.apply(PlayerControllerEvent::PositionChanged {
+            position: Duration::from_secs(1),
+        }));
+        assert_eq!(player.revision(), start);
+
+        assert!(player.apply(PlayerControllerEvent::StateChanged {
+            state: PlaybackState::Playing,
+        }));
+        assert_eq!(player.revision(), start + 1);
+        // 重复值不算变化。
+        assert!(!player.apply(PlayerControllerEvent::StateChanged {
+            state: PlaybackState::Playing,
+        }));
+        assert_eq!(player.revision(), start + 1);
     }
 
     #[test]

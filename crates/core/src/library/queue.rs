@@ -2,8 +2,10 @@
 //!
 //! 这里只处理“队列的顺序与下一曲”，不碰播放器和网络。
 
+use serde::{Deserialize, Serialize};
+
 /// 循环模式决定播到末尾后的行为。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RepeatMode {
     /// 播完队列就停在最后一首。
     None,

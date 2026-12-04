@@ -41,7 +41,7 @@ const RETRY_DELAY: Duration = Duration::from_millis(50);
 pub struct ShowRequest {
     /// 启动器给出的 Wayland activation token；缺失时退回普通激活请求。
     pub token: Option<String>,
-    /// GPUI 任务调用 `show_main_window` 成功后发送；D-Bus 方法 await 它。
+    /// GPUI 任务在 UI 子进程发送 Ready 后发送；D-Bus 方法 await 它。
     pub ack: tokio::sync::oneshot::Sender<()>,
 }
 

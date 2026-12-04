@@ -366,6 +366,16 @@ pub fn set_theme(value: u8) {
     }
 }
 
+/// 一次性应用 UI 进程送来的外观快照，并立即重绘已开启的 OSD。
+pub fn apply_appearance(theme: u8, opacity: u8, base: (u8, u8, u8, u8), active: (u8, u8, u8, u8)) {
+    config::apply_appearance(theme, opacity, base, active);
+    if let Ok(slot) = OSD.lock() {
+        if let Some(osd) = slot.as_ref() {
+            osd.send(OsdCommand::RefreshTheme);
+        }
+    }
+}
+
 /// 右上角叉按钮点击后，OSD 线程只发通知，不直接操作 GPUI 实体。
 struct CloseSignal {
     tx: UnboundedSender<()>,

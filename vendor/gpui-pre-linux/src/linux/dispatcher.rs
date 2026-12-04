@@ -26,12 +26,30 @@ pub(crate) struct LinuxDispatcher {
 }
 
 const MIN_THREADS: usize = 2;
+/// 未显式指定 worker 数时 UI 的后台线程上限。
+/// 桌面 UI 的图片/资源解码在 4–8 线程后收益递减；兜底也不直接跟随 16/32 核。
+const DEFAULT_MAX_THREADS: usize = 8;
 
 impl LinuxDispatcher {
     pub fn new(main_sender: PriorityQueueCalloopSender<RunnableVariant>) -> Self {
         let (background_sender, background_receiver) = PriorityQueueReceiver::new();
-        let thread_count =
-            std::thread::available_parallelism().map_or(MIN_THREADS, |i| i.get().max(MIN_THREADS));
+        // 应用进程在 GPUI 初始化前显式设置 `REYALPCISUM_GPUI_WORKERS`；
+        // 未设置时才按 service/UI 的默认策略兜底。
+        let service_mode = std::env::var_os("REYALPCISUM_SERVICE")
+            .is_some_and(|value| value.to_string_lossy() != "0");
+        let thread_count = std::env::var("REYALPCISUM_GPUI_WORKERS")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .map(|value| value.clamp(1, 128))
+            .unwrap_or_else(|| {
+                if service_mode {
+                    MIN_THREADS
+                } else {
+                    std::thread::available_parallelism()
+                        .map_or(MIN_THREADS, |threads| threads.get())
+                        .clamp(MIN_THREADS, DEFAULT_MAX_THREADS)
+                }
+            });
 
         let mut background_threads = (0..thread_count)
             .map(|i| {

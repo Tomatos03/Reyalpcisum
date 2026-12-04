@@ -5,6 +5,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::library::model::Lyric;
 
 /// 播放内核向调用方返回的错误，消息可交给 UI 显示。
@@ -32,7 +34,7 @@ impl std::fmt::Display for PlayerError {
 impl std::error::Error for PlayerError {}
 
 /// 当前歌曲的展示信息，供 UI 与 MPRIS Metadata 使用。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct TrackInfo {
     id: u64,
@@ -94,7 +96,7 @@ impl TrackInfo {
 }
 
 /// 播放器对外暴露的状态。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlaybackState {
     /// 尚未加载任何媒体。
     Idle,
@@ -122,7 +124,7 @@ impl PlaybackState {
 ///
 /// 用状态而不是「空歌词」来区分「还在加载」和「确实没有歌词」，
 /// 让桌面歌词可以显示不同占位文案。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LyricState {
     /// 正在请求歌词。
     Loading,
@@ -135,7 +137,7 @@ pub enum LyricState {
 }
 
 /// 系统音频输出设备：`id` 传给 GStreamer sink 的 `device` 属性。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioDevice {
     pub id: String,
     /// 下拉框里的短名称。

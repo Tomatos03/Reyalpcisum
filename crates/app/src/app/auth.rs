@@ -128,6 +128,7 @@ impl AppView {
                                 eprintln!("Applying refreshed cookie failed: {error}");
                             } else {
                                 view.auth.session_refreshable = true;
+                                view.host.sync_session();
                             }
                             cx.notify();
                         }
@@ -560,6 +561,7 @@ impl AppView {
                 cx.notify();
                 return;
             }
+            self.host.sync_session();
         }
         self.invalidate_login_tasks();
         // 新账号不能沿用上一个账号的缓存资料。
@@ -657,6 +659,9 @@ mod tests {
 
     #[test]
     fn auth_errors_have_readable_copy() {
+        // 其他测试会临时切换全局 locale；这里锁定并显式用英文断言。
+        let _guard = crate::app::i18n::locale_test_lock();
+        crate::app::i18n::apply(crate::app::i18n::LocaleChoice::En);
         assert_eq!(
             describe_auth_error(&ServiceError::Api {
                 code: 502,

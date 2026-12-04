@@ -34,6 +34,8 @@ mod player;
 mod presentation;
 mod queue_store;
 pub mod runtime;
+pub(crate) mod service_ipc;
+pub(crate) mod service_process;
 mod settings_store;
 mod sidebar;
 pub mod single_instance;
@@ -42,6 +44,7 @@ pub mod state;
 pub mod theme;
 mod titlebar;
 mod tray;
+pub(crate) mod ui_process;
 mod views;
 mod volume;
 pub(crate) mod window_rounding;
@@ -676,7 +679,7 @@ impl AppView {
         });
         let stored = StoredSettings::load();
         // 播放请求由 core 服务发起，音质在服务层统一生效。
-        service.set_audio_quality(stored.audio_quality);
+        host.set_audio_quality(stored.audio_quality);
         let mv_output_device =
             Some(stored.output_device.clone()).filter(|device| !device.is_empty());
         let mv_player = cx.new(|cx| {
@@ -701,9 +704,9 @@ impl AppView {
                 }
             },
         );
-        let mv_active_for_release = host.mv_active.clone();
+        let mv_release_host = host.clone();
         let mv_release_subscription = cx.on_release(move |_, _| {
-            mv_active_for_release.store(false, std::sync::atomic::Ordering::Relaxed);
+            mv_release_host.set_mv_active(false);
         });
 
         let subscription =
@@ -834,9 +837,10 @@ impl AppView {
 
         let lyrics_theme_subscription = cx.subscribe(
             &lyrics_theme_select,
-            |_, _, event: &SelectEvent<SearchableVec<i18n::ChoiceItem<ThemeChoice>>>, cx| {
+            |this, _, event: &SelectEvent<SearchableVec<i18n::ChoiceItem<ThemeChoice>>>, cx| {
                 if let SelectEvent::Confirm(Some(value)) = event {
                     reyalpcisum_desktop_lyrics::set_theme(lyrics_theme_value(*value));
+                    this.host.sync_lyrics_config();
                     cx.notify();
                 }
             },
@@ -862,13 +866,14 @@ impl AppView {
                 .default_value(100.0 - reyalpcisum_desktop_lyrics::opacity() as f32)
         });
         let transparency_subscription =
-            cx.subscribe(&transparency_slider, |_, _, event: &SliderEvent, cx| {
+            cx.subscribe(&transparency_slider, |this, _, event: &SliderEvent, cx| {
                 let transparency = match event {
                     SliderEvent::Change(value) | SliderEvent::Release(value) => {
                         value.end().round().clamp(0.0, 100.0) as u8
                     }
                 };
                 reyalpcisum_desktop_lyrics::set_opacity(100u8.saturating_sub(transparency));
+                this.host.sync_lyrics_config();
                 cx.notify();
             });
 
@@ -881,18 +886,22 @@ impl AppView {
                 .default_value(rgba_to_hsla(reyalpcisum_desktop_lyrics::active_color()))
         });
         // Change(None) 表示清空，忽略即可：两个颜色始终有值，不做自动回退。
-        let base_color_subscription =
-            cx.subscribe(&base_color_picker, |_, _, event: &ColorPickerEvent, cx| {
+        let base_color_subscription = cx.subscribe(
+            &base_color_picker,
+            |this, _, event: &ColorPickerEvent, cx| {
                 if let ColorPickerEvent::Change(Some(color)) = event {
                     reyalpcisum_desktop_lyrics::set_base_color(hsla_to_rgba(*color));
+                    this.host.sync_lyrics_config();
                     cx.notify();
                 }
-            });
+            },
+        );
         let active_color_subscription = cx.subscribe(
             &active_color_picker,
-            |_, _, event: &ColorPickerEvent, cx| {
+            |this, _, event: &ColorPickerEvent, cx| {
                 if let ColorPickerEvent::Change(Some(color)) = event {
                     reyalpcisum_desktop_lyrics::set_active_color(hsla_to_rgba(*color));
+                    this.host.sync_lyrics_config();
                     cx.notify();
                 }
             },
@@ -943,7 +952,7 @@ impl AppView {
                 if let SelectEvent::Confirm(Some(value)) = event {
                     this.settings_ui.audio_quality = *value;
                     // 新音质对后续播放地址请求生效，正在播放的曲目不受影响。
-                    this.service.set_audio_quality(*value);
+                    this.host.set_audio_quality(*value);
                     this.save_settings();
                     cx.notify();
                 }
@@ -1313,9 +1322,7 @@ impl AppView {
         }
         // MV 与音乐不能同时出声；音乐保持停止，关闭 MV 后也不自动恢复。
         let _ = self.host.commands.send(PlayerControllerCommand::Stop);
-        self.host
-            .mv_active
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.host.set_mv_active(true);
         self.mv_open = true;
         self.mv_player
             .update(cx, |view, cx| view.open(id, window, cx));
@@ -1326,9 +1333,7 @@ impl AppView {
         if !self.mv_open {
             return;
         }
-        self.host
-            .mv_active
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.host.set_mv_active(false);
         self.mv_player.update(cx, |view, cx| view.close(window, cx));
         self.mv_open = false;
         if matches!(self.description_dialog, DescriptionDialog::Mv) {
@@ -1427,8 +1432,7 @@ impl AppView {
         self.library.reset();
         self.liked.reset();
         // 账号切换后立即清掉桌面歌词喜欢态；UI 从已清空的集合派生。
-        reyalpcisum_desktop_lyrics::set_liked(false);
-        self.host.tray_set_favorite(false);
+        self.host.set_liked(false);
         self.albums_revision += 1;
         self.discover.reset();
         self.catalog.reset();
@@ -4026,10 +4030,9 @@ impl AppView {
     fn sync_favorite(&mut self, song_id: Option<u64>) {
         let liked = favorite_for(song_id, &self.liked.song_ids);
         if reyalpcisum_desktop_lyrics::liked() != liked {
-            reyalpcisum_desktop_lyrics::set_liked(liked);
+            // 托盘“加入喜欢”在已收藏时置灰；窗口关闭时托盘保留最后一次状态。
+            self.host.set_liked(liked);
         }
-        // 托盘“加入喜欢”在已收藏时置灰；窗口关闭时托盘保留最后一次状态。
-        self.host.tray_set_favorite(liked);
     }
 
     fn play_library_song(&mut self, song_id: u64, cx: &mut Context<Self>) {
@@ -4555,6 +4558,8 @@ impl AppView {
         if let Err(error) = self.service.clear_cookie() {
             eprintln!("Clearing expired session failed: {error}");
         }
+        // service 持有自己的 MusicService；播放地址与歌词请求必须同步失效。
+        self.host.sync_session();
     }
 
     pub(super) fn go_to_view(
@@ -6132,11 +6137,6 @@ impl AppView {
         self.send_command(PlayerControllerCommand::TogglePlayPause);
     }
 
-    /// 托盘“加入喜欢”：没有当前歌曲时给出明确提示。
-    fn add_favorite(&mut self, cx: &mut Context<Self>) {
-        self.toggle_like(cx);
-    }
-
     /// 语言切换后输入框占位符不会随 render 重算，必须显式同步。
     fn sync_locale_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.new_playlist_input.update(cx, |state, cx| {
@@ -6346,7 +6346,7 @@ impl Render for AppView {
         let system_dark = window.appearance() == WindowAppearance::Dark;
         if self.settings_ui.applied_system_dark != Some(system_dark) {
             self.settings_ui.applied_system_dark = Some(system_dark);
-            reyalpcisum_desktop_lyrics::set_system_dark(system_dark);
+            self.host.set_system_dark(system_dark);
         }
 
         // 尺寸全部使用逻辑像素；窗口变大时通过响应式布局适配。

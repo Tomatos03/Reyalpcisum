@@ -8,6 +8,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
+
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -25,7 +27,7 @@ use crate::service::dto::{
 use crate::service::music::{MusicService, ServiceError};
 
 /// UI 或服务层向播放控制器提出的意图。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlayerControllerCommand {
     /// 用一组歌曲 ID 替换队列并开始播放第一首。
     PlayQueue {
@@ -92,7 +94,7 @@ pub enum PlayerControllerCommand {
 }
 
 /// 播放控制器向 UI 报告的变化。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlayerControllerEvent {
     /// 播放状态变化。
     StateChanged { state: PlaybackState },
