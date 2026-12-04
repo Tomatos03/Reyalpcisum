@@ -1,7 +1,7 @@
 //! 跨窗口长寿命宿主：播放控制器与托盘服务不随主窗口重建而停止。
 //!
-//! Wayland 上从托盘恢复窗口需要“新建窗口时消费 SNI 给出的 activation token”，
-//! 因此托盘点击会关闭旧窗口并重建；播放和托盘任务必须留在窗口之外。
+//! Wayland 上从托盘恢复窗口需要 activation token：已有窗口时注入 token 后激活，
+//! 窗口已关闭到托盘时重建；播放和托盘任务必须留在窗口之外。
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,6 +16,7 @@ use reyalpcisum_core::service::music::MusicService;
 
 use super::close_action::CloseAction;
 use super::close_dialog::{self, CloseDialogRequest};
+use super::single_instance::{self, ShowRequest};
 use super::state::{osd_frame, NavPage, ProgressState, SharedState};
 use super::volume::VolumeState;
 use super::{open_main_window, playback, runtime, tray, AppView};
@@ -38,6 +39,8 @@ pub struct AppHost {
     close_dialog_commands: UnboundedSender<CloseDialogRequest>,
     close_dialog_open: Arc<AtomicBool>,
     dialog_window: Arc<Mutex<Option<WindowId>>>,
+    /// D-Bus bus name 所有权；`quit` 最先释放它。
+    instance: Arc<single_instance::InstanceGuard>,
     tray: Arc<Mutex<tray::AppTray>>,
     /// OSD 开关或拖动预览变化时唤醒播放循环；`Notify` 自动合并连续唤醒。
     osd_wakeup: Arc<Notify>,
@@ -50,6 +53,8 @@ impl AppHost {
         service: MusicService,
         shared: Entity<SharedState>,
         progress: Entity<ProgressState>,
+        instance: Arc<single_instance::InstanceGuard>,
+        show_requests: Option<UnboundedReceiver<ShowRequest>>,
         cx: &mut App,
     ) -> Self {
         let active_view = Arc::new(Mutex::new(None));
@@ -71,6 +76,7 @@ impl AppHost {
             close_dialog_commands,
             close_dialog_open: Arc::new(AtomicBool::new(false)),
             dialog_window: Arc::new(Mutex::new(None)),
+            instance,
             tray,
             osd_wakeup: Arc::clone(&osd_wakeup),
             osd_epoch: Arc::clone(&osd_epoch),
@@ -91,6 +97,9 @@ impl AppHost {
         );
         spawn_tray(host.clone(), tray_rx, cx);
         spawn_close_dialog(host.clone(), close_dialog_rx, cx);
+        if let Some(requests) = show_requests {
+            spawn_instance_requests(host.clone(), requests, cx);
+        }
         if let Some(osd_close_rx) = reyalpcisum_desktop_lyrics::take_close_receiver() {
             spawn_osd_close(host.clone(), osd_close_rx, cx);
         }
@@ -204,8 +213,11 @@ impl AppHost {
         self.osd_wakeup.notify_one();
     }
 
-    /// 退出：先停托盘和 OSD，再结束进程。
+    /// 退出：先释放 bus name，再停托盘和 OSD，最后结束进程。
     pub fn quit(&self, cx: &mut App) {
+        // 第一优先：让新启动看到 name 已释放并成为新主实例，
+        // 而不是把请求交给正在死亡的实例。
+        self.instance.release();
         self.mv_active.store(false, Ordering::Relaxed);
         reyalpcisum_desktop_lyrics::disable();
         self.close_dialog_window(cx);
@@ -259,15 +271,17 @@ fn show_main_window(
 
     // 没有窗口，或 active_view 已失效：走与托盘一致的创建流程。
     let (handle, view) = open_main_window(cx, host.clone(), token)?;
-    if let Some(nav) = nav {
-        handle.update(cx, |_root, window, cx| {
-            view.update(cx, |view, cx| {
-                window.activate_window();
-                view.focus_handle.focus(window, cx);
+    handle.update(cx, |_root, window, cx| {
+        view.update(cx, |view, cx| {
+            // `open_main_window` 只是暂存 activation token；必须显式 activate，
+            // 否则 Wayland 不会消费它，从托盘恢复的新窗口无法获得焦点。
+            window.activate_window();
+            view.focus_handle.focus(window, cx);
+            if let Some(nav) = nav {
                 view.go_to_view(nav, None, None, cx);
-            });
-        })?;
-    }
+            }
+        });
+    })?;
     Ok(())
 }
 
@@ -432,6 +446,28 @@ fn spawn_close_dialog(
                 CloseAction::Quit => cx.update(|cx| host.quit(cx)),
                 CloseAction::Minimize => cx.update(|cx| host.close_main_window(cx)),
                 CloseAction::Ask => {}
+            }
+        }
+    });
+    keep_alive(task);
+}
+
+/// 第二次启动由桌面图标 exec 的进程把显示请求转交到这里。
+fn spawn_instance_requests(
+    host: AppHost,
+    mut requests: UnboundedReceiver<ShowRequest>,
+    cx: &mut App,
+) {
+    let task = cx.spawn(async move |cx| {
+        while let Some(request) = runtime::scope(requests.recv()).await {
+            match cx.update(|cx| show_main_window(&host, request.token, None, cx)) {
+                // 窗口确实显示后才回应 D-Bus，发起方据此决定是退出还是重试。
+                Ok(()) => {
+                    let _ = request.ack.send(());
+                }
+                Err(error) => {
+                    eprintln!("Show main window from second launch failed: {error}");
+                }
             }
         }
     });

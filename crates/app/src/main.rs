@@ -24,6 +24,27 @@ pub(crate) const PROJECT_URL: &str = "https://github.com/Tomatos03/Reyalpcisum";
 pub(crate) const PROJECT_AUTHOR: &str = "Tomatos03";
 
 fn main() {
+    // 单实例仲裁必须在创建 tokio runtime 之前：zbus 自己管理运行时，
+    // 第二实例只需转交请求后立刻退出。
+    let (instance, show_requests) = match app::single_instance::acquire() {
+        app::single_instance::Acquired::Primary(guard, requests) => {
+            (Arc::new(guard), Some(requests))
+        }
+        // 已通知运行中的实例显示窗口，本进程不再创建第二个托盘/播放器。
+        app::single_instance::Acquired::Forwarded => return,
+        app::single_instance::Acquired::Failed(error) => {
+            eprintln!("Reyalpcisum is already running but did not accept activation: {error}");
+            std::process::exit(1);
+        }
+        app::single_instance::Acquired::Unavailable(error) => {
+            eprintln!("Single instance unavailable: {error}");
+            (
+                Arc::new(app::single_instance::InstanceGuard::disabled()),
+                None,
+            )
+        }
+    };
+
     // SDK 使用 reqwest/tokio；在网络请求时保持 tokio 运行时上下文。
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -40,7 +61,7 @@ fn main() {
         .with_assets(gpui::assets::AllAssets)
         // Linux 默认最后一个窗口关闭即退出；托盘后台运行需要显式退出。
         .with_quit_mode(gpui::QuitMode::Explicit)
-        .run(|cx| {
+        .run(move |cx| {
             // locale 是 GPUI 响应式系统之外的全局状态，必须在组件与窗口创建前设好。
             app::i18n::apply(app::initial_locale());
             // 必须先 init，再创建任何 gpui-kit 组件 / 窗口。
@@ -61,7 +82,8 @@ fn main() {
             let service = app::restored_service();
             let shared = cx.new(|_| app::state::SharedState::new());
             let progress = cx.new(|_| app::state::ProgressState::new());
-            let host = app::host::AppHost::start(service, shared, progress, cx);
+            let host =
+                app::host::AppHost::start(service, shared, progress, instance, show_requests, cx);
 
             app::open_main_window(cx, host, None).expect("打开主窗口失败");
         });

@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=io.github.Tomatos03.Reyalpcisum
+Exec=@REYALPCISUM_BIN@

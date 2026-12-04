@@ -32,6 +32,7 @@ mod queue_store;
 pub mod runtime;
 mod settings_store;
 mod sidebar;
+pub mod single_instance;
 mod smooth_scroll;
 pub mod state;
 pub mod theme;
