@@ -9,7 +9,6 @@ use gpui::{
 use reyalpcisum_core::library::model::Song;
 use reyalpcisum_core::service::catalog::{CatalogAlbum, CatalogPlaylist, UserSummary};
 
-use super::super::metrics as m;
 use super::super::smooth_scroll::SmoothScroll;
 use super::super::state::{CollectionKind, FollowTarget, UserRef};
 use super::super::AppView;
@@ -88,7 +87,6 @@ fn virtual_cover_grid<T>(
     render_card: impl Fn(&AppView, &T, &mut Window, &mut Context<AppView>) -> AnyElement,
 ) -> AnyElement {
     let columns = spec.columns.max(1);
-    let max_width = spec.max_width;
     let row_heights = cover_grid_row_heights(
         items,
         columns,
@@ -114,10 +112,8 @@ fn virtual_cover_grid<T>(
                 .enumerate()
                 .filter(|(index, _)| visible_range.contains(index))
                 .map(|(_, chunk)| {
-                    let row_width = m::grid_width(chunk.len(), max_width, COVER_GRID_COMPACT_GAP);
                     h_flex()
-                        .w(px(row_width))
-                        .mx_auto()
+                        .w_full()
                         .min_w_0()
                         .items_start()
                         .gap(px(COVER_GRID_COMPACT_GAP))
@@ -380,10 +376,8 @@ pub(crate) fn virtual_album_grid(
                 .enumerate()
                 .filter(|(index, _)| visible_range.contains(index))
                 .map(|(_, chunk)| {
-                    let row_width = m::grid_width(chunk.len(), max_width, COVER_GRID_COMPACT_GAP);
                     h_flex()
-                        .w(px(row_width))
-                        .mx_auto()
+                        .w_full()
                         .min_w_0()
                         .items_start()
                         .gap(px(COVER_GRID_COMPACT_GAP))
@@ -442,10 +436,8 @@ pub(crate) fn virtual_discover_playlist_grid(
                 .enumerate()
                 .filter(|(index, _)| visible_range.contains(index))
                 .map(|(_, chunk)| {
-                    let row_width = m::grid_width(chunk.len(), max_width, COVER_GRID_COMPACT_GAP);
                     h_flex()
-                        .w(px(row_width))
-                        .mx_auto()
+                        .w_full()
                         .min_w_0()
                         .items_start()
                         .gap(px(COVER_GRID_COMPACT_GAP))
@@ -505,10 +497,8 @@ pub(crate) fn virtual_square_playlist_grid(
                 .enumerate()
                 .filter(|(index, _)| visible_range.contains(index))
                 .map(|(_, chunk)| {
-                    let row_width = m::grid_width(chunk.len(), max_width, COVER_GRID_COMPACT_GAP);
                     h_flex()
-                        .w(px(row_width))
-                        .mx_auto()
+                        .w_full()
                         .min_w_0()
                         .items_start()
                         .gap(px(COVER_GRID_COMPACT_GAP))

@@ -325,7 +325,6 @@ impl AppView {
                             m::grid_width(chunk.len(), recent_grid_metrics.card_width, m::GRID_GAP);
                         h_flex()
                             .w(px(row_width))
-                            .mx_auto()
                             .gap(px(m::GRID_GAP))
                             .children(
                                 chunk
@@ -381,11 +380,8 @@ impl AppView {
                     .enumerate()
                     .filter(|(index, _)| visible_range.contains(index))
                     .map(|(_, chunk)| {
-                        let row_width =
-                            m::grid_width(chunk.len(), card_width, COVER_GRID_COMPACT_GAP);
                         h_flex()
-                            .w(px(row_width))
-                            .mx_auto()
+                            .w_full()
                             .min_w_0()
                             .items_start()
                             .gap(px(COVER_GRID_COMPACT_GAP))
@@ -422,6 +418,7 @@ impl AppView {
                 cards: 3,
                 columns: album_columns,
                 card_width,
+                text_layout: CoverTextLayout::album(),
             },
             album_grid,
         );

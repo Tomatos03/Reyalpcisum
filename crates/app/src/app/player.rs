@@ -36,6 +36,11 @@ use super::{
 };
 use gpui::px;
 
+/// 播放条采用紧凑控件（隐藏曲目文字、缩小按钮）的窗口上限。
+const PLAYER_COMPACT_MAX_WIDTH: f32 = m::BREAKPOINT_PLAYER_COMPACT;
+/// 播放条展示队列等完整控件的最小窗口宽度。
+const PLAYER_WIDE_MIN_WIDTH: f32 = 1240.0;
+
 /// 音量图标四级：0 静音、1..=33 低、34..=66 中、67..=100 高。
 /// 播放条的水杯与沉浸页共用，保证同一个音量在两处显示相同状态。
 pub(super) fn volume_icon(volume: u32) -> IconName {
@@ -717,18 +722,21 @@ impl super::AppView {
             .unwrap_or('?')
             .to_string();
         let player_width = layout.viewport_width;
-        let icon_width = if player_width <= 800.0 { 52.2 } else { 57.6 };
+        // 三档：窄窗只保留封面、进度、传输与少量开关；中档显示文字与音量；
+        // 宽档再显示队列。阈值按“所有固定控件 + 最小进度条”能放下来定。
+        let compact_player = player_width <= PLAYER_COMPACT_MAX_WIDTH;
+        let wide_player = player_width >= PLAYER_WIDE_MIN_WIDTH;
+        let icon_width = if compact_player { 52.2 } else { 57.6 };
         // 三个区域等分播放条剩余空间，进度条只保留最小可读宽度。
-        let progress_min_width = if player_width <= 800.0 {
+        let progress_min_width = if compact_player {
             68.0
-        } else if player_width <= 900.0 {
-            80.0
-        } else {
+        } else if wide_player {
             140.0
+        } else {
+            80.0
         };
         // 开关按钮宽高比固定 0.9 : 1（58 × 64，紧凑模式 52.2 × 58）。
         let lyrics_switch_width = icon_width;
-        let compact_player = player_width <= 800.0;
         let artwork_width = if compact_player { 42.0 } else { 49.0 };
         let artwork_height = if compact_player { 48.0 } else { 49.0 };
 
@@ -864,10 +872,10 @@ impl super::AppView {
         // 中宽度时收窄基础宽度，避免挤压进度条。
         let transport_unit = if compact_player {
             18.0
-        } else if player_width <= 900.0 {
-            20.0
-        } else {
+        } else if wide_player {
             24.0
+        } else {
+            20.0
         };
         let transport_seek_width = transport_unit;
         let transport_side_width = transport_unit * 2.0;
@@ -884,30 +892,33 @@ impl super::AppView {
         let now_playing_height = if compact_player { 62.0 } else { 64.0 };
         let now_playing_pl = if compact_player { 6.0 } else { 7.0 };
         let now_playing_pr = if compact_player { 6.0 } else { 9.0 };
-        // 曲目卡片与进度条 grow 为 1:2：flex-basis 增加 15px 时，
-        // 卡片净增 10px，进度条同步让出 10px。Taffy 会把 flex-basis
-        // 下限到内边距之和，所以基准值要从内边距算起。
-        let now_playing_basis = px(now_playing_pl + now_playing_pr + 15.0);
-        let now_playing_min_width = if compact_player {
-            48.0
-        } else if player_width <= 1120.0 {
-            145.0
+        // 紧凑档只显示封面，固定宽度避免 flex 把空白卡片拉满整条；
+        // 中/宽档仍按 1:2 与进度条分配剩余空间。
+        let now_playing_basis = if compact_player {
+            px(88.0)
         } else {
+            px(now_playing_pl + now_playing_pr + 15.0)
+        };
+        let now_playing_min_width = if compact_player {
+            88.0
+        } else if wide_player {
             190.0
+        } else {
+            145.0
         };
         let time_width = if compact_player {
             39.0
-        } else if player_width <= 900.0 {
-            47.0
-        } else {
+        } else if wide_player {
             59.0
+        } else {
+            47.0
         };
         let time_padding = if compact_player {
             7.0
-        } else if player_width <= 900.0 {
-            9.0
-        } else {
+        } else if wide_player {
             13.0
+        } else {
+            9.0
         };
         let time_font_size = if compact_player { 9.0 } else { 10.0 };
         self.player_progress.update(cx, |view, cx| {
@@ -954,7 +965,8 @@ impl super::AppView {
             // Now playing
             .child(
                 div()
-                    .flex_1()
+                    .flex_grow(if compact_player { 0.0 } else { 1.0 })
+                    .flex_shrink(if compact_player { 0.0 } else { 1.0 })
                     .flex_basis(now_playing_basis)
                     .min_w(px(now_playing_min_width))
                     .h(px(now_playing_height))
@@ -1422,7 +1434,7 @@ impl super::AppView {
                     .ml_auto()
                     .items_center()
                     .gap(px(8.0))
-                    .when(!compact_player, |right| {
+                    .when(player_width > 640.0, |right| {
                         right.child(
                             self.volume_control.clone().cached(
                                 StyleRefinement::default()
@@ -1432,7 +1444,7 @@ impl super::AppView {
                             ),
                         )
                     })
-                    .when(player_width > 900.0, |right| {
+                    .when(wide_player, |right| {
                         right.child(transport_surface(
                             icon_width,
                             metrics::surface_control(),

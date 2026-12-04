@@ -580,7 +580,7 @@ impl AppView {
         let mut root = div()
             .v_flex()
             .w_full()
-            .max_w(px(980.0))
+            .max_w(px(m::DETAIL_MAX_WIDTH))
             .mx_auto()
             .child(hero)
             .child(
@@ -635,6 +635,7 @@ impl AppView {
                         cards: similar_grid.columns.max(1) * 2,
                         columns: similar_grid.columns,
                         card_width: similar_grid.card_width,
+                        text_layout: CoverTextLayout::song(),
                     },
                     similar_content,
                 ));

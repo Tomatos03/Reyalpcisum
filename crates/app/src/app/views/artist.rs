@@ -119,7 +119,7 @@ impl AppView {
         div()
             .v_flex()
             .w_full()
-            .max_w(px(980.0))
+            .max_w(px(m::DETAIL_MAX_WIDTH))
             .mx_auto()
             .child(body)
             .into_any_element()
@@ -499,6 +499,7 @@ impl AppView {
                         cards: album_grid.columns.max(1) * 2,
                         columns: album_grid.columns,
                         card_width: album_grid.card_width,
+                        text_layout: CoverTextLayout::album(),
                     },
                     div().into_any_element(),
                 ))
@@ -580,6 +581,7 @@ impl AppView {
                         cards: mv_grid.columns.max(1),
                         columns: mv_grid.columns,
                         card_width: mv_grid.card_width,
+                        text_layout: CoverTextLayout::album(),
                     },
                     div().into_any_element(),
                 ))
@@ -588,11 +590,9 @@ impl AppView {
 
         let card_width = mv_grid.card_width;
         let grid = div()
-            .w(px(mv_grid.width))
-            .mx_auto()
+            .w_full()
             .flex()
             .flex_wrap()
-            .justify_center()
             .gap(px(m::GRID_GAP))
             .children(self.artist.mvs.iter().map(|mv| {
                 let id = mv.id;

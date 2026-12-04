@@ -60,7 +60,7 @@ impl AppView {
                         div()
                             .v_flex()
                             .w_full()
-                            .max_w(px(340.0))
+                            .max_w(px(m::LOGIN_MAX_WIDTH))
                             .mx_auto()
                             .items_center()
                             .child(

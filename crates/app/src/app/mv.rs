@@ -47,6 +47,10 @@ const POSITION_INTERVAL: Duration = Duration::from_millis(100);
 
 const PAGE_PADDING_X: f32 = 48.0;
 const VIDEO_MAX_WIDTH: f32 = 980.0;
+/// 超宽窗口下放宽视频与相关推荐的内容宽度，避免两侧大面积留白。
+const VIDEO_MAX_WIDTH_LARGE: f32 = 1200.0;
+const VIDEO_LARGE_VIEWPORT: f32 = 1600.0;
+const MORE_COMPACT_VIEWPORT_MAX: f32 = 900.0;
 const VIDEO_MIN_WIDTH: f32 = 240.0;
 /// 视频高度最多占视口高度的比例，给下方标题与「更多视频」留出空间。
 const VIDEO_VIEWPORT_HEIGHT_RATIO: f32 = 0.72;
@@ -528,7 +532,12 @@ impl Render for MvPlayerView {
                 .into_any_element();
         }
         let available_width = (viewport.width.as_f32() - PAGE_PADDING_X * 2.0).max(0.0);
-        let video_width = px(VIDEO_MAX_WIDTH)
+        let max_video_width = if viewport.width.as_f32() >= VIDEO_LARGE_VIEWPORT {
+            VIDEO_MAX_WIDTH_LARGE
+        } else {
+            VIDEO_MAX_WIDTH
+        };
+        let video_width = px(max_video_width)
             .as_f32()
             .min(available_width)
             .min(viewport.height.as_f32() * VIDEO_VIEWPORT_HEIGHT_RATIO * 16.0 / 9.0)
@@ -1171,9 +1180,9 @@ impl MvPlayerView {
                     muted_text(t!("mv.more_empty").to_string())
                 } else {
                     // 窄窗口与主内容页保持一致：≤900 降到 4 列，≤800 降到 2 列。
-                    let max_columns = if viewport_width <= 800.0 {
+                    let max_columns = if viewport_width <= m::BREAKPOINT_SMALL {
                         2
-                    } else if viewport_width <= 900.0 {
+                    } else if viewport_width <= MORE_COMPACT_VIEWPORT_MAX {
                         4
                     } else {
                         MORE_COLUMNS_MAX

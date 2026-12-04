@@ -39,6 +39,8 @@ use super::volume::{ratio_from_y, VolumeDragSource, VolumeState};
 
 /// 竖向音量条的高度（HTML `.volume-range-control`）。
 const VOLUME_TRACK_HEIGHT: f32 = 92.0;
+/// 低于该高度时沉浸页收紧留白并允许滚动。
+const IMMERSIVE_SHORT_MAX_HEIGHT: f32 = 720.0;
 
 /// 活跃歌词换行时的一次平滑重定位；状态归 ImmersiveLyricsView 所有。
 #[derive(Clone, Copy)]
@@ -315,7 +317,7 @@ impl gpui::Render for ImmersiveLyricsView {
         self.smooth_scroll.update(cx, |smooth, _| {
             smooth.register_area("immersive-lyrics-lines", scroll);
         });
-        let narrow = window.viewport_size().width.as_f32() <= 900.0;
+        let narrow = window.viewport_size().width.as_f32() <= m::BREAKPOINT_IMMERSIVE_NARROW;
         let position = self.progress.read(cx).position();
         // 借用的 guard 必须在这里释放，后面 transition 需要可变 cx。
         let lyric = self.shared.read(cx).player().lyric_arc();
@@ -1013,10 +1015,12 @@ impl super::AppView {
         background: Hsla,
     ) -> impl IntoElement {
         let text = |value: f32| m::text_px(value);
-        // 参考稿 900px 断点：沉浸页从左右双栏改为上下堆叠。
-        let narrow = window.viewport_size().width.as_f32() <= 900.0;
+        let viewport_width = window.viewport_size().width.as_f32();
+        // 沉浸页三档：≤900 上下堆叠，901–1120 左右双栏紧凑版，更宽走完整版。
+        let narrow = viewport_width <= m::BREAKPOINT_IMMERSIVE_NARROW;
+        let medium = !narrow && viewport_width <= m::BREAKPOINT_IMMERSIVE_MEDIUM;
         // 窗口高度不足时收紧留白并允许滚动，避免宽屏布局被裁切。
-        let short = window.viewport_size().height.as_f32() < 720.0;
+        let short = window.viewport_size().height.as_f32() < IMMERSIVE_SHORT_MAX_HEIGHT;
         let fullscreen_tooltip = if window.is_fullscreen() {
             t!("immersive.exit_fullscreen").to_string()
         } else {
@@ -1049,14 +1053,16 @@ impl super::AppView {
             .map(|c| c.to_string())
             .unwrap_or_default();
 
-        // 封面：对齐 HTML 生成图的 400×400 构图（圆环 75%/47%，字 96px）。
+        // 封面：窄屏固定 400，中档收到 320，宽屏按高度在 240–400 之间适配。
         let art_side = px(if narrow {
             400.0
+        } else if medium {
+            320.0
         } else {
             (window.viewport_size().height.as_f32() * 0.56).clamp(240.0, 400.0)
         });
-        // 左栏宽 minmax(330, 440)，封面自身限宽 400 并居中。
-        let column_width = px((art_side.as_f32() + 40.0).min(440.0));
+        // 左栏宽 minmax(330, 440)；中档收窄到 360，给歌词列留出空间。
+        let column_width = px((art_side.as_f32() + 40.0).min(if medium { 360.0 } else { 440.0 }));
         let ring = |fraction: f32, opacity: u32| -> AnyElement {
             div()
                 .absolute()
@@ -1194,7 +1200,11 @@ impl super::AppView {
                 cx,
             ));
 
-        let gap = px(if narrow || short { 48.0 } else { 64.0 });
+        let gap = px(if narrow || medium || short {
+            48.0
+        } else {
+            64.0
+        });
         let left = div()
             .flex_shrink_0()
             // 对齐 HTML 网格第一列 minmax(330px, 440px)：封面/信息 400 居中。
@@ -1497,7 +1507,13 @@ impl super::AppView {
         // 外层负责把限宽的内容块水平居中（相当于 HTML `margin: 0 auto`）。
         let mut content = div()
             .w_full()
-            .max_w(px(if narrow { 430.0 } else { 1160.0 }))
+            .max_w(px(if narrow {
+                430.0
+            } else if medium {
+                1000.0
+            } else {
+                1160.0
+            }))
             .flex();
         content = if narrow {
             content
@@ -1535,7 +1551,13 @@ impl super::AppView {
             })
             .when(!(narrow || short), |el| el.overflow_hidden())
             // 对齐 HTML `.now-playing-overlay` 的水平内边距；里面的 1160 区块自己居中。
-            .px(px(if narrow { 20.0 } else { 48.0 }))
+            .px(px(if narrow {
+                20.0
+            } else if medium {
+                40.0
+            } else {
+                48.0
+            }))
             .bg(background)
             .text_color(m::immersive_text())
             // 遮住标题栏/侧边栏/内容/播放条，避免点击穿透到背后。

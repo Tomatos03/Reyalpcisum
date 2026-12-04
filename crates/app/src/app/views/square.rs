@@ -158,6 +158,7 @@ impl AppView {
                 cards: 6,
                 columns: grid_metrics.columns,
                 card_width: grid_metrics.card_width,
+                text_layout: CoverTextLayout::playlist(),
             },
             body.into_any_element(),
         );

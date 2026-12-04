@@ -364,7 +364,7 @@ impl AppView {
             .v_flex()
             .w_full()
             // 设置页保持紧凑的阅读宽度，避免控件被拉到超长行尾。
-            .max_w(px(760.0))
+            .max_w(px(m::PROFILE_MAX_WIDTH))
             .mx_auto()
             .child(heading(cx, layout, None, &t!("settings.title"), None, None))
             .child(

@@ -160,6 +160,7 @@ impl AppView {
                     cards: 6,
                     columns: grid_metrics.columns,
                     card_width: grid_metrics.card_width,
+                    text_layout: CoverTextLayout::album(),
                 },
                 grid,
             )
@@ -596,7 +597,7 @@ impl AppView {
         let mut root = div()
             .v_flex()
             .w_full()
-            .max_w(px(980.0))
+            .max_w(px(m::DETAIL_MAX_WIDTH))
             .mx_auto()
             .child(hero)
             .child(
@@ -666,6 +667,7 @@ impl AppView {
                         cards: related_grid.columns * 2,
                         columns: related_grid.columns,
                         card_width: related_grid.card_width,
+                        text_layout: CoverTextLayout::album(),
                     },
                     related_content,
                 ));

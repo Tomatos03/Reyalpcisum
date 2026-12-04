@@ -117,6 +117,7 @@ impl AppView {
                     cards: layout.cover_grid(m::DETAIL_MAX_WIDTH).columns * 2,
                     columns: layout.cover_grid(m::DETAIL_MAX_WIDTH).columns,
                     card_width: layout.cover_grid(m::DETAIL_MAX_WIDTH).card_width,
+                    text_layout: CoverTextLayout::album(),
                 },
                 div().into_any_element(),
             ),
@@ -125,7 +126,7 @@ impl AppView {
         div()
             .v_flex()
             .w_full()
-            .max_w(px(980.0))
+            .max_w(px(m::DETAIL_MAX_WIDTH))
             .mx_auto()
             .child(body)
             .into_any_element()
@@ -398,6 +399,7 @@ impl AppView {
                         cards: columns * 2,
                         columns,
                         card_width: playlist_grid.card_width,
+                        text_layout: CoverTextLayout::playlist(),
                     },
                     div().into_any_element(),
                 ))
@@ -547,6 +549,7 @@ impl AppView {
                         cards: columns * 2,
                         columns,
                         card_width,
+                        text_layout: CoverTextLayout::album(),
                     },
                     div().into_any_element(),
                 ))

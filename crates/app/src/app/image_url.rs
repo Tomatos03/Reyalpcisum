@@ -1,20 +1,20 @@
 //! 按显示尺寸向网易云 CDN 请求封面/头像缩略图。
 //!
-//! 接口返回的封面常见为 1500×1500，而 UI 最大只显示约 220px；直接按源图
+//! 接口返回的封面常见为 1500×1500，而 UI 最大只显示约 240–400px；直接按源图
 //! 解码会占 8.5 MiB/张，并很快撑爆有界图片缓存的字节预算。`?param=WxH`
-//! 让服务端返回刚好够显示的版本，画质在 2× 像素密度下基本无损。
+//! 让服务端返回刚好够显示的版本，兼顾 2× 像素密度与解码内存。
 
-const AVATAR_PX: u32 = 160;
+const AVATAR_PX: u32 = 240;
 const ROW_PX: u32 = 120;
-const CARD_PX: u32 = 200;
-const HERO_PX: u32 = 420;
-const BACKDROP_PX: u32 = 800;
-const MV_COVER_WIDTH: u32 = 480;
-const MV_COVER_HEIGHT: u32 = 270;
-const MV_HERO_WIDTH: u32 = 960;
-const MV_HERO_HEIGHT: u32 = 540;
+const CARD_PX: u32 = 320;
+const HERO_PX: u32 = 640;
+const BACKDROP_PX: u32 = 1200;
+const MV_COVER_WIDTH: u32 = 600;
+const MV_COVER_HEIGHT: u32 = 338;
+const MV_HERO_WIDTH: u32 = 1280;
+const MV_HERO_HEIGHT: u32 = 720;
 
-/// 头像（标题栏 29px、设置页 46px、首页 66px）。
+/// 头像（标题栏 29px、设置页 46px、首页 66px；2× 下最高约 240px）。
 pub(crate) fn avatar(url: impl AsRef<str>) -> String {
     thumbnail(url, AVATAR_PX)
 }
@@ -24,28 +24,27 @@ pub(crate) fn row(url: impl AsRef<str>) -> String {
     thumbnail(url, ROW_PX)
 }
 
-/// 专辑/歌单卡片封面（约 112px 高的卡片）。
+/// 专辑/歌单卡片封面（最多约 240px，2× 约 480px）。
 pub(crate) fn card(url: impl AsRef<str>) -> String {
     thumbnail(url, CARD_PX)
 }
 
-/// 专辑/歌单详情与沉浸式播放页的大图（最大约 220–420px）。
+/// 专辑/歌单详情与沉浸式播放页的大图（最大约 400px，2× 约 800px）。
 pub(crate) fn hero(url: impl AsRef<str>) -> String {
     thumbnail(url, HERO_PX)
 }
 
-/// 整卡背景/横幅底图：铺满约 980px 宽的内容区；800px 在 1x 下足够，
-/// 同时显著降低解码与纹理内存。
+/// 整卡背景/横幅底图：铺满最宽约 2080px 的网格页；1200px 控制解码内存。
 pub(crate) fn backdrop(url: impl AsRef<str>) -> String {
     thumbnail(url, BACKDROP_PX)
 }
 
-/// MV 卡片封面：16:9，约 480×270。
+/// MV 卡片封面：16:9，约 600×338。
 pub(crate) fn mv_cover(url: impl AsRef<str>) -> String {
     thumbnail_size(url, MV_COVER_WIDTH, MV_COVER_HEIGHT)
 }
 
-/// MV 播放层加载前的大封面：16:9，约 960×540。
+/// MV 播放层加载前的大封面：16:9，约 1280×720。
 pub(crate) fn mv_hero(url: impl AsRef<str>) -> String {
     thumbnail_size(url, MV_HERO_WIDTH, MV_HERO_HEIGHT)
 }
@@ -137,13 +136,25 @@ mod tests {
 
     #[test]
     fn tier_helpers_use_display_sizes() {
-        assert_eq!(avatar(COVER), format!("{COVER}?param=160y160"));
-        assert_eq!(row(COVER), format!("{COVER}?param=120y120"));
-        assert_eq!(card(COVER), format!("{COVER}?param=200y200"));
-        assert_eq!(hero(COVER), format!("{COVER}?param=420y420"));
-        assert_eq!(backdrop(COVER), format!("{COVER}?param=800y800"));
-        assert_eq!(mv_cover(COVER), format!("{COVER}?param=480y270"));
-        assert_eq!(mv_hero(COVER), format!("{COVER}?param=960y540"));
+        assert_eq!(
+            avatar(COVER),
+            format!("{COVER}?param={AVATAR_PX}y{AVATAR_PX}")
+        );
+        assert_eq!(row(COVER), format!("{COVER}?param={ROW_PX}y{ROW_PX}"));
+        assert_eq!(card(COVER), format!("{COVER}?param={CARD_PX}y{CARD_PX}"));
+        assert_eq!(hero(COVER), format!("{COVER}?param={HERO_PX}y{HERO_PX}"));
+        assert_eq!(
+            backdrop(COVER),
+            format!("{COVER}?param={BACKDROP_PX}y{BACKDROP_PX}")
+        );
+        assert_eq!(
+            mv_cover(COVER),
+            format!("{COVER}?param={MV_COVER_WIDTH}y{MV_COVER_HEIGHT}")
+        );
+        assert_eq!(
+            mv_hero(COVER),
+            format!("{COVER}?param={MV_HERO_WIDTH}y{MV_HERO_HEIGHT}")
+        );
     }
 
     #[test]

@@ -42,7 +42,9 @@ mod views;
 mod volume;
 pub(crate) mod window_rounding;
 
-use gpui::base::{h_flex, transition, Easing, StyledExt as _, Transition};
+use gpui::base::{
+    h_flex, transition, transition_with_status, Easing, MotionStatus, StyledExt as _, Transition,
+};
 use gpui::component::color_picker::{ColorPickerEvent, ColorPickerState};
 use gpui::component::input::{Input, InputEvent, InputState};
 use gpui::component::scroll::{Scrollbar, ScrollbarAxis};
@@ -476,6 +478,8 @@ pub struct AppView {
     navigation: NavigationState,
     /// 设置页与外观偏好，含各跨帧控件状态。
     settings_ui: SettingsUiState,
+    /// 侧栏动画结束后的稳定宽度；动画期间页面布局使用更窄的内容宽度。
+    sidebar_settled_width: f32,
     /// 滚轮补间状态，由独立 Entity 驱动，不触发主视图重建。
     smooth_scroll: Entity<smooth_scroll::SmoothScroll>,
 
@@ -1232,6 +1236,7 @@ impl AppView {
                 audio_quality,
                 close_preference,
             },
+            sidebar_settled_width: 0.0,
             smooth_scroll,
             shared,
             service,
@@ -6331,17 +6336,15 @@ impl Render for AppView {
         layout.compact_list = self.setting_enabled("settings-compact");
         // 侧边栏折叠：窄窗口自动紧凑，宽窗口由设置项决定；自动折叠不写回设置。
         let sidebar_collapsed = self.setting_enabled("settings-sidebar-collapsed");
-        // 页面几何使用未动画的侧栏宽度：折叠/展开过程中列数与行高保持稳定，
-        // 只有标题栏/侧栏/播放条跟随动画宽度。
-        let page_layout = layout.clone();
+        let sidebar_base_width = layout.sidebar_width;
         let sidebar_target_width = if sidebar_collapsed {
             metrics::SIDEBAR_COLLAPSED_WIDTH
         } else {
-            layout.sidebar_width
+            sidebar_base_width
         };
         // 直接对侧栏宽度做过渡：窗口跨过断点触发自动紧凑时也走同一条 320ms
         // 动画，而不是瞬间从 205 跳到 81。
-        layout.sidebar_width = transition(
+        let sidebar_motion = transition_with_status(
             ("sidebar-width", "value"),
             sidebar_target_width,
             Transition::new(Duration::from_millis(320)).easing(Easing::CubicBezier {
@@ -6353,6 +6356,30 @@ impl Render for AppView {
             window,
             cx,
         );
+        layout.sidebar_width = sidebar_motion.value;
+        let sidebar_animating = matches!(
+            sidebar_motion.status,
+            MotionStatus::Running | MotionStatus::Delayed
+        );
+        // 动画期间页面使用“更窄的内容宽度”（即更大的侧栏），避免实际内容区
+        // 还没展开时网格先按最终宽度计算而溢出；动画结束后再切到目标宽度。
+        let previous_settled_width = if self.sidebar_settled_width > 0.0 {
+            self.sidebar_settled_width
+        } else {
+            sidebar_base_width
+        };
+        let page_sidebar_width = if sidebar_animating {
+            previous_settled_width.max(sidebar_base_width)
+        } else {
+            sidebar_target_width
+        };
+        if !sidebar_animating {
+            self.sidebar_settled_width = sidebar_target_width;
+        }
+        let mut page_layout = layout.clone();
+        page_layout.sidebar_width = page_sidebar_width;
+        // 折叠后内容区会变宽，页面的紧凑断点要按实际生效的侧栏宽度重算。
+        page_layout.small = page_layout.content_width() < metrics::PAGE_SMALL_MAX_WIDTH;
         // 文字/徽标透明度：紧凑档 81 为 0，中档 205 及以上为 1。
         let sidebar_expanded = ((layout.sidebar_width - metrics::SIDEBAR_COMPACT_WIDTH)
             / (metrics::SIDEBAR_MEDIUM_WIDTH - metrics::SIDEBAR_COMPACT_WIDTH))

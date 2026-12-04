@@ -22,7 +22,7 @@ pub struct Layout {
     pub content_padding_bottom: f32,
     /// 悬浮播放条的当前高度（逻辑像素），内容留白由它派生。
     pub player_bar_height: f32,
-    /// 窄窗口（≤800）时切到单列/精简版式，对齐参考稿的媒体查询。
+    /// 窄内容区使用紧凑 hero/单列版式；由内容宽度而非窗口宽度决定。
     pub small: bool,
     /// 用户设置：曲目列表使用紧凑行高。只影响列表密度，不缩放版式。
     pub compact_list: bool,
@@ -44,51 +44,58 @@ impl Layout {
         self.content_width().min(max_content_width.max(0.0))
     }
 
-    /// 封面/歌单/快捷入口网格：固定卡片宽度，列数由可用宽度推导。
+    /// 封面/歌单/快捷入口网格：按最小卡片宽度推导列数，再把剩余宽度均分给卡片。
     pub fn cover_grid(&self, max_content_width: f32) -> GridMetrics {
-        GridMetrics::fit(
-            self.content_width_capped(max_content_width),
-            COVER_CARD_WIDTH,
-            GRID_MAX_COLUMNS,
-        )
+        let content = self.content_width_capped(max_content_width);
+        // 窄内容区的最小卡片更小，让最小窗口也能放下 3 列。
+        let min_card_width = if content < COVER_NARROW_MIN_CARD_MAX_WIDTH {
+            COVER_MIN_CARD_WIDTH_NARROW
+        } else {
+            COVER_MIN_CARD_WIDTH
+        };
+        GridMetrics::fit(content, min_card_width, GRID_MAX_COLUMNS)
     }
 
-    /// MV 网格：16:9 卡片比封面更宽，使用独立卡片 token。
+    /// MV 网格：16:9 卡片比封面更宽，使用独立最小卡片宽度。
     pub fn mv_grid(&self, max_content_width: f32) -> GridMetrics {
         GridMetrics::fit(
             self.content_width_capped(max_content_width),
-            MV_CARD_WIDTH,
+            MV_MIN_CARD_WIDTH,
             GRID_MAX_COLUMNS,
         )
     }
 
-    /// 按窗口尺寸计算版式。抽成纯函数方便验证参考稿的各个断点。
+    /// 按窗口尺寸计算版式。抽成纯函数方便验证断点。
     pub fn from_size(viewport_width: f32, fullscreen: bool) -> Self {
-        let compact_sidebar = viewport_width <= 900.0;
-        let small_window = viewport_width <= 800.0;
+        let chrome_small = viewport_width <= BREAKPOINT_SMALL;
+        let compact_sidebar = viewport_width <= BREAKPOINT_COMPACT_SIDEBAR;
+        let medium_sidebar = viewport_width <= BREAKPOINT_MEDIUM_SIDEBAR;
+        let sidebar_width = if compact_sidebar {
+            SIDEBAR_COMPACT_WIDTH
+        } else if medium_sidebar {
+            SIDEBAR_MEDIUM_WIDTH
+        } else {
+            SIDEBAR_WIDE_WIDTH
+        };
+        let content_padding_x = if chrome_small {
+            18.0
+        } else if compact_sidebar {
+            25.0
+        } else if medium_sidebar {
+            34.0
+        } else {
+            48.0
+        };
+        let content_width = (viewport_width - sidebar_width - 2.0 * content_padding_x).max(0.0);
         let player_bar_height = player_bar_height(viewport_width);
 
         Self {
             fullscreen,
             viewport_width,
-            sidebar_width: if compact_sidebar {
-                SIDEBAR_COMPACT_WIDTH
-            } else if viewport_width <= 1120.0 {
-                SIDEBAR_MEDIUM_WIDTH
-            } else {
-                SIDEBAR_WIDE_WIDTH
-            },
-            titlebar_height: if small_window { 50.0 } else { 54.0 },
-            content_padding_x: if small_window {
-                18.0
-            } else if compact_sidebar {
-                25.0
-            } else if viewport_width <= 1120.0 {
-                34.0
-            } else {
-                48.0
-            },
-            content_padding_top: if small_window {
+            sidebar_width,
+            titlebar_height: if chrome_small { 50.0 } else { 54.0 },
+            content_padding_x,
+            content_padding_top: if chrome_small {
                 25.0
             } else if compact_sidebar {
                 30.0
@@ -98,7 +105,9 @@ impl Layout {
             // 底部留白永远跟着播放条走，避免悬浮条盖住最后一行内容。
             content_padding_bottom: player_bar_height + PLAYER_BOTTOM_GAP,
             player_bar_height,
-            small: small_window,
+            // 页面是否走紧凑版式由内容宽度决定，而不是窗口宽度：
+            // 侧栏展开后窗口变宽不代表内容区变宽。
+            small: content_width < PAGE_SMALL_MAX_WIDTH,
             compact_list: false,
         }
     }
@@ -112,36 +121,61 @@ impl Layout {
 /// 播放条与内容区底部之间的固定安全间距（逻辑像素）。
 pub const PLAYER_BOTTOM_GAP: f32 = 12.0;
 
+/// 窗口小于等于该宽度时，标题栏和外层留白切到紧凑版式。
+pub const BREAKPOINT_SMALL: f32 = 800.0;
+/// 侧栏保持图标紧凑档的窗口上限：保证侧栏展开时内容区仍能维持同样的列数。
+pub const BREAKPOINT_COMPACT_SIDEBAR: f32 = 1030.0;
+/// 侧栏从 205 档切到 229 档的窗口上限。
+pub const BREAKPOINT_MEDIUM_SIDEBAR: f32 = 1341.0;
+/// 沉浸页从上下堆叠切到左右双栏的窗口上限。
+pub const BREAKPOINT_IMMERSIVE_NARROW: f32 = 900.0;
+/// 沉浸页左右双栏的中间档上限。
+pub const BREAKPOINT_IMMERSIVE_MEDIUM: f32 = 1120.0;
+/// 播放条使用紧凑控件的高度上限。
+pub const BREAKPOINT_PLAYER_COMPACT: f32 = 960.0;
+/// 页面内容宽度小于该值时使用紧凑 hero / 单列图表等版式。
+pub const PAGE_SMALL_MAX_WIDTH: f32 = 740.0;
+
 /// 网格列间距（逻辑像素）。
 pub const GRID_GAP: f32 = 19.0;
-/// 封面类卡片（专辑/歌单/快捷入口）的固定宽度。
-pub const COVER_CARD_WIDTH: f32 = 240.0;
-/// MV 卡片的固定宽度。
-pub const MV_CARD_WIDTH: f32 = 300.0;
+/// 封面类卡片（专辑/歌单/快捷入口）的最小宽度；列数确定后卡片会均分剩余宽度。
+pub const COVER_MIN_CARD_WIDTH: f32 = 220.0;
+/// 窄内容区的最小封面卡片宽度：让最小窗口也能放下 3 列。
+pub const COVER_MIN_CARD_WIDTH_NARROW: f32 = 200.0;
+/// 内容宽度低于该值时改用更小的最小卡片宽度；220px 三列需要 698px。
+pub const COVER_NARROW_MIN_CARD_MAX_WIDTH: f32 = 698.0;
+/// MV 卡片的最小宽度；列数确定后同样均分剩余宽度。
+pub const MV_MIN_CARD_WIDTH: f32 = 300.0;
 /// 网格最大列数，避免超宽屏无限增列。
 pub const GRID_MAX_COLUMNS: usize = 8;
-/// 网格型页面的最大内容宽度；超过后只留白，不再增列。
-pub const PAGE_MAX_WIDTH: f32 = 1680.0;
-/// 详情页/个人页等文本页面的最大内容宽度。
+/// 网格型页面的最大内容宽度；2560 宽下仍可容纳 8 列。
+pub const PAGE_MAX_WIDTH: f32 = 2080.0;
+/// 详情页等文本页面的最大内容宽度。
 pub const DETAIL_MAX_WIDTH: f32 = 980.0;
+/// 设置/个人页的最大内容宽度。
+pub const PROFILE_MAX_WIDTH: f32 = 760.0;
+/// 登录页卡片的最大宽度。
+pub const LOGIN_MAX_WIDTH: f32 = 340.0;
 
-/// 一次网格布局：列数、固定卡片宽度与整体宽度。
+/// 一次网格布局：列数、均分后的卡片宽度与整体宽度。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GridMetrics {
     pub columns: usize,
     pub card_width: f32,
-    /// 所有列与间距的总宽度，用于把卡片簇居中。
+    /// 所有列与间距的总宽度；用于容量校验与测试。
     pub width: f32,
 }
 
 impl GridMetrics {
-    /// 按可用宽度与固定卡片宽度推导列数；卡片宽度本身不随窗口变化。
-    pub fn fit(content_width: f32, card_width: f32, max_columns: usize) -> Self {
+    /// 按可用宽度与最小卡片宽度推导列数，再把剩余宽度均分给卡片，避免右侧留白。
+    pub fn fit(content_width: f32, min_card_width: f32, max_columns: usize) -> Self {
         let content = content_width.max(0.0);
-        // 极端窄的可用宽度下让单卡收进内容区，正常窗口仍使用固定卡片宽度。
-        let card = card_width.max(1.0).min(content.max(1.0));
-        let columns = (((content + GRID_GAP) / (card + GRID_GAP)).floor() as usize)
+        // 极端窄的可用宽度下让单卡收进内容区。
+        let min_card = min_card_width.max(1.0).min(content.max(1.0));
+        let columns = (((content + GRID_GAP) / (min_card + GRID_GAP)).floor() as usize)
             .clamp(1, max_columns.max(1));
+        let card =
+            ((content - GRID_GAP * columns.saturating_sub(1) as f32) / columns as f32).max(1.0);
         Self {
             columns,
             card_width: card,
@@ -158,7 +192,7 @@ pub fn grid_width(columns: usize, card_width: f32, gap: f32) -> f32 {
 
 /// 悬浮播放条的高度（逻辑像素）；渲染与内容底部留白共用这一个来源。
 pub fn player_bar_height(viewport_width: f32) -> f32 {
-    if viewport_width <= 800.0 {
+    if viewport_width <= BREAKPOINT_PLAYER_COMPACT {
         76.0
     } else {
         84.0
@@ -612,7 +646,7 @@ mod tests {
         assert!((wide.viewport_width - 1480.0).abs() < 0.01);
         assert!(!wide.small);
 
-        let medium = layout(1000.0);
+        let medium = layout(1100.0);
         assert_eq!(medium.sidebar_width, 205.0);
         assert_eq!(medium.content_padding_x, 34.0);
 
@@ -625,43 +659,111 @@ mod tests {
         assert_eq!(small.titlebar_height, 50.0);
         assert_eq!(small.content_padding_x, 18.0);
         assert!(small.small);
+
+        // 侧栏切档的边界：内容宽度不下降，列数保持 3。
+        let before_medium = layout(1030.0);
+        let after_medium = layout(1031.0);
+        assert_eq!(before_medium.sidebar_width, 81.0);
+        assert_eq!(after_medium.sidebar_width, 205.0);
+        assert!(before_medium.cover_grid(PAGE_MAX_WIDTH).columns >= 3);
+        assert_eq!(
+            after_medium.cover_grid(PAGE_MAX_WIDTH).columns,
+            before_medium.cover_grid(PAGE_MAX_WIDTH).columns
+        );
+
+        let before_wide = layout(1341.0);
+        let after_wide = layout(1342.0);
+        assert_eq!(before_wide.sidebar_width, 205.0);
+        assert_eq!(after_wide.sidebar_width, 229.0);
+        assert_eq!(
+            after_wide.cover_grid(PAGE_MAX_WIDTH).columns,
+            before_wide.cover_grid(PAGE_MAX_WIDTH).columns
+        );
     }
 
     #[test]
-    fn grid_metrics_use_fixed_card_width_and_auto_columns() {
-        // 1480：内容宽 1155，封面 4 列；卡片宽度恒为 240。
+    fn grid_metrics_fill_content_width_with_auto_columns() {
+        // 1480：内容宽 1155，4 列，卡片均分剩余宽度到 274.5。
         let wide = layout(1480.0);
         let cover = wide.cover_grid(PAGE_MAX_WIDTH);
         assert_eq!(cover.columns, 4);
-        assert_eq!(cover.card_width, COVER_CARD_WIDTH);
-        assert_eq!(cover.width, 4.0 * 240.0 + 3.0 * GRID_GAP);
+        assert!((cover.card_width - 274.5).abs() < 0.01);
+        assert!((cover.width - wide.content_width()).abs() < 0.01);
 
-        // 1920：内容宽 1595，增加到 6 列，卡片宽度不变。
+        // 1920：内容宽 1595，6 列，卡片 250。
         let hd = layout(1920.0);
         let cover_hd = hd.cover_grid(PAGE_MAX_WIDTH);
         assert_eq!(cover_hd.columns, 6);
-        assert_eq!(cover_hd.card_width, COVER_CARD_WIDTH);
+        assert!((cover_hd.card_width - 250.0).abs() < 0.01);
+        assert!((cover_hd.width - hd.content_width()).abs() < 0.01);
 
-        // 2560：内容受页面 cap 限制，列数不再增长。
+        // 2560：页面 cap 2080 内 8 列，卡片继续均分。
         let uhd = layout(2560.0).cover_grid(PAGE_MAX_WIDTH);
-        assert_eq!(uhd.columns, 6);
+        assert_eq!(uhd.columns, 8);
+        assert!(uhd.width <= PAGE_MAX_WIDTH);
+        assert!((uhd.width - PAGE_MAX_WIDTH).abs() < 0.01);
 
-        // 800：最小窗口仍有 2 列且不溢出。
-        let small = layout(800.0).cover_grid(PAGE_MAX_WIDTH);
-        assert_eq!(small.columns, 2);
-        assert!(small.width <= layout(800.0).content_width());
+        // 800：最小窗口 3 列，卡片均分 683 的内容宽度。
+        let small_layout = layout(800.0);
+        let small = small_layout.cover_grid(PAGE_MAX_WIDTH);
+        assert_eq!(small.columns, 3);
+        assert!((small.card_width - 215.0).abs() < 0.01);
+        assert!((small.width - small_layout.content_width()).abs() < 0.01);
 
-        // 901：中等侧栏把内容压到 628，MV 网格仍能放下 2 列。
-        let medium = layout(901.0);
-        assert_eq!(medium.sidebar_width, 205.0);
-        let mv = medium.mv_grid(PAGE_MAX_WIDTH);
+        // 901：紧凑侧栏下内容仍有 770，MV 网格 2 列并占满。
+        let compact = layout(901.0);
+        assert_eq!(compact.sidebar_width, SIDEBAR_COMPACT_WIDTH);
+        let mv = compact.mv_grid(PAGE_MAX_WIDTH);
         assert_eq!(mv.columns, 2);
-        assert!(mv.width <= medium.content_width());
+        assert!((mv.width - compact.content_width()).abs() < 0.01);
+
+        // 980 的详情页内容：4 列 230.75，右边缘不再留白。
+        let detail = layout(1480.0);
+        let detail_grid = GridMetrics::fit(
+            detail.content_width_capped(DETAIL_MAX_WIDTH),
+            COVER_MIN_CARD_WIDTH,
+            GRID_MAX_COLUMNS,
+        );
+        assert_eq!(detail_grid.columns, 4);
+        assert!((detail_grid.width - DETAIL_MAX_WIDTH).abs() < 0.01);
 
         // 极端窄的内容区：单卡收进可用宽度，不产生水平溢出。
-        let tiny = GridMetrics::fit(120.0, COVER_CARD_WIDTH, GRID_MAX_COLUMNS);
+        let tiny = GridMetrics::fit(120.0, COVER_MIN_CARD_WIDTH, GRID_MAX_COLUMNS);
         assert_eq!(tiny.columns, 1);
         assert!(tiny.width <= 120.0);
+    }
+
+    #[test]
+    fn page_small_tracks_content_width_not_viewport() {
+        // 800 内容 683 → 紧凑；801 内容 670 → 仍然紧凑。
+        assert!(layout(800.0).small);
+        assert!(layout(801.0).small);
+        // 900 内容 769 → 不再紧凑，避免 901 的 hero 尺寸反向变大。
+        assert!(!layout(900.0).small);
+        // 740 是内容宽度阈值：870 内容 739 紧凑，871 内容 740 切换。
+        assert!(layout(870.0).small);
+        assert!(!layout(871.0).small);
+    }
+
+    #[test]
+    fn grid_columns_are_monotonic_across_breakpoints() {
+        let mut cover_previous = 0;
+        let mut mv_previous = 0;
+        for width in 800..=3000 {
+            let layout = Layout::from_size(width as f32, false);
+            let cover = layout.cover_grid(PAGE_MAX_WIDTH).columns;
+            let mv = layout.mv_grid(PAGE_MAX_WIDTH).columns;
+            assert!(
+                cover >= cover_previous,
+                "cover columns dropped at width {width}: {cover_previous} -> {cover}"
+            );
+            assert!(
+                mv >= mv_previous,
+                "mv columns dropped at width {width}: {mv_previous} -> {mv}"
+            );
+            cover_previous = cover;
+            mv_previous = mv;
+        }
     }
 
     #[test]
@@ -674,6 +776,8 @@ mod tests {
 
         // 紧凑窗口：76 高播放条 + 12 安全间距。
         assert_eq!(player_bar_height(640.0), 76.0);
+        assert_eq!(player_bar_height(BREAKPOINT_PLAYER_COMPACT), 76.0);
+        assert_eq!(player_bar_height(BREAKPOINT_PLAYER_COMPACT + 1.0), 84.0);
         let small = layout(640.0);
         assert_eq!(small.player_bar_height, 76.0);
         assert_eq!(small.content_padding_bottom, 88.0);

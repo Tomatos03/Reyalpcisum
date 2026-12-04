@@ -472,6 +472,7 @@ impl AppView {
                 cards: 6,
                 columns: playlist_grid.columns,
                 card_width: playlist_grid.card_width,
+                text_layout: CoverTextLayout::playlist(),
             },
             body.into_any_element(),
         );
@@ -555,6 +556,7 @@ impl AppView {
                 cards: 6,
                 columns: album_grid.columns,
                 card_width: album_grid.card_width,
+                text_layout: CoverTextLayout::album(),
             },
             body.into_any_element(),
         );
@@ -586,7 +588,6 @@ impl AppView {
             grid_metrics.columns.clamp(1, DISCOVER_CHART_MAX_COLUMNS)
         };
         let card_width = grid_metrics.card_width;
-        let chart_grid_width = m::grid_width(columns, card_width, m::GRID_GAP);
 
         let visible = self.discover.charts.len().min(DISCOVER_CHART_LIMIT);
         let charts = &self.discover.charts[..visible];
@@ -594,8 +595,7 @@ impl AppView {
         for chunk in charts.chunks(columns) {
             grid = grid.child(
                 h_flex()
-                    .w(px(chart_grid_width))
-                    .mx_auto()
+                    .w_full()
                     .min_w_0()
                     .items_start()
                     .gap(px(COVER_GRID_COMPACT_GAP))
@@ -631,6 +631,7 @@ impl AppView {
                 cards: DISCOVER_CHART_LIMIT,
                 columns,
                 card_width,
+                text_layout: CoverTextLayout::playlist(),
             },
             grid.into_any_element(),
         );

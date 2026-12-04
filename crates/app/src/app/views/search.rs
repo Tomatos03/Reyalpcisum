@@ -907,10 +907,8 @@ fn windowed_search_album_grid(
             views[start..end]
                 .chunks(columns)
                 .map(|chunk| {
-                    let row_width = m::grid_width(chunk.len(), max_width, COVER_GRID_COMPACT_GAP);
                     h_flex()
-                        .w(px(row_width))
-                        .mx_auto()
+                        .w_full()
                         .min_w_0()
                         .items_start()
                         .gap(px(COVER_GRID_COMPACT_GAP))
@@ -1086,10 +1084,8 @@ fn windowed_search_playlist_grid(
             views[start..end]
                 .chunks(columns)
                 .map(|chunk| {
-                    let row_width = m::grid_width(chunk.len(), max_width, COVER_GRID_COMPACT_GAP);
                     h_flex()
-                        .w(px(row_width))
-                        .mx_auto()
+                        .w_full()
                         .min_w_0()
                         .items_start()
                         .gap(px(COVER_GRID_COMPACT_GAP))

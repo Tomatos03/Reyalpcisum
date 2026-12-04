@@ -25,6 +25,9 @@ use super::window_rounding;
 use super::AppView;
 use gpui::px;
 
+/// 标题栏品牌在侧栏进入图标档后切换为居中按钮。
+const TITLEBAR_SIDEBAR_COMPACT_MAX: f32 = 100.0;
+
 impl AppView {
     pub(super) fn render_titlebar(
         &self,
@@ -71,7 +74,7 @@ impl AppView {
                     .rounded_full()
                     .bg(brand_bar),
             );
-        let sidebar_collapsed = layout.sidebar_width <= 100.0;
+        let sidebar_collapsed = layout.sidebar_width <= TITLEBAR_SIDEBAR_COMPACT_MAX;
         let sidebar_toggled = self.setting_enabled("settings-sidebar-collapsed");
         // 按钮在折叠状态下也必须可见，否则没法恢复展开。
         let sidebar_button = |collapsed: bool| {
