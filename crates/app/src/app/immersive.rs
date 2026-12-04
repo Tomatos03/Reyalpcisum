@@ -999,13 +999,25 @@ impl super::AppView {
                 .and_then(|track| track.art_url())
                 .map(str::to_owned)
         }?;
-        let candidates = [
-            super::image_url::row(&art_url),
-            super::image_url::card(&art_url),
-            super::image_url::hero(&art_url),
-        ];
+        let candidates: [SharedString; 3] = {
+            let mut cached = self.cover_tint_urls.borrow_mut();
+            match cached.as_ref() {
+                Some((url, candidates)) if url == &art_url => candidates.clone(),
+                _ => {
+                    let candidates = [
+                        SharedString::from(super::image_url::row(&art_url)),
+                        SharedString::from(super::image_url::card(&art_url)),
+                        SharedString::from(super::image_url::hero(&art_url)),
+                    ];
+                    *cached = Some((art_url.clone(), candidates.clone()));
+                    candidates
+                }
+            }
+        };
         self.images.update(cx, |cache, _| {
-            candidates.iter().find_map(|url| cache.cover_tint(url))
+            candidates
+                .iter()
+                .find_map(|url| cache.cover_tint(url.as_ref()))
         })
     }
 

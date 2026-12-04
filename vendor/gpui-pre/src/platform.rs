@@ -74,7 +74,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 use strum::EnumIter;
 use uuid::Uuid;
@@ -1805,6 +1805,38 @@ pub trait AtlasBackend {
 pub struct AtlasState<Backend> {
     tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
     pub backend: Backend,
+    trace: AtlasTrace,
+}
+
+/// 可选的 atlas 增长观测：`REYALPCISUM_TRACE_ATLAS=1` 时每新增 4096 个
+/// tile 打印一次当前 map 大小。glyph tile 不会自动淘汰，长会话下用它确认
+/// 字体 atlas 是否真的在持续增长。
+#[derive(Default)]
+struct AtlasTrace {
+    insertions: u64,
+    next_report: u64,
+}
+
+fn atlas_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("REYALPCISUM_TRACE_ATLAS")
+            .map(|value| value != "0")
+            .unwrap_or(false)
+    })
+}
+
+impl AtlasTrace {
+    fn note_insert(&mut self, tiles: usize) {
+        if !atlas_trace_enabled() {
+            return;
+        }
+        self.insertions = self.insertions.wrapping_add(1);
+        if self.insertions >= self.next_report {
+            eprintln!("[atlas-trace] tiles={tiles} insertions={}", self.insertions);
+            self.next_report = self.insertions.saturating_add(4096);
+        }
+    }
 }
 
 impl<Backend> AtlasState<Backend> {
@@ -1812,6 +1844,7 @@ impl<Backend> AtlasState<Backend> {
         Self {
             tiles_by_key: FxHashMap::default(),
             backend,
+            trace: AtlasTrace::default(),
         }
     }
 
@@ -1848,6 +1881,8 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
                     .backend
                     .insert(entry.key().texture_kind(), size, &bytes)?;
                 entry.insert(tile);
+                let tiles = self.tiles_by_key.len();
+                self.trace.note_insert(tiles);
                 Ok(Some(tile))
             }
         }

@@ -819,6 +819,43 @@ impl LikedState {
         self.end_notice = false;
         self.state = HomeLoadState::Idle;
     }
+
+    /// 本地记录一次点赞。
+    ///
+    /// 列表已就绪且能构造展示数据时，按服务端“最新在前”的顺序直接插入，
+    /// 返回 `false` 表示无需重拉列表。列表未就绪或缺少展示数据时只记录 ID，
+    /// 返回 `true` 让调用方发起一次完整加载。
+    pub(super) fn insert_local(&mut self, song_id: u64, song: Option<Song>) -> bool {
+        if self.song_ids.contains(&song_id) {
+            return false;
+        }
+        match song {
+            Some(song) => {
+                self.song_ids.insert(0, song_id);
+                self.songs.insert(0, song);
+                // 已展开前缀整体后移一位；游标与可见行同步 +1。
+                self.song_cursor = (self.song_cursor + 1).min(self.song_ids.len());
+                self.visible = self.visible.saturating_add(1);
+                false
+            }
+            None => {
+                // 只记录成员；游标不动，下一次补页会展开这首歌。
+                self.song_ids.push(song_id);
+                true
+            }
+        }
+    }
+
+    /// 本地移除一首喜欢的歌；移除已展开前缀里的 ID 时同步回退游标。
+    pub(super) fn remove_local(&mut self, song_id: u64) {
+        if let Some(index) = self.song_ids.iter().position(|id| *id == song_id) {
+            self.song_ids.remove(index);
+            if index < self.song_cursor {
+                self.song_cursor = self.song_cursor.saturating_sub(1);
+            }
+        }
+        self.songs.retain(|song| song.id() != song_id);
+    }
 }
 
 /// 歌单/专辑详情页的曲目分页状态。
@@ -1169,6 +1206,9 @@ pub(super) struct CatalogState {
     pub(super) revision: u64,
     /// 当前账号红心歌单 ID，用于让 Playlists 入口复用喜欢列表的服务端顺序。
     pub(super) favorite_playlist_id: Option<u64>,
+    /// 是否已从歌单列表成功解析出红心歌单 ID。为真时喜欢列表直接复用该
+    /// ID，不再额外请求全量歌单做探测。
+    pub(super) favorite_playlist_known: bool,
 }
 
 impl CatalogState {
@@ -1177,6 +1217,7 @@ impl CatalogState {
         self.playlists.clear();
         self.state = HomeLoadState::Idle;
         self.favorite_playlist_id = None;
+        self.favorite_playlist_known = false;
     }
 }
 
@@ -1694,6 +1735,84 @@ mod tests {
     fn favorite_for_finds_target_among_multiple_liked_ids() {
         assert_eq!(favorite_for(Some(3), &[1, 2, 3, 4]), true);
         assert_eq!(favorite_for(Some(5), &[1, 2, 3, 4]), false);
+    }
+
+    fn liked_song(id: u64) -> Song {
+        Song::new(
+            id,
+            format!("song {id}"),
+            "artist",
+            Duration::from_secs(60),
+        )
+    }
+
+    /// 已完整展开的喜欢列表；`visible` 与游标都与行数一致。
+    fn ready_liked(ids: &[u64]) -> LikedState {
+        LikedState {
+            song_ids: ids.to_vec(),
+            songs: ids.iter().copied().map(liked_song).collect(),
+            song_cursor: ids.len(),
+            more_loading: false,
+            more_error: None,
+            last_load: None,
+            visible: ids.len(),
+            end_notice: false,
+            state: HomeLoadState::Ready,
+            revision: 0,
+            epoch: 0,
+            mutation_seq: 0,
+        }
+    }
+
+    #[test]
+    fn local_like_inserts_at_front_and_moves_cursor() {
+        let mut liked = ready_liked(&[1, 2]);
+        let reload = liked.insert_local(3, Some(liked_song(3)));
+        assert!(!reload, "已就绪的列表不需要重拉");
+        assert_eq!(liked.song_ids, vec![3, 1, 2]);
+        assert_eq!(
+            liked.songs.iter().map(Song::id).collect::<Vec<_>>(),
+            vec![3, 1, 2]
+        );
+        assert_eq!(liked.song_cursor, 3);
+        assert_eq!(liked.visible, 3);
+    }
+
+    #[test]
+    fn local_like_without_detail_requests_reload() {
+        let mut liked = ready_liked(&[1, 2]);
+        let reload = liked.insert_local(3, None);
+        assert!(reload, "缺少展示数据时交给完整加载补齐");
+        assert_eq!(liked.song_ids, vec![1, 2, 3]);
+        assert_eq!(liked.song_cursor, 2);
+        assert_eq!(liked.songs.len(), 2);
+    }
+
+    #[test]
+    fn duplicate_local_like_is_a_no_op() {
+        let mut liked = ready_liked(&[1, 2]);
+        assert!(!liked.insert_local(2, Some(liked_song(2))));
+        assert_eq!(liked.song_ids, vec![1, 2]);
+        assert_eq!(liked.song_cursor, 2);
+    }
+
+    #[test]
+    fn local_unlike_rolls_back_cursor_only_for_expanded_ids() {
+        let mut liked = ready_liked(&[1, 2]);
+        liked.song_cursor = 1;
+        liked.remove_local(1);
+        assert_eq!(liked.song_ids, vec![2]);
+        assert_eq!(liked.song_cursor, 0);
+        assert_eq!(
+            liked.songs.iter().map(Song::id).collect::<Vec<_>>(),
+            vec![2]
+        );
+
+        let mut liked = ready_liked(&[1, 2]);
+        liked.song_cursor = 1;
+        liked.remove_local(2);
+        assert_eq!(liked.song_ids, vec![1]);
+        assert_eq!(liked.song_cursor, 1, "未展开的 ID 不影响游标");
     }
 
     #[test]

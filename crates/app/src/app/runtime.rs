@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 
 use futures::future::poll_fn;
 use tokio::runtime::Handle;
+use tokio::task::AbortHandle;
 
 static HANDLE: OnceLock<Handle> = OnceLock::new();
 
@@ -25,6 +26,36 @@ pub async fn scope<F: Future>(future: F) -> F::Output {
         future.as_mut().poll(cx)
     })
     .await
+}
+
+/// 在等待方被提前丢弃时 abort 对应的 worker 任务。
+struct AbortOnDrop(Option<AbortHandle>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// 把网络请求、JSON 解析与 DTO 转换放到 tokio worker 上执行。
+///
+/// `runtime::scope` 只负责让 future 处于 tokio 上下文中，poll 仍发生在 GPUI
+/// 前台（主）线程；`offload` 则把整个 future 搬进 tokio worker，结果再通过
+/// `JoinHandle` 送回前台。等待方被丢弃（例如页面切换取消 `Task`）时会同步
+/// abort worker，保持与直接 await 相同的取消语义。
+///
+/// 返回 `None` 表示 worker 被取消或 panic。
+pub async fn offload<T, F>(future: F) -> Option<T>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let task = handle().spawn(future);
+    // 正常完成后 drop 守卫时 abort 是空操作；提前取消时才会真正生效。
+    let _abort = AbortOnDrop(Some(task.abort_handle()));
+    task.await.ok()
 }
 
 #[cfg(test)]
@@ -51,5 +82,15 @@ mod tests {
         })
         .join()
         .expect("plain thread should not panic");
+    }
+
+    #[test]
+    fn offload_returns_result_from_worker_thread() {
+        install(TEST_RUNTIME.handle().clone());
+        let caller = std::thread::current().id();
+        let worker =
+            futures::executor::block_on(offload(async move { std::thread::current().id() }))
+                .expect("worker should finish");
+        assert_ne!(worker, caller);
     }
 }

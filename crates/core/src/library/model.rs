@@ -13,7 +13,7 @@ pub struct Song {
     duration: Duration,
     album: String,
     cover_url: Option<String>,
-    /// 搜索时一并取得的播放地址，点击播放时直接复用，避免再次请求。
+    /// 调用方预先解析的播放地址；通常为空，点击播放时由控制器按当前音质懒解析。
     audio_url: Option<String>,
     /// 上面的播放地址是否只是试听片段。
     audio_trial: bool,

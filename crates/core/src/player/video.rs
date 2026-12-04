@@ -352,24 +352,8 @@ fn frame_from_sample(sample: &gst::Sample) -> Option<MvVideoFrame> {
     let width = frame.width();
     let height = frame.height();
     let stride = frame.plane_stride()[0].max(0) as usize;
-    let row_bytes = width as usize * 4;
-    if width == 0 || height == 0 || stride < row_bytes {
-        return None;
-    }
     let data = frame.plane_data(0).ok()?;
-    // 最后一行可能没有完整 stride，只要求到 row_bytes 为止。
-    let needed = stride
-        .checked_mul(height as usize - 1)?
-        .checked_add(row_bytes)?;
-    if data.len() < needed {
-        return None;
-    }
-
-    let mut bytes = Vec::with_capacity(row_bytes * height as usize);
-    for row in 0..height as usize {
-        let start = row * stride;
-        bytes.extend_from_slice(&data[start..start + row_bytes]);
-    }
+    let bytes = copy_frame_bytes(data, width, height, stride)?;
 
     let pts = sample
         .buffer()
@@ -382,6 +366,45 @@ fn frame_from_sample(sample: &gst::Sample) -> Option<MvVideoFrame> {
         bytes,
         pts,
     })
+}
+
+/// 把 BGRA 平面拷成紧凑排列的字节。
+///
+/// videoconvert 输出的行通常已经紧凑（stride == row_bytes），此时整块一次
+/// memcpy；只有带行填充的源才逐行拷贝，避免每帧多出 height 次小拷贝。
+fn copy_frame_bytes(data: &[u8], width: u32, height: u32, stride: usize) -> Option<Vec<u8>> {
+    let width = width as usize;
+    let height = height as usize;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let row_bytes = width.checked_mul(4)?;
+    if stride < row_bytes {
+        return None;
+    }
+    let len = row_bytes.checked_mul(height)?;
+    // 最后一行可能没有完整 stride，只要求到 row_bytes 为止。
+    let needed = if stride == row_bytes {
+        len
+    } else {
+        stride
+            .checked_mul(height.checked_sub(1)?)?
+            .checked_add(row_bytes)?
+    };
+    if data.len() < needed {
+        return None;
+    }
+
+    let mut bytes = Vec::with_capacity(len);
+    if stride == row_bytes {
+        bytes.extend_from_slice(&data[..len]);
+    } else {
+        for row in 0..height {
+            let start = row * stride;
+            bytes.extend_from_slice(&data[start..start + row_bytes]);
+        }
+    }
+    Some(bytes)
 }
 
 fn spawn_bus_worker(
@@ -471,5 +494,39 @@ fn from_gst_state(state: gst::State) -> Option<PlaybackState> {
         gst::State::Paused => Some(PlaybackState::Paused),
         gst::State::Playing => Some(PlaybackState::Playing),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::copy_frame_bytes;
+
+    #[test]
+    fn copies_tightly_packed_frame_in_one_pass() {
+        let data = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        assert_eq!(copy_frame_bytes(&data, 2, 2, 8).as_deref(), Some(&data[..]));
+    }
+
+    #[test]
+    fn strips_row_padding() {
+        let data = [
+            1u8, 2, 3, 4, //
+            99, 99, 99, 99, //
+            5, 6, 7, 8,
+        ];
+        assert_eq!(
+            copy_frame_bytes(&data, 1, 2, 8).as_deref(),
+            Some(&[1u8, 2, 3, 4, 5, 6, 7, 8][..])
+        );
+    }
+
+    #[test]
+    fn rejects_short_buffers_and_empty_frames() {
+        let short = [0u8; 15];
+        assert_eq!(copy_frame_bytes(&short, 2, 2, 8), None);
+        assert_eq!(copy_frame_bytes(&[], 0, 2, 8), None);
+        assert_eq!(copy_frame_bytes(&[0u8; 8], 2, 0, 8), None);
+        // stride 小于一行所需字节。
+        assert_eq!(copy_frame_bytes(&[0u8; 8], 3, 1, 8), None);
     }
 }

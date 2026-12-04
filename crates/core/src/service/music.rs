@@ -297,26 +297,22 @@ impl MusicService {
 
     /// 搜索结果的单曲只有 `album.picId`，详情接口才给出 `al.picUrl`；
     /// 一次批量请求把封面/专辑名/上架时间补齐。详情失败不影响搜索结果本身。
+    ///
+    /// 播放地址不在这里预取：点击播放时由播放控制器按当前音质懒解析，
+    /// 避免每个搜索页/后台补页为整页歌曲额外发 N 次 `song/url` 请求。
     async fn enrich_songs(&self, result: &mut crate::service::dto::RawSearchResult) {
         if result.songs.is_empty() {
             return;
         }
         let ids: Vec<u64> = result.songs.iter().map(|song| song.id).collect();
         let details = match self
-            .song_details(&SongDetailsRequest::new(ids.clone()))
+            .song_details(&SongDetailsRequest::new(ids))
             .await
         {
             Ok(details) => details,
             Err(error) => {
                 eprintln!("搜索结果补充歌曲详情失败：{error}");
                 return;
-            }
-        };
-        let urls = match self.song_urls(&ids).await {
-            Ok(urls) => urls,
-            Err(error) => {
-                eprintln!("搜索结果补充播放地址失败：{error}");
-                std::collections::HashMap::new()
             }
         };
         let mut by_id = std::collections::HashMap::new();
@@ -348,17 +344,14 @@ impl MusicService {
                     song.publish_time = detail.publish_time;
                 }
             }
-            if let Some(source) = urls.get(&song.id) {
-                song.audio_url = Some(source.url.clone());
-                song.audio_trial = source.trial;
-            }
         }
     }
 
     /// 批量播放地址，按歌曲 ID 索引；取不到地址的歌曲不会出现在结果里。
     ///
     /// 新版 `song/url/v1` 只支持单曲，这里按 id 分批并发解析；全部失败时返回
-    /// 首个错误，部分失败则保留成功结果，避免一首歌拖垮整批搜索补全。
+    /// 首个错误，部分失败则保留成功结果。播放链路按需解析单曲，本方法保留给
+    /// 需要一次预热多首歌的调用方。
     pub async fn song_urls(
         &self,
         ids: &[u64],

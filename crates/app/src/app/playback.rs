@@ -18,6 +18,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::Notify;
 
 use reyalpcisum_core::library::model::Lyric;
+use reyalpcisum_core::library::queue::QueueSnapshot;
 use reyalpcisum_core::player::controller::{
     PlayerController, PlayerControllerCommand, PlayerControllerEvent,
 };
@@ -43,7 +44,7 @@ const IDLE_FALLBACK_INTERVAL: Duration = Duration::from_secs(1);
 const COMMAND_RESYNC_DELAY: Duration = Duration::from_millis(50);
 /// MPRIS 音量属性发布的最小间隔；UI 不受这个防抖影响。
 const MPRIS_VOLUME_INTERVAL: Duration = Duration::from_millis(120);
-/// 播放中写盘队列进度的最小间隔；切换状态时会立即写。
+/// 播放中写盘进度的最小间隔；切换状态时会立即写。
 const QUEUE_PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 
 struct PlaybackRuntime {
@@ -59,8 +60,11 @@ struct PlaybackRuntime {
     /// 待发布到 MPRIS 的 latest 音量；UI 立即刷新，D-Bus 端防抖。
     mpris_volume: Option<u32>,
     mpris_volume_at: Option<Instant>,
-    /// 最近一次成功落盘的队列快照；用于跳过无变化的写入。
-    saved_queue: queue_store::StoredQueue,
+    /// 最近一次提交落盘的队列与进度；用于跳过无变化的写入。
+    saved_queue: QueueSnapshot,
+    saved_progress: queue_store::StoredProgress,
+    /// 启动时没有独立的进度文件（升级迁移或首次运行）：第一次 settle 补写一次。
+    progress_needs_write: bool,
     /// 播放中进度落盘的限流时间点，避免每个进度 tick 都写文件。
     last_progress_save: Instant,
     /// 本轮是否收到过队列事件；未置位时连快照都不导出。
@@ -113,9 +117,15 @@ pub(super) async fn run(
     };
 
     // 队列恢复必须在 MPRIS 建桥之前完成，让初始快照反映恢复后的状态。
-    if let Some(stored) = queue_store::load() {
+    let mut progress_from_file = false;
+    if let Some(loaded) = queue_store::load() {
+        progress_from_file = loaded.progress_from_file;
         tokio_scope::scope(async {
-            controller.restore_queue(stored.snapshot, stored.position, stored.duration);
+            controller.restore_queue(
+                loaded.queue.snapshot,
+                loaded.queue.position,
+                loaded.queue.duration,
+            );
         })
         .await;
     }
@@ -149,7 +159,9 @@ pub(super) async fn run(
         osd_epoch,
         mpris_volume: None,
         mpris_volume_at: None,
-        saved_queue: stored_queue(&controller),
+        saved_queue: controller.queue().snapshot(),
+        saved_progress: stored_progress(&controller),
+        progress_needs_write: !progress_from_file,
         last_progress_save: Instant::now(),
         queue_dirty: false,
         mv_active,
@@ -541,28 +553,31 @@ impl PlaybackRuntime {
         if !self.queue_dirty {
             return;
         }
-        let stored = stored_queue(controller);
-        if stored != self.saved_queue {
-            queue_store::save(&stored);
-            self.saved_queue = stored;
-            self.last_progress_save = Instant::now();
-        }
         self.queue_dirty = false;
+        let snapshot = controller.queue().snapshot();
+        if snapshot == self.saved_queue {
+            return;
+        }
+        // 只写队列文件，进度由 `persist_progress` 独立落盘。
+        queue_store::save_queue(&snapshot);
+        self.saved_queue = snapshot;
     }
 
     /// 记录播放进度：播放中每 5 秒写一次，暂停 / 结束 / 停止时立即写。
     fn persist_progress(&mut self, controller: &PlayerController) {
         if controller.state().is_playing()
             && self.last_progress_save.elapsed() < QUEUE_PROGRESS_INTERVAL
+            && !self.progress_needs_write
         {
             return;
         }
-        let stored = stored_queue(controller);
-        if stored == self.saved_queue {
+        let progress = stored_progress(controller);
+        if progress == self.saved_progress && !self.progress_needs_write {
             return;
         }
-        queue_store::save(&stored);
-        self.saved_queue = stored;
+        queue_store::save_progress(&progress);
+        self.saved_progress = progress;
+        self.progress_needs_write = false;
         self.last_progress_save = Instant::now();
     }
 
@@ -608,10 +623,10 @@ impl PlaybackRuntime {
     }
 }
 
-/// 当前可落盘的队列与进度快照。
-fn stored_queue(controller: &PlayerController) -> queue_store::StoredQueue {
-    queue_store::StoredQueue {
-        snapshot: controller.queue().snapshot(),
+/// 当前需要落盘的播放进度；与队列文件分开写入。
+fn stored_progress(controller: &PlayerController) -> queue_store::StoredProgress {
+    queue_store::StoredProgress {
+        song_id: controller.current_song(),
         position: controller.playback_position(),
         duration: controller.playback_duration(),
     }

@@ -14,9 +14,14 @@ use gpui::{
 };
 
 /// 条目数上限。超过时只淘汰已经离开视口足够久的条目。
-const MAX_ENTRIES: usize = 160;
-/// 解码后 BGRA 图片的字节预算（64 MiB），按第 0 帧字节数估算。
-const MAX_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ENTRIES: usize = 96;
+/// 解码后 BGRA 图片的字节预算（32 MiB），按第 0 帧字节数估算。
+///
+/// GPUI 首次绘制还会把图片上传到窗口的 sprite atlas，因此实际占用约为
+/// 该预算的两倍（集显上两份都算系统内存）。96 条目 × 约 160 KiB
+/// （200px 卡片封面）≈ 15 MiB，预算余量留给 420px 详情图与 800px 背景图；
+/// 离开视口的封面宁可淘汰后重取，也不长期占住内存。
+const MAX_BYTES: usize = 32 * 1024 * 1024;
 /// 超过这个时间没有再被渲染，才认为已经离开视口、可以淘汰。
 const STALE_AFTER: Duration = Duration::from_secs(2);
 /// 图片加载失败后的初次重试等待；按失败次数指数退避直到上限。

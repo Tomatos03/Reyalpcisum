@@ -56,9 +56,9 @@ use gpui::{
     div, ease_out_quint, size, Animation, AnimationExt as _, AnyElement, App, AppContext as _,
     Bounds, Context, CursorStyle, Decorations, ElementId, Entity, FocusHandle, Focusable as _,
     FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    Render, ResizeEdge, Rgba, ScrollHandle, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Tiling, Window, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowOptions,
+    Render, ResizeEdge, Rgba, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, Tiling, Window, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowDecorations, WindowOptions,
 };
 use reyalpcisum_core::library::model::{PlaylistMeta, Song};
 
@@ -470,6 +470,8 @@ pub struct AppView {
     user: UserDetailState,
     /// 曲目行展示缓存；账号/语言/列表替换时清空。
     song_row_cache: SongRowCache,
+    /// 沉浸页封面主色的候选缩略图 URL；按原图 URL 缓存，避免每帧重新解析。
+    cover_tint_urls: RefCell<Option<(String, [SharedString; 3])>>,
     /// 导航位置、历史栈与详情页身份。
     navigation: NavigationState,
     /// 设置页与外观偏好，含各跨帧控件状态。
@@ -543,6 +545,20 @@ async fn discover_request<T>(
     tokio::time::timeout(Duration::from_secs(15), future)
         .await
         .unwrap_or_else(|_| Err(ServiceError::Request(t!("common.timeout").to_string())))
+}
+
+/// 把页面数据请求（含 JSON 解析与 DTO 转换）交给 tokio worker。
+///
+/// 返回 `Result` 的加载器统一走这里：既避免在主线程解析大响应，也把 worker
+/// 被取消 / panic 的极端情况折算成普通业务错误，调用方无需单独处理。
+async fn offload_request<T, F>(future: F) -> Result<T, ServiceError>
+where
+    F: Future<Output = Result<T, ServiceError>> + Send + 'static,
+    T: Send + 'static,
+{
+    runtime::offload(future)
+        .await
+        .unwrap_or_else(|| Err(ServiceError::Request("后台请求异常终止".to_string())))
 }
 
 /// 日推 Hero 没有 offset，包装成不可继续翻页的分页结果。
@@ -1006,6 +1022,7 @@ impl AppView {
                 state: HomeLoadState::Idle,
                 revision: 0,
                 favorite_playlist_id: None,
+                favorite_playlist_known: false,
             },
             playlist_detail: PlaylistDetailState {
                 songs: Vec::new(),
@@ -1163,6 +1180,7 @@ impl AppView {
             artist: ArtistDetailState::new(),
             user: UserDetailState::new(),
             song_row_cache: SongRowCache::default(),
+            cover_tint_urls: RefCell::new(None),
             navigation: NavigationState {
                 nav: NavPage::Home,
                 selected_song_id: None,
@@ -1253,8 +1271,13 @@ impl AppView {
             ],
         };
         view.restore_session(cx);
-        // Discover 页依赖的 catalog 接口不需要登录，启动即加载，与账号状态解耦。
-        view.load_discover(cx);
+        // restore_session 可能已经通过 load_home 预载 Discover（每日推荐）；
+        // 已确认登录的会话等 refresh 完成后的 load_home 统一加载，避免重复。
+        if matches!(view.discover.hero_state, HomeLoadState::Idle)
+            && !view.auth.auth_state.is_signed_in()
+        {
+            view.load_discover(cx);
+        }
         view
     }
 
@@ -1292,7 +1315,8 @@ impl AppView {
         cx.notify();
     }
 
-    /// 首页三个区块在 tokio 运行时并发请求，结果回到主线程视图各自更新。
+    /// 首页用户资料在 tokio 运行时请求；最近播放与收藏专辑复用列表页的
+    /// 200 条结果（首页只截取前几条），避免同一接口在启动时请求两遍。
     /// 已缓存的头像与昵称会保留到服务端确认，避免启动时闪烁。
     fn load_home(&mut self, cx: &mut Context<Self>) {
         self.song_row_cache.clear();
@@ -1319,25 +1343,9 @@ impl AppView {
 
         let service = self.service.clone();
         let (user_tx, user_rx) = tokio::sync::oneshot::channel();
-        let (recent_tx, recent_rx) = tokio::sync::oneshot::channel();
-        let (albums_tx, albums_rx) = tokio::sync::oneshot::channel();
-
-        let user_service = service.clone();
         runtime::handle().spawn(async move {
-            let result = user_service.login_status().await;
+            let result = service.login_status().await;
             let _ = user_tx.send(result);
-        });
-        let recent_service = service.clone();
-        runtime::handle().spawn(async move {
-            let result = recent_service
-                .recently_played_songs(HOME_RECENT_LIMIT)
-                .await;
-            let _ = recent_tx.send(result);
-        });
-        runtime::handle().spawn(async move {
-            let request = PageRequest::new(HOME_ALBUM_LIMIT, 0);
-            let result = service.favorited_albums(&request).await;
-            let _ = albums_tx.send(result);
         });
 
         self.tasks.home_task = cx.spawn(async move |this, cx| {
@@ -1345,18 +1353,6 @@ impl AppView {
                 Ok(result) => result,
                 Err(_) => Err(ServiceError::Request(
                     t!("auth.login_status_cancelled").to_string(),
-                )),
-            };
-            let recent = match recent_rx.await {
-                Ok(result) => result,
-                Err(_) => Err(ServiceError::Request(
-                    t!("auth.recent_cancelled").to_string(),
-                )),
-            };
-            let albums = match albums_rx.await {
-                Ok(result) => result,
-                Err(_) => Err(ServiceError::Request(
-                    t!("auth.albums_cancelled").to_string(),
                 )),
             };
             let _ = this.update(cx, |view, cx| {
@@ -1376,8 +1372,8 @@ impl AppView {
                         view.home.user = Some(profile);
                         view.home.user_state = HomeLoadState::Ready;
                         view.auth.auth_state = AuthState::SignedIn;
-                        // 喜欢列表与用户歌单需要 uid，只有登录态确认后才能请求。
-                        view.load_likes(cx);
+                        // 喜欢列表依赖红心歌单 ID：先加载歌单，成功后由
+                        // `load_playlists` 用已解析的 ID 触发喜欢列表。
                         view.load_playlists(cx);
                         if view.navigation.nav == NavPage::Playlist {
                             view.load_playlist(cx);
@@ -1390,37 +1386,6 @@ impl AppView {
                         } else {
                             eprintln!("Home profile failed: {error}");
                             view.home.user_state = HomeLoadState::Failed(error.to_string());
-                        }
-                    }
-                }
-                match recent {
-                    Ok(songs) => {
-                        // API 的 limit 参数并非总能生效，首页只保留一屏能展示的数量。
-                        view.home.recent =
-                            songs.into_iter().take(HOME_RECENT_LIMIT as usize).collect();
-                        view.home.recent_state = HomeLoadState::Ready;
-                    }
-                    Err(error) => {
-                        if matches!(error, ServiceError::AuthRequired(_)) {
-                            invalid_session = true;
-                        } else {
-                            eprintln!("Recent plays failed: {error}");
-                            view.home.recent_state = HomeLoadState::Failed(error.to_string());
-                        }
-                    }
-                }
-                match albums {
-                    Ok(albums) => {
-                        view.home.albums =
-                            albums.into_iter().take(HOME_ALBUM_LIMIT as usize).collect();
-                        view.home.albums_state = HomeLoadState::Ready;
-                    }
-                    Err(error) => {
-                        if matches!(error, ServiceError::AuthRequired(_)) {
-                            invalid_session = true;
-                        } else {
-                            eprintln!("Saved albums failed: {error}");
-                            view.home.albums_state = HomeLoadState::Failed(error.to_string());
                         }
                     }
                 }
@@ -1488,7 +1453,11 @@ impl AppView {
         let service = self.service.clone();
         let view = cx.entity().downgrade();
         self.tasks.library_task = cx.spawn(async move |_, cx| {
-            let result = runtime::scope(service.recently_played_songs(LIBRARY_SONG_LIMIT)).await;
+            let result =
+                offload_request(
+                    async move { service.recently_played_songs(LIBRARY_SONG_LIMIT).await },
+                )
+                .await;
             let _ = view.update(cx, |this, cx| {
                 if this.library.revision != revision {
                     return;
@@ -1497,11 +1466,23 @@ impl AppView {
                     Ok(songs) => {
                         this.library.songs = songs;
                         this.library.songs_state = HomeLoadState::Ready;
+                        // 首页只展示前几条，直接复用列表页结果，避免重复请求。
+                        let recent: Vec<Song> = this
+                            .library
+                            .songs
+                            .iter()
+                            .take(HOME_RECENT_LIMIT as usize)
+                            .cloned()
+                            .collect();
+                        this.home.recent = recent;
+                        this.home.recent_state = HomeLoadState::Ready;
                     }
                     Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
                     Err(error) => {
                         eprintln!("Library songs failed: {error}");
-                        this.library.songs_state = HomeLoadState::Failed(error.to_string());
+                        let message = error.to_string();
+                        this.library.songs_state = HomeLoadState::Failed(message.clone());
+                        this.home.recent_state = HomeLoadState::Failed(message);
                     }
                 }
                 cx.notify();
@@ -1529,12 +1510,16 @@ impl AppView {
         };
         self.liked.state = HomeLoadState::Loading;
         let service = self.service.clone();
-        let favorite_playlist_id = self.catalog.favorite_playlist_id;
+        // `Some(_)` 表示已从歌单列表解析出红心歌单；未知时才走全量歌单探测。
+        let favorite_playlist: Option<Option<u64>> = self
+            .catalog
+            .favorite_playlist_known
+            .then_some(self.catalog.favorite_playlist_id);
         let view = cx.entity().downgrade();
         self.tasks.likes_task = cx.spawn(async move |_, cx| {
-            let result: Result<(Vec<u64>, Vec<Song>), ServiceError> = runtime::scope(async move {
-                let ids = match favorite_playlist_id {
-                    Some(playlist_id) => {
+            let result: Result<(Vec<u64>, Vec<Song>), ServiceError> = offload_request(async move {
+                let ids = match favorite_playlist {
+                    Some(Some(playlist_id)) => {
                         service
                             .ordered_liked_song_ids_with_playlist(
                                 &UserRequest::new(uid),
@@ -1542,6 +1527,7 @@ impl AppView {
                             )
                             .await?
                     }
+                    Some(None) => service.liked_song_ids(&UserRequest::new(uid)).await?,
                     None => {
                         service
                             .ordered_liked_song_ids(&UserRequest::new(uid))
@@ -1611,7 +1597,7 @@ impl AppView {
         let service = self.service.clone();
         let view = cx.entity().downgrade();
         self.tasks.likes_task = cx.spawn(async move |_, cx| {
-            let result = runtime::scope(service.songs_by_ids(&ids)).await;
+            let result = offload_request(async move { service.songs_by_ids(&ids).await }).await;
             let _ = view.update(cx, |this, cx| {
                 this.liked.more_loading = false;
                 if this.liked.revision != revision {
@@ -1688,7 +1674,8 @@ impl AppView {
         let view = cx.entity().downgrade();
         self.tasks.albums_task = cx.spawn(async move |_, cx| {
             let request = PageRequest::new(LIBRARY_ALBUM_LIMIT, 0);
-            let result = runtime::scope(service.favorited_albums(&request)).await;
+            let result =
+                offload_request(async move { service.favorited_albums(&request).await }).await;
             let _ = view.update(cx, |this, cx| {
                 if this.albums_revision != revision {
                     return;
@@ -1697,11 +1684,22 @@ impl AppView {
                     Ok(albums) => {
                         this.library_albums = albums;
                         this.library_albums_state = HomeLoadState::Ready;
+                        // 首页只展示前几张，直接复用专辑页结果，避免重复请求。
+                        let home_albums: Vec<CatalogAlbum> = this
+                            .library_albums
+                            .iter()
+                            .take(HOME_ALBUM_LIMIT as usize)
+                            .cloned()
+                            .collect();
+                        this.home.albums = home_albums;
+                        this.home.albums_state = HomeLoadState::Ready;
                     }
                     Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
                     Err(error) => {
                         eprintln!("Saved albums failed: {error}");
-                        this.library_albums_state = HomeLoadState::Failed(error.to_string());
+                        let message = error.to_string();
+                        this.library_albums_state = HomeLoadState::Failed(message.clone());
+                        this.home.albums_state = HomeLoadState::Failed(message);
                     }
                 }
                 cx.notify();
@@ -1744,7 +1742,7 @@ impl AppView {
         let view = cx.entity().downgrade();
         let task_tab = tab.clone();
         self.tasks.discover_task = cx.spawn(async move |_, cx| {
-            let (tags, hero, playlists, albums, charts) = runtime::scope(async move {
+            let (tags, hero, playlists, albums, charts) = match runtime::offload(async move {
                 let hero = async {
                     match &task_tab {
                         DiscoverTab::Daily if signed_in => {
@@ -1793,7 +1791,21 @@ impl AppView {
                     discover_request(service.chart_overview()),
                 )
             })
-            .await;
+            .await
+            {
+                Some(results) => results,
+                None => {
+                    // worker 被取消 / panic：五个区块都按失败处理，避免半截状态。
+                    let error = || ServiceError::Request("后台请求异常终止".to_string());
+                    (
+                        Err(error()),
+                        Err(error()),
+                        Err(error()),
+                        Err(error()),
+                        Err(error()),
+                    )
+                }
+            };
 
             let _ = view.update(cx, |this, cx| {
                 let hero_current = this.discover.revision == revision;
@@ -1899,7 +1911,7 @@ impl AppView {
         let service = self.service.clone();
         let view = cx.entity().downgrade();
         self.tasks.square_task = cx.spawn(async move |_, cx| {
-            let (categories, page) = runtime::scope(async move {
+            let (categories, page) = match runtime::offload(async move {
                 let categories = async {
                     if load_categories {
                         Some(discover_request(service.playlist_categories()).await)
@@ -1930,7 +1942,14 @@ impl AppView {
                 };
                 futures::join!(categories, page)
             })
-            .await;
+            .await
+            {
+                Some(results) => results,
+                None => {
+                    let error = || ServiceError::Request("后台请求异常终止".to_string());
+                    (load_categories.then(|| Err(error())), Err(error()))
+                }
+            };
 
             let _ = view.update(cx, |this, cx| {
                 if this.square.revision != revision {
@@ -2012,7 +2031,7 @@ impl AppView {
         let service = self.service.clone();
         let view = cx.entity().downgrade();
         self.tasks.square_more_task = cx.spawn(async move |_, cx| {
-            let result = runtime::scope(async move {
+            let result = offload_request(async move {
                 match tab {
                     SquareTab::Hot => {
                         discover_request(service.top_playlists(
@@ -2096,7 +2115,7 @@ impl AppView {
         let view = cx.entity().downgrade();
         let task_tab = tab.clone();
         self.tasks.discover_tab_task = cx.spawn(async move |_, cx| {
-            let (hero, playlists) = runtime::scope(async move {
+            let (hero, playlists) = match runtime::offload(async move {
                 let hero = async {
                     match &task_tab {
                         DiscoverTab::Daily if signed_in => {
@@ -2139,7 +2158,14 @@ impl AppView {
                     };
                 futures::join!(hero, playlists)
             })
-            .await;
+            .await
+            {
+                Some(results) => results,
+                None => {
+                    let error = || ServiceError::Request("后台请求异常终止".to_string());
+                    (Err(error()), Err(error()))
+                }
+            };
 
             let _ = view.update(cx, |this, cx| {
                 if this.discover.revision != revision {
@@ -2208,7 +2234,8 @@ impl AppView {
         let view = cx.entity().downgrade();
         let task_tab = tab.clone();
         self.tasks.discover_more_task = cx.spawn(async move |_, cx| {
-            let (hero, playlists) = runtime::scope(async move {
+            let daily = matches!(task_tab, DiscoverTab::Daily);
+            let (hero, playlists) = match runtime::offload(async move {
                 match task_tab {
                     DiscoverTab::Daily => {
                         let page = discover_request(service.highquality_playlists(
@@ -2252,7 +2279,21 @@ impl AppView {
                     }
                 }
             })
-            .await;
+            .await
+            {
+                Some(results) => results,
+                None => {
+                    let error = || ServiceError::Request("后台请求异常终止".to_string());
+                    if daily {
+                        (None, Some(Err(error())))
+                    } else {
+                        (
+                            hero_has_more.then(|| Err(error())),
+                            playlists_has_more.then(|| Err(error())),
+                        )
+                    }
+                }
+            };
             let _ = view.update(cx, |this, cx| {
                 if this.discover.revision != revision {
                     return;
@@ -2347,11 +2388,9 @@ impl AppView {
         let service = self.service.clone();
         let view = cx.entity().downgrade();
         self.tasks.discover_album_more_task = cx.spawn(async move |_, cx| {
-            let result = runtime::scope(discover_request(service.new_albums(
-                "ALL",
-                DISCOVER_ALBUM_PAGE,
-                offset,
-            )))
+            let result = offload_request(async move {
+                discover_request(service.new_albums("ALL", DISCOVER_ALBUM_PAGE, offset)).await
+            })
             .await;
             let _ = view.update(cx, |this, cx| {
                 if this.discover.aux_revision != aux_revision {
@@ -2418,7 +2457,8 @@ impl AppView {
         let view = cx.entity().downgrade();
         self.tasks.playlists_task = cx.spawn(async move |_, cx| {
             let request = UserPlaylistRequest::new(uid).with_page(PLAYLIST_LIMIT, 0);
-            let result = runtime::scope(service.user_playlists(&request)).await;
+            let result =
+                offload_request(async move { service.user_playlists(&request).await }).await;
             let _ = view.update(cx, |this, cx| {
                 if this.catalog.revision != revision {
                     return;
@@ -2431,8 +2471,11 @@ impl AppView {
                             .map(|item| item.id);
                         let favorite_changed = this.catalog.favorite_playlist_id != favorite_id;
                         this.catalog.favorite_playlist_id = favorite_id;
+                        this.catalog.favorite_playlist_known = favorite_id.is_some();
                         this.catalog.playlists = playlists;
                         this.catalog.state = HomeLoadState::Ready;
+                        // 红心歌单 ID 已解析，喜欢列表无需再做全量歌单探测。
+                        this.load_likes(cx);
                         // 冷启动时详情可能先于歌单列表加载，此时要用刚解析出的红心 ID 重拉，
                         // 否则该入口会停留在未重排的 trackIds 之外的顺序。
                         let showing_favorite =
@@ -2448,6 +2491,9 @@ impl AppView {
                     Err(error) => {
                         eprintln!("User playlists failed: {error}");
                         this.catalog.state = HomeLoadState::Failed(error.to_string());
+                        // 歌单列表失败时仍要加载喜欢列表；红心 ID 未知，
+                        // `load_likes` 会回退到全量歌单探测。
+                        this.load_likes(cx);
                     }
                 }
                 cx.notify();
@@ -2496,7 +2542,7 @@ impl AppView {
         let service = self.service.clone();
         let view = cx.entity().downgrade();
         self.tasks.playlist_task = cx.spawn(async move |_, cx| {
-            let result: Result<CollectionDetailLoad, ServiceError> = runtime::scope(async move {
+            let result: Result<CollectionDetailLoad, ServiceError> = offload_request(async move {
                 let (detail, playlist_meta) = match kind {
                     CollectionKind::Album => {
                         (service.album_detail(&AlbumRequest::new(id)).await?, None)
@@ -2608,7 +2654,11 @@ impl AppView {
         let service = self.service.clone();
         let view = cx.entity().downgrade();
         self.tasks.artist_detail_task = cx.spawn(async move |_, cx| {
-            let result = runtime::scope(service.artist_detail(&ArtistRequest::new(id))).await;
+            let result =
+                offload_request(
+                    async move { service.artist_detail(&ArtistRequest::new(id)).await },
+                )
+                .await;
             let _ = view.update(cx, |this, cx| {
                 if this.artist.revision != revision {
                     return;
@@ -2693,7 +2743,7 @@ impl AppView {
         let view = cx.entity().downgrade();
         self.tasks.artist_songs_task = cx.spawn(async move |_, cx| {
             let request = ArtistSongRequest::new(id).with_page(ARTIST_SONG_PAGE, offset);
-            let result = runtime::scope(service.artist_songs(&request)).await;
+            let result = offload_request(async move { service.artist_songs(&request).await }).await;
             let _ = view.update(cx, |this, cx| {
                 if this.artist.revision != revision {
                     return;
@@ -2755,7 +2805,8 @@ impl AppView {
         let view = cx.entity().downgrade();
         self.tasks.artist_albums_task = cx.spawn(async move |_, cx| {
             let request = ArtistAlbumRequest::new(id).with_page(ARTIST_ALBUM_PAGE, offset);
-            let result = runtime::scope(service.artist_albums(&request)).await;
+            let result =
+                offload_request(async move { service.artist_albums(&request).await }).await;
             let _ = view.update(cx, |this, cx| {
                 if this.artist.revision != revision {
                     return;
@@ -2820,7 +2871,7 @@ impl AppView {
         let view = cx.entity().downgrade();
         self.tasks.artist_mvs_task = cx.spawn(async move |_, cx| {
             let request = ArtistMvRequest::new(id).with_page(ARTIST_MV_PAGE, offset);
-            let result = runtime::scope(service.artist_mvs(&request)).await;
+            let result = offload_request(async move { service.artist_mvs(&request).await }).await;
             let _ = view.update(cx, |this, cx| {
                 if this.artist.revision != revision {
                     return;
@@ -2870,7 +2921,9 @@ impl AppView {
         let service = self.service.clone();
         let view = cx.entity().downgrade();
         self.tasks.user_detail_task = cx.spawn(async move |_, cx| {
-            let result = runtime::scope(service.user_profile(&UserRequest::new(uid))).await;
+            let result =
+                offload_request(async move { service.user_profile(&UserRequest::new(uid)).await })
+                    .await;
             let _ = view.update(cx, |this, cx| {
                 if this.user.revision != revision {
                     return;
@@ -2954,7 +3007,8 @@ impl AppView {
         let view = cx.entity().downgrade();
         self.tasks.user_playlists_task = cx.spawn(async move |_, cx| {
             let request = UserPlaylistRequest::new(uid).with_page(USER_PAGE, offset);
-            let result = runtime::scope(service.user_playlists_page(&request)).await;
+            let result =
+                offload_request(async move { service.user_playlists_page(&request).await }).await;
             let _ = view.update(cx, |this, cx| {
                 if this.user.revision != revision {
                     return;
@@ -3026,7 +3080,8 @@ impl AppView {
         let view = cx.entity().downgrade();
         self.tasks.user_following_task = cx.spawn(async move |_, cx| {
             let request = UserFollowRequest::new(uid).with_page(USER_PAGE, offset);
-            let result = runtime::scope(service.user_following(&request)).await;
+            let result =
+                offload_request(async move { service.user_following(&request).await }).await;
             let _ = view.update(cx, |this, cx| {
                 if this.user.revision != revision {
                     return;
@@ -3101,7 +3156,8 @@ impl AppView {
         let view = cx.entity().downgrade();
         self.tasks.user_followers_task = cx.spawn(async move |_, cx| {
             let request = UserFollowRequest::new(uid).with_page(USER_PAGE, offset);
-            let result = runtime::scope(service.user_followers(&request)).await;
+            let result =
+                offload_request(async move { service.user_followers(&request).await }).await;
             let _ = view.update(cx, |this, cx| {
                 if this.user.revision != revision {
                     return;
@@ -3198,7 +3254,7 @@ impl AppView {
                 let service = self.service.clone();
                 let view = cx.entity().downgrade();
                 self.tasks.playlist_similar_task = cx.spawn(async move |_, cx| {
-                    let result = runtime::scope(async move {
+                    let result = offload_request(async move {
                         service.similar_songs(&SimiSongRequest::new(seed)).await
                     })
                     .await;
@@ -3259,7 +3315,7 @@ impl AppView {
                 let service = self.service.clone();
                 let view = cx.entity().downgrade();
                 self.tasks.album_related_task = cx.spawn(async move |_, cx| {
-                    let result = runtime::scope(async move {
+                    let result = offload_request(async move {
                         service
                             .artist_albums(&ArtistAlbumRequest::new(artist_id))
                             .await
@@ -3323,7 +3379,8 @@ impl AppView {
         let subscribe = !self.is_album_saved(id);
         let service = self.service.clone();
         self.tasks.album_favorite_task = cx.spawn(async move |view, cx| {
-            let result = runtime::scope(service.subscribe_album(id, subscribe)).await;
+            let result =
+                offload_request(async move { service.subscribe_album(id, subscribe).await }).await;
             let _ = view.update(cx, |this, cx| {
                 if this.navigation.playlist_id != Some(id)
                     || this.navigation.playlist_kind != CollectionKind::Album
@@ -3400,7 +3457,9 @@ impl AppView {
         let revision = self.playlist_detail.revision;
         let service = self.service.clone();
         self.tasks.playlist_favorite_task = cx.spawn(async move |view, cx| {
-            let result = runtime::scope(service.subscribe_playlist(id, subscribe)).await;
+            let result =
+                offload_request(async move { service.subscribe_playlist(id, subscribe).await })
+                    .await;
             let _ = view.update(cx, |this, cx| {
                 if this.playlist_detail.revision != revision
                     || this.navigation.playlist_id != Some(id)
@@ -3507,9 +3566,12 @@ impl AppView {
         let task = cx.spawn(async move |view, cx| {
             let result = match target {
                 FollowTarget::Artist(id) => {
-                    runtime::scope(service.subscribe_artist(id, desired)).await
+                    offload_request(async move { service.subscribe_artist(id, desired).await })
+                        .await
                 }
-                FollowTarget::User(uid) => runtime::scope(service.follow_user(uid, desired)).await,
+                FollowTarget::User(uid) => {
+                    offload_request(async move { service.follow_user(uid, desired).await }).await
+                }
             };
             let _ = view.update(cx, |this, cx| {
                 // 艺人的关注结果不能因为搜索结果换代就被丢弃：只要搜索结果或
@@ -3663,7 +3725,7 @@ impl AppView {
         let service = self.service.clone();
         let view = cx.entity().downgrade();
         self.tasks.playlist_task = cx.spawn(async move |_, cx| {
-            let result = runtime::scope(service.songs_by_ids(&ids)).await;
+            let result = offload_request(async move { service.songs_by_ids(&ids).await }).await;
             let _ = view.update(cx, |this, cx| {
                 this.playlist_detail.more_loading = false;
                 if this.playlist_detail.revision != revision {
@@ -3807,7 +3869,7 @@ impl AppView {
         let service = self.service.clone();
         let view = cx.entity().downgrade();
         self.tasks.collection_play_task = cx.spawn(async move |_, cx| {
-            let result: Result<Vec<u64>, ServiceError> = runtime::scope(async move {
+            let result: Result<Vec<u64>, ServiceError> = offload_request(async move {
                 match kind {
                     CollectionKind::Album => {
                         Ok(service.album_detail(&AlbumRequest::new(id)).await?.song_ids)
@@ -4060,7 +4122,11 @@ impl AppView {
         let initial_song = self.shared.read(cx).player().song_id();
         let service = self.service.clone();
         self.tasks.home_recent_task = cx.spawn(async move |this, cx| {
-            let result = runtime::scope(service.recently_played_songs(LIBRARY_SONG_LIMIT)).await;
+            let result =
+                offload_request(
+                    async move { service.recently_played_songs(LIBRARY_SONG_LIMIT).await },
+                )
+                .await;
             let _ = this.update(cx, |view, cx| {
                 let current_song = view.shared.read(cx).player().song_id();
                 if view.home_recent_request != request
@@ -4124,7 +4190,9 @@ impl AppView {
                     .with_limit(SEARCH_QUEUE_BACKFILL_PAGE)
                     .with_offset(offset)
                     .with_kind(SearchType::Single);
-                let result = runtime::scope(service.search(&request)).await;
+                let search_service = service.clone();
+                let result =
+                    offload_request(async move { search_service.search(&request).await }).await;
                 let mut next_offset = None;
                 let alive = this.update(cx, |view, cx| {
                     if view.playback_generation != generation {
@@ -4173,6 +4241,20 @@ impl AppView {
         });
     }
 
+    /// 点赞成功后的本地歌曲快照：优先用队列详情，其次当前播放快照。
+    /// 专辑等缺失字段会在下一次列表刷新时补全。
+    fn liked_song_snapshot(&self, song_id: u64, cx: &App) -> Option<Song> {
+        if let Some(song) = self.queue_songs.get(&song_id) {
+            return Some(song.clone());
+        }
+        let track = self.shared.read(cx).player().track()?;
+        (track.id() == song_id).then(|| {
+            Song::new(track.id(), track.title(), track.artist(), track.duration())
+                .with_artist_id(track.artist_id())
+                .with_meta("", track.art_url().map(str::to_owned), None)
+        })
+    }
+
     /// 收藏按钮：真实写入「我喜欢的音乐」，成功后更新列表与播放条状态。
     pub(super) fn toggle_like(&mut self, cx: &mut Context<Self>) {
         let Some(song_id) = self.shared.read(cx).player().song_id() else {
@@ -4185,9 +4267,12 @@ impl AppView {
         let service = self.service.clone();
         let view = cx.entity().downgrade();
         self.tasks.favorite_task = cx.spawn(async move |_, cx| {
-            let result =
-                runtime::scope(service.like_song(&LikeRequest::new(song_id).with_liked(liked)))
-                    .await;
+            let result = offload_request(async move {
+                service
+                    .like_song(&LikeRequest::new(song_id).with_liked(liked))
+                    .await
+            })
+            .await;
             let _ = view.update(cx, |this, cx| {
                 if this.liked.epoch != epoch {
                     return;
@@ -4196,13 +4281,17 @@ impl AppView {
                     Ok(()) => {
                         this.liked.mutation_seq = this.liked.mutation_seq.wrapping_add(1);
                         if liked {
-                            if !this.liked.song_ids.contains(&song_id) {
-                                this.liked.song_ids.push(song_id);
+                            // 列表已就绪时本地增量插入（服务端顺序也是最新在前），
+                            // 不再为一首歌重拉整份喜欢列表。
+                            let snapshot = matches!(this.liked.state, HomeLoadState::Ready)
+                                .then(|| this.liked_song_snapshot(song_id, cx))
+                                .flatten();
+                            if this.liked.insert_local(song_id, snapshot) {
+                                // 列表尚未就绪或缺少当前曲目快照：触发一次完整加载。
+                                this.load_likes(cx);
                             }
-                            this.load_likes(cx);
                         } else {
-                            this.liked.song_ids.retain(|id| *id != song_id);
-                            this.liked.songs.retain(|song| song.id() != song_id);
+                            this.liked.remove_local(song_id);
                         }
                         if this.catalog.favorite_playlist_id.is_some()
                             && this.navigation.nav == NavPage::Playlist
@@ -4285,20 +4374,28 @@ impl AppView {
                 None => {
                     // 红心歌单通常排在第一页，取大页一次找全。
                     let request = UserPlaylistRequest::new(uid).with_page(1000, 0);
-                    match runtime::scope(service.favorite_playlist_id(&request)).await {
+                    let request_service = service.clone();
+                    match offload_request(async move {
+                        request_service.favorite_playlist_id(&request).await
+                    })
+                    .await
+                    {
                         Ok(Some(id)) => Ok(id),
                         Ok(None) => Err(HeartbeatFailure::NoFavoritePlaylist),
                         Err(error) => Err(HeartbeatFailure::Service(error)),
                     }
                 }
             };
-            let result = match playlist_id {
-                Ok(playlist_id) => runtime::scope(service.heartbeat_songs(song_id, playlist_id))
+            let result =
+                match playlist_id {
+                    Ok(playlist_id) => offload_request(async move {
+                        service.heartbeat_songs(song_id, playlist_id).await
+                    })
                     .await
                     .map(|songs| (playlist_id, songs))
                     .map_err(HeartbeatFailure::Service),
-                Err(error) => Err(error),
-            };
+                    Err(error) => Err(error),
+                };
 
             let _ = view.update(cx, |this, cx| {
                 if this.heartbeat.state != HeartbeatState::Pending
@@ -4639,7 +4736,9 @@ impl AppView {
         let view = cx.entity().downgrade();
         self.create_playlist_open = false;
         self.tasks.playlists_task = cx.spawn(async move |_, cx| {
-            let result = runtime::scope(service.create_playlist(&name)).await;
+            let request_name = name.clone();
+            let result =
+                offload_request(async move { service.create_playlist(&request_name).await }).await;
             let _ = view.update(cx, |this, cx| {
                 match result {
                     Ok(id) => {
@@ -5257,7 +5356,9 @@ impl AppView {
         self.queue_song_loading = true;
         let service = self.service.clone();
         self.tasks.queue_song_task = cx.spawn(async move |this, cx| {
-            let result = runtime::scope(service.songs_by_ids(&requested)).await;
+            let request_ids = requested.clone();
+            let result =
+                offload_request(async move { service.songs_by_ids(&request_ids).await }).await;
             let _ = this.update(cx, |view, cx| {
                 view.queue_song_loading = false;
                 for id in &requested {

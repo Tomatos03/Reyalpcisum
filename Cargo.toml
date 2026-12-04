@@ -18,9 +18,10 @@ version = "0.1.0"
 edition = "2021"
 
 [profile.release]
-# 体积优先：GUI 应用不需要 O3 级别的向量化/内联；"s" 相对 3 通常能小 15~25%，
-# 若还嫌大可以改成更激进的 "z"（会牺牲更多运行时性能）。
-opt-level = "s"
+# 运行时性能优先：UI 栈（gpui/wgpu/cosmic-text）、JSON 解析、图片解码与加密
+# 都在 release 构建的同一条 CPU 流水线上，"s"/"z" 会直接牺牲这些热路径。
+# 体积换性能不是本项目的目标；确需缩小分发包时再退回 2，并重新测滚动/MV 帧时间。
+opt-level = 3
 # 全量 LTO 能跨 crate 删掉未使用的泛型实例与死代码，代价是链接明显变慢。
 lto = "fat"
 codegen-units = 1

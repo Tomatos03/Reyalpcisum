@@ -4,6 +4,7 @@
 //! 通过这里安装的客户端加载。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::{AsyncReadExt as _, FutureExt as _, TryStreamExt as _};
 use gpui::http_client::{
@@ -13,6 +14,11 @@ use reqwest::redirect::Policy;
 
 use super::runtime as tokio_scope;
 
+/// 图片请求必须有总超时：代理/CDN 挂起时，GPUI 的缓存条目会一直停在加载态。
+/// 连接阶段失败得更快，避免一批封面同时排队占住连接池。
+const IMAGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const IMAGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
 pub struct NativeHttpClient {
     follow: reqwest::Client,
     no_follow: reqwest::Client,
@@ -20,14 +26,16 @@ pub struct NativeHttpClient {
 
 impl NativeHttpClient {
     pub fn shared() -> Arc<dyn HttpClient> {
-        let follow = reqwest::Client::builder()
-            .redirect(Policy::default())
-            .build()
-            .expect("创建图片 HTTP 客户端失败");
-        let no_follow = reqwest::Client::builder()
-            .redirect(Policy::none())
-            .build()
-            .expect("创建无跳转图片 HTTP 客户端失败");
+        let client = |redirect: Policy| {
+            reqwest::Client::builder()
+                .redirect(redirect)
+                .connect_timeout(IMAGE_CONNECT_TIMEOUT)
+                .timeout(IMAGE_REQUEST_TIMEOUT)
+                .build()
+                .expect("创建图片 HTTP 客户端失败")
+        };
+        let follow = client(Policy::default());
+        let no_follow = client(Policy::none());
         Arc::new(Self { follow, no_follow })
     }
 }

@@ -2,7 +2,8 @@
 //!
 //! 覆盖层是跟随主窗口生命周期的独立 `Entity`：异步加载、GStreamer 命令与
 //! 帧转换为 `RenderImage` 都由这里的前台任务驱动。高频帧只保留 current +
-//! retiring 两张，旧纹理在下一帧渲染时释放，不写入任何全局状态。
+//! retiring 两张，且由独立的 `MvFrameView` 持有：帧更新只重建一层 `img`，
+//! 不会把标题、控制条与相关视频列表一起标脏。
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,11 +14,12 @@ use gpui::component::tooltip::Tooltip;
 use gpui::component::Icon;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    canvas, div, img, point, px, relative, AnyElement, AsyncApp, BoxShadow, Context, DispatchPhase,
-    Entity, EventEmitter, FontWeight, Hitbox, HitboxBehavior, InteractiveElement as _, IntoElement,
-    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    ParentElement as _, Render, RenderImage, ScrollHandle, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, Subscription, Task, WeakEntity, Window,
+    canvas, div, img, point, px, relative, AnyElement, AppContext as _, AsyncApp, BoxShadow,
+    Context, DispatchPhase, Entity, EventEmitter, FontWeight, Hitbox, HitboxBehavior,
+    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseExitEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _, Render, RenderImage, ScrollHandle,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task, WeakEntity,
+    Window,
 };
 use reyalpcisum_core::player::controller::PlayerControllerCommand;
 use reyalpcisum_core::player::model::PlaybackState;
@@ -164,6 +166,63 @@ enum MvCommand {
     },
 }
 
+/// MV 帧层：唯一会在每个视频帧被 notify 的视图。
+///
+/// 父页面（标题、控制条、元信息与相关视频）因此保持缓存，30/60fps 的帧
+/// 更新只需重建这一层 `img`，而不是整棵 MV 页面。
+pub(super) struct MvFrameView {
+    frame: Option<Arc<RenderImage>>,
+    retiring_frame: Option<Arc<RenderImage>>,
+}
+
+impl MvFrameView {
+    fn new() -> Self {
+        Self {
+            frame: None,
+            retiring_frame: None,
+        }
+    }
+
+    fn clear(&mut self, cx: &mut Context<Self>) {
+        if let Some(image) = self.retiring_frame.take() {
+            cx.drop_image(image, None);
+        }
+        if let Some(image) = self.frame.take() {
+            cx.drop_image(image, None);
+        }
+        cx.notify();
+    }
+
+    fn set_frame(&mut self, image: Arc<RenderImage>, cx: &mut Context<Self>) {
+        if let Some(old) = self.retiring_frame.take() {
+            cx.drop_image(old, None);
+        }
+        self.retiring_frame = self.frame.take();
+        self.frame = Some(image);
+        cx.notify();
+    }
+}
+
+impl Render for MvFrameView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 上一帧仍可能被缓存的场景引用；等这一帧重绘后再释放纹理。
+        if let Some(image) = self.retiring_frame.take() {
+            cx.drop_image(image, Some(window));
+        }
+
+        match self.frame.clone() {
+            Some(frame) => div()
+                .size_full()
+                // Contain 的留白处不能透出下面的详情封面。
+                .bg(m::color(0x000000))
+                .child(img(frame).size_full().object_fit(ObjectFit::Contain))
+                .into_any_element(),
+            // 没有帧时保持透明，让父级继续显示详情封面 / 占位。
+            None => div().size_full().into_any_element(),
+        }
+    }
+}
+
 pub(super) struct MvPlayerView {
     images: Entity<BoundedImageCache>,
     smooth_scroll: Entity<SmoothScroll>,
@@ -175,8 +234,8 @@ pub(super) struct MvPlayerView {
     phase: MvPhase,
     mv_id: Option<u64>,
     detail: Option<MvDetail>,
-    frame: Option<Arc<RenderImage>>,
-    retiring_frame: Option<Arc<RenderImage>>,
+    /// 高频帧单独成 Entity：`set_frame` 不再 notify 整个 MV 页面。
+    frame_view: Entity<MvFrameView>,
     position: Duration,
     duration: Duration,
     state: PlaybackState,
@@ -208,6 +267,7 @@ impl MvPlayerView {
     ) -> Self {
         let (commands, command_rx) = mpsc::unbounded_channel();
         let command_tx = commands.clone();
+        let frame_view = cx.new(|_| MvFrameView::new());
         // 音量变化（滑条拖动、播放条回传、键盘调节）都需要刷新 MV 页滑条。
         let volume_subscription = cx.observe(&volume, |_, _, cx| cx.notify());
         let mut view = Self {
@@ -221,8 +281,7 @@ impl MvPlayerView {
             phase: MvPhase::Closed,
             mv_id: None,
             detail: None,
-            frame: None,
-            retiring_frame: None,
+            frame_view,
             position: Duration::ZERO,
             duration: Duration::ZERO,
             state: PlaybackState::Idle,
@@ -400,27 +459,13 @@ impl MvPlayerView {
     }
 
     fn clear_frames(&mut self, cx: &mut Context<Self>) {
-        if let Some(image) = self.retiring_frame.take() {
-            cx.drop_image(image, None);
-        }
-        if let Some(image) = self.frame.take() {
-            cx.drop_image(image, None);
-        }
+        self.frame_view.update(cx, |frame, cx| frame.clear(cx));
     }
 
     fn set_frame(&mut self, image: Arc<RenderImage>, cx: &mut Context<Self>) {
-        if let Some(old) = self.retiring_frame.take() {
-            cx.drop_image(old, None);
-        }
-        self.retiring_frame = self.frame.take();
-        self.frame = Some(image);
-        cx.notify();
-    }
-
-    fn flush_retiring_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(image) = self.retiring_frame.take() {
-            cx.drop_image(image, Some(window));
-        }
+        // 只失效帧层；父页面与其它视频帧无关。
+        self.frame_view
+            .update(cx, |frame, cx| frame.set_frame(image, cx));
     }
 
     fn scrub_target(&self, fraction: f32) -> Duration {
@@ -460,8 +505,6 @@ impl MvPlayerView {
 
 impl Render for MvPlayerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.flush_retiring_frame(window, cx);
-
         if matches!(self.phase, MvPhase::Closed) {
             return div().into_any_element();
         }
@@ -619,12 +662,8 @@ impl MvPlayerView {
         let text = move |value: f32| gpui::px(value * s + 3.0);
         let line = move |value: f32| gpui::px((value * s + 3.0) * 1.35);
 
-        let content: AnyElement = if let Some(frame) = self.frame.clone() {
-            img(frame)
-                .size_full()
-                .object_fit(ObjectFit::Contain)
-                .into_any_element()
-        } else if let Some(detail) = &self.detail {
+        // 帧层由子 Entity 覆盖在封面上方；这里只准备低频的封面 / 占位。
+        let content: AnyElement = if let Some(detail) = &self.detail {
             if detail.cover_url.is_empty() {
                 mv_placeholder(px)
             } else {
@@ -722,7 +761,9 @@ impl MvPlayerView {
             .overflow_hidden()
             .bg(m::color(0x000000))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(content);
+            .child(content)
+            // 高频帧层：只有它会在每个视频帧重绘，父页面保持缓存。
+            .child(div().absolute().inset_0().child(self.frame_view.clone()));
         stage = if fullscreen {
             stage.size_full()
         } else {
@@ -1932,7 +1973,9 @@ fn spawn_load(
     quality: Option<u32>,
 ) {
     let task = cx.spawn(async move |_| {
-        let result = load_mv(service, id, quality).await;
+        let result = runtime::offload(load_mv(service, id, quality))
+            .await
+            .unwrap_or_else(|| Err("后台请求异常终止".to_string()));
         let _ = commands.send(MvCommand::Loaded { generation, result });
     });
     task.detach();
@@ -1950,7 +1993,9 @@ fn spawn_quality_load(
     autoplay: bool,
 ) {
     let task = cx.spawn(async move |_| {
-        let result = resolve_mv_stream(service, id, candidates).await;
+        let result = runtime::offload(resolve_mv_stream(service, id, candidates))
+            .await
+            .unwrap_or_else(|| Err("后台请求异常终止".to_string()));
         let _ = commands.send(MvCommand::QualityLoaded {
             mv_generation,
             request,
@@ -1970,9 +2015,15 @@ fn spawn_load_related(
     generation: u64,
 ) {
     let task = cx.spawn(async move |_| {
-        let result = runtime::scope(service.similar_mvs(&SimiMvRequest::new(id)))
+        let result =
+            match runtime::offload(
+                async move { service.similar_mvs(&SimiMvRequest::new(id)).await },
+            )
             .await
-            .map_err(|error| error.to_string());
+            {
+                Some(result) => result.map_err(|error| error.to_string()),
+                None => Err("后台请求异常终止".to_string()),
+            };
         let _ = commands.send(MvCommand::RelatedLoaded { generation, result });
     });
     task.detach();
@@ -2001,7 +2052,8 @@ async fn load_mv(
     id: u64,
     quality: Option<u32>,
 ) -> Result<(MvDetail, MvStream), String> {
-    let detail = runtime::scope(service.mv_detail(&MvDetailRequest::new(id)))
+    let detail = service
+        .mv_detail(&MvDetailRequest::new(id))
         .await
         .map_err(|error| error.to_string())?;
     let stream = resolve_mv_stream(service, id, mv_candidates(&detail, quality)).await?;
@@ -2015,7 +2067,8 @@ async fn resolve_mv_stream(
 ) -> Result<MvStream, String> {
     let mut last_error = String::new();
     for resolution in candidates {
-        match runtime::scope(service.mv_url(&MvUrlRequest::new(id).with_resolution(resolution)))
+        match service
+            .mv_url(&MvUrlRequest::new(id).with_resolution(resolution))
             .await
         {
             Ok(stream) if !stream.url.trim().is_empty() => return Ok(stream),

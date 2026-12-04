@@ -433,7 +433,6 @@ fn queue_row(
         .foreground(m::button_neutral_foreground_hover())
         .active(m::active_black())
         .shadow(false);
-    let start_track = song.and_then(track_info_from_song);
     // 缺详情时不查缓存，保持原有的加载占位。
     let row = song.map(|song| rows.get_or_insert("queue", song));
     let title: SharedString = match row.as_ref() {
@@ -455,12 +454,6 @@ fn queue_row(
         .as_ref()
         .map(|v| v.duration.clone())
         .unwrap_or_else(|| "--:--".into());
-    let start_source = row.as_ref().and_then(|v| {
-        v.audio_url.as_ref().map(|url| ResolvedSongUrl {
-            url: url.to_string(),
-            trial: v.audio_trial,
-        })
-    });
     let accessible_label = t!(
         "common.play_artist_title",
         artist = artist.as_ref(),
@@ -557,10 +550,19 @@ fn queue_row(
         .min_h(px(if small { 52.0 } else { 62.0 }))
         .p(px(0.0))
         .on_click(cx.listener(move |this, _, _, cx| {
+            // 起点详情只在点击时构造，避免每一帧为每个可见行克隆标题/URL。
+            let start = this.queue_songs.get(&song_id);
+            let start_track = start.and_then(track_info_from_song);
+            let start_source = start.and_then(|song| {
+                song.audio_url().map(|url| ResolvedSongUrl {
+                    url: url.to_string(),
+                    trial: song.audio_trial(),
+                })
+            });
             this.send_command(PlayerControllerCommand::JumpTo {
                 song_id,
-                start_source: start_source.clone(),
-                start_track: start_track.clone(),
+                start_source,
+                start_track,
             });
             this.show_preview_toast(t!("queue.playing_selected").to_string(), cx);
             cx.notify();
