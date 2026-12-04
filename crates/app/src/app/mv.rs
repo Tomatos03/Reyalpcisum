@@ -76,6 +76,8 @@ const DESCRIPTION_MAX_LINES: usize = 2;
 const MORE_TITLE_SIZE: f32 = 18.0;
 const MORE_GAP: f32 = 19.0;
 const MORE_MIN_CARD: f32 = 160.0;
+/// 相关视频条目很少时卡片放大的上限，避免一两张 16:9 卡片铺满整行。
+const MORE_MAX_CARD: f32 = m::COVER_MAX_CARD_WIDTH;
 const MORE_MAX_ITEMS: usize = 10;
 const MORE_COLUMNS_MIN: usize = 2;
 const MORE_COLUMNS_MAX: usize = 5;
@@ -1189,24 +1191,28 @@ impl MvPlayerView {
                     };
                     let columns = related_columns(content_width, MORE_GAP, MORE_MIN_CARD)
                         .min(max_columns)
-                        .max(MORE_COLUMNS_MIN);
-                    let card_width = ((content_width
-                        - MORE_GAP * columns.saturating_sub(1) as f32)
-                        / columns as f32)
-                        .max(1.0);
+                        .max(MORE_COLUMNS_MIN)
+                        // 条目少于列数时收窄列数，让现有卡片均分整行。
+                        .min(items.len().max(1));
+                    let card_width = related_card_width(content_width, MORE_GAP, columns);
+                    // 按列数切行：满行不会被浮点误差挤散，最后一行自然左对齐。
                     div()
                         .w_full()
-                        .flex()
-                        .flex_wrap()
-                        .justify_center()
+                        .v_flex()
                         .gap(px(MORE_GAP))
-                        .children(items.into_iter().map(|mv| {
-                            let id = mv.id;
-                            mv_card(&self.images, mv, card_width, MvCardTone::Overlay)
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(
-                                    cx.listener(move |this, _, _, cx| this.open_related(id, cx)),
-                                )
+                        .children(items.chunks(columns).map(|chunk| {
+                            div().w_full().flex().gap(px(MORE_GAP)).children(
+                                chunk.iter().copied().map(|mv| {
+                                    let id = mv.id;
+                                    mv_card(&self.images, mv, card_width, MvCardTone::Overlay)
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_related(id, cx)
+                                        }))
+                                }),
+                            )
                         }))
                         .into_any_element()
                 }
@@ -2155,9 +2161,21 @@ fn related_columns(content_width: f32, gap: f32, min_card: f32) -> usize {
     columns.clamp(MORE_COLUMNS_MIN, MORE_COLUMNS_MAX)
 }
 
+/// 相关视频卡片宽度：均分内容宽度后再留 0.01px 余量，并限制最大宽度。
+///
+/// 5 × 180.8 + 4 × 19 在 f32 下会得到 980.000015，比容器宽一个最小精度
+/// 单位；使用 flex_wrap 时第 5 张卡会被挤到下一行，留下整行空白。
+fn related_card_width(content_width: f32, gap: f32, columns: usize) -> f32 {
+    let columns = columns.max(1);
+    (((content_width - gap * columns.saturating_sub(1) as f32) / columns as f32) - 0.01)
+        .clamp(1.0, MORE_MAX_CARD)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{mv_candidates, mv_publish_date, related_columns};
+    use super::{
+        mv_candidates, mv_publish_date, related_card_width, related_columns, MORE_MAX_CARD,
+    };
     use reyalpcisum_core::service::catalog::{MvDetail, MvResolution};
 
     fn detail(resolutions: &[&str]) -> MvDetail {
@@ -2203,5 +2221,22 @@ mod tests {
         assert_eq!(related_columns(980.0, 19.0, 160.0), 5);
         assert_eq!(related_columns(100.0, 19.0, 160.0), 2);
         assert_eq!(related_columns(4000.0, 19.0, 160.0), 5);
+    }
+
+    #[test]
+    fn related_card_width_keeps_a_full_row_within_the_content_width() {
+        let width = 980.0;
+        let gap = 19.0;
+        let columns = related_columns(width, gap, 160.0);
+        let card = related_card_width(width, gap, columns);
+        let total = card * columns as f32 + gap * (columns - 1) as f32;
+        // 满行必须不溢出（否则 flex_wrap 会把最后一张卡推到下一行），
+        // 同时保持接近满宽，不能肉眼可见地缩水。
+        assert!(total <= width);
+        assert!(width - total < 1.0);
+
+        // 条目很少时卡片会放大占满整行，但必须停在最大宽度。
+        assert_eq!(related_card_width(width, gap, 2), MORE_MAX_CARD);
+        assert_eq!(related_card_width(width, gap, 1), MORE_MAX_CARD);
     }
 }

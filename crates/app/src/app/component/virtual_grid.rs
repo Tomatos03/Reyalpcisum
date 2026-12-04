@@ -57,12 +57,28 @@ fn virtual_cover_grid<T>(
     spec: VirtualCoverGrid,
     items: &[T],
     text_layout: CoverTextLayout,
-    render_card: impl Fn(&AppView, &T, &mut Window, &mut Context<AppView>) -> AnyElement,
+    render_card: impl Fn(&AppView, &T, f32, &mut Window, &mut Context<AppView>) -> AnyElement,
 ) -> AnyElement {
-    let columns = spec.columns.max(1);
+    let natural_columns = spec.columns.max(1);
+    let natural_width = spec.max_width;
+    let grid_total =
+        super::super::metrics::grid_width(natural_columns, natural_width, COVER_GRID_COMPACT_GAP);
+    // 单行不足自然列数时收窄列数、放大卡片，让这一行占满内容宽度
+    // （受最大宽度限制，避免一两张卡片铺成整行巨幅封面）；多行网格
+    // 保持自然列宽，最后一行左对齐，不与上一行错位。
+    let columns = if !items.is_empty() && items.len() < natural_columns {
+        items.len()
+    } else {
+        natural_columns
+    };
+    let card_width = if columns == natural_columns {
+        natural_width
+    } else {
+        ((grid_total - COVER_GRID_COMPACT_GAP * (columns - 1) as f32) / columns as f32)
+            .clamp(1.0, super::super::metrics::COVER_MAX_CARD_WIDTH)
+    };
     let rows = items.len().div_ceil(columns);
-    let row_height =
-        cover_grid_uniform_row_height(spec.max_width, text_layout, COVER_GRID_COMPACT_GAP);
+    let row_height = cover_grid_uniform_row_height(card_width, text_layout, COVER_GRID_COMPACT_GAP);
     let geometry = RowGeometry::uniform(row_height, rows);
     windowed_rows(
         view,
@@ -86,7 +102,11 @@ fn virtual_cover_grid<T>(
                         .min_w_0()
                         .items_start()
                         .gap(px(COVER_GRID_COMPACT_GAP))
-                        .children(chunk.iter().map(|item| render_card(this, item, window, cx)))
+                        .children(
+                            chunk
+                                .iter()
+                                .map(|item| render_card(this, item, card_width, window, cx)),
+                        )
                         .into_any_element()
                 })
                 .collect()
@@ -104,7 +124,6 @@ pub(crate) fn virtual_album_grid_from(
     albums: &[CatalogAlbum],
 ) -> AnyElement {
     let id_prefix = spec.id_prefix;
-    let max_width = spec.max_width;
     virtual_cover_grid(
         view,
         cx,
@@ -113,9 +132,9 @@ pub(crate) fn virtual_album_grid_from(
         spec,
         albums,
         CoverTextLayout::album(),
-        move |this, album, _window, cx| {
+        move |this, album, card_width, _window, cx| {
             let playing = this.is_collection_playing(CollectionKind::Album, album.id, cx);
-            content_album_card(cx, &this.images, album, id_prefix, max_width, playing)
+            content_album_card(cx, &this.images, album, id_prefix, card_width, playing)
                 .into_any_element()
         },
     )
@@ -131,7 +150,6 @@ pub(crate) fn virtual_song_grid(
     songs: &[Song],
 ) -> AnyElement {
     let id_prefix = spec.id_prefix;
-    let max_width = spec.max_width;
     virtual_cover_grid(
         view,
         cx,
@@ -140,8 +158,8 @@ pub(crate) fn virtual_song_grid(
         spec,
         songs,
         CoverTextLayout::song(),
-        move |this, song, _window, cx| {
-            content_song_card(cx, &this.images, song, id_prefix, max_width).into_any_element()
+        move |this, song, card_width, _window, cx| {
+            content_song_card(cx, &this.images, song, id_prefix, card_width).into_any_element()
         },
     )
 }
@@ -156,7 +174,6 @@ pub(crate) fn virtual_playlist_grid_from(
     playlists: &[CatalogPlaylist],
 ) -> AnyElement {
     let id_prefix = spec.id_prefix;
-    let max_width = spec.max_width;
     virtual_cover_grid(
         view,
         cx,
@@ -165,9 +182,9 @@ pub(crate) fn virtual_playlist_grid_from(
         spec,
         playlists,
         CoverTextLayout::playlist(),
-        move |this, playlist, _window, cx| {
+        move |this, playlist, card_width, _window, cx| {
             let playing = this.is_collection_playing(CollectionKind::Playlist, playlist.id, cx);
-            content_playlist_card(cx, &this.images, playlist, id_prefix, max_width, playing)
+            content_playlist_card(cx, &this.images, playlist, id_prefix, card_width, playing)
                 .into_any_element()
         },
     )
@@ -309,20 +326,31 @@ pub(crate) fn virtual_album_grid(
     spec: VirtualAlbumGrid,
     album_count: usize,
 ) -> AnyElement {
-    let columns = spec.columns.max(1);
-    let (source, id_prefix, max_width, scroll, id) = (
-        spec.source,
-        spec.id_prefix,
-        spec.max_width,
-        spec.scroll,
-        spec.id,
-    );
+    let natural_columns = spec.columns.max(1);
+    let natural_width = spec.max_width;
+    let (source, id_prefix, scroll, id) = (spec.source, spec.id_prefix, spec.scroll, spec.id);
     // 行高与渲染必须基于同一份截断后的数据，避免按完整列表算容器高度。
     let albums: &[CatalogAlbum] = match source {
         VirtualAlbumSource::Library => &view.library_albums,
         VirtualAlbumSource::Discover => &view.discover.albums,
     };
     let albums = &albums[..album_count.min(albums.len())];
+    let grid_total =
+        super::super::metrics::grid_width(natural_columns, natural_width, COVER_GRID_COMPACT_GAP);
+    // 单行不足自然列数时收窄列数、放大卡片，让这一行占满内容宽度
+    // （受最大宽度限制，避免一两张卡片铺成整行巨幅封面）；多行网格
+    // 保持自然列宽，最后一行左对齐，不与上一行错位。
+    let columns = if !albums.is_empty() && albums.len() < natural_columns {
+        albums.len()
+    } else {
+        natural_columns
+    };
+    let max_width = if columns == natural_columns {
+        natural_width
+    } else {
+        ((grid_total - COVER_GRID_COMPACT_GAP * (columns - 1) as f32) / columns as f32)
+            .clamp(1.0, super::super::metrics::COVER_MAX_CARD_WIDTH)
+    };
     let rows = albums.len().div_ceil(columns);
     let row_height =
         cover_grid_uniform_row_height(max_width, CoverTextLayout::album(), COVER_GRID_ROW_GAP);

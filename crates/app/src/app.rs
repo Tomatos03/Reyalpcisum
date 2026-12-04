@@ -234,9 +234,9 @@ fn audio_quality_items() -> Vec<i18n::ChoiceItem<AudioQuality>> {
     ]
 }
 
-/// 首页各区块一次取几条。
-const HOME_RECENT_LIMIT: u32 = 6;
-const HOME_ALBUM_LIMIT: u32 = 6;
+/// 首页各区块一次取几条：足够铺满两行（最宽 8 列时两行 16 条）。
+const HOME_RECENT_LIMIT: u32 = 16;
+const HOME_ALBUM_LIMIT: u32 = 16;
 /// 列表页一次取几条，避免一次请求把整个音乐库拉进内存。
 const LIBRARY_SONG_LIMIT: u32 = 200;
 const LIBRARY_ALBUM_LIMIT: u32 = 200;
@@ -481,6 +481,8 @@ pub struct AppView {
     settings_ui: SettingsUiState,
     /// 侧栏动画结束后的稳定宽度；动画期间页面布局使用更窄的内容宽度。
     sidebar_settled_width: f32,
+    /// 上一次触发重新布局的窗口尺寸；仅移动窗口时 bounds 事件不应重建整个视图。
+    observed_viewport: gpui::Size<gpui::Pixels>,
     /// 滚轮补间状态，由独立 Entity 驱动，不触发主视图重建。
     smooth_scroll: Entity<smooth_scroll::SmoothScroll>,
 
@@ -983,6 +985,18 @@ impl AppView {
             }
         });
 
+        // 窗口尺寸变化后必须重新渲染：断点、网格列数、绝对定位的搜索框都在
+        // render 里读取 viewport。只触发重绘会让元素树沿用旧宽度，窗口变窄后
+        // 右侧网格被裁切，窗口变宽则留下一条空白。仅移动窗口时尺寸不变，
+        // 不重建整棵视图。
+        let bounds_subscription = cx.observe_window_bounds(window, |this, window, cx| {
+            let size = window.viewport_size();
+            if this.observed_viewport != size {
+                this.observed_viewport = size;
+                cx.notify();
+            }
+        });
+
         let profile_store = ProfileStore::new(crate::APP_ID).ok();
         let has_cookie = service.has_cookie();
         let cached_session = profile_store
@@ -1238,6 +1252,7 @@ impl AppView {
                 close_preference,
             },
             sidebar_settled_width: 0.0,
+            observed_viewport: window.viewport_size(),
             smooth_scroll,
             shared,
             service,
@@ -1272,6 +1287,7 @@ impl AppView {
                 load_more_subscription,
                 audio_quality_subscription,
                 activation_subscription,
+                bounds_subscription,
                 mv_subscription,
                 mv_release_subscription,
             ],

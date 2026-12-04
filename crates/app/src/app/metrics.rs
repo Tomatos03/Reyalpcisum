@@ -140,6 +140,11 @@ pub const PAGE_SMALL_MAX_WIDTH: f32 = 740.0;
 pub const GRID_GAP: f32 = 19.0;
 /// 封面类卡片（专辑/歌单/快捷入口）的最小宽度；列数确定后卡片会均分剩余宽度。
 pub const COVER_MIN_CARD_WIDTH: f32 = 220.0;
+/// 单行不足列数、卡片放大占满整行时的宽度上限。
+///
+/// 不设上限时只有一两张卡片的区块会铺成整行巨幅封面；270 接近常见
+/// 自然列宽，也低于卡片缩略图的 320px 请求尺寸，放大后不会糊。
+pub const COVER_MAX_CARD_WIDTH: f32 = 270.0;
 /// 窄内容区的最小封面卡片宽度：让最小窗口也能放下 3 列。
 pub const COVER_MIN_CARD_WIDTH_NARROW: f32 = 200.0;
 /// 内容宽度低于该值时改用更小的最小卡片宽度；220px 三列需要 698px。

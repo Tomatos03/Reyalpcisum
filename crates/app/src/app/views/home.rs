@@ -296,9 +296,10 @@ impl AppView {
         };
 
         // 网格按行虚拟化：接口数据即使超量，也只为可见行创建卡片元素。
-        let recent_grid_metrics = layout.cover_grid(m::PAGE_MAX_WIDTH);
-        let recent_columns = recent_grid_metrics.columns;
-        let recent_rows = (self.home.recent.len() + recent_columns - 1) / recent_columns;
+        let recent_columns = layout.cover_grid(m::PAGE_MAX_WIDTH).columns;
+        // 首页固定展示两行，按当前列数截取，避免第二行出现空缺。
+        let recent_display = (recent_columns * 2).min(self.home.recent.len());
+        let recent_rows = recent_display.div_ceil(recent_columns);
         let recent_row_height = px(64.0 + 14.0);
         let recent_scroll = self.scroll.home_recent_scroll.clone();
         let recent_grid = virtual_rows(
@@ -315,16 +316,15 @@ impl AppView {
             move |this, visible_range: Range<usize>, window, cx| {
                 let images = &this.images;
                 let rows = &this.song_row_cache;
-                this.home
-                    .recent
+                this.home.recent[..recent_display]
                     .chunks(recent_columns)
                     .enumerate()
                     .filter(|(index, _)| visible_range.contains(index))
                     .map(|(_, chunk)| {
-                        let row_width =
-                            m::grid_width(chunk.len(), recent_grid_metrics.card_width, m::GRID_GAP);
+                        // 磁贴本身是 flex_1：行保持满宽，最后一行不足列数时
+                        // 也由现有卡片均分剩余空间，不再居中或留下右侧空白。
                         h_flex()
-                            .w(px(row_width))
+                            .w_full()
                             .gap(px(m::GRID_GAP))
                             .children(
                                 chunk
@@ -356,9 +356,24 @@ impl AppView {
         );
 
         let album_grid_metrics = layout.cover_grid(m::PAGE_MAX_WIDTH);
-        let album_columns = album_grid_metrics.columns;
-        let card_width = album_grid_metrics.card_width;
-        let album_rows = (self.home.albums.len() + album_columns - 1) / album_columns;
+        let natural_album_columns = album_grid_metrics.columns;
+        let album_display = (natural_album_columns * 2).min(self.home.albums.len());
+        // 单行不足自然列数时收窄列数，让这几张卡均分整行（受最大宽度
+        // 限制，避免只有一两张时铺成巨幅封面）；多行网格保持与自然
+        // 列数一致的卡片宽度，最后一行左对齐，不与上一行错位。
+        let album_columns = if album_display > 0 && album_display < natural_album_columns {
+            album_display
+        } else {
+            natural_album_columns
+        };
+        let card_width = if album_columns == natural_album_columns {
+            album_grid_metrics.card_width
+        } else {
+            ((album_grid_metrics.width - COVER_GRID_COMPACT_GAP * (album_columns - 1) as f32)
+                / album_columns as f32)
+                .clamp(1.0, m::COVER_MAX_CARD_WIDTH)
+        };
+        let album_rows = album_display.div_ceil(album_columns);
         let album_row_height =
             cover_grid_uniform_row_height(card_width, CoverTextLayout::album(), COVER_GRID_ROW_GAP);
         let album_scroll = self.scroll.home_album_scroll.clone();
@@ -374,8 +389,7 @@ impl AppView {
                 height: virtual_grid_height(window, album_rows, album_row_height),
             },
             move |this, visible_range: Range<usize>, _window, cx| {
-                this.home
-                    .albums
+                this.home.albums[..album_display]
                     .chunks(album_columns)
                     .enumerate()
                     .filter(|(index, _)| visible_range.contains(index))
