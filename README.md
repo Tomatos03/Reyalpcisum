@@ -68,6 +68,8 @@ Apple 灰背景 + 黑/灰文字 + Apple 蓝强调；去掉主色渐变和频谱�
 
 `cargo run -p reyalpcisum-app --release`；用 `/usr/bin/time -v` 与 `smaps_rollup` 记录 RSS；压缩图片缓存与列表渲染后复测。
 
+wgpu 默认只初始化 Vulkan，初始化失败时自动回退 GL（GL 后端会额外映射 Mesa 的 gallium/EGL，约 8–12MB）；可用 `GPUI_WGPU_BACKENDS=gl|vulkan` 强制测试，`REYALPCISUM_TRACE_WGPU=1` 打印最终选择的后端。
+
 ### 9. MV 播放（MVP）
 
 艺人详情页的 MV 卡片不再打开系统浏览器，而是在主窗口内用独立覆盖层播放。

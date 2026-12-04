@@ -12,6 +12,8 @@ gpui-component = { path = "vendor/gpui-component" }
 # 运行时注入 XDG activation token：Wayland 托盘恢复窗口需要 SNI 持有的 token。
 gpui-pre = { path = "vendor/gpui-pre" }
 gpui-pre-linux = { path = "vendor/gpui-pre-linux" }
+# 交互窗口默认只初始化 Vulkan，失败再回退 GL，避免无谓映射 Mesa gallium/EGL。
+gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
 
 [workspace.package]
 version = "0.1.0"
