@@ -1020,6 +1020,9 @@ common.timeout:
 common.play_title:
   en: "Play %{title}"
   zh-CN: "播放 %{title}"
+common.now_playing_title:
+  en: "Now playing: %{title}"
+  zh-CN: "正在播放：%{title}"
 common.play_artist_title:
   en: "Play %{artist} · %{title}"
   zh-CN: "播放 %{artist} · %{title}"

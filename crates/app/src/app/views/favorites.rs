@@ -27,6 +27,10 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let small = layout.small;
+        let (current, playing) = {
+            let player = self.shared.read(cx).player();
+            (player.song_id(), player.state().is_playing())
+        };
         let count = self.liked.song_ids.len();
         let count_label = format_count(count as u64);
         let first_id = self
@@ -52,7 +56,7 @@ impl AppView {
         let content = div()
             .v_flex()
             .w_full()
-            .child(song_head(small))
+            .child(song_head(small, true))
             .child(song_virtual_table(
                 self,
                 cx,
@@ -67,6 +71,8 @@ impl AppView {
                     play: AppView::play_liked_song,
                     scroll: self.scroll.liked_song_scroll.clone(),
                     rows: self.liked.songs.len(),
+                    current,
+                    playing,
                 },
             ))
             .when(show_end, |el| {

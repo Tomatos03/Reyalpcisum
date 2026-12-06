@@ -1,13 +1,13 @@
 //! 曲目表控件：共享曲目行、编号曲目表与页面滚动窗口化。
 //!
-//! 行内只使用黑白灰与悬停播放符号；数据来自调用方预先算好的展示结构，
-//! 组件本身不依赖 `AppView`。
+//! 行内只使用黑白灰、蓝色当前播放标识与悬停播放符号；数据来自调用方
+//! 预先算好的展示结构，组件本身不依赖 `AppView`。
 
 use rust_i18n::t;
 
 use std::ops::Range;
 
-use gpui::base::{h_flex, StyledExt as _, VirtualListScrollHandle};
+use gpui::base::{h_flex, transition, StyledExt as _, VirtualListScrollHandle};
 use gpui::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui::component::ActiveTheme;
 use gpui::prelude::FluentBuilder as _;
@@ -22,7 +22,7 @@ use crate::app::image_cache::BoundedImageCache;
 use crate::app::presentation::{cover_mark, SongRowView};
 
 use super::super::metrics as m;
-use super::super::motion::hovered_page;
+use super::super::motion::{hovered_page, motion};
 use super::super::smooth_scroll::SmoothScroll;
 use super::super::state::{format_duration, ArtistRef};
 use super::super::{AppView, SongListSource};
@@ -36,6 +36,40 @@ const SONG_ROW_HEIGHT: f32 = 58.0;
 const COMPACT_SONG_ROW_HEIGHT: f32 = 44.0;
 /// 详情页编号曲目行的固定高度。
 const DETAIL_SONG_ROW_HEIGHT: f32 = 56.0;
+
+/// 行首播放指示槽的固定宽度；所有行都保留，切换播放状态时文字与封面不位移。
+const SONG_ROW_INDICATOR_WIDTH: f32 = 16.0;
+/// 当前播放均衡器：三根静态竖条，固定逻辑像素，不参与任何动画。
+const NOW_PLAYING_BAR_WIDTH: f32 = 2.0;
+const NOW_PLAYING_BAR_GAP: f32 = 2.0;
+const NOW_PLAYING_BAR_HEIGHTS: [f32; 3] = [6.0, 11.0, 4.0];
+/// 指示槽高度略高于最高一根竖条，保证 44px 紧凑行也放得下。
+const NOW_PLAYING_BARS_HEIGHT: f32 = 12.0;
+/// 暂停时均衡器整体变淡，但仍保留蓝色标识。
+const NOW_PLAYING_BARS_PAUSED_OPACITY: f32 = 0.45;
+/// 低于该值视为过渡起点，不为不可见状态构建子元素。
+const NOW_PLAYING_EPSILON: f32 = 0.001;
+
+/// 三根静态均衡器条；`opacity` 由外层过渡叠加，暂停时整体降低不透明度。
+fn now_playing_bars(playing: bool, opacity: f32) -> impl IntoElement {
+    let base_opacity = if playing {
+        1.0
+    } else {
+        NOW_PLAYING_BARS_PAUSED_OPACITY
+    };
+    h_flex()
+        .items_center()
+        .gap(px(NOW_PLAYING_BAR_GAP))
+        .opacity(base_opacity * opacity)
+        .children(NOW_PLAYING_BAR_HEIGHTS.into_iter().map(|height| {
+            div()
+                .w(px(NOW_PLAYING_BAR_WIDTH))
+                .h(px(height))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(m::blue())
+        }))
+}
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
@@ -65,6 +99,10 @@ pub(crate) struct VirtualSongTable {
     pub scroll: VirtualListScrollHandle,
     /// 本帧可见的曲目数，调用方按筛选/游标算好后传入。
     pub rows: usize,
+    /// 当前播放曲目 ID；不在本列表时不标记任何行。
+    pub current: Option<u64>,
+    /// 当前曲目是否处于播放中；暂停只影响指示条不透明度。
+    pub playing: bool,
 }
 
 /// 曲目行组件：封面、歌名、艺人、专辑与时长全部来自预计算的展示数据。
@@ -77,6 +115,8 @@ struct SongRow {
     view: crate::app::presentation::SongRowView,
     small: bool,
     images: Entity<BoundedImageCache>,
+    current: bool,
+    playing: bool,
     on_play: Option<ClickHandler>,
     on_artist: Option<ClickHandler>,
 }
@@ -87,12 +127,16 @@ impl SongRow {
         view: SongRowView,
         small: bool,
         images: Entity<BoundedImageCache>,
+        current: bool,
+        playing: bool,
     ) -> Self {
         Self {
             song_id,
             view,
             small,
             images,
+            current,
+            playing,
             on_play: None,
             on_artist: None,
         }
@@ -122,13 +166,25 @@ impl RenderOnce for SongRow {
             view,
             small,
             images,
+            current,
+            playing,
             on_play,
             on_artist,
         } = self;
 
         let key = view.key.clone();
-        let t = page_hover_t(key.as_ref(), window, cx, 260);
-        let bg = m::mix(cx.theme().transparent, m::hover_black(), t);
+        let hover_t = page_hover_t(key.as_ref(), window, cx, 260);
+        // 一次性过渡：切歌时旧行淡出、新行淡入；首帧直接采用目标值。
+        let active_t = transition(
+            format!("now-playing-{key}"),
+            if current { 1.0_f32 } else { 0.0 },
+            motion(240),
+            window,
+            cx,
+        );
+        let hover_bg = m::mix(cx.theme().transparent, m::hover_black(), hover_t);
+        let current_bg = m::mix(m::blue_soft(), m::blue_soft_active(), hover_t);
+        let bg = m::mix(hover_bg, current_bg, active_t);
         let variant = ButtonCustomVariant::new(cx)
             .color(bg)
             .foreground(m::button_neutral_foreground_hover())
@@ -152,6 +208,7 @@ impl RenderOnce for SongRow {
         } else {
             view.album.clone()
         };
+        let title_color = m::mix(m::button_neutral_foreground_hover(), m::blue(), active_t);
         let color = view.color;
         let artist_element: AnyElement = match on_artist {
             Some(on_artist) if !view.artist.is_empty() => div()
@@ -219,6 +276,18 @@ impl RenderOnce for SongRow {
             None => fallback(),
         };
 
+        // 固定宽度的指示槽：非当前行留空，保证切换状态时封面与文字不位移。
+        let indicator = div()
+            .w(px(SONG_ROW_INDICATOR_WIDTH))
+            .h(px(NOW_PLAYING_BARS_HEIGHT))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(active_t > NOW_PLAYING_EPSILON, |el| {
+                el.child(now_playing_bars(playing, active_t))
+            });
+
         let mut row = h_flex().w_full().items_center().gap(px(15.0)).child(
             h_flex()
                 .min_w(px(if small { 0.0 } else { 190.0 }))
@@ -226,6 +295,7 @@ impl RenderOnce for SongRow {
                 .min_w_0()
                 .items_center()
                 .gap(px(11.0))
+                .child(indicator)
                 .child(cover)
                 .child(
                     div()
@@ -239,6 +309,7 @@ impl RenderOnce for SongRow {
                                 .truncate()
                                 .text_size(m::text_px(11.0))
                                 .font_weight(FontWeight(650.0))
+                                .text_color(title_color)
                                 .child(title.clone()),
                         )
                         .child(artist_element),
@@ -274,9 +345,14 @@ impl RenderOnce for SongRow {
                 .child(view.duration.clone()),
         );
 
+        let accessibility_label = if current {
+            t!("common.now_playing_title", title = title.as_ref())
+        } else {
+            t!("common.play_title", title = title.as_ref())
+        };
         let mut button = Button::new(ElementId::NamedInteger("content-song".into(), song_id))
             .custom(variant)
-            .accessibility_label(t!("common.play_title", title = title.as_ref()))
+            .accessibility_label(accessibility_label)
             .w_full()
             .h(px(song_row_height(small)))
             .px(px(12.0))
@@ -300,7 +376,7 @@ pub(crate) fn song_virtual_table(
     spec: VirtualSongTable,
 ) -> AnyElement {
     let len = spec.rows.min(spec.limit);
-    let (source, limit, small, id_prefix, play, id, scroll) = (
+    let (source, limit, small, id_prefix, play, id, scroll, current, playing) = (
         spec.source,
         spec.limit,
         spec.small,
@@ -308,6 +384,8 @@ pub(crate) fn song_virtual_table(
         spec.play,
         spec.id,
         spec.scroll,
+        spec.current,
+        spec.playing,
     );
 
     windowed_rows(
@@ -349,12 +427,12 @@ pub(crate) fn song_virtual_table(
                                     );
                                 })
                             });
-                    let mut row = SongRow::new(song_id, view, small, images).on_play(cx.listener(
-                        move |this, _, _, cx| {
+                    let is_current = current == Some(song_id);
+                    let mut row = SongRow::new(song_id, view, small, images, is_current, playing)
+                        .on_play(cx.listener(move |this, _, _, cx| {
                             play(this, song_id, cx);
                             cx.notify();
-                        },
-                    ));
+                        }));
                     if let Some(artist_click) = artist_click {
                         row = row.on_artist(artist_click);
                     }
@@ -402,9 +480,14 @@ pub(crate) struct NumberedSongTable<'a> {
     /// 详情页默认显示艺人副标题；艺人页的歌全部归属同一人，隐藏副标题。
     pub show_artist: bool,
     pub play: fn(&mut AppView, u64, &mut Context<AppView>),
+    /// 当前播放曲目 ID；不在本列表时不标记任何行。
+    pub current: Option<u64>,
+    /// 当前曲目是否处于播放中；暂停只影响指示条不透明度。
+    pub playing: bool,
 }
 
-/// 编号曲目使用页面滚动窗口化；仅构建可见行，行内只有黑白灰与悬停播放符号。
+/// 编号曲目使用页面滚动窗口化；仅构建可见行，行内只有黑白灰、蓝色当前
+/// 播放标识与悬停播放符号。
 pub(crate) fn numbered_song_table(
     view: &AppView,
     cx: &mut Context<AppView>,
@@ -413,7 +496,7 @@ pub(crate) fn numbered_song_table(
     spec: NumberedSongTable<'_>,
 ) -> AnyElement {
     let songs = spec.songs;
-    let (id, id_prefix, small, rows, show_artist, play, scroll) = (
+    let (id, id_prefix, small, rows, show_artist, play, scroll, current, playing) = (
         spec.id,
         spec.id_prefix,
         spec.small,
@@ -421,6 +504,8 @@ pub(crate) fn numbered_song_table(
         spec.show_artist,
         spec.play,
         spec.scroll,
+        spec.current,
+        spec.playing,
     );
     windowed_rows(
         view,
@@ -439,6 +524,7 @@ pub(crate) fn numbered_song_table(
                 .filter_map(|index| songs.get(index))
                 .enumerate()
                 .map(|(offset, song)| {
+                    let is_current = current == Some(song.id());
                     numbered_song_row(
                         cx,
                         window,
@@ -448,6 +534,8 @@ pub(crate) fn numbered_song_table(
                         start + offset,
                         song,
                         play,
+                        is_current,
+                        playing,
                     )
                 })
                 .collect()
@@ -465,12 +553,24 @@ fn numbered_song_row(
     index: usize,
     song: &Song,
     play: fn(&mut AppView, u64, &mut Context<AppView>),
+    current: bool,
+    playing: bool,
 ) -> AnyElement {
     let song_id = song.id();
     let key = format!("{id_prefix}-{song_id}");
-    let t = page_hover_t(&key, window, cx, 240);
+    let hover_t = page_hover_t(&key, window, cx, 240);
+    // 一次性过渡：切歌时旧行淡出、新行淡入；首帧直接采用目标值。
+    let active_t = transition(
+        format!("now-playing-{key}"),
+        if current { 1.0_f32 } else { 0.0 },
+        motion(240),
+        window,
+        cx,
+    );
     let hovered = hovered_page(&key);
-    let bg = m::mix(cx.theme().transparent, m::hover_black(), t);
+    let hover_bg = m::mix(cx.theme().transparent, m::hover_black(), hover_t);
+    let current_bg = m::mix(m::blue_soft(), m::blue_soft_active(), hover_t);
+    let bg = m::mix(hover_bg, current_bg, active_t);
     let variant = ButtonCustomVariant::new(cx)
         .color(bg)
         .foreground(m::button_neutral_foreground_hover())
@@ -487,6 +587,7 @@ fn numbered_song_row(
     } else {
         song.artist().to_string()
     };
+    let title_color = m::mix(m::button_neutral_foreground_hover(), m::blue(), active_t);
     let marker = if hovered {
         "▶".to_string()
     } else {
@@ -533,9 +634,14 @@ fn numbered_song_row(
             .into_any_element(),
     };
 
+    let accessibility_label = if current {
+        t!("common.now_playing_title", title = &title)
+    } else {
+        t!("common.play_title", title = &title)
+    };
     let row = Button::new(ElementId::NamedInteger(id_prefix.into(), song_id))
         .custom(variant)
-        .accessibility_label(t!("common.play_title", title = &title))
+        .accessibility_label(accessibility_label)
         .w_full()
         .h(px(DETAIL_SONG_ROW_HEIGHT - 6.0))
         .px(px(if small { 8.0 } else { 14.0 }))
@@ -548,16 +654,39 @@ fn numbered_song_row(
         }))
         .child(
             div()
+                .relative()
                 .w(px(if small { 28.0 } else { 40.0 }))
+                .h_full()
                 .flex_shrink_0()
                 .text_center()
                 .text_size(m::text_px(10.0))
-                .text_color(if hovered {
-                    cx.theme().foreground
-                } else {
-                    cx.theme().muted_foreground
-                })
-                .child(marker),
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .opacity(1.0 - active_t)
+                        .text_color(if hovered {
+                            cx.theme().foreground
+                        } else {
+                            cx.theme().muted_foreground
+                        })
+                        .child(marker),
+                )
+                .when(active_t > NOW_PLAYING_EPSILON, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .opacity(active_t)
+                            .child(now_playing_bars(playing, 1.0)),
+                    )
+                }),
         )
         .child(
             div()
@@ -571,6 +700,7 @@ fn numbered_song_row(
                         .truncate()
                         .text_size(m::text_px(11.0))
                         .font_weight(FontWeight(620.0))
+                        .text_color(title_color)
                         .child(title),
                 )
                 .when(show_artist, |el| el.child(artist_element)),
@@ -594,7 +724,7 @@ fn numbered_song_row(
         .into_any_element()
 }
 
-pub(crate) fn song_head(small: bool) -> impl IntoElement {
+pub(crate) fn song_head(small: bool, leading_indicator: bool) -> impl IntoElement {
     let title = t!("table.title").to_string();
     let album = t!("table.album").to_string();
     let date = t!("table.date_added").to_string();
@@ -608,9 +738,15 @@ pub(crate) fn song_head(small: bool) -> impl IntoElement {
         .text_size(m::text_px(10.0))
         .text_color(m::muted())
         .child(
-            div()
+            h_flex()
                 .min_w(px(if small { 0.0 } else { 190.0 }))
                 .flex_1()
+                .items_center()
+                .gap(px(11.0))
+                // 与行内指示槽 + 封面保持同一缩进；搜索页不加入指示槽。
+                .when(leading_indicator, |el| {
+                    el.child(div().w(px(SONG_ROW_INDICATOR_WIDTH)).flex_shrink_0())
+                })
                 .child(title),
         );
     // 窄窗口隐藏专辑/日期两列，只保留标题与时长（参考稿 650px 断点）。

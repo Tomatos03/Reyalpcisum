@@ -389,6 +389,10 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let small = layout.small;
+        let (current, playing) = {
+            let player = self.shared.read(cx).player();
+            (player.song_id(), player.state().is_playing())
+        };
         let loaded = self.artist.songs.len();
         if loaded == 0 {
             return content_list_state(
@@ -427,6 +431,8 @@ impl AppView {
                     songs: &self.artist.songs,
                     show_artist: false,
                     play: AppView::play_artist_song,
+                    current,
+                    playing,
                 },
             ))
             .when(self.artist.song_has_more, |el| {

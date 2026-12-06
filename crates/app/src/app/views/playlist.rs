@@ -142,19 +142,23 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let small = layout.small;
+        let (current, playing) = {
+            let player = self.shared.read(cx).player();
+            (player.song_id(), player.state().is_playing())
+        };
         let signed_in = self.auth.auth_state.is_signed_in();
         let name = self.navigation.playlist_name.clone();
         let meta = &self.playlist_detail.meta;
 
         // 数量优先取歌单接口的 trackCount，缺失时用详情接口加载的完整 ID 数兜底。
-        let current = self
+        let catalog_playlist = self
             .navigation
             .playlist_id
             .and_then(|id| self.catalog.playlists.iter().find(|item| item.id == id));
         let track_count = if meta.track_count > 0 {
             meta.track_count
         } else {
-            current
+            catalog_playlist
                 .map(|item| item.track_count)
                 .unwrap_or(self.playlist_detail.song_ids.len() as u64)
         };
@@ -174,7 +178,7 @@ impl AppView {
             .cover_url
             .clone()
             .filter(|url| !url.is_empty())
-            .or_else(|| current.map(|item| item.cover_url.clone()))
+            .or_else(|| catalog_playlist.map(|item| item.cover_url.clone()))
             .filter(|url| !url.is_empty())
             .unwrap_or_else(|| self.navigation.playlist_cover.clone());
         let cover_id = self.navigation.playlist_id.unwrap_or(0);
@@ -520,6 +524,8 @@ impl AppView {
                     songs: &self.playlist_detail.songs,
                     show_artist: true,
                     play: AppView::play_playlist_song,
+                    current,
+                    playing,
                 },
             ))
             .when(show_end, |el| {

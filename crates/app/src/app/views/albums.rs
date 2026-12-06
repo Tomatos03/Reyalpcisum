@@ -190,6 +190,10 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let small = layout.small;
+        let (current, playing) = {
+            let player = self.shared.read(cx).player();
+            (player.song_id(), player.state().is_playing())
+        };
         let id = self.navigation.playlist_id.unwrap_or(0);
         let name = self.navigation.playlist_name.clone();
         let artist = self.album_artist(id, &self.playlist_detail.songs);
@@ -540,6 +544,8 @@ impl AppView {
                     songs: &self.playlist_detail.songs,
                     show_artist: true,
                     play: AppView::play_playlist_song,
+                    current,
+                    playing,
                 },
             ))
             .when(
