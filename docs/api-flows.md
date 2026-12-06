@@ -647,7 +647,7 @@ sequenceDiagram
 ## 视觉打磨数据流
 
 - 封面：GPUI 的图片缓存默认无界；本项目用 `RecentImageCache`（容量 24）保留最近绘制的封面，淘汰时释放 GPU 纹理。native 下同时安装 `HttpClient`，否则远程封面一律加载失败。当前仍按源尺寸解码，固定显示框只保证布局不跳动；按显示尺寸解码尚待适配。
-- 主题：遵循 `AGENTS.md` 的 Apple 风格；色值只在 `crates/app/src/theme.rs` 声明，视图层只读 `cx.theme()`：Apple 灰背景、黑/灰文字、Apple 蓝强调。不使用渐变背景或装饰动画。
+- 主题：遵循 `.claude/memory/design.md` 的 Apple 风格；色值只在 `crates/app/src/theme.rs` 声明，视图层只读 `cx.theme()`：Apple 灰背景、黑/灰文字、Apple 蓝强调。不使用渐变背景或装饰动画。
 - 歌词：控制器加载歌曲时一并取歌词并发出 `LyricChanged`；视图用 `line_index_at` 找当前行，按当前时间在当前行与下一行之间逐字点亮；减少动态效果时整行同时点亮。
 - 按压反馈：按钮使用组件的语义 active 状态与主题 press token，不使用花哨缩放/补间；交互仍可键盘操作。
 
