@@ -2,6 +2,7 @@
 name = "reyalpcisum-app"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Reyalpcisum 的 GPUI 自绘桌面界面"
 
 [[bin]]

@@ -18,6 +18,7 @@ gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 
 [profile.release]
 # 运行时性能优先：UI 栈（gpui/wgpu/cosmic-text）、JSON 解析、图片解码与加密

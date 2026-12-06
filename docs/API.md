@@ -2,7 +2,7 @@
 
 > 本文档对应 [NeteaseCloudMusicApi Enhanced](https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced) 的 Rust SDK 版本，涵盖所有已实现的接口。
 >
-> 所有接口方法均挂载在 `ApiClient` 上，通过 `Query` 对象传参。使用前请先阅读 [README](../README.md) 了解基本用法。
+> 所有接口方法均挂载在 `ApiClient` 上，通过 `Query` 对象传参。本项目对 SDK 的封装位于 `crates/core/src/service`，播放与登录流程见 [api-flows.md](api-flows.md)，整体分层见 [architecture.md](architecture.md)。
 
 ---
 
@@ -6455,4 +6455,4 @@ let result = client.verify_qrcodestatus(&query).await.unwrap();
 
 ### License
 
-本项目基于 [MIT License](LICENSE) 开源。
+本项目基于 [MIT License](../LICENSE) 开源。

@@ -2,6 +2,7 @@
 name = "reyalpcisum-desktop-lyrics"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Reyalpcisum 的 X11/XWayland 自绘桌面歌词 OSD"
 
 [dependencies]
