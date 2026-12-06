@@ -1128,7 +1128,10 @@ impl AppView {
                 visible: LIST_PAGE_STEP,
                 end_notice: false,
                 state: HomeLoadState::Idle,
+                members_state: HomeLoadState::Idle,
                 revision: 0,
+                members_revision: 0,
+                details_loading: false,
                 epoch: 0,
                 mutation_seq: 0,
             },
@@ -1399,8 +1402,9 @@ impl AppView {
                         view.home.user = Some(profile);
                         view.home.user_state = HomeLoadState::Ready;
                         view.auth.auth_state = AuthState::SignedIn;
-                        // 喜欢列表依赖红心歌单 ID：先加载歌单，成功后由
-                        // `load_playlists` 用已解析的 ID 触发喜欢列表。
+                        // 喜欢成员集合只依赖 uid，与歌单列表并行加载；
+                        // 心形不必等收藏页排序与详情。
+                        view.load_liked_members(cx);
                         view.load_playlists(cx);
                         if view.navigation.nav == NavPage::Playlist {
                             view.load_playlist(cx);
@@ -1516,13 +1520,25 @@ impl AppView {
         });
     }
 
-    /// 收藏页数据：先取喜欢的 ID，再按 ID 批量补歌名/艺人/封面。
-    fn load_likes(&mut self, cx: &mut Context<Self>) {
+    /// 喜欢成员集合：只取 `likelist` 的 ID，心形、托盘与收藏计数只依赖它。
+    /// 与歌单列表并行加载，不等待收藏页排序与详情。
+    fn load_liked_members(&mut self, cx: &mut Context<Self>) {
+        let Some(uid) = self.home.user.as_ref().map(|user| user.uid) else {
+            self.liked.members_state = HomeLoadState::Idle;
+            self.liked.state = HomeLoadState::Idle;
+            return;
+        };
         self.song_row_cache.clear();
-        self.liked.revision += 1;
-        let revision = self.liked.revision;
+        self.liked.members_revision = self.liked.members_revision.wrapping_add(1);
+        let revision = self.liked.members_revision;
+        let epoch = self.liked.epoch;
         let mutation_seq = self.liked.mutation_seq;
-        // 刷新期间保留旧集合：切歌仍要从已喜欢的权威集合派生按钮状态。
+        // 新的成员快照会让旧详情使用的 ID 集合过期。
+        self.liked.revision = self.liked.revision.wrapping_add(1);
+        self.liked.details_loading = false;
+        self.liked.members_state = HomeLoadState::Loading;
+        self.liked.state = HomeLoadState::Loading;
+        // 刷新期间保留旧 `song_ids`：切歌仍要从已喜欢的权威集合派生按钮状态。
         self.liked.song_cursor = 0;
         self.liked.more_loading = false;
         self.liked.more_error = None;
@@ -1530,35 +1546,128 @@ impl AppView {
         self.liked.visible = LIST_PAGE_STEP;
         self.liked.end_notice = false;
         self.library.last_list_scroll_load = None;
+
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.tasks.liked_members_task = cx.spawn(async move |_, cx| {
+            let result =
+                offload_request(
+                    async move { service.liked_song_ids(&UserRequest::new(uid)).await },
+                )
+                .await;
+            let _ = view.update(cx, |this, cx| {
+                if this.liked.epoch != epoch || this.liked.members_revision != revision {
+                    return;
+                }
+                match result {
+                    Ok(ids) => {
+                        if this.liked.mutation_seq != mutation_seq {
+                            // 拉取期间有点赞写入：本次快照可能已过期，
+                            // 由写回路径触发的新一轮成员加载接管。
+                            return;
+                        }
+                        this.liked.song_ids = ids;
+                        this.liked.members_state = HomeLoadState::Ready;
+                        let current_song_id = this.shared.read(cx).player().song_id();
+                        this.sync_favorite(current_song_id);
+                        this.maybe_load_liked_details(cx);
+                    }
+                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(error) => {
+                        eprintln!("Liked song ids failed: {error}");
+                        let message = error.to_string();
+                        this.liked.members_state = HomeLoadState::Failed(message.clone());
+                        this.liked.state = HomeLoadState::Failed(message);
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// 收藏页详情：红心歌单排序 + 前 200 首详情。依赖成员快照与歌单列表，
+    /// 但成员快照本身不等这一步，心形不会被详情请求拖慢。
+    fn maybe_load_liked_details(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.liked.members_state, HomeLoadState::Ready) || self.liked.details_loading {
+            return;
+        }
+        // 歌单列表仍在解析红心 ID 时先等一轮，避免收藏页退回未排序顺序。
+        if matches!(self.catalog.state, HomeLoadState::Loading) {
+            return;
+        }
         let Some(uid) = self.home.user.as_ref().map(|user| user.uid) else {
-            self.liked.state = HomeLoadState::Idle;
             return;
         };
-        self.liked.state = HomeLoadState::Loading;
-        let service = self.service.clone();
-        // `Some(_)` 表示已从歌单列表解析出红心歌单；未知时才走全量歌单探测。
+        self.song_row_cache.clear();
+        self.liked.details_loading = true;
+        let revision = self.liked.revision;
+        let epoch = self.liked.epoch;
+        let mutation_seq = self.liked.mutation_seq;
+        let liked_ids = self.liked.song_ids.clone();
+        // `Some(None)` 表示已确认没有红心歌单；`None` 表示前 60 个歌单里没找到，
+        // 详情阶段再全量探测一次，保持与旧加载路径一致的排序回退。
         let favorite_playlist: Option<Option<u64>> = self
             .catalog
             .favorite_playlist_known
             .then_some(self.catalog.favorite_playlist_id);
+        self.liked.state = HomeLoadState::Loading;
+        self.liked.song_cursor = 0;
+        self.liked.more_loading = false;
+        self.liked.more_error = None;
+        self.liked.last_load = None;
+        self.liked.visible = LIST_PAGE_STEP;
+        self.liked.end_notice = false;
+        self.library.last_list_scroll_load = None;
+
+        let service = self.service.clone();
         let view = cx.entity().downgrade();
-        self.tasks.likes_task = cx.spawn(async move |_, cx| {
+        self.tasks.liked_details_task = cx.spawn(async move |_, cx| {
             let result: Result<(Vec<u64>, Vec<Song>), ServiceError> = offload_request(async move {
-                let ids = match favorite_playlist {
-                    Some(Some(playlist_id)) => {
-                        service
-                            .ordered_liked_song_ids_with_playlist(
-                                &UserRequest::new(uid),
-                                playlist_id,
-                            )
-                            .await?
-                    }
-                    Some(None) => service.liked_song_ids(&UserRequest::new(uid)).await?,
+                let favorite_id = match favorite_playlist {
+                    Some(known) => known,
                     None => {
-                        service
-                            .ordered_liked_song_ids(&UserRequest::new(uid))
-                            .await?
+                        let request = UserPlaylistRequest::new(uid).with_page(1000, 0);
+                        match service.favorite_playlist_id(&request).await {
+                            Ok(id) => id,
+                            Err(error)
+                                if matches!(
+                                    &error,
+                                    ServiceError::AuthRequired(_)
+                                        | ServiceError::Api { code: 301, .. }
+                                ) =>
+                            {
+                                return Err(error);
+                            }
+                            Err(error) => {
+                                eprintln!("Favorite playlist lookup failed: {error}");
+                                None
+                            }
+                        }
                     }
+                };
+                let ids = match favorite_id {
+                    Some(playlist_id) if !liked_ids.is_empty() => {
+                        match service
+                            .playlist_detail(&PlaylistDetailRequest::new(playlist_id))
+                            .await
+                        {
+                            Ok(detail) => ordered_liked_song_ids_from(&liked_ids, &detail),
+                            Err(error)
+                                if matches!(
+                                    &error,
+                                    ServiceError::AuthRequired(_)
+                                        | ServiceError::Api { code: 301, .. }
+                                ) =>
+                            {
+                                return Err(error);
+                            }
+                            Err(error) => {
+                                eprintln!("Favorite playlist detail failed: {error}");
+                                liked_ids
+                            }
+                        }
+                    }
+                    _ => liked_ids,
                 };
                 let shown: Vec<u64> = ids.iter().take(LIKED_DETAIL_LIMIT).copied().collect();
                 let songs = service.songs_by_ids(&shown).await?;
@@ -1566,9 +1675,10 @@ impl AppView {
             })
             .await;
             let _ = view.update(cx, |this, cx| {
-                if this.liked.revision != revision {
+                if this.liked.epoch != epoch || this.liked.revision != revision {
                     return;
                 }
+                this.liked.details_loading = false;
                 if this.liked.mutation_seq != mutation_seq {
                     // 已有更新的本地点赞写入，旧快照不能把它们覆盖回去。
                     this.liked.state = HomeLoadState::Ready;
@@ -1600,9 +1710,35 @@ impl AppView {
         });
     }
 
+    /// 收藏页失败重试：成员快照失败时先重拉成员，只有详情失败时只重拉详情。
+    fn retry_liked_songs(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.liked.members_state, HomeLoadState::Ready) {
+            self.reload_liked_details(cx);
+        } else {
+            self.load_liked_members(cx);
+        }
+    }
+
+    /// 成员快照已就绪但详情未跟上时，作废旧详情并重新拉取。
+    fn reload_liked_details(&mut self, cx: &mut Context<Self>) {
+        self.liked.revision = self.liked.revision.wrapping_add(1);
+        self.liked.details_loading = false;
+        self.liked.state = HomeLoadState::Loading;
+        self.liked.song_cursor = 0;
+        self.liked.more_loading = false;
+        self.liked.more_error = None;
+        self.liked.last_load = None;
+        self.liked.visible = LIST_PAGE_STEP;
+        self.liked.end_notice = false;
+        self.maybe_load_liked_details(cx);
+    }
+
     /// 喜欢列表还有未展开详情的 ID 时可以继续补页。
+    /// 首次详情未就绪时不能补页：首屏行还没建立，游标推进会让两者互相覆盖。
     fn liked_can_advance(&self) -> bool {
-        !self.liked.more_loading
+        matches!(self.liked.state, HomeLoadState::Ready)
+            && !self.liked.details_loading
+            && !self.liked.more_loading
             && !self.liked.end_notice
             && self.liked.more_error.is_none()
             && self.liked.song_cursor < self.liked.song_ids.len()
@@ -2500,8 +2636,8 @@ impl AppView {
                         this.catalog.favorite_playlist_known = favorite_id.is_some();
                         this.catalog.playlists = playlists;
                         this.catalog.state = HomeLoadState::Ready;
-                        // 红心歌单 ID 已解析，喜欢列表无需再做全量歌单探测。
-                        this.load_likes(cx);
+                        // 红心歌单 ID 已解析，可以给成员快照补排序与详情。
+                        this.maybe_load_liked_details(cx);
                         // 冷启动时详情可能先于歌单列表加载，此时要用刚解析出的红心 ID 重拉，
                         // 否则该入口会停留在未重排的 trackIds 之外的顺序。
                         let showing_favorite =
@@ -2517,9 +2653,8 @@ impl AppView {
                     Err(error) => {
                         eprintln!("User playlists failed: {error}");
                         this.catalog.state = HomeLoadState::Failed(error.to_string());
-                        // 歌单列表失败时仍要加载喜欢列表；红心 ID 未知，
-                        // `load_likes` 会回退到全量歌单探测。
-                        this.load_likes(cx);
+                        // 歌单列表失败时成员快照照常可用；详情退回 `likelist` 顺序。
+                        this.maybe_load_liked_details(cx);
                     }
                 }
                 cx.notify();
@@ -4306,18 +4441,30 @@ impl AppView {
                 match result {
                     Ok(()) => {
                         this.liked.mutation_seq = this.liked.mutation_seq.wrapping_add(1);
+                        let members_ready =
+                            matches!(this.liked.members_state, HomeLoadState::Ready);
                         if liked {
                             // 列表已就绪时本地增量插入（服务端顺序也是最新在前），
                             // 不再为一首歌重拉整份喜欢列表。
                             let snapshot = matches!(this.liked.state, HomeLoadState::Ready)
                                 .then(|| this.liked_song_snapshot(song_id, cx))
                                 .flatten();
-                            if this.liked.insert_local(song_id, snapshot) {
-                                // 列表尚未就绪或缺少当前曲目快照：触发一次完整加载。
-                                this.load_likes(cx);
+                            let needs_more = this.liked.insert_local(song_id, snapshot);
+                            if !members_ready {
+                                // 成员快照未就绪：本地只记 ID，重拉一次权威集合。
+                                this.load_liked_members(cx);
+                            } else if needs_more {
+                                // 成员已更新，只作废并重拉收藏页详情。
+                                this.reload_liked_details(cx);
                             }
                         } else {
                             this.liked.remove_local(song_id);
+                            if !members_ready {
+                                this.load_liked_members(cx);
+                            } else if this.liked.details_loading {
+                                // 飞行中的旧详情可能还包含刚移除的曲目。
+                                this.reload_liked_details(cx);
+                            }
                         }
                         if this.catalog.favorite_playlist_id.is_some()
                             && this.navigation.nav == NavPage::Playlist

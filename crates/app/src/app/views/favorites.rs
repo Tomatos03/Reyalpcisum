@@ -110,7 +110,7 @@ impl AppView {
                     action: None,
                 },
                 "favorites-retry",
-                AppView::load_likes,
+                AppView::retry_liked_songs,
                 self.liked.songs.is_empty(),
                 ContentSkeleton::Songs { rows: 5, small },
                 content,

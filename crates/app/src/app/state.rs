@@ -583,6 +583,11 @@ pub(super) struct Tasks {
     pub(super) home_recent_task: gpui::Task<()>,
     pub(super) home_task: gpui::Task<()>,
     pub(super) library_task: gpui::Task<()>,
+    /// 喜欢成员快照（`likelist`）。
+    pub(super) liked_members_task: gpui::Task<()>,
+    /// 收藏页首屏排序与详情。
+    pub(super) liked_details_task: gpui::Task<()>,
+    /// 收藏页滚动补页。
     pub(super) likes_task: gpui::Task<()>,
     pub(super) albums_task: gpui::Task<()>,
     pub(super) discover_task: gpui::Task<()>,
@@ -617,6 +622,8 @@ impl Tasks {
             home_recent_task: gpui::Task::ready(()),
             home_task: gpui::Task::ready(()),
             library_task: gpui::Task::ready(()),
+            liked_members_task: gpui::Task::ready(()),
+            liked_details_task: gpui::Task::ready(()),
             likes_task: gpui::Task::ready(()),
             albums_task: gpui::Task::ready(()),
             discover_task: gpui::Task::ready(()),
@@ -807,9 +814,16 @@ pub(super) struct LikedState {
     pub(super) last_load: Option<Instant>,
     pub(super) visible: usize,
     pub(super) end_notice: bool,
+    /// 收藏页详情状态；心形与侧栏计数不依赖它。
     pub(super) state: HomeLoadState,
-    /// 每次加载/失效递增：丢弃该轮列表请求的旧回包。
+    /// 喜欢成员 ID 快照状态；心形、托盘与收藏计数只依赖这一份快照。
+    pub(super) members_state: HomeLoadState,
+    /// 每次详情加载/失效递增：丢弃该轮列表请求的旧回包。
     pub(super) revision: u64,
+    /// 每次成员快照加载递增：丢弃该轮 `likelist` 的旧回包。
+    pub(super) members_revision: u64,
+    /// 收藏页详情是否在飞行中；成员快照与详情加载互不作废。
+    pub(super) details_loading: bool,
     /// 只在账号切换时递增：旧账号的点赞回包据此丢弃。
     pub(super) epoch: u64,
     /// 本地点赞写入递增：早于它的列表快照不得覆盖新写入。
@@ -819,6 +833,7 @@ pub(super) struct LikedState {
 impl LikedState {
     pub(super) fn reset(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+        self.members_revision = self.members_revision.wrapping_add(1);
         self.epoch = self.epoch.wrapping_add(1);
         self.song_ids.clear();
         self.songs.clear();
@@ -829,13 +844,15 @@ impl LikedState {
         self.visible = LIST_PAGE_STEP;
         self.end_notice = false;
         self.state = HomeLoadState::Idle;
+        self.members_state = HomeLoadState::Idle;
+        self.details_loading = false;
     }
 
     /// 本地记录一次点赞。
     ///
     /// 列表已就绪且能构造展示数据时，按服务端“最新在前”的顺序直接插入，
     /// 返回 `false` 表示无需重拉列表。列表未就绪或缺少展示数据时只记录 ID，
-    /// 返回 `true` 让调用方发起一次完整加载。
+    /// 返回 `true` 让调用方按成员/详情状态补一次加载。
     pub(super) fn insert_local(&mut self, song_id: u64, song: Option<Song>) -> bool {
         if self.song_ids.contains(&song_id) {
             return false;
@@ -1790,7 +1807,10 @@ mod tests {
             visible: ids.len(),
             end_notice: false,
             state: HomeLoadState::Ready,
+            members_state: HomeLoadState::Ready,
             revision: 0,
+            members_revision: 0,
+            details_loading: false,
             epoch: 0,
             mutation_seq: 0,
         }
