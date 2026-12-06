@@ -49,7 +49,7 @@ flowchart TB
 - 入口为 `reyalpcisum --ui`，只在连接 service 成功后创建窗口。
 - 创建窗口时重放 service 的首帧事件，恢复队列选中行、收藏态与播放状态。
 - 选择“关闭到托盘”时 UI 进程直接退出，Mesa/LLVM、wgpu、字体映射与全部 GUI 堆由内核回收；托盘再次显示窗口时由 service 重新拉起。
-- 通过 `--settings`、`--close-dialog`、`--token` 等内部参数响应托盘菜单与关闭确认。
+- 通过 `--settings`、`--token` 等内部参数响应托盘菜单。
 
 IPC 协议版本为 1，单帧上限 8 MiB。socket 目录权限 `0700`、socket 文件权限 `0600`，仅同一用户可连接。
 

@@ -234,6 +234,7 @@ impl ksni::Tray for TrayState {
             }
             .into(),
             MenuItem::Separator,
+            // 退出是显式意图：直接结束进程，不经过标题栏的关窗确认窗。
             StandardItem {
                 label: t!("tray.quit").to_string(),
                 icon_name: "application-exit-symbolic".into(),

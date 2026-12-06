@@ -89,8 +89,6 @@ pub(crate) enum ServiceEvent {
     },
     /// 托盘「加入喜欢」：喜欢列表逻辑在 UI 进程，service 只转发动作。
     ToggleLike,
-    /// 托盘 Quit：关闭确认窗由 UI 打开。
-    OpenCloseDialog,
     /// service 正在退出，UI 应清理窗口并结束。
     Shutdown,
 }

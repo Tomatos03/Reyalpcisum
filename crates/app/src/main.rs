@@ -191,20 +191,6 @@ fn run_ui(launch: app::ui_process::Launch) {
                 cx,
             );
 
-            // 托盘 Quit 且窗口已关闭：只弹确认窗，不把主窗口一起拉起来。
-            if launch.close_dialog && !launch.open_settings {
-                app::ui_process::spawn_reader(cx, host.clone(), connection.events);
-                host.open_close_dialog(cx);
-                if !host.close_dialog_is_open() {
-                    cx.quit();
-                    return;
-                }
-                connection.ipc.ready();
-                // 取消确认后没有其他窗口，进程应退出而不是常驻无窗口状态。
-                std::mem::forget(cx.on_window_closed(|cx, _| cx.quit()));
-                return;
-            }
-
             let (handle, view) = app::open_main_window(cx, host.clone(), launch.token.clone())
                 .expect("打开主窗口失败");
             let _ = view.update(cx, |view, cx| {
@@ -224,9 +210,6 @@ fn run_ui(launch: app::ui_process::Launch) {
                         view.go_to_view(app::state::NavPage::Profile, None, None, cx)
                     })
                 });
-            }
-            if launch.close_dialog {
-                host.open_close_dialog(cx);
             }
         });
 }

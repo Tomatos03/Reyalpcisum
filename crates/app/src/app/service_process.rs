@@ -302,7 +302,6 @@ fn player_events(player: &PlayerSnapshot) -> Vec<PlayerControllerEvent> {
 pub(crate) struct UiLaunch {
     token: Option<String>,
     open_settings: bool,
-    close_dialog: bool,
 }
 
 struct ChildSlot {
@@ -317,8 +316,6 @@ struct SupervisorInner {
     child: Mutex<Option<ChildSlot>>,
     /// 子进程启动期间收到的显示意图，等连接建立后补发。
     pending_activate: Mutex<Option<(Option<String>, bool)>>,
-    /// 子进程启动期间收到的 Quit 意图，等连接建立后补发。
-    pending_close_dialog: AtomicBool,
     /// 第二实例的 D-Bus ack：窗口 Ready 后才回复。
     pending_ack: Mutex<Option<oneshot::Sender<()>>>,
     next_connection: AtomicU64,
@@ -344,7 +341,6 @@ impl UiSupervisor {
         self.launch(UiLaunch {
             token,
             open_settings: false,
-            close_dialog: false,
         });
     }
 
@@ -377,25 +373,6 @@ impl UiSupervisor {
         self.launch(UiLaunch {
             token,
             open_settings,
-            close_dialog: false,
-        });
-    }
-
-    /// 托盘 Quit：已连接走 UI 的确认窗，未连接则拉起带 `--close-dialog` 的 UI。
-    pub(crate) fn open_close_dialog(&self) {
-        if self.send_event(ServiceEvent::OpenCloseDialog) {
-            return;
-        }
-        self.inner
-            .pending_close_dialog
-            .store(true, Ordering::Release);
-        if self.child_alive() {
-            return;
-        }
-        self.launch(UiLaunch {
-            token: None,
-            open_settings: false,
-            close_dialog: true,
         });
     }
 
@@ -457,13 +434,6 @@ impl UiSupervisor {
                 open_settings,
             });
         }
-        if self
-            .inner
-            .pending_close_dialog
-            .swap(false, Ordering::AcqRel)
-        {
-            self.send_event(ServiceEvent::OpenCloseDialog);
-        }
         id
     }
 
@@ -508,13 +478,6 @@ impl UiSupervisor {
         }
         if launch.open_settings {
             command.arg("--settings");
-        }
-        if launch.close_dialog {
-            // 本次启动已经带 --close-dialog，不需要连接后再补发。
-            self.inner
-                .pending_close_dialog
-                .store(false, Ordering::Release);
-            command.arg("--close-dialog");
         }
         // service 自己带了这个标记；子进程必须恢复完整字体系统与 worker 线程。
         command.env_remove("REYALPCISUM_SERVICE");

@@ -26,7 +26,6 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) struct Launch {
     pub token: Option<String>,
     pub open_settings: bool,
-    pub close_dialog: bool,
 }
 
 impl Launch {
@@ -37,8 +36,6 @@ impl Launch {
                 launch.token = (!token.is_empty()).then(|| token.to_string());
             } else if arg == "--settings" {
                 launch.open_settings = true;
-            } else if arg == "--close-dialog" {
-                launch.close_dialog = true;
             }
         }
         launch
@@ -259,9 +256,6 @@ fn apply_event(host: &AppHost, event: ServiceEvent, cx: &mut gpui::AsyncApp) -> 
                 let _ = cx.update(|cx| view.update(cx, |view, cx| view.toggle_like(cx)));
             }
         }
-        ServiceEvent::OpenCloseDialog => {
-            let _ = cx.update(|cx| host.open_close_dialog(cx));
-        }
         ServiceEvent::Shutdown => return false,
     }
     true
@@ -358,14 +352,12 @@ mod tests {
 
     #[test]
     fn launch_args_round_trip() {
-        let launch = Launch::parse(&args(&["--token=abc123", "--settings", "--close-dialog"]));
+        let launch = Launch::parse(&args(&["--token=abc123", "--settings"]));
         assert_eq!(launch.token.as_deref(), Some("abc123"));
         assert!(launch.open_settings);
-        assert!(launch.close_dialog);
 
         let empty = Launch::parse(&args(&[]));
         assert!(empty.token.is_none());
         assert!(!empty.open_settings);
-        assert!(!empty.close_dialog);
     }
 }

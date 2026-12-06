@@ -1,7 +1,8 @@
 //! 独立的关窗确认窗口。
 //!
-//! 它是真正的 GPUI 窗口，不是主窗口里的覆盖层；托盘右键 Quit 和标题栏关闭
-//! 都复用它。窗口只负责收集选择，结果通过 channel 回到 `AppHost` 执行。
+//! 它是真正的 GPUI 窗口，不是主窗口里的覆盖层；只有标题栏关闭会用到它，
+//! 托盘菜单的 Quit 直接退出。窗口只负责收集选择，结果通过 channel 回到
+//! `AppHost` 执行。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;

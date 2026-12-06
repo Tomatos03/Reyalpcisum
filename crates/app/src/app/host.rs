@@ -288,7 +288,7 @@ impl AppHost {
         }
     }
 
-    /// 托盘 Quit / 标题栏关闭：弹出独立确认窗口，避免重复创建。
+    /// 标题栏关闭：弹出独立确认窗口，避免重复创建。
     pub fn open_close_dialog(&self, cx: &mut App) {
         if self
             .close_dialog_open
@@ -437,13 +437,6 @@ impl AppHost {
         }
     }
 
-    /// 托盘 Quit：窗口已存在时让 UI 弹确认窗，否则拉起 dialog-only UI。
-    pub(crate) fn request_close_dialog(&self) {
-        if let Some(ui) = &self.ui {
-            ui.open_close_dialog();
-        }
-    }
-
     /// 退出：先释放 bus name，再停托盘和 OSD，最后结束进程。
     pub fn quit(&self, cx: &mut App) {
         // UI 子进程只负责通知 service；播放器/托盘由 service 统一收尾。
@@ -511,7 +504,10 @@ fn spawn_tray(host: AppHost, mut commands: UnboundedReceiver<tray::TrayCommand>,
                 tray::TrayCommand::ShowMainWindow { token } => {
                     host.request_show(token, None, None);
                 }
-                tray::TrayCommand::Quit => host.request_close_dialog(),
+                // 托盘 Quit 是明确的退出意图：直接收尾进程，不弹关窗确认窗。
+                tray::TrayCommand::Quit => {
+                    let _ = cx.update(|cx| host.quit(cx));
+                }
                 // 播放命令不依赖主窗口：托盘常驻时也要立即下发。
                 tray::TrayCommand::TogglePlayback => {
                     let has_song =
