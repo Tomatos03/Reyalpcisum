@@ -21,7 +21,7 @@ use gpui::{
 // 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::super::i18n;
 use super::super::metrics as m;
-use super::super::settings_store::AUTOPLAY_QUEUE_KEY;
+use super::super::settings_store::{AUTOPLAY_QUEUE_KEY, DESKTOP_LYRICS_ON_START_KEY};
 use super::super::AppView;
 use gpui::px;
 
@@ -132,6 +132,14 @@ impl AppView {
             AUTOPLAY_QUEUE_KEY,
             &t!("settings.autoplay_queue"),
             self.setting_enabled(AUTOPLAY_QUEUE_KEY),
+        )
+        .into_any_element();
+        let desktop_lyrics_on_start = toggle(
+            cx,
+            window,
+            DESKTOP_LYRICS_ON_START_KEY,
+            &t!("settings.desktop_lyrics_on_start"),
+            self.setting_enabled(DESKTOP_LYRICS_ON_START_KEY),
         )
         .into_any_element();
 
@@ -360,6 +368,21 @@ impl AppView {
             ),
         ];
 
+        let mut desktop_lyrics_rows = vec![setting_row(
+            cx,
+            &t!("settings.desktop_lyrics_on_start"),
+            &t!("settings.desktop_lyrics_on_start.hint"),
+            desktop_lyrics_on_start,
+        )];
+        desktop_lyrics_rows.extend(appearance_rows(
+            cx,
+            window,
+            &self.settings_ui.transparency_slider,
+            &self.settings_ui.lyrics_theme_select,
+            &self.settings_ui.base_color_picker,
+            &self.settings_ui.active_color_picker,
+        ));
+
         div()
             .v_flex()
             .w_full()
@@ -405,14 +428,7 @@ impl AppView {
             .child(settings_group(&t!("settings.system"), system_rows))
             .child(settings_group(
                 &t!("settings.desktop_lyrics"),
-                appearance_rows(
-                    cx,
-                    window,
-                    &self.settings_ui.transparency_slider,
-                    &self.settings_ui.lyrics_theme_select,
-                    &self.settings_ui.base_color_picker,
-                    &self.settings_ui.active_color_picker,
-                ),
+                desktop_lyrics_rows,
             ))
             .child(settings_group(&t!("settings.about"), about_rows))
             .child(github_footer(cx))

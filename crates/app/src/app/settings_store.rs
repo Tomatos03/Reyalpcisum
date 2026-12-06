@@ -16,9 +16,11 @@ use reyalpcisum_core::service::dto::AudioQuality;
 // normalize/crossfade/history/clear-history/remember-close 此前既无 UI 也无读取方，
 // 已从持久化中移除；关窗行为仍由 close-action 文件负责。
 pub(super) const AUTOPLAY_QUEUE_KEY: &str = "settings-autoplay-queue";
+pub(super) const DESKTOP_LYRICS_ON_START_KEY: &str = "settings-desktop-lyrics-on-start";
 
-pub(super) const DEFAULT_BOOLEANS: [(&'static str, bool); 4] = [
+pub(super) const DEFAULT_BOOLEANS: [(&'static str, bool); 5] = [
     (AUTOPLAY_QUEUE_KEY, false),
+    (DESKTOP_LYRICS_ON_START_KEY, false),
     ("settings-compact", false),
     ("settings-sidebar-collapsed", false),
     ("settings-smooth-scroll", true),
@@ -123,6 +125,15 @@ pub(super) fn autoplay_queue_on_start() -> bool {
         .unwrap_or(false)
 }
 
+/// 启动时是否自动开启桌面歌词；默认关闭。
+pub(super) fn desktop_lyrics_on_start() -> bool {
+    StoredSettings::load()
+        .booleans
+        .get(DESKTOP_LYRICS_ON_START_KEY)
+        .copied()
+        .unwrap_or(false)
+}
+
 pub(super) fn theme_index(choice: ThemeChoice) -> usize {
     match choice {
         ThemeChoice::Light => 0,
@@ -205,5 +216,14 @@ mod tests {
     fn autoplay_queue_is_disabled_by_default() {
         let settings = StoredSettings::default();
         assert_eq!(settings.booleans.get(AUTOPLAY_QUEUE_KEY), Some(&false));
+    }
+
+    #[test]
+    fn desktop_lyrics_on_start_is_disabled_by_default() {
+        let settings = StoredSettings::default();
+        assert_eq!(
+            settings.booleans.get(DESKTOP_LYRICS_ON_START_KEY),
+            Some(&false)
+        );
     }
 }

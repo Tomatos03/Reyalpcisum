@@ -76,6 +76,12 @@ settings.system:
 settings.desktop_lyrics:
   en: Desktop lyrics
   zh-CN: 桌面歌词
+settings.desktop_lyrics_on_start:
+  en: Open on launch
+  zh-CN: 启动时自动开启
+settings.desktop_lyrics_on_start.hint:
+  en: Automatically show desktop lyrics when the app starts. Takes effect on the next launch.
+  zh-CN: 应用启动时自动显示桌面歌词；下次启动生效。
 settings.about:
   en: About
   zh-CN: 关于

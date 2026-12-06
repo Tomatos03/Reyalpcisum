@@ -72,7 +72,13 @@ impl AppHost {
         ui: Arc<UiSupervisor>,
         cx: &mut App,
     ) -> Self {
-        Self::build(service, shared, progress, instance, show_requests, ui, cx)
+        let host = Self::build(service, shared, progress, instance, show_requests, ui, cx);
+        // OSD 只属于 service 进程；必须在 `service_process::start` 读取首帧
+        // 快照前恢复，UI 子进程才能拿到 osd_enabled=true。
+        if super::settings_store::desktop_lyrics_on_start() {
+            host.set_desktop_lyrics(cx, true);
+        }
+        host
     }
 
     fn build(
