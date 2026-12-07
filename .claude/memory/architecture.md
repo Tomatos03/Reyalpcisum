@@ -22,7 +22,7 @@
 ## IPC
 
 - socket：`$XDG_RUNTIME_DIR/reyalpcisum/ui.sock`。
-- 协议版本 3，单帧上限 8 MiB；MV 使用 NDJSON + 共享内存（3 个 1080p 槽位，无空闲槽位时丢帧）。
+- 协议版本 4，单帧上限 8 MiB；MV 使用 NDJSON + 共享内存（3 个 1080p 槽位，无空闲槽位时丢帧）。
 - socket 目录权限 `0700`，socket 文件权限 `0600`。
 - 更新检查由 service 发起，UI 只显示结果并打开 Release 页。
 

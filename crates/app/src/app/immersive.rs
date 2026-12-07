@@ -17,12 +17,12 @@ use gpui::component::{tooltip::Tooltip, Icon};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     canvas, div, img, point, px, relative, size, AnyElement, BoxShadow, Context, DispatchPhase,
-    ElementId, Entity, FontWeight, Hitbox, HitboxBehavior, Hsla, InteractiveElement as _,
+    ElementId, Entity, Font, FontWeight, Hitbox, HitboxBehavior, Hsla, InteractiveElement as _,
     IntoElement, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
     ObjectFit, ParentElement as _, SharedString, Size, StatefulInteractiveElement as _,
-    StyleRefinement, Styled as _, StyledImage as _, Subscription, Window,
+    StyleRefinement, Styled as _, StyledImage as _, StyledText, Subscription, TextRun, Window,
 };
-use reyalpcisum_core::library::model::Lyric;
+use reyalpcisum_core::library::model::{Lyric, LyricLine};
 use reyalpcisum_core::player::controller::PlayerControllerCommand;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -132,6 +132,18 @@ fn lyric_row_role(index: usize, active_index: Option<usize>) -> LyricRowRole {
     } else {
         LyricRowRole::Static
     }
+}
+
+/// 按真实字符时间把活跃行切成（已唱，未唱，字内比例）。
+///
+/// 没有逐字时间时返回 `None`，调用方继续用整行文本渲染。
+fn split_lyric_line(line: &LyricLine, position: Duration) -> Option<(String, String, f32)> {
+    let progress = line.progress_at(position)?;
+    // 沉浸页没有字内分割，当前字符从开始唱起就整段点亮，避免比声音慢一个字。
+    let filled_bytes = (progress.filled_bytes + progress.current_len).min(line.text().len());
+    let filled = &line.text()[..filled_bytes];
+    let pending = &line.text()[filled_bytes..];
+    Some((filled.to_string(), pending.to_string(), progress.partial))
 }
 
 /// 单行某一帧的过渡快照；在视图 render 主体中采样，虚拟列表闭包只读取。
@@ -454,14 +466,12 @@ impl gpui::Render for ImmersiveLyricsView {
                 cx.entity(),
                 "immersive-lyrics-lines",
                 item_sizes,
-                move |this, visible_range, _window, _cx| {
+                move |this, visible_range, window, _cx| {
                     let commands = &this.commands;
                     let mut rows = Vec::with_capacity(visible_range.len());
                     for ix in visible_range {
                         let line = &lyric.lines()[ix];
                         let role = lyric_row_role(ix, active_index);
-                        let text_element: AnyElement =
-                            div().child(line_texts[ix].clone()).into_any_element();
                         // 活跃行及其前后行使用 render 中采样的快照；其余行静态。
                         let (color, shift, size, weight) = motion
                             .and_then(|motion| motion.style_for(ix))
@@ -474,6 +484,44 @@ impl gpui::Render for ImmersiveLyricsView {
                                 };
                                 (color, 0.0, lyric_font, 580.0)
                             });
+                        // 只有活跃行按字符时间拆分已唱/未唱；其余行沿用整行文本。
+                        let text_element: AnyElement = if active_index == Some(ix) {
+                            match split_lyric_line(line, position) {
+                                Some((filled, pending, _)) => {
+                                    let style = window.text_style();
+                                    let font = Font {
+                                        family: style.font_family,
+                                        features: style.font_features,
+                                        fallbacks: style.font_fallbacks,
+                                        weight: FontWeight(weight),
+                                        style: style.font_style,
+                                    };
+                                    let mut runs = Vec::new();
+                                    if !filled.is_empty() {
+                                        runs.push(TextRun {
+                                            len: filled.len(),
+                                            font: font.clone(),
+                                            color,
+                                            ..Default::default()
+                                        });
+                                    }
+                                    if !pending.is_empty() {
+                                        runs.push(TextRun {
+                                            len: pending.len(),
+                                            font,
+                                            color: m::alpha(0xFFFFFF70),
+                                            ..Default::default()
+                                        });
+                                    }
+                                    StyledText::new(line_texts[ix].clone())
+                                        .with_runs(runs)
+                                        .into_any_element()
+                                }
+                                None => div().child(line_texts[ix].clone()).into_any_element(),
+                            }
+                        } else {
+                            div().child(line_texts[ix].clone()).into_any_element()
+                        };
                         // 绝对行索引保证虚拟列表滚动时身份稳定，且不会与窗口内
                         // 相对下标或重复文本/时间戳冲突。
                         let id = ElementId::named_usize("immersive-lyric", ix);
@@ -1597,7 +1645,9 @@ impl super::AppView {
 
 #[cfg(test)]
 mod tests {
-    use super::{lyric_row_role, LyricRowRole, LyricsRowMetrics};
+    use super::{lyric_row_role, split_lyric_line, LyricRowRole, LyricsRowMetrics};
+    use reyalpcisum_core::library::model::{LyricChar, LyricLine};
+    use std::time::Duration;
 
     fn metrics(active_index: Option<usize>, line_count: usize) -> LyricsRowMetrics {
         LyricsRowMetrics {
@@ -1707,5 +1757,61 @@ mod tests {
         assert_eq!(metrics.item_height(1), metrics.row_height(1));
         assert_eq!(metrics.item_height(2), metrics.row_height(2));
         assert_eq!(metrics.item_height(3), metrics.row_height(3) + 280.0);
+    }
+
+    fn yrc_line() -> LyricLine {
+        LyricLine::with_chars(
+            Duration::ZERO,
+            "都 是",
+            vec![
+                LyricChar::new(Duration::ZERO, Duration::from_millis(1_000), 4),
+                LyricChar::new(Duration::from_millis(1_200), Duration::from_millis(800), 3),
+            ],
+        )
+    }
+
+    #[test]
+    fn split_lyric_line_uses_real_char_progress() {
+        let line = yrc_line();
+
+        // 当前字符刚开始：立即整段点亮，避免落后一个字。
+        let (filled, pending, partial) = split_lyric_line(&line, Duration::ZERO).unwrap();
+        assert_eq!(filled, "都 ");
+        assert_eq!(pending, "是");
+        assert_eq!(partial, 0.0);
+
+        // 第一个字符内：当前字符整段点亮，剩余部分仍在 pending。
+        let (filled, pending, partial) =
+            split_lyric_line(&line, Duration::from_millis(500)).unwrap();
+        assert_eq!(filled, "都 ");
+        assert_eq!(pending, "是");
+        assert!((partial - 0.5).abs() < 1e-3, "{partial}");
+
+        // 字符间空隙：第一段已完成，partial 归零。
+        let (filled, pending, partial) =
+            split_lyric_line(&line, Duration::from_millis(1_100)).unwrap();
+        assert_eq!(filled, "都 ");
+        assert_eq!(pending, "是");
+        assert_eq!(partial, 0.0);
+
+        // 第二个字符内：整行已点亮，partial 仍保留给后续可能的字内效果。
+        let (filled, pending, partial) =
+            split_lyric_line(&line, Duration::from_millis(1_500)).unwrap();
+        assert_eq!(filled, "都 是");
+        assert_eq!(pending, "");
+        assert!((partial - 0.375).abs() < 1e-3, "{partial}");
+
+        // 整行完成。
+        let (filled, pending, partial) =
+            split_lyric_line(&line, Duration::from_millis(2_000)).unwrap();
+        assert_eq!(filled, "都 是");
+        assert_eq!(pending, "");
+        assert_eq!(partial, 0.0);
+    }
+
+    #[test]
+    fn split_lyric_line_without_char_times_returns_none() {
+        let line = LyricLine::new(Duration::ZERO, "整行歌词");
+        assert!(split_lyric_line(&line, Duration::from_secs(1)).is_none());
     }
 }

@@ -6,10 +6,18 @@ use std::time::Duration;
 
 use crate::{OsdFrame, OsdLine, OsdSlot};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct TimelineChar {
+    pub start: Duration,
+    pub duration: Duration,
+    pub len: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct TimelineLine {
     pub time: Duration,
     pub text: String,
+    pub chars: Vec<TimelineChar>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -128,8 +136,45 @@ fn project_with_mode(
     }
 }
 
+/// 按真实字符时间计算填充进度，语义与核心库的 `LyricLine::progress_at` 一致。
+///
+/// 返回 `(filled_bytes, partial)`：`filled_bytes` 是当前字符之前的 UTF-8 字节
+/// 数，`partial` 是当前字符内的比例；空隙、首字符前与末字符后均为 0。
+pub fn char_progress(chars: &[TimelineChar], text_len: usize, position: Duration) -> (usize, f32) {
+    if chars.is_empty() {
+        return (0, 0.0);
+    }
+
+    let mut filled = 0usize;
+    for ch in chars {
+        if position < ch.start {
+            return (filled.min(text_len), 0.0);
+        }
+        let end = ch.start.saturating_add(ch.duration);
+        if position >= end {
+            filled += ch.len;
+            continue;
+        }
+        let elapsed = position.saturating_sub(ch.start).as_secs_f64();
+        let partial = (elapsed / ch.duration.as_secs_f64()) as f32;
+        return (filled.min(text_len), partial.clamp(0.0, 1.0));
+    }
+
+    (text_len, 0.0)
+}
+
 fn project_line(lines: &[TimelineLine], position: Duration, index: usize) -> OsdLine {
     let line = &lines[index];
+    if !line.chars.is_empty() {
+        let (filled_bytes, partial) = char_progress(&line.chars, line.text.len(), position);
+        let filled_bytes = floor_char_boundary(&line.text, filled_bytes);
+        return OsdLine {
+            current: line.text[..filled_bytes].to_string(),
+            pending: line.text[filled_bytes..].to_string(),
+            partial,
+        };
+    }
+
     let chars: Vec<char> = line.text.chars().collect();
     let end = lines
         .get(index + 1)
@@ -159,6 +204,15 @@ fn project_line(lines: &[TimelineLine], position: Duration, index: usize) -> Osd
     }
 }
 
+/// 把可能落在多字节字符中间的字节下标回退到最近的字符边界。
+fn floor_char_boundary(text: &str, bytes: usize) -> usize {
+    let mut bytes = bytes.min(text.len());
+    while bytes > 0 && !text.is_char_boundary(bytes) {
+        bytes -= 1;
+    }
+    bytes
+}
+
 impl From<Projection> for OsdFrame {
     fn from(projection: Projection) -> Self {
         Self {
@@ -184,6 +238,7 @@ mod tests {
             .map(|(index, text)| TimelineLine {
                 time: Duration::from_secs(index as u64),
                 text: (*text).to_string(),
+                chars: Vec::new(),
             })
             .collect()
     }
@@ -271,11 +326,13 @@ mod tests {
             TimelineLine {
                 time: Duration::ZERO,
                 text: "国国国国".to_string(),
+                chars: Vec::new(),
             },
             // 下一行决定本行的 span，但不影响直接投影第 0 行的结果。
             TimelineLine {
                 time: Duration::from_secs(4),
                 text: "下一行".to_string(),
+                chars: Vec::new(),
             },
         ]
     }
@@ -314,6 +371,7 @@ mod tests {
         let lines = vec![TimelineLine {
             time: Duration::from_secs(10),
             text: "测试".to_string(),
+            chars: Vec::new(),
         }];
         // 位置早于行起点：按 0 处理，不出现负进度。
         let line = project_line(&lines, Duration::ZERO, 0);
@@ -326,10 +384,12 @@ mod tests {
             TimelineLine {
                 time: Duration::from_secs(5),
                 text: "前一".to_string(),
+                chars: Vec::new(),
             },
             TimelineLine {
                 time: Duration::from_secs(1),
                 text: "后一".to_string(),
+                chars: Vec::new(),
             },
         ];
         let line = project_line(&inverted, Duration::from_secs(5), 0);
@@ -344,6 +404,7 @@ mod tests {
         let lines = vec![TimelineLine {
             time: Duration::ZERO,
             text: text.to_string(),
+            chars: Vec::new(),
         }];
         for ms in 0..5_000 {
             let line = project_line(&lines, Duration::from_millis(ms * 2), 0);
@@ -418,6 +479,7 @@ mod tests {
             .map(|index| TimelineLine {
                 time: Duration::from_millis(index * 5_000),
                 text: format!("第 {index} 行歌词内容测试文本"),
+                chars: Vec::new(),
             })
             .collect();
         const FRAMES: u32 = 2_000;
@@ -444,5 +506,141 @@ mod tests {
                 "mode {mode} style {style}"
             );
         }
+    }
+
+    /// 四字非均匀逐字时间：0-100、100-1000、1000-1100、1100-2000ms。
+    fn yrc_four_chars() -> Vec<TimelineLine> {
+        vec![
+            TimelineLine {
+                time: Duration::ZERO,
+                text: "甲乙丙丁".to_string(),
+                chars: vec![
+                    TimelineChar {
+                        start: Duration::ZERO,
+                        duration: Duration::from_millis(100),
+                        len: 3,
+                    },
+                    TimelineChar {
+                        start: Duration::from_millis(100),
+                        duration: Duration::from_millis(900),
+                        len: 3,
+                    },
+                    TimelineChar {
+                        start: Duration::from_millis(1_000),
+                        duration: Duration::from_millis(100),
+                        len: 3,
+                    },
+                    TimelineChar {
+                        start: Duration::from_millis(1_100),
+                        duration: Duration::from_millis(900),
+                        len: 3,
+                    },
+                ],
+            },
+            TimelineLine {
+                time: Duration::from_millis(2_000),
+                text: "下一行".to_string(),
+                chars: Vec::new(),
+            },
+        ]
+    }
+
+    #[test]
+    fn char_progress_uses_real_char_times_instead_of_line_linear_interpolation() {
+        let lines = yrc_four_chars();
+        let position = Duration::from_millis(500);
+
+        // 真实字符时间：第一字 100ms 已唱完，第二字走了一半（400/900）。
+        let (filled, partial) = char_progress(&lines[0].chars, lines[0].text.len(), position);
+        assert_eq!(filled, 3);
+        assert!((partial - 400.0 / 900.0).abs() < 1e-3, "{partial}");
+
+        // 旧的线性逻辑按「本行到下一行」分配：500/2000 = 25%，只点亮一个字。
+        let linear_lines = vec![
+            TimelineLine {
+                time: Duration::ZERO,
+                text: "甲乙丙丁".to_string(),
+                chars: Vec::new(),
+            },
+            TimelineLine {
+                time: Duration::from_millis(2_000),
+                text: "下一行".to_string(),
+                chars: Vec::new(),
+            },
+        ];
+        let linear = project_line(&linear_lines, position, 0);
+        assert_eq!(linear.current, "甲");
+        assert_eq!(linear.pending, "乙丙丁");
+        assert_eq!(linear.partial, 0.0);
+
+        // 逐字时间下同一时刻第二个字已经进入字内半程。
+        let yrc_lines = std::slice::from_ref(&lines[0]);
+        let line = project_line(yrc_lines, position, 0);
+        assert_eq!(line.current, "甲");
+        assert_eq!(line.pending, "乙丙丁");
+        assert!((line.partial - 400.0 / 900.0).abs() < 1e-3, "{line:?}");
+    }
+
+    #[test]
+    fn yrc_current_plus_pending_always_equals_the_line_text() {
+        let lines = yrc_four_chars();
+        let text = &lines[0].text;
+        for ms in 0..2_200 {
+            let line = project_line(&lines, Duration::from_millis(ms), 0);
+            assert_eq!(
+                format!("{}{}", line.current, line.pending),
+                *text,
+                "{ms}ms: {line:?}"
+            );
+            assert!((0.0..=1.0).contains(&line.partial));
+        }
+    }
+
+    #[test]
+    fn yrc_partial_increases_inside_a_char_and_resets_at_the_next() {
+        let line = TimelineLine {
+            time: Duration::ZERO,
+            text: "甲乙".to_string(),
+            chars: vec![
+                TimelineChar {
+                    start: Duration::ZERO,
+                    duration: Duration::from_millis(1_000),
+                    len: 3,
+                },
+                TimelineChar {
+                    start: Duration::from_millis(1_000),
+                    duration: Duration::from_millis(1_000),
+                    len: 3,
+                },
+            ],
+        };
+
+        let early = project_line(std::slice::from_ref(&line), Duration::from_millis(250), 0);
+        let late = project_line(std::slice::from_ref(&line), Duration::from_millis(750), 0);
+        assert!((early.partial - 0.25).abs() < 1e-3, "{early:?}");
+        assert!((late.partial - 0.75).abs() < 1e-3, "{late:?}");
+        assert!(early.partial < late.partial);
+
+        // 跨过字符边界后 partial 归零，整字推进。
+        let boundary = project_line(std::slice::from_ref(&line), Duration::from_millis(1_000), 0);
+        assert_eq!(boundary.current, "甲");
+        assert_eq!(boundary.pending, "乙");
+        assert_eq!(boundary.partial, 0.0);
+
+        let second = project_line(std::slice::from_ref(&line), Duration::from_millis(1_500), 0);
+        assert!((second.partial - 0.5).abs() < 1e-3, "{second:?}");
+    }
+
+    #[test]
+    fn empty_chars_keep_the_existing_linear_projection() {
+        let lines = four_chars();
+        let line = project_line(&lines, Duration::from_millis(1_500), 0);
+        assert_eq!(line.current, "国");
+        assert_eq!(line.pending, "国国国");
+        assert!((line.partial - 0.5).abs() < 1e-3, "{line:?}");
+        assert_eq!(
+            char_progress(&[], lines[0].text.len(), Duration::ZERO),
+            (0, 0.0)
+        );
     }
 }

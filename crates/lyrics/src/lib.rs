@@ -23,7 +23,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 pub use config::*;
-pub use projection::{project, Projection, ScrollTwoLineView, TimelineLine};
+pub use projection::{
+    char_progress, project, Projection, ScrollTwoLineView, TimelineChar, TimelineLine,
+};
 
 /// 桌面歌词的一行：已点亮部分 + 待唱部分。
 #[derive(Clone, Debug, Default, PartialEq)]

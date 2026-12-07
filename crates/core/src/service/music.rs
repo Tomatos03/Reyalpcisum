@@ -14,7 +14,7 @@ use ncm_api_rs::request::ApiResponse;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::library::model::{Lyric, LyricLine, Playlist, PlaylistMeta, PlaylistUser};
+use crate::library::model::{Lyric, LyricChar, LyricLine, Playlist, PlaylistMeta, PlaylistUser};
 use crate::service::cookie::CookieStore;
 use crate::service::dto::{
     AudioQuality, CaptchaSentRequest, EmailLoginRequest, LikeRequest, LyricRequest, LyricResponse,
@@ -438,13 +438,24 @@ impl MusicService {
         Ok(())
     }
 
-    /// 获取歌词并解析为领域 `Lyric`。没有歌词行时返回空的 `Lyric`。
+    /// 获取歌词并解析为领域 `Lyric`。优先使用逐字 `yrc`，没有可用字符级
+    /// 行时回退到行级 `lrc`；两者都没有时返回空的 `Lyric`。
     pub async fn lyric(&self, request: &LyricRequest) -> Result<Lyric, ServiceError> {
-        let response = Self::request(self.api().lyric(&query_from(request))).await?;
+        let response = Self::request(self.api().lyric_new(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
 
         let payload: LyricResponse = decode(response.body)?;
-        Ok(Lyric::new(parse_lrc(&payload.lrc.lyric)))
+        let yrc_lines = payload
+            .yrc
+            .as_ref()
+            .map(|yrc| parse_yrc(&yrc.lyric))
+            .unwrap_or_default();
+        let lines = if yrc_lines.iter().any(|line| !line.chars().is_empty()) {
+            yrc_lines
+        } else {
+            parse_lrc(&payload.lrc.lyric)
+        };
+        Ok(Lyric::new(lines))
     }
 
     /// 获取歌单详情，按 `trackIds` 映射为领域 `Playlist`，并保留头部元数据。
@@ -795,6 +806,130 @@ fn parse_stamp(tag: &str) -> Option<Duration> {
     };
 
     Some(Duration::from_secs(minutes * 60 + seconds) + Duration::from_millis(millis))
+}
+
+/// 把 yrc 逐字歌词解析为带字符时间的歌词行。
+///
+/// 每行形如 `[line_start,line_duration](char_start,char_duration,flag)字符...`；
+/// 行头 duration 与字符 flag 均忽略。只有括号内是 2~3 个纯数字时才当作时间
+/// token，歌词正文里的 `(Live)` 之类会原样保留。JSON credits 行直接跳过。
+fn parse_yrc(source: &str) -> Vec<LyricLine> {
+    let mut lines = Vec::new();
+
+    for raw in source.lines() {
+        let raw = raw.trim_end_matches('\r');
+        let trimmed = raw.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('{') {
+            continue;
+        }
+
+        let Some((start, body)) = parse_yrc_line_header(trimmed) else {
+            continue;
+        };
+        let (text, chars) = parse_yrc_body(body);
+        if text.is_empty() || chars.is_empty() {
+            continue;
+        }
+        lines.push(yrc_line(start, text, chars));
+    }
+
+    lines
+}
+
+/// 构造逐字行；字符字节总长不匹配时退化为行级歌词，保留整行文本。
+fn yrc_line(time: Duration, text: String, chars: Vec<LyricChar>) -> LyricLine {
+    if chars.iter().map(|ch| ch.byte_len()).sum::<usize>() == text.len() {
+        LyricLine::with_chars(time, text, chars)
+    } else {
+        LyricLine::new(time, text)
+    }
+}
+
+/// 解析行头 `[start,duration]`，返回起始时间与剩余行体。
+fn parse_yrc_line_header(line: &str) -> Option<(Duration, &str)> {
+    let (header, body) = line.strip_prefix('[')?.split_once(']')?;
+    let mut parts = header.split(',');
+    let start_ms = parse_yrc_number(parts.next()?)?;
+    // 行头 duration 解析但忽略；格式不合法时整行跳过。
+    let _duration_ms = parse_yrc_number(parts.next()?)?;
+    Some((Duration::from_millis(start_ms), body))
+}
+
+/// 解析括号内的字符时间 token；必须是 2 或 3 个纯数字。
+fn parse_yrc_token(inner: &str) -> Option<(Duration, Duration)> {
+    let mut parts = inner.split(',');
+    let count = parts.clone().count();
+    if !(2..=3).contains(&count) {
+        return None;
+    }
+
+    let start_ms = parse_yrc_number(parts.next()?)?;
+    let duration_ms = parse_yrc_number(parts.next()?)?;
+    for part in parts {
+        parse_yrc_number(part)?;
+    }
+    Some((
+        Duration::from_millis(start_ms),
+        Duration::from_millis(duration_ms),
+    ))
+}
+
+fn parse_yrc_number(text: &str) -> Option<u64> {
+    let text = text.trim();
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// 按「时间 token + 文本」切分行体，返回整行文本与逐段字符时间。
+///
+/// `segment_start` 只在一个 token 被接受时前移，普通括号不会截断随后文本，
+/// 因此 `(Live)` 这类正文会被完整保留在相邻字符段里。
+fn parse_yrc_body(body: &str) -> (String, Vec<LyricChar>) {
+    let mut text = String::new();
+    let mut chars = Vec::new();
+    let mut segment_start = 0usize;
+    let mut scan = 0usize;
+    let mut pending: Option<(Duration, Duration)> = None;
+
+    while let Some(offset) = body[scan..].find('(') {
+        let open = scan + offset;
+        let Some(close_offset) = body[open + 1..].find(')') else {
+            break;
+        };
+        let close = open + 1 + close_offset;
+        if let Some((start, duration)) = parse_yrc_token(&body[open + 1..close]) {
+            if let Some((pending_start, pending_duration)) = pending.take() {
+                let segment = &body[segment_start..open];
+                if !segment.is_empty() {
+                    text.push_str(segment);
+                    chars.push(LyricChar::new(
+                        pending_start,
+                        pending_duration,
+                        segment.len(),
+                    ));
+                }
+            }
+            // 第一个 token 之前若存在文本，没有时间信息，按未知前缀丢弃。
+            pending = Some((start, duration));
+            segment_start = close + 1;
+            scan = close + 1;
+        } else {
+            // 普通括号不属于时间 token；只越过左括号，保留整段正文。
+            scan = open + 1;
+        }
+    }
+
+    if let Some((start, duration)) = pending {
+        let segment = &body[segment_start..];
+        if !segment.is_empty() {
+            text.push_str(segment);
+            chars.push(LyricChar::new(start, duration, segment.len()));
+        }
+    }
+
+    (text, chars)
 }
 
 #[cfg(test)]
@@ -1209,5 +1344,88 @@ mod tests {
                 message: "系统错误".into(),
             })
         );
+    }
+
+    #[test]
+    fn parse_yrc_keeps_real_char_times_and_spaces() {
+        let lines = parse_yrc(
+            "[22310,4300](22310,2880,0)都 (25190,310,0)是(25500,290,0)勇\
+             (25790,230,0)敢(26020,590,0)的",
+        );
+
+        assert_eq!(lines.len(), 1);
+        let line = &lines[0];
+        assert_eq!(line.time(), Duration::from_millis(22_310));
+        assert_eq!(line.text(), "都 是勇敢的");
+        assert_eq!(line.chars().len(), 5);
+
+        let first = &line.chars()[0];
+        assert_eq!(first.start(), Duration::from_millis(22_310));
+        assert_eq!(first.duration(), Duration::from_millis(2_880));
+        assert_eq!(first.byte_len(), "都 ".len(), "字符段内的空格必须保留");
+
+        let last = line.chars().last().unwrap();
+        assert_eq!(last.start(), Duration::from_millis(26_020));
+        assert_eq!(last.duration(), Duration::from_millis(590));
+        assert_eq!(
+            line.chars().iter().map(|ch| ch.byte_len()).sum::<usize>(),
+            line.text().len()
+        );
+    }
+
+    #[test]
+    fn parse_yrc_does_not_mistake_lyric_parentheses_for_tokens() {
+        let lines = parse_yrc("[1000,2000](1000,300,0)Hello (Live)(1300,700,0)world");
+
+        assert_eq!(lines.len(), 1);
+        let line = &lines[0];
+        assert_eq!(line.text(), "Hello (Live)world");
+        assert_eq!(line.chars().len(), 2);
+        assert_eq!(line.chars()[0].byte_len(), "Hello (Live)".len());
+        assert_eq!(line.chars()[1].byte_len(), "world".len());
+    }
+
+    #[test]
+    fn parse_yrc_skips_json_credit_lines() {
+        let lines = parse_yrc(
+            "{\"t\":0,\"c\":[{\"li\":0,\"or\":0}]}\n\
+             [0,1000](0,500,0)测(500,500,0)试",
+        );
+
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text(), "测试");
+        assert_eq!(lines[0].chars().len(), 2);
+    }
+
+    #[test]
+    fn parse_yrc_ignores_empty_and_malformed_input() {
+        for source in [
+            "",
+            "not yrc",
+            "[abc,def](x,y)broken",
+            "[0,1000]",
+            "[0,1000](0,500)",
+            "[0,1000](1,2,3,4)too many numbers",
+        ] {
+            assert!(parse_yrc(source).is_empty(), "source: {source:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_char_lengths_fall_back_to_line_level() {
+        // 1 字节不等于 "都" 的 3 字节：解析层必须退化为整行歌词。
+        let line = yrc_line(
+            Duration::ZERO,
+            "都".to_string(),
+            vec![LyricChar::new(
+                Duration::ZERO,
+                Duration::from_millis(500),
+                1,
+            )],
+        );
+
+        assert_eq!(line.text(), "都");
+        assert!(line.chars().is_empty());
+        assert_eq!(line.progress_at(Duration::ZERO), None);
     }
 }

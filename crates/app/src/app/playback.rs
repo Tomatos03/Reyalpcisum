@@ -33,7 +33,7 @@ use super::settings_store::autoplay_queue_on_start;
 use super::state::{osd_mode, ProgressState, SharedState};
 use super::tray;
 use super::volume::VolumeState;
-use reyalpcisum_desktop_lyrics::{OsdMode, TimelineLine};
+use reyalpcisum_desktop_lyrics::{OsdMode, TimelineChar, TimelineLine};
 
 /// 播放中的进度刷新间隔（约 20Hz）。
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(48);
@@ -953,13 +953,24 @@ fn lyric_identity_changed(cached: Option<&Arc<Lyric>>, current: &Arc<Lyric>) -> 
 }
 
 /// 把歌词投影成 OSD 时间轴；只在歌词句柄变化或 OSD 重新启用时调用。
-fn timeline_from_lyric(lyric: &Lyric) -> Vec<TimelineLine> {
+///
+/// 这是 `osd_frame` 与播放循环共用的唯一转换，保证两边的字符时间字段一致。
+pub(super) fn timeline_from_lyric(lyric: &Lyric) -> Vec<TimelineLine> {
     lyric
         .lines()
         .iter()
         .map(|line| TimelineLine {
             time: line.time(),
             text: line.text().to_string(),
+            chars: line
+                .chars()
+                .iter()
+                .map(|ch| TimelineChar {
+                    start: ch.start(),
+                    duration: ch.duration(),
+                    len: ch.byte_len(),
+                })
+                .collect(),
         })
         .collect()
 }
@@ -967,7 +978,7 @@ fn timeline_from_lyric(lyric: &Lyric) -> Vec<TimelineLine> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reyalpcisum_core::library::model::LyricLine;
+    use reyalpcisum_core::library::model::{LyricChar, LyricLine};
     use reyalpcisum_core::library::queue::RepeatMode;
     use reyalpcisum_core::player::model::TrackInfo;
 
@@ -985,14 +996,17 @@ mod tests {
                 TimelineLine {
                     time: Duration::ZERO,
                     text: "first".to_owned(),
+                    chars: Vec::new(),
                 },
                 TimelineLine {
                     time: Duration::from_secs(2),
                     text: "second".to_owned(),
+                    chars: Vec::new(),
                 },
                 TimelineLine {
                     time: Duration::from_secs(3),
                     text: "third".to_owned(),
+                    chars: Vec::new(),
                 },
             ]
         );
@@ -1001,6 +1015,37 @@ mod tests {
     #[test]
     fn empty_lyric_yields_empty_timeline() {
         assert!(timeline_from_lyric(&Lyric::default()).is_empty());
+    }
+
+    #[test]
+    fn timeline_carries_real_char_times() {
+        let lyric = Lyric::new(vec![LyricLine::with_chars(
+            Duration::ZERO,
+            "都 是",
+            vec![
+                LyricChar::new(Duration::ZERO, Duration::from_millis(1_000), 4),
+                LyricChar::new(Duration::from_millis(1_200), Duration::from_millis(800), 3),
+            ],
+        )]);
+
+        let timeline = timeline_from_lyric(&lyric);
+        assert_eq!(timeline.len(), 1);
+        assert_eq!(timeline[0].text, "都 是");
+        assert_eq!(
+            timeline[0].chars,
+            vec![
+                TimelineChar {
+                    start: Duration::ZERO,
+                    duration: Duration::from_millis(1_000),
+                    len: 4,
+                },
+                TimelineChar {
+                    start: Duration::from_millis(1_200),
+                    duration: Duration::from_millis(800),
+                    len: 3,
+                },
+            ]
+        );
     }
 
     #[test]

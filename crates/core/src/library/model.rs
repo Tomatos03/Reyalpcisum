@@ -206,11 +206,57 @@ impl Playlist {
     }
 }
 
-/// 一行歌词：时间点 + 文本。
+/// 一个字符（或一段字符）的逐字时间信息。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LyricChar {
+    start: Duration,
+    duration: Duration,
+    /// 该字符（或字符段）在整行 text 中占用的 UTF-8 字节数。
+    len: usize,
+}
+
+impl LyricChar {
+    pub fn new(start: Duration, duration: Duration, len: usize) -> Self {
+        Self {
+            start,
+            duration,
+            len,
+        }
+    }
+
+    pub fn start(&self) -> Duration {
+        self.start
+    }
+
+    pub fn duration(&self) -> Duration {
+        self.duration
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.len
+    }
+}
+
+/// 一行歌词的逐字填充进度。
+///
+/// `filled_bytes` 是当前字符**之前**的字节数；`current_len` 是当前正在唱的
+/// 字符段字节数（不在字符内、空隙或结束后为 0）。桌面歌词用 `partial` 在字符
+/// 内部继续水平填充；沉浸页没有字内分割，按 `filled_bytes + current_len`
+/// 整段点亮当前字符，避免落后一个字符。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LyricProgress {
+    pub filled_bytes: usize,
+    pub current_len: usize,
+    pub partial: f32,
+}
+
+/// 一行歌词：时间点 + 文本；可选逐字时间。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LyricLine {
     time: Duration,
     text: String,
+    #[serde(default)]
+    chars: Vec<LyricChar>,
 }
 
 impl LyricLine {
@@ -218,6 +264,22 @@ impl LyricLine {
         Self {
             time,
             text: text.into(),
+            chars: Vec::new(),
+        }
+    }
+
+    /// 构造带逐字时间的行；`chars` 的字节总长必须等于 `text`，否则退化为整行。
+    pub fn with_chars(time: Duration, text: impl Into<String>, chars: Vec<LyricChar>) -> Self {
+        let text = text.into();
+        let mut boundary = 0usize;
+        let valid = chars.iter().all(|ch| {
+            boundary = boundary.saturating_add(ch.len);
+            boundary <= text.len() && text.is_char_boundary(boundary)
+        }) && boundary == text.len();
+        Self {
+            time,
+            text,
+            chars: if valid { chars } else { Vec::new() },
         }
     }
 
@@ -227,6 +289,55 @@ impl LyricLine {
 
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    pub fn chars(&self) -> &[LyricChar] {
+        &self.chars
+    }
+
+    /// 按真实字符时间计算当前位置的填充字节数与字内比例。
+    ///
+    /// `chars` 为空时返回 `None`；空隙、首个字符之前与末个字符之后都返回
+    /// `partial = 0`。返回的 `filled_bytes` 始终落在 UTF-8 字符边界上。
+    pub fn progress_at(&self, position: Duration) -> Option<LyricProgress> {
+        if self.chars.is_empty() {
+            return None;
+        }
+
+        let mut filled = 0usize;
+        for ch in &self.chars {
+            if position < ch.start {
+                return Some(self.progress(filled, 0, 0.0));
+            }
+            let end = ch.start.saturating_add(ch.duration);
+            if position >= end {
+                filled += ch.len;
+                continue;
+            }
+            let elapsed = position.saturating_sub(ch.start).as_secs_f64();
+            let partial = elapsed / ch.duration.as_secs_f64();
+            return Some(self.progress(filled, ch.len, partial as f32));
+        }
+
+        Some(self.progress(self.text.len(), 0, 0.0))
+    }
+
+    fn progress(&self, filled_bytes: usize, current_len: usize, partial: f32) -> LyricProgress {
+        let filled_bytes = self.floor_char_boundary(filled_bytes);
+        LyricProgress {
+            filled_bytes,
+            current_len,
+            partial: partial.clamp(0.0, 1.0),
+        }
+    }
+
+    /// 把可能落在多字节字符中间的字节下标回退到最近的字符边界。
+    fn floor_char_boundary(&self, bytes: usize) -> usize {
+        let mut bytes = bytes.min(self.text.len());
+        while bytes > 0 && !self.text.is_char_boundary(bytes) {
+            bytes -= 1;
+        }
+        bytes
     }
 }
 
@@ -324,5 +435,121 @@ mod tests {
             lyric.line_at(Duration::from_secs(5)).map(LyricLine::text),
             Some("在电线杆上多嘴")
         );
+    }
+
+    #[test]
+    fn lyric_progress_follows_real_char_times() {
+        // "都 是" 共 7 字节：第一段 "都 "（4 字节），第二段 "是"（3 字节）。
+        let line = LyricLine::with_chars(
+            Duration::from_millis(10_000),
+            "都 是",
+            vec![
+                LyricChar::new(
+                    Duration::from_millis(10_000),
+                    Duration::from_millis(1_000),
+                    4,
+                ),
+                LyricChar::new(
+                    Duration::from_millis(12_000),
+                    Duration::from_millis(1_000),
+                    3,
+                ),
+            ],
+        );
+
+        // 首个字符之前。
+        let before = line.progress_at(Duration::from_millis(9_000)).unwrap();
+        assert_eq!(before.filled_bytes, 0);
+        assert_eq!(before.current_len, 0);
+        assert_eq!(before.partial, 0.0);
+
+        // 第一个字符内：has byte offset 0, partial 0.5。
+        let first = line.progress_at(Duration::from_millis(10_500)).unwrap();
+        assert_eq!(first.filled_bytes, 0);
+        assert_eq!(first.current_len, 4);
+        assert!((first.partial - 0.5).abs() < 1e-3, "{first:?}");
+
+        // 两个字符之间的空隙：第一段已完成，partial 归零。
+        let gap = line.progress_at(Duration::from_millis(11_500)).unwrap();
+        assert_eq!(gap.filled_bytes, 4);
+        assert_eq!(gap.current_len, 0);
+        assert_eq!(gap.partial, 0.0);
+
+        // 第二个字符内。
+        let second = line.progress_at(Duration::from_millis(12_500)).unwrap();
+        assert_eq!(second.filled_bytes, 4);
+        assert_eq!(second.current_len, 3);
+        assert!((second.partial - 0.5).abs() < 1e-3, "{second:?}");
+
+        // 最后一个字符结束之后。
+        let after = line.progress_at(Duration::from_millis(20_000)).unwrap();
+        assert_eq!(after.filled_bytes, "都 是".len());
+        assert_eq!(after.current_len, 0);
+        assert_eq!(after.partial, 0.0);
+    }
+
+    #[test]
+    fn zero_duration_char_completes_at_its_start() {
+        let line = LyricLine::with_chars(
+            Duration::ZERO,
+            "字",
+            vec![LyricChar::new(
+                Duration::from_millis(1_000),
+                Duration::ZERO,
+                3,
+            )],
+        );
+
+        let before = line.progress_at(Duration::from_millis(999)).unwrap();
+        assert_eq!(before.filled_bytes, 0);
+        assert_eq!(before.partial, 0.0);
+
+        let at_start = line.progress_at(Duration::from_millis(1_000)).unwrap();
+        assert_eq!(at_start.filled_bytes, 3);
+        assert_eq!(at_start.partial, 0.0);
+    }
+
+    #[test]
+    fn progress_bytes_stay_on_utf8_boundaries() {
+        let text = "都Ag，。";
+        let char_lens: Vec<usize> = text.chars().map(char::len_utf8).collect();
+        let mut start = Duration::from_millis(500);
+        let chars = char_lens
+            .iter()
+            .map(|len| {
+                let ch = LyricChar::new(start, Duration::from_millis(200), *len);
+                start += Duration::from_millis(250);
+                ch
+            })
+            .collect();
+        let line = LyricLine::with_chars(Duration::ZERO, text, chars);
+
+        for ms in 0..3_000 {
+            if let Some(progress) = line.progress_at(Duration::from_millis(ms)) {
+                assert!(
+                    text.is_char_boundary(progress.filled_bytes),
+                    "{ms}ms: {progress:?}"
+                );
+                assert!(progress.filled_bytes <= text.len());
+                assert!((0.0..=1.0).contains(&progress.partial));
+            }
+        }
+    }
+
+    #[test]
+    fn char_lengths_must_end_on_utf8_boundaries() {
+        // "都A" 共 4 字节；长度 1 + 3 总量正确，但 1 落在 "都" 中间。
+        let line = LyricLine::with_chars(
+            Duration::ZERO,
+            "都A",
+            vec![
+                LyricChar::new(Duration::ZERO, Duration::from_millis(500), 1),
+                LyricChar::new(Duration::from_millis(500), Duration::from_millis(500), 3),
+            ],
+        );
+
+        assert_eq!(line.text(), "都A");
+        assert!(line.chars().is_empty());
+        assert_eq!(line.progress_at(Duration::ZERO), None);
     }
 }

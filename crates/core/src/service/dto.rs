@@ -669,6 +669,8 @@ pub struct Lrc {
 #[non_exhaustive]
 pub struct LyricResponse {
     pub lrc: Lrc,
+    #[serde(default)]
+    pub yrc: Option<Lrc>,
 }
 
 /// `playlist_detail` 请求。`s` 是最近收藏者数量，SDK 默认 8。

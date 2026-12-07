@@ -26,7 +26,7 @@ use reyalpcisum_core::service::dto::{
     Artist, AudioQuality, SearchAlbum, SearchPlaylist, SearchUser,
 };
 use reyalpcisum_core::service::profile::ProfileStore;
-use reyalpcisum_desktop_lyrics::{project, OsdFrame, OsdMode, TimelineLine};
+use reyalpcisum_desktop_lyrics::{project, OsdFrame, OsdMode};
 use rust_i18n::t;
 
 use super::close_action::CloseAction;
@@ -1553,15 +1553,7 @@ pub fn osd_frame(shared: &SharedState, progress: &ProgressState) -> OsdFrame {
         OsdMode::NoLyrics => placeholder(t!("lyrics.no_lyrics").to_string()),
         OsdMode::Error => placeholder(t!("lyrics.playback_failed").to_string()),
         OsdMode::Lyrics => {
-            let timeline: Vec<TimelineLine> = player
-                .lyric()
-                .lines()
-                .iter()
-                .map(|line| TimelineLine {
-                    time: line.time(),
-                    text: line.text().to_string(),
-                })
-                .collect();
+            let timeline = super::playback::timeline_from_lyric(player.lyric());
             let projection = project(&timeline, position);
             if projection.is_empty() {
                 return placeholder(t!("lyrics.no_lyrics").to_string());
