@@ -9,13 +9,14 @@ use rust_i18n::t;
 
 use gpui::assets::IconName;
 use gpui::base::{h_flex, transition, Easing, StyledExt as _, Transition};
+use gpui::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui::component::tooltip::Tooltip;
 use gpui::component::{ActiveTheme, Icon};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, Context, ElementId, Font, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TextRun, Window,
+    div, AnyElement, Context, ElementId, Font, FontWeight, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _,
+    Styled as _, TextRun, Window,
 };
 
 use super::format::format_count;
@@ -85,6 +86,7 @@ impl AppView {
                 compact,
                 expanded,
                 nav_content_width,
+                false,
             ))
             .child(nav_item(
                 cx,
@@ -100,6 +102,7 @@ impl AppView {
                 compact,
                 expanded,
                 nav_content_width,
+                false,
             ))
             .child(nav_item(
                 cx,
@@ -115,6 +118,7 @@ impl AppView {
                 compact,
                 expanded,
                 nav_content_width,
+                false,
             ))
             .child(nav_item(
                 cx,
@@ -130,6 +134,7 @@ impl AppView {
                 compact,
                 expanded,
                 nav_content_width,
+                false,
             ));
 
         let explore = div()
@@ -151,6 +156,7 @@ impl AppView {
                 compact,
                 expanded,
                 nav_content_width,
+                false,
             ))
             .child(nav_item(
                 cx,
@@ -166,6 +172,7 @@ impl AppView {
                 compact,
                 expanded,
                 nav_content_width,
+                false,
             ));
 
         // 分组标题固定在滚动区上方，只有歌单条目参与滚动。
@@ -195,8 +202,17 @@ impl AppView {
                 "Focus" => IconName::Focus,
                 _ => IconName::ListMusic,
             };
-            let key = format!("sidebar-playlist-{name}");
+            // 用歌单 ID 而不是名称：重名不冲突，改名后右键菜单状态也不会丢。
+            let key = format!("sidebar-playlist-{}", playlist.id);
             let hovered = crate::app::motion::hovered_page(key.as_str());
+            // 只有当前账号自己的普通歌单才提供右键编辑/删除。
+            let can_edit = !playlist.is_liked
+                && playlist.creator_id != 0
+                && self
+                    .home
+                    .user
+                    .as_ref()
+                    .is_some_and(|user| user.uid == playlist.creator_id);
             playlists = playlists.child(nav_item(
                 cx,
                 window,
@@ -215,6 +231,7 @@ impl AppView {
                 compact,
                 expanded,
                 nav_content_width,
+                can_edit,
             ));
         }
 
@@ -372,7 +389,8 @@ fn nav_item(
     compact: bool,
     expanded: f32,
     content_width: f32,
-) -> impl IntoElement {
+    can_edit_playlist: bool,
+) -> AnyElement {
     let label = SharedString::from(label);
     let nav_weight = if active {
         FontWeight(700.0)
@@ -424,7 +442,8 @@ fn nav_item(
     let count_fg = m::mix(m::mix(m::muted(), m::text(), hover_t), m::blue(), active_t);
     let _view = cx.entity();
     let hover_key = key.clone();
-    div()
+    let menu_playlist = can_edit_playlist.then(|| playlist.clone()).flatten();
+    let row = div()
         .id(ElementId::Name(key.into()))
         .cursor_pointer()
         .w_full()
@@ -492,5 +511,35 @@ fn nav_item(
                             .child(value),
                     )
                 }),
+        );
+    let Some(menu_playlist) = menu_playlist else {
+        return row.into_any_element();
+    };
+    let view = cx.entity().downgrade();
+    row.context_menu(move |menu, _window, _cx| {
+        let edit_view = view.clone();
+        let delete_view = view.clone();
+        let id = menu_playlist.id;
+        let name = menu_playlist.name.clone();
+        menu.item(
+            PopupMenuItem::new(t!("playlist.edit").to_string())
+                .icon(Icon::new(IconName::Pencil))
+                .on_click(move |_, window, cx| {
+                    let _ = edit_view.update(cx, |this, cx| {
+                        this.open_edit_playlist_from_sidebar(id, window, cx);
+                    });
+                }),
         )
+        .separator()
+        .item(
+            PopupMenuItem::new(t!("playlist.delete").to_string())
+                .icon(Icon::new(IconName::Trash))
+                .on_click(move |_, _, cx| {
+                    let _ = delete_view.update(cx, |this, cx| {
+                        this.open_delete_playlist_confirm(id, name.clone(), cx);
+                    });
+                }),
+        )
+    })
+    .into_any_element()
 }

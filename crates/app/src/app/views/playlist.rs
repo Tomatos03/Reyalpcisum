@@ -436,6 +436,26 @@ impl AppView {
             });
             let is_favorite_playlist = self.catalog.favorite_playlist_id.is_some()
                 && self.catalog.favorite_playlist_id == self.navigation.playlist_id;
+            if is_own_playlist && !is_favorite_playlist {
+                actions = actions
+                    .child(
+                        detail_button(cx, window, "playlist-edit", &t!("playlist.edit"), false)
+                            .h(px(HERO_ACTION_HEIGHT))
+                            .icon(Icon::new(IconName::Pencil).w(px(11.0)).h(px(11.0)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_edit_current_playlist(window, cx)
+                            })),
+                    )
+                    .child(
+                        detail_button(cx, window, "playlist-delete", &t!("playlist.delete"), false)
+                            .h(px(HERO_ACTION_HEIGHT))
+                            .icon(Icon::new(IconName::Trash).w(px(11.0)).h(px(11.0)))
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.open_delete_current_playlist(cx)),
+                            ),
+                    );
+                has_actions = true;
+            }
             if !is_own_playlist && !is_favorite_playlist {
                 let saved = meta.subscribed;
                 let label = if saved {

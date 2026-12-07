@@ -656,6 +656,7 @@ fn search_playlist_view(playlist: &CoreSearchPlaylist) -> CatalogPlaylist {
         track_count: playlist.track_count,
         update_time: 0,
         is_liked: false,
+        creator_id: 0,
     }
 }
 
@@ -1296,6 +1297,7 @@ mod search_album_cache_tests {
             track_count: 0,
             update_time: 0,
             is_liked: false,
+            creator_id: 0,
         }
     }
 

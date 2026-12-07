@@ -53,7 +53,7 @@ use gpui::base::{
     h_flex, transition, transition_with_status, Easing, MotionStatus, StyledExt as _, Transition,
 };
 use gpui::component::color_picker::{ColorPickerEvent, ColorPickerState};
-use gpui::component::input::{Input, InputEvent, InputState};
+use gpui::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui::component::scroll::{Scrollbar, ScrollbarAxis};
 
 use gpui::assets::IconName;
@@ -281,6 +281,10 @@ const ARTIST_MV_PAGE: u32 = 30;
 const USER_PAGE: u32 = 30;
 /// 前进/后退历史的最大条目数，避免长会话无限增长。
 const MAX_VIEW_HISTORY: usize = 50;
+
+/// 歌单编辑弹窗的固定尺寸（逻辑像素）。
+const PLAYLIST_EDIT_DIALOG_WIDTH: f32 = 460.0;
+const PLAYLIST_EDIT_DESCRIPTION_HEIGHT: f32 = 96.0;
 /// 主窗口边缘缩放的命中带厚度（参考稿像素，随窗口缩放）。
 const RESIZE_EDGE: f32 = 8.0;
 /// 四角缩放命中区的边长；角落优先于相邻的边。
@@ -433,6 +437,17 @@ pub struct AppView {
     /// 歌单/专辑详情页的曲目分页。
     playlist_detail: PlaylistDetailState,
     create_playlist_open: bool,
+    /// 正在编辑的歌单；输入控件常驻，打开时用当前值预填。
+    playlist_edit: Option<PlaylistEditDialog>,
+    /// 侧边栏编辑前的详情预取（带 `playlist_detail` 请求）。
+    playlist_edit_loading: bool,
+    playlist_edit_name: Entity<InputState>,
+    playlist_edit_tags: Entity<InputState>,
+    playlist_edit_description: Entity<TextareaState>,
+    playlist_edit_task: Task<()>,
+    /// 删除歌单的确认弹窗。
+    playlist_delete: Option<PlaylistDeleteDialog>,
+    playlist_delete_task: Task<()>,
     /// 简介/艺人资料全文弹窗的来源；歌单、专辑与艺人共用同一个弹窗。
     description_dialog: DescriptionDialog,
 
@@ -551,6 +566,29 @@ enum DescriptionDialog {
     Mv,
 }
 
+/// 可独立保存的歌单字段。一次只提交一个字段，避免跨字段部分成功。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaylistEditField {
+    Name,
+    Description,
+    Tags,
+}
+
+/// 正在编辑的歌单。输入内容存放在常驻的 `InputState` / `TextareaState` 里，
+/// 这里只保留身份与当前正在保存的字段。
+struct PlaylistEditDialog {
+    id: u64,
+    saving: Option<PlaylistEditField>,
+}
+
+/// 删除歌单的确认弹窗；`name` 只用于正文展示。
+#[derive(Clone, Debug)]
+struct PlaylistDeleteDialog {
+    id: u64,
+    name: String,
+    deleting: bool,
+}
+
 /// Discover 的每次网络请求都单独套 15 秒超时，避免某个接口卡住骨架屏。
 async fn discover_request<T>(
     future: impl Future<Output = Result<T, ServiceError>>,
@@ -610,6 +648,84 @@ fn same_songs(old: &[Song], new: &[Song]) -> bool {
 
 fn same_playlists(old: &[CatalogPlaylist], new: &[CatalogPlaylist]) -> bool {
     !old.is_empty() && old.len() == new.len() && old.iter().zip(new).all(|(a, b)| a.id == b.id)
+}
+
+/// 编辑弹窗里的字段标题；与占位符文案共用，保持中英文切换一致。
+fn playlist_field_label(label: impl Into<SharedString>) -> impl IntoElement {
+    div()
+        .text_size(metrics::text_px(11.0))
+        .font_weight(FontWeight(600.0))
+        .text_color(metrics::secondary())
+        .child(label.into())
+}
+
+/// 标签在服务端以 `;` 分隔：逐项 trim、丢弃空项，再统一用 `;` 连接。
+fn normalize_playlist_tags(raw: &str) -> String {
+    raw.split(';')
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// 把规范化后的标签串还原为详情页展示用的列表。
+fn playlist_tag_list(tags: &str) -> Vec<String> {
+    tags.split(';')
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// 从历史栈过滤掉某个歌单，并重新计算当前下标。
+///
+/// - 当前条目未被删除：新下标等于它前面保留下来的条目数，当前页面不变；
+/// - 当前条目被删除：退到前面最近的保留条目，前面没有则取第一条；
+/// - 全部条目都被删除：补一个首页条目。
+///
+/// 返回的新下标始终落在 `0..filtered.len()` 内。
+fn filter_playlist_history(
+    history: &[ViewState],
+    index: usize,
+    id: u64,
+) -> (Vec<ViewState>, usize) {
+    let mut filtered = Vec::with_capacity(history.len());
+    let mut kept_before_current = 0usize;
+    let mut current_removed = false;
+    for (position, view) in history.iter().enumerate() {
+        let deleted = view.nav == NavPage::Playlist
+            && view.playlist.as_ref().is_some_and(|playlist| {
+                playlist.id == id && playlist.kind == CollectionKind::Playlist
+            });
+        if deleted {
+            if position == index {
+                current_removed = true;
+            }
+            continue;
+        }
+        if position < index {
+            kept_before_current += 1;
+        }
+        filtered.push(view.clone());
+    }
+    if filtered.is_empty() {
+        filtered.push(ViewState {
+            nav: NavPage::Home,
+            playlist: None,
+            artist: None,
+            user: None,
+            query: String::new(),
+            filter: SearchFilter::All,
+        });
+        return (filtered, 0);
+    }
+    let last = filtered.len() - 1;
+    let new_index = if current_removed {
+        kept_before_current.saturating_sub(1).min(last)
+    } else {
+        kept_before_current.min(last)
+    };
+    (filtered, new_index)
 }
 
 /// 播放条心动模式的会话状态；不是 `PlaybackMode` 的第四种模式。
@@ -728,6 +844,13 @@ impl AppView {
             InputState::new(window, cx)
                 .placeholder(t!("playlist.name_placeholder"))
                 .default_value(t!("playlist.new_default"))
+        });
+        let playlist_edit_name =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t!("playlist.name_placeholder")));
+        let playlist_edit_tags =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t!("playlist.tags_placeholder")));
+        let playlist_edit_description = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder(t!("playlist.description_placeholder"))
         });
         let login_account =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("login.account_placeholder")));
@@ -1067,6 +1190,14 @@ impl AppView {
                 revision: 0,
             },
             create_playlist_open: false,
+            playlist_edit: None,
+            playlist_edit_loading: false,
+            playlist_edit_name,
+            playlist_edit_tags,
+            playlist_edit_description,
+            playlist_edit_task: Task::ready(()),
+            playlist_delete: None,
+            playlist_delete_task: Task::ready(()),
             description_dialog: DescriptionDialog::Closed,
             auth: AuthSession {
                 auth_state,
@@ -1449,6 +1580,11 @@ impl AppView {
         self.navigation.clear_collection();
         self.playlist_detail.reset();
         self.album_detail.reset();
+        self.playlist_edit = None;
+        self.playlist_edit_loading = false;
+        self.playlist_edit_task = Task::ready(());
+        self.playlist_delete = None;
+        self.playlist_delete_task = Task::ready(());
         self.description_dialog = DescriptionDialog::Closed;
         // 艺人公开资料可以保留，但关注状态必须回到未关注，并让旧请求失效。
         self.artist.revision = self.artist.revision.wrapping_add(1);
@@ -3657,6 +3793,7 @@ impl AppView {
                                     track_count,
                                     update_time,
                                     is_liked: false,
+                                    creator_id: 0,
                                 });
                             }
                         } else {
@@ -4918,6 +5055,7 @@ impl AppView {
                 match result {
                     Ok(id) => {
                         if !this.catalog.playlists.iter().any(|item| item.id == id) {
+                            let creator_id = this.home.user.as_ref().map(|u| u.uid).unwrap_or(0);
                             this.catalog.playlists.push(CatalogPlaylist {
                                 id,
                                 name: name.clone(),
@@ -4925,6 +5063,7 @@ impl AppView {
                                 track_count: 0,
                                 update_time: 0,
                                 is_liked: false,
+                                creator_id,
                             });
                         }
                         this.catalog.state = HomeLoadState::Ready;
@@ -4951,6 +5090,379 @@ impl AppView {
                 cx.notify();
             });
         });
+    }
+
+    /// 当前账号拥有、且不是「我喜欢的音乐」时才允许编辑/删除。
+    fn is_own_playlist(&self, id: u64) -> bool {
+        let Some(uid) = self.home.user.as_ref().map(|user| user.uid) else {
+            return false;
+        };
+        if self.catalog.favorite_playlist_id == Some(id) {
+            return false;
+        }
+        let catalog_item = self.catalog.playlists.iter().find(|item| item.id == id);
+        if catalog_item.is_some_and(|item| item.is_liked) {
+            return false;
+        }
+        let catalog_own = catalog_item.is_some_and(|item| item.creator_id == uid);
+        let detail_own = self.navigation.playlist_id == Some(id)
+            && self.navigation.playlist_kind == CollectionKind::Playlist
+            && self
+                .playlist_detail
+                .meta
+                .creator
+                .as_ref()
+                .is_some_and(|creator| creator.id() == uid);
+        catalog_own || detail_own
+    }
+
+    /// 从详情页打开编辑弹窗：此时 meta 已就绪，直接用内存值预填。
+    pub(super) fn open_edit_current_playlist(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.navigation.playlist_id else {
+            return;
+        };
+        if self.navigation.playlist_kind != CollectionKind::Playlist
+            || !matches!(self.playlist_detail.detail_state, HomeLoadState::Ready)
+            || !self.is_own_playlist(id)
+        {
+            return;
+        }
+        let name = self.navigation.playlist_name.clone();
+        let description = self.playlist_detail.meta.description.clone();
+        let tags = self.playlist_detail.meta.tags.join(";");
+        self.open_playlist_edit_dialog(id, name, description, tags, window, cx);
+    }
+
+    /// 侧栏右键编辑：当前详情已就绪时直接用内存值，否则先请求服务端详情，
+    /// 避免用空简介/空标签覆盖已有数据。
+    pub(super) fn open_edit_playlist_from_sidebar(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.playlist_edit_loading || !self.is_own_playlist(id) {
+            return;
+        }
+        if self.navigation.nav == NavPage::Playlist
+            && self.navigation.playlist_kind == CollectionKind::Playlist
+            && self.navigation.playlist_id == Some(id)
+            && matches!(self.playlist_detail.detail_state, HomeLoadState::Ready)
+        {
+            self.open_edit_current_playlist(window, cx);
+            return;
+        }
+
+        self.playlist_edit_loading = true;
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.playlist_edit_task = cx.spawn_in(window, async move |_, cx| {
+            let result = offload_request(async move {
+                service
+                    .playlist_detail(&PlaylistDetailRequest::new(id))
+                    .await
+            })
+            .await;
+            let _ = cx.update(|window, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    this.playlist_edit_loading = false;
+                    match result {
+                        Ok(playlist) => {
+                            let name = playlist.name().to_string();
+                            let meta = playlist.meta();
+                            this.open_playlist_edit_dialog(
+                                id,
+                                name,
+                                meta.description.clone(),
+                                meta.tags.join(";"),
+                                window,
+                                cx,
+                            );
+                        }
+                        Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                        Err(error) => {
+                            eprintln!("Loading playlist for edit failed: {error}");
+                            this.show_preview_toast(
+                                t!("playlist.edit_load_failed", error = error).to_string(),
+                                cx,
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        });
+        cx.notify();
+    }
+
+    fn open_playlist_edit_dialog(
+        &mut self,
+        id: u64,
+        name: String,
+        description: String,
+        tags: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.playlist_edit_name
+            .update(cx, |state, cx| state.set_value(name, window, cx));
+        self.playlist_edit_description
+            .update(cx, |state, cx| state.set_value(description, window, cx));
+        self.playlist_edit_tags
+            .update(cx, |state, cx| state.set_value(tags, window, cx));
+        self.playlist_edit_name
+            .update(cx, |state, cx| state.focus(window, cx));
+        self.playlist_edit = Some(PlaylistEditDialog { id, saving: None });
+        cx.notify();
+    }
+
+    fn close_playlist_edit_dialog(&mut self, cx: &mut Context<Self>) {
+        if self
+            .playlist_edit
+            .as_ref()
+            .is_some_and(|dialog| dialog.saving.is_some())
+        {
+            return;
+        }
+        self.playlist_edit = None;
+        self.playlist_edit_task = Task::ready(());
+        cx.notify();
+    }
+
+    /// 保存单个字段。一个请求只改一个字段，失败不会影响其他字段。
+    fn submit_playlist_field(&mut self, field: PlaylistEditField, cx: &mut Context<Self>) {
+        let Some(dialog) = self.playlist_edit.as_ref() else {
+            return;
+        };
+        if dialog.saving.is_some() {
+            return;
+        }
+        let id = dialog.id;
+        let value = match field {
+            PlaylistEditField::Name => {
+                let name = self.playlist_edit_name.read(cx).value().trim().to_string();
+                if name.is_empty() {
+                    return;
+                }
+                name
+            }
+            PlaylistEditField::Description => {
+                self.playlist_edit_description.read(cx).value().to_string()
+            }
+            PlaylistEditField::Tags => {
+                normalize_playlist_tags(self.playlist_edit_tags.read(cx).value().as_ref())
+            }
+        };
+        if let Some(dialog) = self.playlist_edit.as_mut() {
+            dialog.saving = Some(field);
+        }
+        cx.notify();
+
+        let request_value = value.clone();
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.playlist_edit_task = cx.spawn(async move |_, cx| {
+            let result = offload_request(async move {
+                match field {
+                    PlaylistEditField::Name => {
+                        service.update_playlist_name(id, &request_value).await
+                    }
+                    PlaylistEditField::Description => {
+                        service
+                            .update_playlist_description(id, &request_value)
+                            .await
+                    }
+                    PlaylistEditField::Tags => {
+                        service.update_playlist_tags(id, &request_value).await
+                    }
+                }
+            })
+            .await;
+            let _ = view.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        this.apply_playlist_field_saved(field, id, &value);
+                        if let Some(dialog) = this.playlist_edit.as_mut() {
+                            dialog.saving = None;
+                        }
+                        this.show_preview_toast(t!("playlist.updated").to_string(), cx);
+                    }
+                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(error) => {
+                        if let Some(dialog) = this.playlist_edit.as_mut() {
+                            dialog.saving = None;
+                        }
+                        eprintln!("Updating playlist field failed: {error}");
+                        this.show_preview_toast(
+                            t!("playlist.update_failed", error = error).to_string(),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// 单字段保存成功后只同步该字段，不覆盖用户尚未保存的其他编辑。
+    fn apply_playlist_field_saved(&mut self, field: PlaylistEditField, id: u64, value: &str) {
+        match field {
+            PlaylistEditField::Name => {
+                if let Some(item) = self.catalog.playlists.iter_mut().find(|item| item.id == id) {
+                    item.name = value.to_string();
+                }
+                // 历史栈里的标题也要更新，回退时不会先闪一下旧名字。
+                for view in &mut self.navigation.view_history {
+                    if let Some(playlist) = view.playlist.as_mut() {
+                        if playlist.id == id && playlist.kind == CollectionKind::Playlist {
+                            playlist.name = value.to_string();
+                        }
+                    }
+                }
+                if self.navigation.playlist_kind == CollectionKind::Playlist
+                    && self.navigation.playlist_id == Some(id)
+                {
+                    self.navigation.playlist_name = value.to_string();
+                }
+            }
+            PlaylistEditField::Description => {
+                if self.navigation.playlist_kind == CollectionKind::Playlist
+                    && self.navigation.playlist_id == Some(id)
+                {
+                    self.playlist_detail.meta.description = value.to_string();
+                }
+            }
+            PlaylistEditField::Tags => {
+                if self.navigation.playlist_kind == CollectionKind::Playlist
+                    && self.navigation.playlist_id == Some(id)
+                {
+                    self.playlist_detail.meta.tags = playlist_tag_list(value);
+                }
+            }
+        }
+    }
+
+    pub(super) fn open_delete_current_playlist(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.navigation.playlist_id else {
+            return;
+        };
+        if self.navigation.playlist_kind != CollectionKind::Playlist || !self.is_own_playlist(id) {
+            return;
+        }
+        let name = self.navigation.playlist_name.clone();
+        self.open_delete_playlist_confirm(id, name, cx);
+    }
+
+    pub(super) fn open_delete_playlist_confirm(
+        &mut self,
+        id: u64,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_own_playlist(id) {
+            return;
+        }
+        self.playlist_delete = Some(PlaylistDeleteDialog {
+            id,
+            name,
+            deleting: false,
+        });
+        cx.notify();
+    }
+
+    fn close_playlist_delete_dialog(&mut self, cx: &mut Context<Self>) {
+        if self
+            .playlist_delete
+            .as_ref()
+            .is_some_and(|dialog| dialog.deleting)
+        {
+            return;
+        }
+        self.playlist_delete = None;
+        cx.notify();
+    }
+
+    fn submit_playlist_delete(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.playlist_delete.as_ref() else {
+            return;
+        };
+        if dialog.deleting {
+            return;
+        }
+        let id = dialog.id;
+        let name = dialog.name.clone();
+        if let Some(dialog) = self.playlist_delete.as_mut() {
+            dialog.deleting = true;
+        }
+        cx.notify();
+
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.playlist_delete_task = cx.spawn(async move |_, cx| {
+            let result = offload_request(async move { service.delete_playlist(id).await }).await;
+            let _ = view.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        this.catalog.playlists.retain(|item| item.id != id);
+                        let is_current = this.navigation.nav == NavPage::Playlist
+                            && this.navigation.playlist_kind == CollectionKind::Playlist
+                            && this.navigation.playlist_id == Some(id);
+                        this.playlist_delete = None;
+                        if is_current {
+                            // revision 递增让仍在飞行的详情请求失效，同时清空曲目与 meta。
+                            this.playlist_detail.reset();
+                        }
+                        // 无论删除的是否当前歌单，都从历史栈移除该歌单的所有条目，
+                        // 避免回退或前进重新打开已删除的详情页。
+                        let current_is_home = this.remove_playlist_from_history(id);
+                        if is_current {
+                            this.go_to_view(NavPage::Home, None, None, cx);
+                            // 历史里当前项已经是首页时 go_to_view 会提前返回，
+                            // 需要手动应用一次，避免导航状态仍停在已删除歌单。
+                            if current_is_home {
+                                let current = this.navigation.view_history
+                                    [this.navigation.history_index]
+                                    .clone();
+                                this.apply_view(&current);
+                            }
+                        }
+                        this.show_preview_toast(
+                            t!("playlist.deleted", name = name).to_string(),
+                            cx,
+                        );
+                    }
+                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(error) => {
+                        if let Some(dialog) = this.playlist_delete.as_mut() {
+                            dialog.deleting = false;
+                        }
+                        eprintln!("Deleting playlist failed: {error}");
+                        this.show_preview_toast(
+                            t!("playlist.delete_failed", error = error).to_string(),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// 从历史栈移除某个歌单的所有记录，尽量保持当前页面不变。
+    /// 返回过滤后当前条目是否为首页。
+    fn remove_playlist_from_history(&mut self, id: u64) -> bool {
+        let (history, index) = filter_playlist_history(
+            &self.navigation.view_history,
+            self.navigation.history_index,
+            id,
+        );
+        self.navigation.view_history = history;
+        self.navigation.history_index = index;
+        self.navigation.view_history[index].nav == NavPage::Home
     }
 
     fn render_create_playlist_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -5010,6 +5522,229 @@ impl AppView {
                             .child(confirm),
                     ),
             )
+    }
+
+    fn render_playlist_edit_dialog(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.playlist_edit.is_none() {
+            return div().into_any_element();
+        }
+        let close_hover_t = transition(
+            "playlist-edit-close-icon-hover",
+            if crate::app::motion::hovered_page("playlist-edit-close-icon") {
+                1.0_f32
+            } else {
+                0.0
+            },
+            crate::app::motion::motion(180),
+            window,
+            cx,
+        );
+        let close_bg = metrics::mix(
+            metrics::alpha(0x00000000),
+            metrics::hover_black(),
+            close_hover_t,
+        );
+        let close_fg = metrics::mix(metrics::secondary(), metrics::text(), close_hover_t);
+        let close = div()
+            .id("playlist-edit-close-icon")
+            .cursor_pointer()
+            .w(px(28.0))
+            .h(px(28.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(metrics::radius_sm())
+            .bg(close_bg)
+            .active(|style| style.opacity(0.9))
+            .on_hover(move |hovered, window, cx| {
+                crate::app::motion::set_hovered(cx, "playlist-edit-close-icon", *hovered);
+                window.refresh();
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.close_playlist_edit_dialog(cx)))
+            .child(
+                Icon::new(IconName::X)
+                    .w(px(16.0))
+                    .h(px(16.0))
+                    .text_color(close_fg),
+            );
+
+        let name_save = self.playlist_field_save_button(
+            window,
+            cx,
+            PlaylistEditField::Name,
+            "playlist-edit-name-save",
+        );
+        let description_save = self.playlist_field_save_button(
+            window,
+            cx,
+            PlaylistEditField::Description,
+            "playlist-edit-description-save",
+        );
+        let tags_save = self.playlist_field_save_button(
+            window,
+            cx,
+            PlaylistEditField::Tags,
+            "playlist-edit-tags-save",
+        );
+
+        div()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .right(px(0.0))
+            .bottom(px(0.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(metrics::alpha(0x00000033))
+            .occlude()
+            .child(
+                dialog::dialog_surface(1.0)
+                    .w(px(PLAYLIST_EDIT_DIALOG_WIDTH))
+                    .max_w(px(PLAYLIST_EDIT_DIALOG_WIDTH))
+                    .items_start()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(metrics::text_px(17.0))
+                                    .font_weight(FontWeight(650.0))
+                                    .text_color(metrics::text())
+                                    .child(t!("playlist.edit_title")),
+                            )
+                            .child(close),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .v_flex()
+                            .gap(px(6.0))
+                            .child(playlist_field_label(t!("playlist.name_placeholder")))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        Input::new(&self.playlist_edit_name)
+                                            .flex_1()
+                                            .text_size(metrics::text_px(13.0)),
+                                    )
+                                    .child(name_save),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .v_flex()
+                            .gap(px(6.0))
+                            .child(playlist_field_label(t!("playlist.description_placeholder")))
+                            .child(
+                                Textarea::new(&self.playlist_edit_description)
+                                    .w_full()
+                                    .h(px(PLAYLIST_EDIT_DESCRIPTION_HEIGHT))
+                                    .text_size(metrics::text_px(13.0)),
+                            )
+                            .child(div().w_full().flex().justify_end().child(description_save)),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .v_flex()
+                            .gap(px(6.0))
+                            .child(playlist_field_label(t!("playlist.tags_placeholder")))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        Input::new(&self.playlist_edit_tags)
+                                            .flex_1()
+                                            .text_size(metrics::text_px(13.0)),
+                                    )
+                                    .child(tags_save),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_size(metrics::text_px(10.0))
+                                    .line_height(metrics::line_px(10.0))
+                                    .text_color(metrics::secondary())
+                                    .child(t!("playlist.tags_hint")),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// 每个字段一个独立保存按钮；一次只允许一个保存请求在飞行中。
+    fn playlist_field_save_button(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        field: PlaylistEditField,
+        id: &'static str,
+    ) -> impl IntoElement {
+        let busy = self
+            .playlist_edit
+            .as_ref()
+            .is_some_and(|dialog| dialog.saving.is_some());
+        let label = if busy {
+            t!("playlist.saving").to_string()
+        } else {
+            t!("playlist.save").to_string()
+        };
+        component::detail_button(cx, window, id, &label, false)
+            .h(px(34.0))
+            .px(px(14.0))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.submit_playlist_field(field, cx);
+            }))
+    }
+
+    fn render_playlist_delete_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(dialog) = self.playlist_delete.as_ref() else {
+            return div().into_any_element();
+        };
+        let deleting = dialog.deleting;
+        let name = dialog.name.clone();
+        let cancel = dialog::dialog_button(
+            cx,
+            "playlist-delete-cancel",
+            t!("common.cancel"),
+            dialog::DialogAction::Cancel,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.close_playlist_delete_dialog(cx)));
+        let confirm_label = if deleting {
+            t!("playlist.deleting")
+        } else {
+            t!("playlist.delete")
+        };
+        let confirm = dialog::dialog_button(
+            cx,
+            "playlist-delete-confirm",
+            confirm_label,
+            dialog::DialogAction::Destructive,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.submit_playlist_delete(cx)));
+        dialog::confirm_dialog(
+            t!("playlist.delete_title"),
+            t!("playlist.delete_confirm", name = name),
+            cancel,
+            confirm,
+            1.0,
+        )
     }
 
     /// 歌单/专辑简介与艺人资料的全文阅读弹窗。
@@ -6289,6 +7024,15 @@ impl AppView {
         self.new_playlist_input.update(cx, |state, cx| {
             state.set_placeholder(t!("playlist.name_placeholder"), window, cx);
         });
+        self.playlist_edit_name.update(cx, |state, cx| {
+            state.set_placeholder(t!("playlist.name_placeholder"), window, cx);
+        });
+        self.playlist_edit_tags.update(cx, |state, cx| {
+            state.set_placeholder(t!("playlist.tags_placeholder"), window, cx);
+        });
+        self.playlist_edit_description.update(cx, |state, cx| {
+            state.set_placeholder(t!("playlist.description_placeholder"), window, cx);
+        });
         self.auth.login_account.update(cx, |state, cx| {
             state.set_placeholder(t!("login.account_placeholder"), window, cx);
         });
@@ -6754,6 +7498,12 @@ impl Render for AppView {
             .when(self.create_playlist_open, |el| {
                 el.child(self.render_create_playlist_dialog(cx))
             })
+            .when(self.playlist_edit.is_some(), |el| {
+                el.child(self.render_playlist_edit_dialog(window, cx))
+            })
+            .when(self.playlist_delete.is_some(), |el| {
+                el.child(self.render_playlist_delete_dialog(cx))
+            })
             .when(self.description_dialog != DescriptionDialog::Closed, |el| {
                 el.child(self.render_description_dialog(&page_layout, window, cx))
             })
@@ -6865,6 +7615,20 @@ mod load_more_tests {
     }
 
     #[test]
+    fn playlist_tags_are_trimmed_and_empties_dropped() {
+        assert_eq!(
+            normalize_playlist_tags("  chill ;; focus;  ;; 夜间 "),
+            "chill;focus;夜间"
+        );
+        assert_eq!(normalize_playlist_tags(";;;   ;"), "");
+        assert_eq!(
+            playlist_tag_list("chill;focus;夜间"),
+            vec!["chill", "focus", "夜间"]
+        );
+        assert!(playlist_tag_list("").is_empty());
+    }
+
+    #[test]
     fn search_cooldown_grows_and_caps() {
         assert_eq!(search_cooldown(1), SEARCH_RATE_LIMIT_BASE_COOLDOWN);
         assert_eq!(search_cooldown(2), SEARCH_RATE_LIMIT_BASE_COOLDOWN * 2);
@@ -6875,6 +7639,99 @@ mod load_more_tests {
         assert_eq!(search_cooldown(6), SEARCH_RATE_LIMIT_MAX_COOLDOWN);
         assert_eq!(search_cooldown(64), SEARCH_RATE_LIMIT_MAX_COOLDOWN);
         assert_eq!(search_cooldown(u32::MAX), SEARCH_RATE_LIMIT_MAX_COOLDOWN);
+    }
+}
+
+#[cfg(test)]
+mod history_filter_tests {
+    use super::*;
+
+    fn view(nav: NavPage) -> ViewState {
+        ViewState {
+            nav,
+            playlist: None,
+            artist: None,
+            user: None,
+            query: String::new(),
+            filter: SearchFilter::All,
+        }
+    }
+
+    fn collection(id: u64, kind: CollectionKind) -> ViewState {
+        ViewState {
+            nav: NavPage::Playlist,
+            playlist: Some(CollectionRef {
+                id,
+                name: format!("p{id}"),
+                cover_url: String::new(),
+                kind,
+            }),
+            artist: None,
+            user: None,
+            query: String::new(),
+            filter: SearchFilter::All,
+        }
+    }
+
+    #[test]
+    fn deleting_an_earlier_entry_keeps_the_current_page() {
+        let history = vec![collection(1, CollectionKind::Playlist), view(NavPage::Home)];
+        let (filtered, index) = filter_playlist_history(&history, 1, 1);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(index, 0);
+        assert_eq!(filtered[index].nav, NavPage::Home);
+    }
+
+    #[test]
+    fn deleting_the_current_entry_steps_back() {
+        let history = vec![
+            view(NavPage::Artist),
+            collection(1, CollectionKind::Playlist),
+        ];
+        let (filtered, index) = filter_playlist_history(&history, 1, 1);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(index, 0);
+        assert_eq!(filtered[index].nav, NavPage::Artist);
+    }
+
+    #[test]
+    fn deleting_every_entry_falls_back_to_home() {
+        let history = vec![
+            collection(1, CollectionKind::Playlist),
+            collection(1, CollectionKind::Playlist),
+        ];
+        let (filtered, index) = filter_playlist_history(&history, 1, 1);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(index, 0);
+        assert_eq!(filtered[index].nav, NavPage::Home);
+    }
+
+    #[test]
+    fn album_with_the_same_id_is_never_removed() {
+        let history = vec![
+            collection(7, CollectionKind::Album),
+            collection(7, CollectionKind::Playlist),
+        ];
+        let (filtered, index) = filter_playlist_history(&history, 0, 7);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(index, 0);
+        assert_eq!(
+            filtered[index].playlist.as_ref().map(|item| item.kind),
+            Some(CollectionKind::Album)
+        );
+    }
+
+    #[test]
+    fn forward_entries_of_the_deleted_playlist_are_removed() {
+        let history = vec![
+            collection(1, CollectionKind::Playlist),
+            view(NavPage::Home),
+            collection(1, CollectionKind::Playlist),
+        ];
+        let (filtered, index) = filter_playlist_history(&history, 1, 1);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(index, 0);
+        assert_eq!(filtered[index].nav, NavPage::Home);
     }
 }
 

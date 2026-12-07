@@ -823,6 +823,54 @@ playlist.eyebrow:
 playlist.play:
   en: Play playlist
   zh-CN: 播放歌单
+playlist.edit:
+  en: Edit
+  zh-CN: 编辑
+playlist.delete:
+  en: Delete
+  zh-CN: 删除
+playlist.edit_title:
+  en: Edit playlist
+  zh-CN: 编辑歌单
+playlist.description_placeholder:
+  en: Description
+  zh-CN: 简介
+playlist.tags_placeholder:
+  en: Tags
+  zh-CN: 标签
+playlist.tags_hint:
+  en: Separate tags with “;”
+  zh-CN: 多个标签用“;”分隔
+playlist.save:
+  en: Save
+  zh-CN: 保存
+playlist.saving:
+  en: Saving…
+  zh-CN: 正在保存…
+playlist.updated:
+  en: Playlist updated
+  zh-CN: 歌单已更新
+playlist.update_failed:
+  en: "Could not update playlist: %{error}"
+  zh-CN: "更新歌单失败：%{error}"
+playlist.edit_load_failed:
+  en: "Could not load playlist details: %{error}"
+  zh-CN: "加载歌单详情失败：%{error}"
+playlist.delete_title:
+  en: Delete playlist
+  zh-CN: 删除歌单
+playlist.delete_confirm:
+  en: "Delete “%{name}”? This cannot be undone."
+  zh-CN: "确定删除“%{name}”？此操作无法撤销。"
+playlist.deleting:
+  en: Deleting…
+  zh-CN: 正在删除…
+playlist.deleted:
+  en: "Deleted playlist · %{name}"
+  zh-CN: "已删除歌单 · %{name}"
+playlist.delete_failed:
+  en: "Could not delete playlist: %{error}"
+  zh-CN: "删除歌单失败：%{error}"
 playlist.favorite:
   en: Save playlist
   zh-CN: 收藏歌单

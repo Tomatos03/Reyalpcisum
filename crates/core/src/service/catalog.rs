@@ -9,7 +9,7 @@ use ncm_api_rs::Query;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::library::model::Song;
+use crate::library::model::{Playlist, Song};
 
 use super::dto::{PlaylistDetailRequest, SearchSong, SongDetailsRequest, StyleListResponse};
 use super::music::{check_response, decode, query_from, MusicService, ServiceError};
@@ -33,6 +33,8 @@ pub struct CatalogPlaylist {
     pub update_time: u64,
     /// 服务端用 `specialType == 5` 标记「我喜欢的音乐」。
     pub is_liked: bool,
+    /// 创建者用户 ID；`0` 表示接口未提供，无法判断是否属于当前账号。
+    pub creator_id: u64,
 }
 
 /// 分页接口结果：`next_cursor` 是服务端游标或偏移量，`has_more` 用于判断末页。
@@ -1187,6 +1189,96 @@ impl MusicService {
             .ok_or_else(|| ServiceError::MalformedResponse("新建歌单响应缺少 id".to_string()))
     }
 
+    /// 删除歌单。
+    pub async fn delete_playlist(&self, id: u64) -> Result<(), ServiceError> {
+        let query = Query::new().param("id", &id.to_string());
+        let response = Self::request(self.api().playlist_delete(&query)).await?;
+        check_response(&response.status, &response.body)?;
+        Ok(())
+    }
+
+    /// 更新歌单名称。单字段请求，不存在跨字段的部分成功。
+    ///
+    /// 请求失败时重读一次详情：如果服务端已经是目标值，说明写入其实生效、
+    /// 只是响应丢失，按成功返回；否则原样返回错误。
+    pub async fn update_playlist_name(&self, id: u64, name: &str) -> Result<(), ServiceError> {
+        let result = self.request_playlist_name_update(id, name).await;
+        self.confirm_playlist_update(id, result, |playlist| playlist.name() == name)
+            .await
+    }
+
+    /// 更新歌单简介。失败时同样用一次重读消除“响应丢失”的不确定性。
+    pub async fn update_playlist_description(
+        &self,
+        id: u64,
+        description: &str,
+    ) -> Result<(), ServiceError> {
+        let result = self
+            .request_playlist_description_update(id, description)
+            .await;
+        self.confirm_playlist_update(id, result, |playlist| {
+            playlist.meta().description == description
+        })
+        .await
+    }
+
+    /// 更新歌单标签。失败时同样用一次重读消除“响应丢失”的不确定性。
+    pub async fn update_playlist_tags(&self, id: u64, tags: &str) -> Result<(), ServiceError> {
+        let result = self.request_playlist_tags_update(id, tags).await;
+        self.confirm_playlist_update(id, result, |playlist| {
+            playlist.meta().tags.join(";") == tags
+        })
+        .await
+    }
+
+    /// 写请求失败后的确认：会话失效时不做重读，其余错误用服务端详情判断
+    /// 目标值是否已经落地，避免把“已生效但响应丢失”误报为失败。
+    async fn confirm_playlist_update(
+        &self,
+        id: u64,
+        result: Result<(), ServiceError>,
+        applied: impl Fn(&Playlist) -> bool,
+    ) -> Result<(), ServiceError> {
+        let Err(error) = result else {
+            return Ok(());
+        };
+        if matches!(error, ServiceError::AuthRequired(_)) {
+            return Err(error);
+        }
+        match self.playlist_detail(&PlaylistDetailRequest::new(id)).await {
+            Ok(current) if applied(&current) => Ok(()),
+            _ => Err(error),
+        }
+    }
+
+    async fn request_playlist_name_update(&self, id: u64, name: &str) -> Result<(), ServiceError> {
+        let query = Query::new()
+            .param("id", &id.to_string())
+            .param("name", name);
+        let response = Self::request(self.api().playlist_name_update(&query)).await?;
+        check_response(&response.status, &response.body)
+    }
+
+    async fn request_playlist_description_update(
+        &self,
+        id: u64,
+        description: &str,
+    ) -> Result<(), ServiceError> {
+        let query = Query::new()
+            .param("id", &id.to_string())
+            .param("desc", description);
+        let response = Self::request(self.api().playlist_desc_update(&query)).await?;
+        check_response(&response.status, &response.body)
+    }
+
+    async fn request_playlist_tags_update(&self, id: u64, tags: &str) -> Result<(), ServiceError> {
+        let query = Query::new()
+            .param("id", &id.to_string())
+            .param("tags", tags);
+        let response = Self::request(self.api().playlist_tags_update(&query)).await?;
+        check_response(&response.status, &response.body)
+    }
+
     /// 收藏或取消收藏歌单。
     pub async fn subscribe_playlist(&self, id: u64, subscribe: bool) -> Result<(), ServiceError> {
         let query = Query::new()
@@ -1520,6 +1612,11 @@ fn playlists_from(body: &Value, path: &[&str]) -> Vec<CatalogPlaylist> {
                         .and_then(u64_value)
                         .unwrap_or_default(),
                     is_liked: item.get("specialType").and_then(u64_value) == Some(5),
+                    creator_id: item
+                        .get("creator")
+                        .and_then(|creator| creator.get("userId"))
+                        .and_then(u64_value)
+                        .unwrap_or_default(),
                 })
                 .collect()
         })
@@ -2598,6 +2695,25 @@ mod tests {
         assert_eq!(charts.len(), 1);
         assert!(charts[0].cover_url.is_empty());
         assert_eq!(charts[0].track_count, 0);
+    }
+
+    #[test]
+    fn catalog_playlist_reads_creator_id_and_defaults_to_zero() {
+        let body = serde_json::json!({
+            "playlist": [
+                {"id": 1, "name": "Own", "creator": {"userId": 42}},
+                {"id": 2, "name": "Unknown"},
+                {"id": 3, "name": "String id", "creator": {"userId": "7"}}
+            ]
+        });
+        let playlists = playlists_from(&body, &["playlist"]);
+        assert_eq!(
+            playlists
+                .iter()
+                .map(|item| item.creator_id)
+                .collect::<Vec<_>>(),
+            vec![42, 0, 7]
+        );
     }
 
     #[test]
