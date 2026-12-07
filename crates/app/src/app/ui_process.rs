@@ -77,6 +77,11 @@ impl HostIpc {
     pub(crate) fn ready(&self) {
         self.send(UiCommand::Ready);
     }
+
+    /// 已处理对应 `seq` 的 Activate；service 据此结束该显示请求。
+    pub(crate) fn activated(&self, seq: u64) {
+        self.send(UiCommand::Activated { seq });
+    }
 }
 
 pub(crate) struct Connection {
@@ -130,7 +135,7 @@ pub(crate) fn connect() -> anyhow::Result<Connection> {
     let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = mpsc::unbounded_channel();
 
-    spawn_writer(writer, outbound_rx);
+    spawn_writer(writer, outbound_rx, event_tx.clone());
     spawn_socket_reader(reader, event_tx);
 
     Ok(Connection {
@@ -145,25 +150,22 @@ pub(crate) fn connect() -> anyhow::Result<Connection> {
 fn spawn_writer(
     mut writer: tokio::io::WriteHalf<tokio::net::UnixStream>,
     mut outbound: mpsc::UnboundedReceiver<Outbound>,
+    events: mpsc::UnboundedSender<ServiceEvent>,
 ) {
     runtime::handle().spawn(async move {
         while let Some(message) = outbound.recv().await {
-            match message {
-                Outbound::Command(command) => {
-                    if service_ipc::write_frame(&mut writer, &command)
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
+            let result = match message {
+                Outbound::Command(command) => service_ipc::write_frame(&mut writer, &command).await,
                 Outbound::Flush(command, ack) => {
                     let result = service_ipc::write_frame(&mut writer, &command).await;
                     let _ = ack.send(());
-                    if result.is_err() {
-                        break;
-                    }
+                    result
                 }
+            };
+            if result.is_err() {
+                // 写端已断时 UI 无法再发命令；主动退出，让 service 按需重新拉起。
+                let _ = events.send(ServiceEvent::Shutdown);
+                break;
             }
         }
     });
@@ -249,7 +251,12 @@ fn apply_event(host: &AppHost, event: ServiceEvent, cx: &mut gpui::AsyncApp) -> 
         ServiceEvent::Activate {
             token,
             open_settings,
-        } => activate_window(host, token, open_settings, cx),
+            seq,
+        } => {
+            if activate_window(host, token, open_settings, cx) {
+                host.activated(seq);
+            }
+        }
         ServiceEvent::ToggleLike => {
             let view = host.active_view.lock().ok().and_then(|guard| guard.clone());
             if let Some(view) = view {
@@ -326,17 +333,18 @@ fn apply_progress(host: &AppHost, progress: ProgressIpc, cx: &mut gpui::AsyncApp
 }
 
 /// 托盘/第二实例激活：注入 token、聚焦主窗口，必要时切到设置页。
+/// 返回 `false` 表示没有可用的窗口，service 应重启 UI 而不是当作已显示。
 fn activate_window(
     host: &AppHost,
     token: Option<String>,
     open_settings: bool,
     cx: &mut gpui::AsyncApp,
-) {
+) -> bool {
     let view = host.active_view.lock().ok().and_then(|guard| guard.clone());
     let Some(view) = view else {
-        return;
+        return false;
     };
-    let _ = cx.update(|cx| {
+    cx.update(|cx| {
         view.update_in(cx, |view, window, cx| {
             if let Some(token) = token {
                 window.set_activation_token(token);
@@ -347,7 +355,8 @@ fn activate_window(
                 view.go_to_view(NavPage::Profile, None, None, cx);
             }
         })
-    });
+        .is_ok()
+    })
 }
 
 #[cfg(test)]

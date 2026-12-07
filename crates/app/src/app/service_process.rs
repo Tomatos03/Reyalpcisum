@@ -4,10 +4,10 @@
 //! 主窗口是 `--ui` 子进程，关闭到托盘时子进程直接退出，由内核回收 GPU/字体/堆内存。
 
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::App;
 use reyalpcisum_core::player::controller::{PlayerControllerCommand, PlayerControllerEvent};
@@ -28,6 +28,16 @@ const STATE_TICK: Duration = Duration::from_millis(50);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
 /// 启动后只做一次静默检查；不轮询，避免给 GitHub 和 service 制造持续负载。
 const AUTO_UPDATE_DELAY: Duration = Duration::from_secs(8);
+/// UI 已连接时，Activate 从发出到 `Activated` 确认的上限。
+const ACTIVATE_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+/// 从拉起 `--ui` 到窗口出现的上限：5s 连接 + 5s 握手 + 进程/GPU 初始化余量。
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(15);
+/// 重启 UI 的最小间隔，避免 waiter 与 watchdog 同时触发时拉起两个进程。
+const LAUNCH_BACKOFF: Duration = Duration::from_secs(1);
+/// 一个显示请求最多尝试的次数（首次 + 一次重启）。
+const MAX_SHOW_ATTEMPTS: u8 = 2;
+/// socket 路径被外部清理/抢占后的自检与重绑周期。
+const SOCKET_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// 启动 service 侧的 IPC bridge 与 socket server，并拉起首个 UI 子进程。
 /// 调用后不阻塞 GPUI 主循环。
@@ -76,19 +86,23 @@ pub(crate) fn start(
         eprintln!("service IPC 未启动：XDG_RUNTIME_DIR 不可用");
         return;
     };
-    let listener = match bind(&path) {
-        Ok(listener) => listener,
+    let (listener, bound) = match bind(&path) {
+        Ok(bound) => bound,
         Err(error) => {
             eprintln!("service IPC 绑定失败: {error}");
-            return;
+            // 没有 IPC 的 service 无法再显示窗口；继续持有 bus name 只会变成僵尸。
+            std::process::exit(1);
         }
     };
 
     let host_commands = host.commands.clone();
     let server_ui = Arc::clone(&ui);
+    let server_path = path.clone();
     runtime::handle().spawn(async move {
         if let Err(error) = run_server(
             listener,
+            server_path,
+            bound,
             host_commands,
             control_tx,
             player_tx,
@@ -259,7 +273,10 @@ fn spawn_control_task(
                     let _ = cx.update(|cx| host.quit(cx));
                     break;
                 }
-                UiCommand::Hello { .. } | UiCommand::Ready | UiCommand::Detach => {}
+                UiCommand::Hello { .. }
+                | UiCommand::Ready
+                | UiCommand::Activated { .. }
+                | UiCommand::Detach => {}
             }
         }
     });
@@ -330,22 +347,44 @@ pub(crate) struct UiLaunch {
 struct ChildSlot {
     pid: u32,
     generation: u64,
+    spawned_at: Instant,
+    /// 该子进程是否已经建立过 IPC 连接。连接过又断开说明它在退出，不能当成"启动中"。
+    connected: bool,
+}
+
+struct ConnectionState {
+    id: u64,
+    sender: mpsc::UnboundedSender<ServiceEvent>,
+    /// UI 已创建窗口（`UiCommand::Ready`）。
+    ready: bool,
+}
+
+/// 一次尚未确认的显示请求；watchdog 在超时后负责重启 UI 或放弃。
+struct PendingShow {
+    seq: u64,
+    launch: UiLaunch,
+    /// 第二实例的 D-Bus ack：窗口激活后才回复。
+    ack: Option<oneshot::Sender<()>>,
+    deadline: Instant,
+    attempts: u8,
+    last_relaunch_at: Option<Instant>,
 }
 
 #[derive(Default)]
 struct SupervisorInner {
     /// 当前连接的写端；连接结束时清空。
-    events: Mutex<Option<(u64, mpsc::UnboundedSender<ServiceEvent>)>>,
+    events: Mutex<Option<ConnectionState>>,
     child: Mutex<Option<ChildSlot>>,
-    /// 子进程启动期间收到的显示意图，等连接建立后补发。
-    pending_activate: Mutex<Option<(Option<String>, bool)>>,
-    /// 第二实例的 D-Bus ack：窗口 Ready 后才回复。
-    pending_ack: Mutex<Option<oneshot::Sender<()>>>,
+    /// 尚未确认的显示意图；连接建立后补发，子进程退出/超时后重启。
+    pending_show: Mutex<Option<PendingShow>>,
     /// 已知可用更新；UI 尚未连接或窗口尚未创建时先留在这里。
     update_notice: Mutex<Option<UpdateStatus>>,
     next_connection: AtomicU64,
     next_child: AtomicU64,
-    launching: AtomicBool,
+    next_show: AtomicU64,
+    /// 串行化「结束旧子进程 + 拉起新子进程」，避免两个并发重启互相杀掉刚拉起的 UI。
+    launch_lock: Mutex<()>,
+    shutting_down: AtomicBool,
 }
 
 /// service 侧唯一持有 UI 子进程生命周期的地方。
@@ -363,42 +402,121 @@ impl UiSupervisor {
 
     /// 启动首个 UI；把启动器的 activation token 一并交给窗口。
     pub(crate) fn launch_initial(&self, token: Option<String>) {
-        self.launch(UiLaunch {
-            token,
-            open_settings: false,
-        });
+        self.launch(
+            UiLaunch {
+                token,
+                open_settings: false,
+            },
+            false,
+        );
     }
 
     /// 托盘/第二实例请求显示窗口：已连接则发激活事件，否则拉起子进程。
+    ///
+    /// 不再把「子进程仍存在」当成「窗口还能显示」：没有可用连接时，陈旧/卡住的
+    /// 子进程会被杀掉并重新拉起；显示请求由 watchdog 在超时后重试。
     pub(crate) fn show(
         &self,
         token: Option<String>,
         open_settings: bool,
         ack: Option<oneshot::Sender<()>>,
     ) {
-        if self.send_event(ServiceEvent::Activate {
+        let seq = self.inner.next_show.fetch_add(1, Ordering::AcqRel);
+        let launch = UiLaunch {
             token: token.clone(),
             open_settings,
-        }) {
-            if let Some(ack) = ack {
-                let _ = ack.send(());
+        };
+
+        let now = Instant::now();
+        if let Some(ready) = self.connection_ready() {
+            // 先登记再发送：UI 可能在 send 之后立刻回 Activated。
+            let deadline = now
+                + if ready {
+                    ACTIVATE_ACK_TIMEOUT
+                } else {
+                    LAUNCH_TIMEOUT
+                };
+            self.store_pending(PendingShow {
+                seq,
+                launch: launch.clone(),
+                ack,
+                deadline,
+                attempts: 0,
+                last_relaunch_at: None,
+            });
+            if self.send_event(ServiceEvent::Activate {
+                token,
+                open_settings,
+                seq,
+            }) {
+                self.arm_watchdog(seq);
+                return;
             }
+            // 连接恰好在这一刻断开：沿用已登记的请求，走重启路径。
+            // `ack` 已由 store_pending 收进旧请求，这里传 None 会把它接回来。
+            self.store_pending(PendingShow {
+                seq,
+                launch: launch.clone(),
+                ack: None,
+                deadline: now + LAUNCH_TIMEOUT,
+                attempts: 1,
+                last_relaunch_at: Some(now),
+            });
+            self.launch(launch, true);
+            self.arm_watchdog(seq);
             return;
         }
 
-        if let Ok(mut pending) = self.inner.pending_activate.lock() {
-            *pending = Some((token.clone(), open_settings));
-        }
-        if let Ok(mut slot) = self.inner.pending_ack.lock() {
-            *slot = ack;
-        }
-        if self.child_alive() {
-            return;
-        }
-        self.launch(UiLaunch {
+        // 没有可用连接：子进程可能还在启动，也可能已经卡死/正在退出。
+        let (starting, deadline) = match self.inner.child.lock().ok().and_then(|child| {
+            child
+                .as_ref()
+                .map(|child| (child.connected, child.spawned_at))
+        }) {
+            // 还没连上且仍在启动预算内：等它；deadline 用它自己的启动截止时间。
+            Some((false, spawned_at)) if spawned_at.elapsed() < LAUNCH_TIMEOUT => {
+                (true, spawned_at + LAUNCH_TIMEOUT)
+            }
+            _ => (false, now + LAUNCH_TIMEOUT),
+        };
+
+        let (attempts, last_relaunch_at) = if starting {
+            (0, None)
+        } else {
+            // 下面会立即拉起新进程，记作第 1 次尝试。
+            (1, Some(now))
+        };
+        self.store_pending(PendingShow {
+            seq,
+            launch: launch.clone(),
+            ack,
+            deadline,
+            attempts,
+            last_relaunch_at,
+        });
+
+        // 子进程可能恰好在刚才连上；先补发一次，避免误杀健康的 UI。
+        if self.send_event(ServiceEvent::Activate {
             token,
             open_settings,
-        });
+            seq,
+        }) {
+            self.arm_watchdog(seq);
+            return;
+        }
+
+        if !starting {
+            self.launch(launch, true);
+        }
+        self.arm_watchdog(seq);
+    }
+
+    fn connection_ready(&self) -> Option<bool> {
+        self.inner
+            .events
+            .lock()
+            .ok()
+            .and_then(|events| events.as_ref().map(|conn| conn.ready))
     }
 
     /// 托盘“加入喜欢”：动作在 UI，未连接时静默丢弃（没有窗口可承载结果）。
@@ -408,7 +526,16 @@ impl UiSupervisor {
 
     /// 退出前通知 UI 并结束子进程。
     pub(crate) fn shutdown(&self) {
+        self.inner.shutting_down.store(true, Ordering::Release);
         self.send_event(ServiceEvent::Shutdown);
+        // 丢弃未完成的显示请求及其 D-Bus ack，避免 watchdog 在退出过程中重启 UI。
+        if let Ok(mut pending) = self.inner.pending_show.lock() {
+            let _ = pending.take();
+        }
+        // 与 launch 使用同一把锁：shutting_down 置位后 launch 不会再拉起新进程。
+        let Ok(_guard) = self.inner.launch_lock.lock() else {
+            return;
+        };
         let slot = self
             .inner
             .child
@@ -423,22 +550,137 @@ impl UiSupervisor {
         }
     }
 
-    fn child_alive(&self) -> bool {
-        self.inner
-            .child
-            .lock()
-            .map(|child| child.is_some())
-            .unwrap_or(false)
-    }
-
     fn send_event(&self, event: ServiceEvent) -> bool {
         let Ok(events) = self.inner.events.lock() else {
             return false;
         };
-        let Some((_, sender)) = events.as_ref() else {
+        let Some(conn) = events.as_ref() else {
             return false;
         };
-        sender.send(event).is_ok()
+        conn.sender.send(event).is_ok()
+    }
+
+    /// 保存新的显示请求；托盘请求没有 ack，不能因此丢掉第二实例正在等待的确认。
+    fn store_pending(&self, mut pending: PendingShow) {
+        let Ok(mut slot) = self.inner.pending_show.lock() else {
+            return;
+        };
+        if pending.ack.is_none() {
+            pending.ack = slot.as_mut().and_then(|old| old.ack.take());
+        }
+        *slot = Some(pending);
+    }
+
+    /// 在后台等待本次显示请求的 deadline；超时则重启 UI，仍失败则放弃。
+    fn arm_watchdog(&self, seq: u64) {
+        let supervisor = self.clone();
+        runtime::handle().spawn(async move {
+            loop {
+                let deadline = {
+                    let Ok(pending) = supervisor.inner.pending_show.lock() else {
+                        return;
+                    };
+                    match pending.as_ref() {
+                        Some(pending) if pending.seq == seq => pending.deadline,
+                        _ => return,
+                    }
+                };
+                let now = Instant::now();
+                if deadline > now {
+                    tokio::time::sleep(deadline - now).await;
+                    continue;
+                }
+                if !supervisor.respawn_pending(seq, false) {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// 超时/子进程提前退出时重启 UI。`force` 表示不等 deadline（子进程刚退出）。
+    /// 返回 `true` 表示请求仍在进行，watchdog 应继续等待。
+    fn respawn_pending(&self, seq: u64, force: bool) -> bool {
+        let launch = {
+            let Ok(mut slot) = self.inner.pending_show.lock() else {
+                return false;
+            };
+            let now = Instant::now();
+            let (give_up, launch) = match slot.as_mut() {
+                None => return false,
+                Some(pending) if pending.seq != seq => return false,
+                Some(pending) if !force && now < pending.deadline => return true,
+                Some(pending) => {
+                    if let Some(last) = pending.last_relaunch_at {
+                        if now.duration_since(last) < LAUNCH_BACKOFF {
+                            // waiter 与 watchdog 撞在一起：只重启一次。
+                            pending.deadline = last + LAUNCH_BACKOFF;
+                            return true;
+                        }
+                    }
+                    if pending.attempts >= MAX_SHOW_ATTEMPTS {
+                        (true, None)
+                    } else {
+                        pending.attempts += 1;
+                        pending.last_relaunch_at = Some(now);
+                        pending.deadline = now + LAUNCH_TIMEOUT;
+                        (false, Some(pending.launch.clone()))
+                    }
+                }
+            };
+            if give_up {
+                let _ = slot.take();
+                eprintln!("UI 多次重启后仍未显示窗口，放弃本次显示请求");
+                return false;
+            }
+            launch.expect("未放弃时一定有下一次启动参数")
+        };
+
+        self.launch(launch, true);
+        true
+    }
+
+    /// 强制结束当前 UI 子进程；槽位同时清空，等待线程的代际检查会忽略旧进程。
+    fn kill_child(&self) {
+        let slot = self
+            .inner
+            .child
+            .lock()
+            .ok()
+            .and_then(|mut child| child.take());
+        if let Some(slot) = slot {
+            // SAFETY: pid 来自本进程 spawn 的 UI 子进程；SIGKILL 只影响该进程。
+            unsafe {
+                libc::kill(slot.pid as i32, libc::SIGKILL);
+            }
+        }
+    }
+
+    /// 子进程退出（正常关闭或被杀）后的清理；若仍有显示请求则立即重启。
+    fn on_child_exit(&self, generation: u64) {
+        let cleared = self.inner.child.lock().ok().is_some_and(|mut child| {
+            if child
+                .as_ref()
+                .is_some_and(|slot| slot.generation == generation)
+            {
+                *child = None;
+                true
+            } else {
+                false
+            }
+        });
+        if !cleared || self.inner.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+
+        let seq = self
+            .inner
+            .pending_show
+            .lock()
+            .ok()
+            .and_then(|pending| pending.as_ref().map(|pending| pending.seq));
+        if let Some(seq) = seq {
+            let _ = self.respawn_pending(seq, true);
+        }
     }
 
     /// 记录检查结果：只缓存“可用更新”；手动检查为“已是最新”时清掉缓存，
@@ -467,19 +709,32 @@ impl UiSupervisor {
     fn attach(&self, sender: mpsc::UnboundedSender<ServiceEvent>) -> u64 {
         let id = self.inner.next_connection.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut events) = self.inner.events.lock() {
-            *events = Some((id, sender));
+            *events = Some(ConnectionState {
+                id,
+                sender,
+                ready: false,
+            });
+        }
+        if let Ok(mut child) = self.inner.child.lock() {
+            if let Some(child) = child.as_mut() {
+                child.connected = true;
+            }
         }
         // 子进程启动期间到达的显示意图在连接建立后补发。
-        let pending = self
-            .inner
-            .pending_activate
-            .lock()
-            .ok()
-            .and_then(|mut pending| pending.take());
-        if let Some((token, open_settings)) = pending {
+        let pending = self.inner.pending_show.lock().ok().and_then(|pending| {
+            pending.as_ref().map(|pending| {
+                (
+                    pending.seq,
+                    pending.launch.token.clone(),
+                    pending.launch.open_settings,
+                )
+            })
+        });
+        if let Some((seq, token, open_settings)) = pending {
             self.send_event(ServiceEvent::Activate {
                 token,
                 open_settings,
+                seq,
             });
         }
         // 更新检查可能早于 UI 连接完成；缓存中的新版本在这里补发。
@@ -501,34 +756,69 @@ impl UiSupervisor {
 
     fn detach(&self, id: u64) {
         if let Ok(mut events) = self.inner.events.lock() {
-            if events.as_ref().is_some_and(|(current, _)| *current == id) {
+            if events.as_ref().is_some_and(|conn| conn.id == id) {
                 *events = None;
             }
         }
     }
 
-    /// UI 已创建窗口：回复等待中的第二实例。
-    fn ready(&self) {
-        let ack = self
+    /// UI 已创建窗口；把等待中的显示请求再留出激活确认时间。
+    fn ready(&self, id: u64) {
+        if let Ok(mut events) = self.inner.events.lock() {
+            if let Some(conn) = events.as_mut() {
+                if conn.id == id {
+                    conn.ready = true;
+                }
+            }
+        }
+        if let Ok(mut pending) = self.inner.pending_show.lock() {
+            if let Some(pending) = pending.as_mut() {
+                let deadline = Instant::now() + ACTIVATE_ACK_TIMEOUT;
+                if deadline > pending.deadline {
+                    pending.deadline = deadline;
+                }
+            }
+        }
+    }
+
+    /// UI 已处理 `seq` 对应的 Activate：完成显示请求并回复第二实例。
+    fn activated(&self, id: u64, seq: u64) {
+        let current = self
             .inner
-            .pending_ack
+            .events
             .lock()
             .ok()
-            .and_then(|mut ack| ack.take());
+            .is_some_and(|events| events.as_ref().is_some_and(|conn| conn.id == id));
+        if !current {
+            return;
+        }
+        let ack = self.inner.pending_show.lock().ok().and_then(|mut slot| {
+            if slot.as_ref().is_some_and(|pending| pending.seq == seq) {
+                slot.take().and_then(|pending| pending.ack)
+            } else {
+                None
+            }
+        });
         if let Some(ack) = ack {
             let _ = ack.send(());
         }
     }
 
-    fn launch(&self, launch: UiLaunch) {
-        if self.inner.launching.swap(true, Ordering::AcqRel) {
+    /// 拉起 UI 子进程。`replace` 为真时先结束当前子进程；整个过程由
+    /// `launch_lock` 串行化，避免并发的重启互相杀掉刚拉起的 UI。
+    fn launch(&self, launch: UiLaunch, replace: bool) {
+        let Ok(_guard) = self.inner.launch_lock.lock() else {
+            return;
+        };
+        if self.inner.shutting_down.load(Ordering::Acquire) {
             return;
         }
-        let result = self.spawn_process(launch);
-        if let Err(error) = result {
+        if replace {
+            self.kill_child();
+        }
+        if let Err(error) = self.spawn_process(launch) {
             eprintln!("拉起 UI 子进程失败: {error}");
         }
-        self.inner.launching.store(false, Ordering::Release);
     }
 
     fn spawn_process(&self, launch: UiLaunch) -> std::io::Result<()> {
@@ -547,23 +837,37 @@ impl UiSupervisor {
         let pid = child.id();
         let generation = self.inner.next_child.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut slot) = self.inner.child.lock() {
-            *slot = Some(ChildSlot { pid, generation });
+            *slot = Some(ChildSlot {
+                pid,
+                generation,
+                spawned_at: Instant::now(),
+                connected: false,
+            });
         }
         // 阻塞 wait 放进独立线程：不留僵尸，也不给 service 增加轮询定时器。
-        let inner = Arc::clone(&self.inner);
-        let _ = std::thread::Builder::new()
+        let supervisor = self.clone();
+        if let Err(error) = std::thread::Builder::new()
             .name("reyalpcisum-ui-wait".into())
             .spawn(move || {
                 let _ = child.wait();
-                if let Ok(mut slot) = inner.child.lock() {
-                    if slot
-                        .as_ref()
-                        .is_some_and(|slot| slot.generation == generation)
-                    {
-                        *slot = None;
-                    }
+                supervisor.on_child_exit(generation);
+            })
+        {
+            // 没有回收线程时子进程会变僵尸、slot 也永远不空；终止并清空，避免 tray 失效。
+            eprintln!("启动 UI 等待线程失败: {error}");
+            // SAFETY: pid 来自刚 spawn 的子进程；信号只影响该进程。
+            unsafe {
+                libc::kill(pid as i32, libc::SIGKILL);
+            }
+            if let Ok(mut slot) = self.inner.child.lock() {
+                if slot
+                    .as_ref()
+                    .is_some_and(|slot| slot.generation == generation)
+                {
+                    *slot = None;
                 }
-            });
+            }
+        }
         Ok(())
     }
 }
@@ -572,12 +876,48 @@ impl UiSupervisor {
 // socket server
 // ---------------------------------------------------------------------------
 
-fn bind(path: &Path) -> std::io::Result<UnixListener> {
+/// socket 路径的 `(dev, ino)`。`fstat` 监听 fd 得到的是 sockfs 的 inode，
+/// 与路径上的文件 inode 不同，所以必须在 bind 之后记录路径本身。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SocketId {
+    dev: u64,
+    ino: u64,
+}
+
+fn socket_id(path: &Path) -> std::io::Result<SocketId> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let metadata = std::fs::metadata(path)?;
+    Ok(SocketId {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+    })
+}
+
+fn bind(path: &Path) -> std::io::Result<(UnixListener, SocketId)> {
     let dir = path
         .parent()
         .ok_or_else(|| std::io::Error::other("IPC socket 没有父目录"))?;
     std::fs::create_dir_all(dir)?;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+
+    // 有活监听者时绝不 unlink：那会把正在运行的 service 的 UI 入口偷走。
+    match std::os::unix::net::UnixStream::connect(path) {
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                format!("IPC socket 已被其他 service 占用: {}", path.display()),
+            ));
+        }
+        // 不存在或只是残留 socket 文件，可以安全清理。
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) => {}
+        Err(error) => return Err(error),
+    }
+
     match std::fs::remove_file(path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -585,11 +925,19 @@ fn bind(path: &Path) -> std::io::Result<UnixListener> {
     }
     let listener = UnixListener::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
+    let id = socket_id(path)?;
+    Ok((listener, id))
+}
+
+/// 路径是否仍是 bind 时那个 socket；被删除或被别的进程替换时返回 `false`。
+fn socket_path_is(path: &Path, expected: SocketId) -> bool {
+    socket_id(path).is_ok_and(|id| id == expected)
 }
 
 async fn run_server(
-    listener: UnixListener,
+    mut listener: UnixListener,
+    path: PathBuf,
+    mut bound: SocketId,
     host_commands: mpsc::UnboundedSender<PlayerControllerCommand>,
     control_tx: mpsc::UnboundedSender<UiCommand>,
     player_tx: watch::Sender<PlayerStateIpc>,
@@ -598,35 +946,67 @@ async fn run_server(
     osd_tx: watch::Sender<bool>,
     ui: Arc<UiSupervisor>,
 ) -> std::io::Result<()> {
+    let mut backoff = Duration::from_millis(50);
+    let mut socket_check = tokio::time::interval(SOCKET_CHECK_INTERVAL);
+    socket_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     loop {
-        let (stream, _) = listener.accept().await?;
-        if !service_ipc::peer_is_same_uid(&stream).unwrap_or(false) {
-            continue;
+        let (accepted, relisten) = tokio::select! {
+            accepted = listener.accept() => (Some(accepted), false),
+            _ = socket_check.tick() => (None, !socket_path_is(&path, bound)),
+        };
+
+        if let Some(accepted) = accepted {
+            match accepted {
+                Ok((stream, _)) => {
+                    backoff = Duration::from_millis(50);
+                    if !service_ipc::peer_is_same_uid(&stream).unwrap_or(false) {
+                        continue;
+                    }
+
+                    let host_commands = host_commands.clone();
+                    let control_tx = control_tx.clone();
+                    let player_tx = player_tx.clone();
+                    let progress_tx = progress_tx.clone();
+                    let volume_tx = volume_tx.clone();
+                    let osd_tx = osd_tx.clone();
+                    let ui = ui.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = handle_ui(
+                            stream,
+                            host_commands,
+                            control_tx,
+                            player_tx,
+                            progress_tx,
+                            volume_tx,
+                            osd_tx,
+                            ui,
+                        )
+                        .await
+                        {
+                            eprintln!("service UI 连接结束: {error}");
+                        }
+                    });
+                }
+                Err(error) => {
+                    // 单次 accept 失败（EMFILE/ENFILE/ECONNABORTED 等）不能让 IPC 永久失效。
+                    eprintln!("service IPC accept 失败: {error}");
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(1));
+                }
+            }
         }
 
-        let host_commands = host_commands.clone();
-        let control_tx = control_tx.clone();
-        let player_tx = player_tx.clone();
-        let progress_tx = progress_tx.clone();
-        let volume_tx = volume_tx.clone();
-        let osd_tx = osd_tx.clone();
-        let ui = ui.clone();
-        tokio::spawn(async move {
-            if let Err(error) = handle_ui(
-                stream,
-                host_commands,
-                control_tx,
-                player_tx,
-                progress_tx,
-                volume_tx,
-                osd_tx,
-                ui,
-            )
-            .await
-            {
-                eprintln!("service UI 连接结束: {error}");
+        if relisten {
+            match bind(&path) {
+                Ok((new_listener, new_id)) => {
+                    eprintln!("service IPC 重新绑定 {}", path.display());
+                    listener = new_listener;
+                    bound = new_id;
+                }
+                Err(error) => eprintln!("service IPC 重新绑定失败: {error}"),
             }
-        });
+        }
     }
 }
 
@@ -661,6 +1041,7 @@ async fn handle_ui(
         volume_tx,
         osd_tx,
         Arc::clone(&ui),
+        connection,
         event_rx,
     )
     .await;
@@ -681,6 +1062,7 @@ async fn ui_session(
     volume_tx: watch::Sender<u32>,
     osd_tx: watch::Sender<bool>,
     ui: Arc<UiSupervisor>,
+    connection: u64,
     mut event_rx: mpsc::UnboundedReceiver<ServiceEvent>,
 ) -> std::io::Result<()> {
     let (mut reader, mut writer) = tokio::io::split(stream);
@@ -718,7 +1100,8 @@ async fn ui_session(
         tokio::select! {
             command = command_rx.recv() => {
                 match command {
-                    Some(UiCommand::Ready) => ui.ready(),
+                    Some(UiCommand::Ready) => ui.ready(connection),
+                    Some(UiCommand::Activated { seq }) => ui.activated(connection, seq),
                     Some(UiCommand::Player(command)) => {
                         if host_commands.send(command).is_err() {
                             break;
@@ -767,4 +1150,70 @@ async fn ui_session(
     // UI 可能一直等不到 EOF。
     reader_task.abort();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 只有残留文件可以被清理；仍在监听的 socket 绝不能被第二个 service 抢走。
+    #[test]
+    fn bind_never_steals_a_live_socket() {
+        // `bind` 使用 tokio 的 UnixListener，必须在 runtime 上下文中调用。
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let _guard = runtime.enter();
+
+        let dir =
+            std::env::temp_dir().join(format!("reyalpcisum-ipc-test-{}-steal", std::process::id()));
+        let path = dir.join("ui.sock");
+
+        let (live, _) = bind(&path).expect("首次绑定");
+        let stolen = bind(&path);
+        assert!(
+            matches!(
+                stolen,
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse
+            ),
+            "必须拒绝覆盖仍在监听的 socket"
+        );
+        drop(live);
+
+        // 监听者退出后只剩残留文件，应允许接管。
+        let (rebind, _) = bind(&path).expect("残留 socket 应可清理");
+        drop(rebind);
+
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn socket_id_detects_path_removal_and_replacement() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let _guard = runtime.enter();
+
+        let dir =
+            std::env::temp_dir().join(format!("reyalpcisum-ipc-test-{}-id", std::process::id()));
+        let path = dir.join("ui.sock");
+
+        let (listener, id) = bind(&path).expect("bind");
+        assert!(socket_path_is(&path, id), "自己绑定的 socket 应匹配");
+
+        std::fs::remove_file(&path).ok();
+        assert!(!socket_path_is(&path, id), "路径被删后应不匹配");
+
+        // 同一路径被重新绑定后 inode 改变，也必须判定为「不再是我的」。
+        let (replacement, _) = bind(&path).expect("replacement bind");
+        assert!(!socket_path_is(&path, id), "路径被替换后应不匹配");
+
+        drop(replacement);
+        drop(listener);
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

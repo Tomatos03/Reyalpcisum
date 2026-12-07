@@ -4,9 +4,11 @@
 //! Linux 桌面点击图标会直接 exec 新进程；若不拦截，托盘里的旧实例会与新实例
 //! 同时运行、出现两个托盘和两份播放器。这里不自己维护锁文件或 socket：
 //!
-//! - 主实例请求 `BUS_NAME` 并在 `OBJECT_PATH` 导出 `org.freedesktop.Application`；
-//! - name 被占用说明已有实例，调用它的 `Activate` 后退出；
-//! - 方法只有在 GPUI 任务确认窗口已显示后才返回成功，发起方因此不会
+//! - 主实例用 `DO_NOT_QUEUE` 请求 `BUS_NAME`（不允许替换），并在 `OBJECT_PATH`
+//!   导出 `org.freedesktop.Application`；
+//! - name 被占用说明已有实例，调用它的 `Activate` 后退出；任何异常都退出而非
+//!   启动第二个 service；
+//! - 方法只有在 UI 确认窗口已激活后才返回成功，发起方因此不会
 //!   「请求已发出但窗口从未出现」；
 //! - 退出时先丢弃连接，bus 立刻释放 name，新启动不会把请求交给正在死亡的实例。
 //!
@@ -19,6 +21,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::{self, UnboundedReceiver};
+use zbus::fdo::{RequestNameFlags, RequestNameReply};
 
 /// 单实例仲裁用的 well-known bus name。
 pub const BUS_NAME: &str = "io.github.Tomatos03.Reyalpcisum";
@@ -29,13 +32,16 @@ const APPLICATION_INTERFACE: &str = "org.freedesktop.Application";
 const ACTIVATION_TOKEN_KEY: &str = "activation-token";
 
 /// 等待仲裁线程报告结果的上限；超时说明 bus 异常，此时绝不能再起副本。
-const READY_TIMEOUT: Duration = Duration::from_secs(5);
-/// 第二实例转发 `Activate` 的总等待上限。
-const FORWARD_TIMEOUT: Duration = Duration::from_secs(3);
-/// 共享连接上的单次 D-Bus 调用超时（RequestName / Activate）。
-const ACTIVATE_TIMEOUT: Duration = Duration::from_secs(1);
-/// 主实例仍占用 name 但暂时拒绝激活时的重试间隔，避免空转。
-const RETRY_DELAY: Duration = Duration::from_millis(50);
+/// 必须覆盖一次「窗口已关闭到托盘后重新显示」的冷启动：拉起 `--ui`、连接 IPC、
+/// 创建窗口都由主实例在 Activate 内完成。
+const READY_TIMEOUT: Duration = Duration::from_secs(20);
+/// 共享连接上的单次 D-Bus 调用超时（RequestName / Activate）。Activate 要等主实例
+/// 把窗口拉起来，不能沿用 1 秒；RequestName 在健康 bus 上是亚毫秒级。
+const METHOD_TIMEOUT: Duration = Duration::from_secs(15);
+/// 激活失败后等待旧实例释放 name 的窗口。该窗口内的申请仍是非替换式，不会抢走
+/// 仍存活的实例。
+const CLAIM_GRACE: Duration = Duration::from_secs(1);
+const CLAIM_RETRY: Duration = Duration::from_millis(50);
 
 /// 第二次启动要转交给主实例的请求。
 pub struct ShowRequest {
@@ -50,9 +56,11 @@ pub enum Acquired {
     Primary(InstanceGuard, UnboundedReceiver<ShowRequest>),
     /// 已把显示请求交给运行中的主实例，本进程应直接退出。
     Forwarded,
-    /// name 被占用且激活失败；调用方必须退出，不能启动副本。
+    /// 无法完成仲裁（name 被占用但激活失败，或 D-Bus 出错）；调用方必须退出，
+    /// 不能启动第二个 service。
     Failed(anyhow::Error),
-    /// session bus 不可用；按普通启动继续（单实例关闭）。
+    /// session bus 不可用；调用方同样必须退出：无法仲裁时启动副本会留下两个
+    /// 托盘与两份播放器。
     Unavailable(anyhow::Error),
 }
 
@@ -82,6 +90,15 @@ impl InstanceGuard {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         slot.take();
+    }
+
+    /// D-Bus 连接是否已被对端关闭（例如 session bus 重启）。
+    /// 已 `release()` 或单实例不可用时返回 `false`。
+    pub fn is_closed(&self) -> bool {
+        self.connection.lock().ok().is_some_and(|slot| {
+            slot.as_ref()
+                .is_some_and(|connection| connection.is_closed())
+        })
     }
 }
 
@@ -131,7 +148,7 @@ async fn claim_or_forward(token: Option<String>) -> Acquired {
     // 先导出接口；后续 request_name 成功时接口已经就绪，不会漏掉激活调用。
     let (sender, requests) = mpsc::unbounded_channel();
     let connection = match zbus::connection::Builder::session()
-        .method_timeout(ACTIVATE_TIMEOUT)
+        .method_timeout(METHOD_TIMEOUT)
         .serve_at(OBJECT_PATH, ApplicationActivation { requests: sender })
         .build()
         .await
@@ -140,17 +157,28 @@ async fn claim_or_forward(token: Option<String>) -> Acquired {
         Err(error) => return Acquired::Unavailable(anyhow::Error::new(error)),
     };
 
-    let claimed = claim_name(&connection).await;
-    match claimed {
+    match claim_name(&connection).await {
         Ok(()) => Acquired::Primary(InstanceGuard::new(connection), requests),
         Err(zbus::Error::NameTaken) => forward(connection, requests, token).await,
-        Err(error) => Acquired::Unavailable(anyhow::Error::new(error)),
+        // 无法判断 name 是否被占用时绝不能再起副本。
+        Err(error) => Acquired::Failed(anyhow::Error::new(error)),
     }
 }
 
 /// 在当前连接上请求 well-known name；被占用时返回 `NameTaken`。
+///
+/// 必须显式使用 `DO_NOT_QUEUE`（不加 `ALLOW_REPLACEMENT` / `REPLACE_EXISTING`）：
+/// zbus 的 `request_name` 默认带 `REPLACE_EXISTING`，而主实例默认又允许被替换，
+/// 于是第二个进程会把正在运行的实例顶掉，自己变成主实例。
 async fn claim_name(connection: &zbus::Connection) -> zbus::Result<()> {
-    connection.request_name(BUS_NAME).await
+    match connection
+        .request_name_with_flags(BUS_NAME, RequestNameFlags::DO_NOT_QUEUE)
+        .await?
+    {
+        RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner => Ok(()),
+        // `DO_NOT_QUEUE` 下被占用应只得到 `Exists`；其余回复一律按已占用处理。
+        RequestNameReply::InQueue | RequestNameReply::Exists => Err(zbus::Error::NameTaken),
+    }
 }
 
 /// 仅用于 live 测试：直接建连并导出接口。
@@ -160,46 +188,47 @@ async fn build_primary() -> zbus::Result<(zbus::Connection, UnboundedReceiver<Sh
     let connection = zbus::connection::Builder::session()
         .serve_at(OBJECT_PATH, ApplicationActivation { requests: sender })
         .name(BUS_NAME)
+        // 测试必须模拟真实主实例：name 不可被第二个连接替换。
+        .allow_name_replacements(false)
+        .replace_existing_names(false)
         .build()
         .await?;
     Ok((connection, requests))
 }
 
-/// 第二实例：复用同一条连接调用 `Activate`；失败时在同一连接上重试抢 name。
+/// 第二实例：复用同一条连接调用 `Activate`；只有旧实例确实退出后才接手 name。
 async fn forward(
     connection: zbus::Connection,
     requests: UnboundedReceiver<ShowRequest>,
     token: Option<String>,
 ) -> Acquired {
-    let deadline = Instant::now() + FORWARD_TIMEOUT;
-    let mut last_error = anyhow::anyhow!("no response");
+    let error = match activate(&connection, token.as_deref()).await {
+        Ok(()) => return Acquired::Forwarded,
+        Err(error) => error,
+    };
+
+    // 旧实例可能刚好在激活失败后退出。`claim_name` 只做非替换式申请，
+    // 因此这里不可能从仍然存活的实例手里抢走 name。
+    let deadline = Instant::now() + CLAIM_GRACE;
     loop {
-        match activate(&connection, token.as_deref()).await {
-            Ok(()) => return Acquired::Forwarded,
-            Err(error) => last_error = error,
-        }
-        if Instant::now() >= deadline {
-            break;
-        }
-
-        // 旧实例可能正在退出：name 已释放，直接在同一连接上抢回 name。
-        let claimed = claim_name(&connection).await;
-        match claimed {
+        match claim_name(&connection).await {
             Ok(()) => return Acquired::Primary(InstanceGuard::new(connection), requests),
-            Err(zbus::Error::NameTaken) => {}
-            Err(error) => return Acquired::Unavailable(anyhow::Error::new(error)),
-        }
-
-        // 主实例仍在但暂时拒绝激活时退避；该线程尚未开始服务调用，阻塞它没有副作用。
-        std::thread::sleep(RETRY_DELAY);
-        if Instant::now() >= deadline {
-            break;
+            Err(zbus::Error::NameTaken) if Instant::now() < deadline => {
+                // 给正在退出的旧实例一点释放 name 的时间。
+                std::thread::sleep(CLAIM_RETRY);
+            }
+            Err(zbus::Error::NameTaken) => {
+                return Acquired::Failed(anyhow::anyhow!(
+                    "{BUS_NAME} 已被占用但未接受激活请求: {error}"
+                ));
+            }
+            Err(claim_error) => {
+                return Acquired::Failed(anyhow::anyhow!(
+                    "{BUS_NAME} 激活失败: {error}; 重新申请 name 失败: {claim_error}"
+                ));
+            }
         }
     }
-
-    Acquired::Failed(anyhow::anyhow!(
-        "{BUS_NAME} 已被占用但未接受激活请求: {last_error}"
-    ))
 }
 
 /// 在共享连接上调用运行中实例的 `Activate`。
@@ -343,6 +372,66 @@ mod tests {
             .output()
             .map(|output| output.status.success())
             .unwrap_or(false)
+    }
+
+    /// `release()` 是主动退出，不应被当成连接异常；真正的连接断开才应触发 watchdog。
+    #[test]
+    #[ignore = "needs a live session bus"]
+    fn live_guard_distinguishes_release_from_connection_loss() {
+        zbus::block_on(async {
+            let connection = match zbus::connection::Builder::session().build().await {
+                Ok(connection) => connection,
+                Err(error) => {
+                    eprintln!("skipped: no session bus: {error}");
+                    return;
+                }
+            };
+            let guard = InstanceGuard::new(connection.clone());
+            assert!(!guard.is_closed());
+
+            // 模拟 session bus 重启：底层 socket 被关闭。
+            connection.close().await.ok();
+            assert!(guard.is_closed(), "连接断开必须被检测到");
+
+            // 主动退出后不再报告异常。
+            guard.release();
+            assert!(!guard.is_closed());
+        });
+    }
+
+    /// 回归测试：第二个连接的申请必须得到 `NameTaken`，不能把主实例顶掉。
+    #[test]
+    #[ignore = "needs a live session bus"]
+    fn live_second_claim_does_not_replace_primary() {
+        zbus::block_on(async {
+            let first = match zbus::connection::Builder::session().build().await {
+                Ok(connection) => connection,
+                Err(error) => {
+                    eprintln!("skipped: no session bus: {error}");
+                    return;
+                }
+            };
+            match claim_name(&first).await {
+                Ok(()) => {}
+                Err(zbus::Error::NameTaken) => {
+                    eprintln!("skipped: {BUS_NAME} already owned by a running instance");
+                    return;
+                }
+                Err(error) => panic!("first claim failed: {error}"),
+            }
+
+            let second = zbus::connection::Builder::session()
+                .build()
+                .await
+                .expect("second connection");
+            assert!(
+                matches!(claim_name(&second).await, Err(zbus::Error::NameTaken)),
+                "第二个连接不得替换主实例"
+            );
+
+            drop(second);
+            let _ = first.release_name(BUS_NAME).await;
+        });
     }
 
     #[test]

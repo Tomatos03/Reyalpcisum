@@ -5,6 +5,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use gpui::{App, AppContext as _, Entity, Task, WeakEntity, WindowHandle, WindowId};
 use reyalpcisum_core::service::dto::AudioQuality;
@@ -78,6 +79,7 @@ impl AppHost {
         if super::settings_store::desktop_lyrics_on_start() {
             host.set_desktop_lyrics(cx, true);
         }
+        spawn_bus_watchdog(host.clone(), cx);
         host
     }
 
@@ -446,6 +448,13 @@ impl AppHost {
         }
     }
 
+    /// UI 已处理 `seq` 对应的激活请求，回传确认。
+    pub(crate) fn activated(&self, seq: u64) {
+        if let Some(ipc) = &self.ipc {
+            ipc.activated(seq);
+        }
+    }
+
     /// 退出：先释放 bus name，再停托盘和 OSD，最后结束进程。
     pub fn quit(&self, cx: &mut App) {
         // UI 子进程只负责通知 service；播放器/托盘由 service 统一收尾。
@@ -549,6 +558,26 @@ fn spawn_tray(host: AppHost, mut commands: UnboundedReceiver<tray::TrayCommand>,
                     let _ = cx.update(|cx| host.toggle_desktop_lyrics(cx));
                 }
             }
+        }
+    });
+    keep_alive(task);
+}
+
+/// session bus 重启会关闭 D-Bus 连接；此时 name、托盘与 MPRIS 都已失效。
+/// 只重新申请 name 会留下一个没有托盘、无法恢复的半残进程，所以直接优雅退出，
+/// 由下一次启动重新拉起完整的 service。
+fn spawn_bus_watchdog(host: AppHost, cx: &mut App) {
+    let task = cx.spawn(async move |cx| loop {
+        cx.background_executor().timer(Duration::from_secs(5)).await;
+        if host.instance.is_closed() {
+            eprintln!("session bus 连接已断开，退出 service");
+            // 托盘自身的 D-Bus 连接也已失效，走完整 quit 可能卡在托盘关闭上；
+            // 直接结束 UI 子进程并退出主循环即可。
+            if let Some(ui) = &host.ui {
+                ui.shutdown();
+            }
+            cx.update(|cx| cx.quit());
+            break;
         }
     });
     keep_alive(task);

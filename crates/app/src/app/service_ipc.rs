@@ -14,7 +14,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::update::UpdateStatus;
 
-pub(crate) const PROTOCOL_VERSION: u32 = 2;
+pub(crate) const PROTOCOL_VERSION: u32 = 3;
 /// 单帧上限：歌词/大队列也能放下，同时避免异常长度把内存打满。
 pub(crate) const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 const SOCKET_DIR: &str = "reyalpcisum";
@@ -29,6 +29,10 @@ pub(crate) enum UiCommand {
     },
     /// UI 已创建窗口，可用于托盘/第二实例的激活确认。
     Ready,
+    /// UI 已处理对应 `seq` 的 Activate，window 已激活/聚焦。
+    Activated {
+        seq: u64,
+    },
     /// UI 主动关闭到托盘；service 保留播放/托盘/OSD。
     Detach,
     /// 退出整个应用。
@@ -90,6 +94,8 @@ pub(crate) enum ServiceEvent {
     Activate {
         token: Option<String>,
         open_settings: bool,
+        /// 显示请求序号；UI 以 `UiCommand::Activated { seq }` 确认处理完毕。
+        seq: u64,
     },
     /// 托盘「加入喜欢」：喜欢列表逻辑在 UI 进程，service 只转发动作。
     ToggleLike,

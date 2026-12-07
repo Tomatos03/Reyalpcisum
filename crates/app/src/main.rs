@@ -81,12 +81,10 @@ fn acquire_instance() -> Option<(
             eprintln!("Reyalpcisum is already running but did not accept activation: {error}");
             std::process::exit(1);
         }
+        // 仲裁不可用时启动副本会产生两个托盘与两份播放器；宁可明确失败。
         app::single_instance::Acquired::Unavailable(error) => {
             eprintln!("Single instance unavailable: {error}");
-            Some((
-                Arc::new(app::single_instance::InstanceGuard::disabled()),
-                None,
-            ))
+            std::process::exit(1);
         }
     }
 }
@@ -146,6 +144,10 @@ fn run_service() {
             );
             app::service_process::start(cx, host, ui, startup_token);
         });
+
+    // GPUI 已返回：托盘/OSD/UI 子进程都已在 quit 路径收尾。
+    // 跳过 tokio Runtime 的析构等待，避免阻塞池里的网络任务拖住进程退出。
+    std::process::exit(0);
 }
 
 /// UI 子进程：先完成 IPC 握手，再创建窗口。
@@ -165,7 +167,8 @@ fn run_ui(launch: app::ui_process::Launch) {
         Ok(connection) => connection,
         Err(error) => {
             eprintln!("UI 无法连接 service: {error}");
-            return;
+            // 不进入 tokio Runtime 析构，保证父进程的 wait() 立即返回。
+            std::process::exit(1);
         }
     };
 
@@ -212,6 +215,10 @@ fn run_ui(launch: app::ui_process::Launch) {
                 });
             }
         });
+
+    // GPUI 已返回；UI 不持有需要落盘的状态。跳过 tokio Runtime 的析构等待
+    // （阻塞池里的 DNS 等任务可能拖很久），保证父进程立即回收子进程。
+    std::process::exit(0);
 }
 
 /// 窗口进程共用的 GPUI 初始化；service 不创建窗口，因此不调用。
