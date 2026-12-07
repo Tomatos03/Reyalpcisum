@@ -1,0 +1,67 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build .deb and publish release
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate tag against workspace version
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)
+          if [ -z "$version" ]; then
+            echo "::error::Cannot read [workspace.package] version from Cargo.toml"
+            exit 1
+          fi
+          if [ "$tag" != "$version" ]; then
+            echo "::error::Tag v$tag does not match Cargo.toml version $version"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang pkg-config dpkg-dev libssl-dev libfontconfig-dev \
+            libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libzstd-dev \
+            libasound2-dev libvulkan1 \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+
+      - name: Build release binary
+        run: cargo build --release -p reyalpcisum-app
+
+      - name: Package .deb
+        run: ./scripts/package-deb.sh "$VERSION"
+
+      - name: Generate checksums
+        run: |
+          cd target/deb
+          sha256sum "reyalpcisum_${VERSION}_amd64.deb" > SHA256SUMS
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            target/deb/reyalpcisum_${{ env.VERSION }}_amd64.deb
+            target/deb/SHA256SUMS

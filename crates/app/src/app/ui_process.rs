@@ -256,6 +256,14 @@ fn apply_event(host: &AppHost, event: ServiceEvent, cx: &mut gpui::AsyncApp) -> 
                 let _ = cx.update(|cx| view.update(cx, |view, cx| view.toggle_like(cx)));
             }
         }
+        ServiceEvent::UpdateStatus { manual, status } => {
+            let view = host.active_view.lock().ok().and_then(|guard| guard.clone());
+            if let Some(view) = view {
+                let _ = cx.update(|cx| {
+                    view.update(cx, |view, cx| view.apply_update_status(manual, status, cx))
+                });
+            }
+        }
         ServiceEvent::Shutdown => return false,
     }
     true

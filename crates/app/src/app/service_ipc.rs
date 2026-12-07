@@ -12,7 +12,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub(crate) const PROTOCOL_VERSION: u32 = 1;
+use super::update::UpdateStatus;
+
+pub(crate) const PROTOCOL_VERSION: u32 = 2;
 /// 单帧上限：歌词/大队列也能放下，同时避免异常长度把内存打满。
 pub(crate) const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 const SOCKET_DIR: &str = "reyalpcisum";
@@ -44,6 +46,8 @@ pub(crate) enum UiCommand {
     SetLyricsConfig(LyricsConfigIpc),
     /// UI 登录/登出/刷新后写入了 cookie，service 需要重新加载会话。
     SyncSession,
+    /// 设置页请求检查更新；网络请求只能由 service 发起。
+    CheckUpdate,
 }
 
 /// 设置页可修改的桌面歌词外观字段；OSD 的位置/锁定等运行时状态仍归 service。
@@ -89,6 +93,11 @@ pub(crate) enum ServiceEvent {
     },
     /// 托盘「加入喜欢」：喜欢列表逻辑在 UI 进程，service 只转发动作。
     ToggleLike,
+    /// 更新检查结果；`manual` 区分设置页点击与启动后台检查。
+    UpdateStatus {
+        manual: bool,
+        status: UpdateStatus,
+    },
     /// service 正在退出，UI 应清理窗口并结束。
     Shutdown,
 }

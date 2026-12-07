@@ -51,7 +51,7 @@ flowchart TB
 - 选择“关闭到托盘”时 UI 进程直接退出，Mesa/LLVM、wgpu、字体映射与全部 GUI 堆由内核回收；托盘再次显示窗口时由 service 重新拉起。
 - 通过 `--settings`、`--token` 等内部参数响应托盘菜单。
 
-IPC 协议版本为 1，单帧上限 8 MiB。socket 目录权限 `0700`、socket 文件权限 `0600`，仅同一用户可连接。
+IPC 协议版本为 2，单帧上限 8 MiB。socket 目录权限 `0700`、socket 文件权限 `0600`，仅同一用户可连接。
 
 ### mv-helper
 
@@ -84,6 +84,7 @@ IPC 协议版本为 1，单帧上限 8 MiB。socket 目录权限 `0700`、socket
 ## 播放与登录流程
 
 - UI 不直接发网络请求；请求先经服务层，再以事件回到视图。
+- 更新检查由 service 在启动后与设置页请求时发起，UI 只显示结果并负责打开 Release 页。
 - `PlayerController` 是播放状态、队列与循环模式的唯一拥有者；`GstreamerPlayer` 只执行播放命令并上报底层事件。
 - MPRIS 只把 D-Bus 方法转成控制器命令，并把控制器事件同步回 D-Bus。
 - 登录支持二维码、手机号与邮箱；cookie 写入 XDG 配置目录的 `cookie.txt`，最小用户资料写入 `session.json`。启动时先展示缓存，再异步校验。
@@ -126,7 +127,7 @@ grep -E 'Rss|Anonymous|Private' /proc/<pid>/smaps_rollup
 
 ## 已知边界
 
-- 未接入 `xdg-desktop-portal`；设置页的“检查更新”和“打开日志目录”目前是占位提示。
+- 未接入 `xdg-desktop-portal`；更新检查只提示并打开 Release 页，不在应用内下载或替换二进制。
 - 桌面歌词仅支持 X11 / XWayland，原生 Wayland 会话下不可用。
 - 运行中会话过期依赖下一次请求兜底，没有定时校验或 301 自动刷新重试。
 - 本项目处于开发阶段，配置与内部接口可能发生破坏性变更。

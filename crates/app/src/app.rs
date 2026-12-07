@@ -45,6 +45,7 @@ pub mod theme;
 mod titlebar;
 mod tray;
 pub(crate) mod ui_process;
+mod update;
 mod views;
 mod volume;
 pub(crate) mod window_rounding;
@@ -102,10 +103,11 @@ use state::{
     FollowTarget, HeartbeatSession, HomeState, LazySection, LibraryState, LikedState, LoginTab,
     NavPage, NavigationState, PlaylistDetailState, ProgressState, QrStatus, ScrollHandles,
     SearchFilter, SearchState, SettingsUiState, SharedState, SquareState, SquareTab, Tasks,
-    ThemeChoice, ToastState, UserDetailState, UserRef, UserTab, ViewState, PLAYLIST_PAGE_SONGS,
-    SEARCH_PAGE_ALBUMS, SEARCH_PAGE_ARTISTS, SEARCH_PAGE_PLAYLISTS, SEARCH_PAGE_SONGS,
-    SEARCH_PAGE_USERS,
+    ThemeChoice, ToastState, UpdateNotice, UserDetailState, UserRef, UserTab, ViewState,
+    PLAYLIST_PAGE_SONGS, SEARCH_PAGE_ALBUMS, SEARCH_PAGE_ARTISTS, SEARCH_PAGE_PLAYLISTS,
+    SEARCH_PAGE_SONGS, SEARCH_PAGE_USERS,
 };
+use update::UpdateStatus;
 
 /// 启动时读取持久化语言；在创建组件与窗口前应用到全局 locale。
 pub(crate) fn initial_locale() -> i18n::LocaleChoice {
@@ -532,6 +534,11 @@ pub struct AppView {
     tasks: Tasks,
     /// 预览提示。
     toast: ToastState,
+    /// 新版本弹窗；淡出期间保留，避免版本号提前变空。
+    update_dialog: Option<UpdateNotice>,
+    update_dialog_open: bool,
+    /// 同一次 UI 连接内自动提示只出现一次；手动检查仍可再次弹窗。
+    update_auto_prompted: bool,
     images: Entity<BoundedImageCache>,
     /// 长寿命宿主保存播放/托盘命令；窗口重建不中断播放。
     host: AppHost,
@@ -1392,6 +1399,8 @@ impl AppView {
                 load_more_on_scroll,
                 audio_quality,
                 close_preference,
+                update_checking: false,
+                update_latest: None,
             },
             sidebar_settled_width: 0.0,
             observed_viewport: window.viewport_size(),
@@ -1412,6 +1421,9 @@ impl AppView {
             host,
             tasks: Tasks::new(),
             toast: ToastState::new(),
+            update_dialog: None,
+            update_dialog_open: false,
+            update_auto_prompted: false,
             _subscriptions: vec![
                 subscription,
                 create_playlist_subscription,
@@ -6127,6 +6139,118 @@ impl AppView {
         cx.notify();
     }
 
+    /// 新版本弹窗：复用确认对话框的排版与淡入淡出。
+    fn render_update_dialog(&self, progress: f32, cx: &mut Context<Self>) -> AnyElement {
+        let Some(notice) = self.update_dialog.clone() else {
+            return div().into_any_element();
+        };
+        let later = dialog::dialog_button(
+            cx,
+            "update-remind-later",
+            t!("settings.remind_later"),
+            dialog::DialogAction::Cancel,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.dismiss_update_dialog(cx)));
+        let url = notice.url.clone();
+        let view_update = dialog::dialog_button(
+            cx,
+            "update-view-release",
+            t!("settings.view_update"),
+            dialog::DialogAction::Primary,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.open_url(&url);
+            this.dismiss_update_dialog(cx);
+        }));
+        let latest = format!("v{}", notice.version);
+        dialog::confirm_dialog(
+            t!("settings.update_dialog_title"),
+            t!("settings.update_dialog_message", version = latest),
+            later,
+            view_update,
+            progress,
+        )
+    }
+
+    /// 关闭弹窗但保留 `update_dialog`，让淡出期间仍能读到版本号。
+    fn dismiss_update_dialog(&mut self, cx: &mut Context<Self>) {
+        self.update_dialog_open = false;
+        cx.notify();
+    }
+
+    /// 设置页“检查更新”：只向 service 发命令，不在 UI 进程发网络请求。
+    pub(super) fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        if self.settings_ui.update_checking {
+            return;
+        }
+        if !self.host.check_updates() {
+            self.show_preview_toast(t!("settings.update_failed").to_string(), cx);
+            return;
+        }
+        self.settings_ui.update_checking = true;
+        cx.notify();
+    }
+
+    /// service 回传的检查结果；手动结果必须给用户反馈，自动结果保持静默。
+    pub(super) fn apply_update_status(
+        &mut self,
+        manual: bool,
+        status: UpdateStatus,
+        cx: &mut Context<Self>,
+    ) {
+        match status {
+            UpdateStatus::Available { latest, url, .. } => {
+                let notice = UpdateNotice {
+                    version: latest,
+                    url,
+                };
+                self.settings_ui.update_latest = Some(notice.clone());
+                if manual {
+                    self.settings_ui.update_checking = false;
+                    self.update_dialog = Some(notice);
+                    self.update_dialog_open = true;
+                    self.update_auto_prompted = true;
+                } else if !self.update_auto_prompted {
+                    // 同一次 UI 连接内自动提示只出现一次；设置页入口继续保留。
+                    self.update_auto_prompted = true;
+                    self.update_dialog = Some(notice);
+                    self.update_dialog_open = true;
+                }
+            }
+            UpdateStatus::UpToDate { .. } => {
+                if manual {
+                    self.settings_ui.update_checking = false;
+                    self.settings_ui.update_latest = None;
+                    self.update_dialog_open = false;
+                    self.show_preview_toast(t!("settings.up_to_date").to_string(), cx);
+                }
+            }
+            UpdateStatus::NoRelease { .. } => {
+                if manual {
+                    self.settings_ui.update_checking = false;
+                    self.show_preview_toast(t!("settings.no_release").to_string(), cx);
+                }
+            }
+            UpdateStatus::Failed { message, .. } => {
+                if manual {
+                    self.settings_ui.update_checking = false;
+                    // 网络错误可能带很长的 URL；toast 只保留一小段原因。
+                    let detail: String = message.chars().take(80).collect();
+                    let truncated = detail.chars().count() < message.chars().count();
+                    let text = if detail.is_empty() {
+                        t!("settings.update_failed").to_string()
+                    } else if truncated {
+                        format!("{}: {detail}…", t!("settings.update_failed"))
+                    } else {
+                        format!("{}: {detail}", t!("settings.update_failed"))
+                    };
+                    self.show_preview_toast(text, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn toggle_user_menu(&mut self, cx: &mut Context<Self>) {
         self.auth.user_menu_open = !self.auth.user_menu_open;
         cx.notify();
@@ -7366,6 +7490,23 @@ impl Render for AppView {
             window,
             cx,
         );
+        // 新版本弹窗与确认弹窗使用同一动效；淡出期间保留 notice。
+        let update_dialog_open = transition(
+            ("dialog-update", "open"),
+            if self.update_dialog_open {
+                1.0_f32
+            } else {
+                0.0_f32
+            },
+            Transition::new(Duration::from_millis(220)).easing(Easing::CubicBezier {
+                x1: 0.25,
+                y1: 0.1,
+                x2: 0.25,
+                y2: 1.0,
+            }),
+            window,
+            cx,
+        );
 
         // 沉浸页完全展开后，把背后的常规界面透明化：覆盖层圆角的抗锯齿
         // 不再叠在浅色标题栏/播放条上，四角就不会出现白边。
@@ -7509,6 +7650,9 @@ impl Render for AppView {
             })
             .when(confirm_dialog_open > 0.0, |el| {
                 el.child(self.render_logout_confirm_dialog(confirm_dialog_open, cx))
+            })
+            .when(update_dialog_open > 0.0, |el| {
+                el.child(self.render_update_dialog(update_dialog_open, cx))
             })
             .when_some(toast, |el, toast| el.child(toast))
             .child(smooth_scroll::capture_layer(

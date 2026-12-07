@@ -367,6 +367,15 @@ impl AppHost {
         }
     }
 
+    /// 设置页请求更新检查：只有 UI 子进程有 IPC 写端，service 不直接调用。
+    pub fn check_updates(&self) -> bool {
+        let Some(ipc) = &self.ipc else {
+            return false;
+        };
+        ipc.send(UiCommand::CheckUpdate);
+        true
+    }
+
     /// 收藏状态写入：UI 进程把最终值同步给 service 的托盘与 OSD。
     pub fn set_liked(&self, liked: bool) {
         reyalpcisum_desktop_lyrics::set_liked(liked);

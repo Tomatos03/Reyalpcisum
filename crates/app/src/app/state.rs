@@ -669,6 +669,13 @@ impl ToastState {
     }
 }
 
+/// 已知的新版本；设置页版本行与“查看更新”入口共用。
+#[derive(Clone, Debug)]
+pub(super) struct UpdateNotice {
+    pub(super) version: String,
+    pub(super) url: String,
+}
+
 /// 设置页跨帧持有的全部交互状态与已应用的偏好。
 ///
 /// 只影响“外观与加载偏好”，不参与账号失效；`settings_store.rs` 仍是唯一
@@ -710,6 +717,10 @@ pub(super) struct SettingsUiState {
     /// 播放音质；影响后续单曲播放地址请求。
     pub(super) audio_quality: AudioQuality,
     pub(super) close_preference: CloseAction,
+    /// 手动检查进行中：按钮显示“正在检查…”并禁用，防止重复点击。
+    pub(super) update_checking: bool,
+    /// 已知可用更新；None 表示当前没有可提示的新版本。
+    pub(super) update_latest: Option<UpdateNotice>,
 }
 
 /// 登录会话与登录页表单的全部状态。

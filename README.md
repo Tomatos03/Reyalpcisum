@@ -29,7 +29,25 @@
 
 ## 📦 安装
 
-### 环境要求
+### GitHub Releases（推荐）
+
+从 [Releases](https://github.com/Tomatos03/Reyalpcisum/releases) 下载最新的 `.deb`：
+
+```sh
+sudo apt install ./reyalpcisum_<version>_amd64.deb
+```
+
+卸载：
+
+```sh
+sudo apt remove reyalpcisum
+```
+
+预编译包目前只提供 `amd64` 架构，构建环境为 Ubuntu 24.04（需要 glibc 2.39 或更新版本）；更新检查会跳转到对应的 Release 页面，不在应用内自动下载或替换二进制。
+
+### 从源码构建
+
+#### 环境要求
 
 - Linux，Wayland 或 X11 会话
 - Rust stable（建议使用 [rustup](https://rustup.rs)）
@@ -62,7 +80,7 @@ gst-inspect-1.0 appsink
 
 其他发行版请安装等价的开发包与 GStreamer 插件。
 
-### 构建并安装
+#### 构建并安装
 
 ```sh
 git clone https://github.com/Tomatos03/Reyalpcisum.git
@@ -87,7 +105,7 @@ sudo ./install.sh --system
 sudo ./install.sh --system --uninstall
 ```
 
-### 启动
+#### 启动
 
 ```sh
 reyalpcisum
@@ -140,7 +158,7 @@ assets/         图标、托盘图标、桌面项与 D-Bus service
 ## ⚠️ 已知限制
 
 - 仅支持 Linux；桌面歌词依赖 X11/XWayland，原生 Wayland 会话下不可用。
-- 暂无预编译发行包，需要从源码构建。
+- 预编译包仅提供 `amd64` 架构，构建环境为 Ubuntu 24.04（需要 glibc 2.39 或更新版本）。
 - 非官方客户端，接口可能随网易云服务调整而失效。
 
 ## ⚠️ 免责声明

@@ -22,9 +22,12 @@ use super::service_ipc::{
     self, PlayerStateIpc, ProgressIpc, ServiceEvent, UiCommand, PROTOCOL_VERSION,
 };
 use super::state::PlayerSnapshot;
+use super::update::{self, UpdateStatus};
 
 const STATE_TICK: Duration = Duration::from_millis(50);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
+/// 启动后只做一次静默检查；不轮询，避免给 GitHub 和 service 制造持续负载。
+const AUTO_UPDATE_DELAY: Duration = Duration::from_secs(8);
 
 /// 启动 service 侧的 IPC bridge 与 socket server，并拉起首个 UI 子进程。
 /// 调用后不阻塞 GPUI 主循环。
@@ -65,7 +68,8 @@ pub(crate) fn start(
     );
 
     let (control_tx, control_rx) = mpsc::unbounded_channel();
-    spawn_control_task(cx, host.clone(), control_rx);
+    spawn_control_task(cx, host.clone(), Arc::clone(&ui), control_rx);
+    spawn_auto_update_check(Arc::clone(&ui));
     spawn_memory_log(cx);
 
     let Some(path) = service_ipc::socket_path() else {
@@ -112,6 +116,15 @@ fn spawn_memory_log(cx: &mut App) {
         super::perf::log_memory("service");
     });
     task.detach();
+}
+
+/// 启动后延迟检查一次；只有新版本才会被记录并推送给当前 UI。
+fn spawn_auto_update_check(ui: Arc<UiSupervisor>) {
+    runtime::handle().spawn(async move {
+        tokio::time::sleep(AUTO_UPDATE_DELAY).await;
+        let status = update::check().await;
+        ui.report_update(false, status);
+    });
 }
 
 fn spawn_state_bridge(
@@ -183,6 +196,7 @@ fn spawn_state_bridge(
 fn spawn_control_task(
     cx: &mut App,
     host: AppHost,
+    ui: Arc<UiSupervisor>,
     mut control_rx: mpsc::UnboundedReceiver<UiCommand>,
 ) {
     let task = cx.spawn(async move |cx| {
@@ -232,6 +246,15 @@ fn spawn_control_task(
                     );
                 }
                 UiCommand::SyncSession => sync_session(&host),
+                UiCommand::CheckUpdate => {
+                    // 网络请求在 tokio worker 上完成，结果仍回到 service 的
+                    // supervisor；UI 只等 IPC 事件，不被请求阻塞。
+                    let ui = Arc::clone(&ui);
+                    runtime::handle().spawn(async move {
+                        let status = update::check().await;
+                        ui.report_update(true, status);
+                    });
+                }
                 UiCommand::Quit => {
                     let _ = cx.update(|cx| host.quit(cx));
                     break;
@@ -318,6 +341,8 @@ struct SupervisorInner {
     pending_activate: Mutex<Option<(Option<String>, bool)>>,
     /// 第二实例的 D-Bus ack：窗口 Ready 后才回复。
     pending_ack: Mutex<Option<oneshot::Sender<()>>>,
+    /// 已知可用更新；UI 尚未连接或窗口尚未创建时先留在这里。
+    update_notice: Mutex<Option<UpdateStatus>>,
     next_connection: AtomicU64,
     next_child: AtomicU64,
     launching: AtomicBool,
@@ -416,6 +441,29 @@ impl UiSupervisor {
         sender.send(event).is_ok()
     }
 
+    /// 记录检查结果：只缓存“可用更新”；手动检查为“已是最新”时清掉缓存，
+    /// 自动检查不覆盖/清掉已知的新版本；失败/暂无发布保留缓存。没有 UI 时只写缓存。
+    fn report_update(&self, manual: bool, status: UpdateStatus) {
+        match &status {
+            UpdateStatus::Available { .. } => {
+                if let Ok(mut notice) = self.inner.update_notice.lock() {
+                    *notice = Some(status.clone());
+                }
+            }
+            // 只有手动检查是用户刚发起的权威结果；自动检查可能早于手动
+            // 请求返回，不能用它的旧 UpToDate 清掉刚发现的可用更新。
+            UpdateStatus::UpToDate { .. } => {
+                if manual {
+                    if let Ok(mut notice) = self.inner.update_notice.lock() {
+                        *notice = None;
+                    }
+                }
+            }
+            UpdateStatus::NoRelease { .. } | UpdateStatus::Failed { .. } => {}
+        }
+        self.send_event(ServiceEvent::UpdateStatus { manual, status });
+    }
+
     fn attach(&self, sender: mpsc::UnboundedSender<ServiceEvent>) -> u64 {
         let id = self.inner.next_connection.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut events) = self.inner.events.lock() {
@@ -432,6 +480,20 @@ impl UiSupervisor {
             self.send_event(ServiceEvent::Activate {
                 token,
                 open_settings,
+            });
+        }
+        // 更新检查可能早于 UI 连接完成；缓存中的新版本在这里补发。
+        // 事件先进入 channel，ui_session 写完 Snapshot 后才开始消费。
+        let notice = self
+            .inner
+            .update_notice
+            .lock()
+            .ok()
+            .and_then(|notice| notice.clone());
+        if let Some(status) = notice {
+            self.send_event(ServiceEvent::UpdateStatus {
+                manual: false,
+                status,
             });
         }
         id

@@ -22,6 +22,7 @@ use gpui::{
 use super::super::i18n;
 use super::super::metrics as m;
 use super::super::settings_store::{AUTOPLAY_QUEUE_KEY, DESKTOP_LYRICS_ON_START_KEY};
+use super::super::update;
 use super::super::AppView;
 use gpui::px;
 
@@ -190,11 +191,37 @@ impl AppView {
             .w(px(150.0))
             .into_any_element();
 
-        let check_update = SoftButton::new("settings-check-update", t!("settings.check_updates"))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.show_preview_toast(t!("settings.up_to_date").to_string(), cx);
-            }))
+        let check_label = if self.settings_ui.update_checking {
+            t!("settings.checking_updates")
+        } else {
+            t!("settings.check_updates")
+        };
+        let check_update = SoftButton::new("settings-check-update", check_label)
+            .disabled(self.settings_ui.update_checking)
+            .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(cx)))
             .into_any_element();
+        // 已知新版本时版本行变成“当前 → 最新”，并提供直接打开 Release 页的入口。
+        let (version_description, version_control): (String, AnyElement) = if let Some(notice) =
+            self.settings_ui.update_latest.clone()
+        {
+            let url = notice.url;
+            let view_update = SoftButton::new("settings-view-update", t!("settings.view_update"))
+                .primary(true)
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.open_url(&url);
+                }))
+                .into_any_element();
+            (
+                format!("v{} → v{}", update::CURRENT_VERSION, notice.version),
+                h_flex()
+                    .gap(px(8.0))
+                    .child(view_update)
+                    .child(check_update)
+                    .into_any_element(),
+            )
+        } else {
+            (format!("v{}", update::CURRENT_VERSION), check_update)
+        };
         let open_logs = SoftButton::new("settings-open-logs", t!("common.open"))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.show_preview_toast(t!("settings.logs_folder_toast").to_string(), cx);
@@ -359,7 +386,12 @@ impl AppView {
             ),
         ];
         let about_rows: Vec<AnyElement> = vec![
-            setting_row(cx, &t!("settings.version"), "v0.1.0", check_update),
+            setting_row(
+                cx,
+                &t!("settings.version"),
+                &version_description,
+                version_control,
+            ),
             setting_row(
                 cx,
                 &t!("settings.logs_folder"),

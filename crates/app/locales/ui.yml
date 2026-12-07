@@ -184,6 +184,27 @@ settings.check_updates:
 settings.up_to_date:
   en: You are up to date
   zh-CN: 已是最新版本
+settings.checking_updates:
+  en: Checking…
+  zh-CN: 正在检查…
+settings.view_update:
+  en: View update
+  zh-CN: 查看更新
+settings.no_release:
+  en: No releases available yet
+  zh-CN: 暂无可用的发布版本
+settings.update_failed:
+  en: Update check failed
+  zh-CN: 检查更新失败
+settings.update_dialog_title:
+  en: New version available
+  zh-CN: 发现新版本
+settings.update_dialog_message:
+  en: Version %{version} is available. Open the release page to see the details.
+  zh-CN: 新版本 %{version} 已发布，是否前往 Release 页面查看？
+settings.remind_later:
+  en: Later
+  zh-CN: 稍后
 settings.logs_folder_toast:
   en: Open the logs folder in your file manager
   zh-CN: 在文件管理器中打开日志目录
