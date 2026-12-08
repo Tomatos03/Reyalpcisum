@@ -17,10 +17,10 @@ use tokio::time::timeout;
 
 use super::ipc::{self, PROTOCOL_VERSION};
 use super::protocol::service_ui::{PlayerStateIpc, ProgressIpc, ServiceCommand, UiCommand};
-use crate::app::host::AppHost;
-use crate::app::runtime;
-use crate::app::state::PlayerSnapshot;
-use crate::app::update::{self, UpdateStatus};
+use crate::host::AppHost;
+use crate::runtime;
+use crate::state::PlayerSnapshot;
+use crate::update::{self, UpdateStatus};
 
 const STATE_TICK: Duration = Duration::from_millis(50);
 const VERSION_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -137,13 +137,13 @@ pub(crate) fn start(
 }
 
 fn spawn_memory_log(cx: &mut App) {
-    if !crate::app::perf::enabled() {
+    if !crate::perf::enabled() {
         return;
     }
     // 关闭到托盘后 service 仍在运行；5 秒一次足够观察稳定态，不制造高频唤醒。
     let task = cx.spawn(async move |cx| loop {
         cx.background_executor().timer(Duration::from_secs(5)).await;
-        crate::app::perf::log_memory("service");
+        crate::perf::log_memory("service");
     });
     task.detach();
 }
@@ -247,9 +247,9 @@ fn spawn_control_task(
                 }
                 UiCommand::SetTrayTheme(dark) => host.tray_set_theme(dark),
                 UiCommand::SetLocale(code) => {
-                    let choice = crate::app::i18n::LocaleChoice::from_code(&code);
+                    let choice = crate::i18n::LocaleChoice::from_code(&code);
                     let _ = cx.update(|cx| {
-                        crate::app::i18n::switch(choice, cx);
+                        crate::i18n::switch(choice, cx);
                         host.tray_refresh_labels();
                     });
                 }

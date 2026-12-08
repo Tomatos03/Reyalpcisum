@@ -1,0 +1,1313 @@
+//! 搜索页视图。
+
+use std::ops::Range;
+use std::rc::Rc;
+
+use rust_i18n::t;
+
+use gpui::base::{h_flex, StyledExt as _, VirtualListScrollHandle};
+use gpui::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
+use gpui::component::ActiveTheme;
+use gpui::prelude::FluentBuilder as _;
+use gpui::rgb;
+
+use gpui::{
+    div, img, AnyElement, Context, ElementId, Entity, FontWeight, Hsla, InteractiveElement as _,
+    IntoElement, MouseButton, ObjectFit, ParentElement as _, Pixels, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
+};
+
+use reyalpcisum_core::library::model::Song as CoreSong;
+use reyalpcisum_core::service::catalog::{CatalogAlbum, CatalogPlaylist};
+use reyalpcisum_core::service::dto::{
+    SearchAlbum as CoreSearchAlbum, SearchPlaylist as CoreSearchPlaylist,
+};
+
+use crate::image_cache::BoundedImageCache;
+
+// 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
+use super::super::metrics as m;
+use super::super::smooth_scroll::SmoothScroll;
+use super::super::state::{
+    format_duration, ArtistRef, CollectionKind, FollowTarget, NavPage, SearchFilter, UserRef,
+};
+use super::super::{AppView, SearchStatus};
+use gpui::px;
+
+use crate::component::*;
+use crate::component::{FollowState, ProfileCard};
+
+impl AppView {
+    pub(super) fn render_search_page(
+        &self,
+        layout: &m::Layout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let small = layout.small;
+        let cover_grid = layout.cover_grid(m::PAGE_MAX_WIDTH);
+        // 歌手/用户资料卡共用同一套几何，行高必须与组件实际高度一致。
+        let profile_content_width = layout.content_width_capped(m::PAGE_MAX_WIDTH);
+        let profile_columns = m::profile_columns(profile_content_width);
+        let profile_card_width = m::profile_card_width(profile_content_width, profile_columns);
+        let profile_avatar_size = m::profile_avatar_size(small, profile_card_width);
+        let profile_row_height = m::profile_card_row_height(small, profile_card_width);
+        // 视图模型只在搜索结果变化时转换一次；翻页后已加载数量变化也会失效。
+        let mut cache = self.search.song_views.borrow_mut();
+        let songs = match cache.as_ref() {
+            Some((revision, len, data))
+                if *revision == self.search.revision && *len == self.search.songs.len() =>
+            {
+                data.clone()
+            }
+            _ => {
+                let data = Rc::new(
+                    self.search
+                        .songs
+                        .iter()
+                        .map(search_song_view)
+                        .collect::<Vec<_>>(),
+                );
+                *cache = Some((self.search.revision, self.search.songs.len(), data.clone()));
+                data
+            }
+        };
+        drop(cache);
+        let song_total = self.search.song_count as usize;
+        let album_total = self.search.album_count as usize;
+        let artist_total = self.search.artist_count as usize;
+        let playlist_total = self.search.playlist_count as usize;
+        let user_total = self.search.user_count as usize;
+
+        let songs_empty = songs.is_empty();
+        let albums_empty = self.search.albums.is_empty();
+        let artists_empty = self.search.artists.is_empty();
+        let playlists_empty = self.search.playlists.is_empty();
+        let users_empty = self.search.users.is_empty();
+        let no_results =
+            songs_empty && albums_empty && artists_empty && playlists_empty && users_empty;
+        let current_empty = match self.search.filter {
+            SearchFilter::All => false,
+            SearchFilter::Songs => songs_empty,
+            SearchFilter::Albums => albums_empty,
+            SearchFilter::Artists => artists_empty,
+            SearchFilter::Playlists => playlists_empty,
+            SearchFilter::Users => users_empty,
+        };
+
+        let title = if self.search.query.trim().is_empty() {
+            t!("search.results").to_string()
+        } else {
+            t!("search.results_for", query = self.search.query.as_str()).to_string()
+        };
+        let empty_hint = if self.search.query.trim().is_empty() {
+            t!("search.hint").to_string()
+        } else {
+            t!("search.no_results_hint").to_string()
+        };
+        let summary =
+            (matches!(self.search.status, SearchStatus::Idle) && !no_results).then(|| {
+                t!(
+                    "search.results_summary",
+                    songs = self.search.song_count,
+                    albums = self.search.album_count,
+                    artists = self.search.artist_count,
+                    playlists = self.search.playlist_count,
+                    users = self.search.user_count
+                )
+                .to_string()
+            });
+
+        let tab = |cx: &mut Context<Self>,
+                   _window: &mut Window,
+                   id: &'static str,
+                   label: &str,
+                   filter: SearchFilter| {
+            PillButton::new(id, label)
+                .active(self.search.filter == filter)
+                .padding_x(12.0)
+                .text_size(11.0)
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    if this.search.filter == filter {
+                        return;
+                    }
+                    this.search.filter = filter;
+                    // 切换结果区后旧的“已到底”提示不再适用。
+                    this.search.song_end_notice = false;
+                    this.search.album_end_notice = false;
+                    this.search.artist_end_notice = false;
+                    this.search.playlist_end_notice = false;
+                    this.search.user_end_notice = false;
+                    if let Some(view) = this
+                        .navigation
+                        .view_history
+                        .get_mut(this.navigation.history_index)
+                    {
+                        if view.nav == NavPage::Search {
+                            view.filter = filter;
+                        }
+                    }
+                    // 单曲结果由虚拟列表的可见区间推进游标，其余区块走各自的分页。
+                    cx.notify();
+                }))
+        };
+
+        let mut body = div()
+            .v_flex()
+            .w_full()
+            .gap(px(0.0))
+            .child(
+                heading(
+                    cx,
+                    layout,
+                    Some(&t!("search.title")),
+                    &title,
+                    summary.as_deref(),
+                    None,
+                )
+                .into_any_element(),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(7.0))
+                    .mb(px(20.0))
+                    .child(tab(
+                        cx,
+                        window,
+                        "search-tab-all",
+                        &t!("search.filter_all"),
+                        SearchFilter::All,
+                    ))
+                    .child(tab(
+                        cx,
+                        window,
+                        "search-tab-songs",
+                        &t!("nav.songs"),
+                        SearchFilter::Songs,
+                    ))
+                    .child(tab(
+                        cx,
+                        window,
+                        "search-tab-albums",
+                        &t!("nav.albums"),
+                        SearchFilter::Albums,
+                    ))
+                    .child(tab(
+                        cx,
+                        window,
+                        "search-tab-artists",
+                        &t!("search.filter_artists"),
+                        SearchFilter::Artists,
+                    ))
+                    .child(tab(
+                        cx,
+                        window,
+                        "search-tab-playlists",
+                        &t!("search.filter_playlists"),
+                        SearchFilter::Playlists,
+                    ))
+                    .child(tab(
+                        cx,
+                        window,
+                        "search-tab-users",
+                        &t!("search.filter_users"),
+                        SearchFilter::Users,
+                    )),
+            );
+
+        if matches!(self.search.status, SearchStatus::Loading) {
+            return body.child(content_skeleton(
+                cx,
+                ContentSkeleton::Songs { rows: 5, small },
+                &t!("search.searching"),
+            ));
+        }
+
+        if let SearchStatus::Failed(error) = &self.search.status {
+            let retry = link_button(cx, "search-retry", &t!("common.retry"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let query = this.search.query.clone();
+                    this.start_search(query, cx);
+                }))
+                .into_any_element();
+            return body.child(content_error_state(cx, error, Some(retry)));
+        }
+
+        if no_results || current_empty {
+            return body.child(content_empty_state(
+                cx,
+                "⌕",
+                &t!("search.no_results"),
+                &empty_hint,
+                None,
+            ));
+        }
+
+        if matches!(self.search.filter, SearchFilter::All | SearchFilter::Songs) && !songs_empty {
+            let limit = self.search.song_cursor.min(songs.len());
+            let rows = windowed_search_song_list(
+                self,
+                cx,
+                &self.smooth_scroll,
+                window,
+                songs.clone(),
+                limit,
+                self.scroll.search_song_scroll.clone(),
+                layout.compact_song_rows(),
+            );
+            let show_song_end = self.search.song_end_notice && !songs.is_empty();
+            let song_section = div()
+                .mb(px(28.0))
+                .v_flex()
+                .child(search_result_heading(cx, &t!("nav.songs"), song_total))
+                .child(song_head(small, false))
+                .child(rows)
+                .when(show_song_end, |el| {
+                    el.child(load_more_end_row(&t!("load_more.end")))
+                })
+                .when(
+                    !show_song_end
+                        && self.use_button_load()
+                        && self.search_can_advance(Some(SearchFilter::Songs)),
+                    |el| {
+                        el.child(load_more_row(
+                            load_more_button(
+                                "search-songs-load-more",
+                                self.search.song_more_loading,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.load_more_search(SearchFilter::Songs, cx)
+                            })),
+                        ))
+                    },
+                );
+            body = body.child(song_section);
+        }
+
+        if matches!(self.search.filter, SearchFilter::All | SearchFilter::Albums) && !albums_empty {
+            // 只转换当前游标截断后的专辑；缓存键含 revision/展示数量/已加载数量。
+            let album_loaded = self.search.albums.len();
+            let album_visible_count = self.search.album_cursor.min(album_loaded);
+            let album_views = {
+                let mut cache = self.search.album_views.borrow_mut();
+                match cached_search_album_views(
+                    &*cache,
+                    self.search.revision,
+                    album_visible_count,
+                    album_loaded,
+                ) {
+                    Some(views) => views,
+                    None => {
+                        let views = Rc::new(
+                            self.search
+                                .albums
+                                .iter()
+                                .take(album_visible_count)
+                                .map(search_album_view)
+                                .collect::<Vec<_>>(),
+                        );
+                        *cache = Some((
+                            self.search.revision,
+                            album_visible_count,
+                            album_loaded,
+                            views.clone(),
+                        ));
+                        views
+                    }
+                }
+            };
+            let show_album_end = self.search.album_end_notice && !self.search.albums.is_empty();
+            let album_section = div()
+                .mb(px(28.0))
+                .v_flex()
+                .child(search_result_heading(cx, &t!("nav.albums"), album_total))
+                .child(windowed_search_album_grid(
+                    self,
+                    cx,
+                    &self.smooth_scroll,
+                    window,
+                    cover_grid.columns,
+                    cover_grid.card_width,
+                    album_views,
+                    self.scroll.search_album_scroll.clone(),
+                ))
+                .when(show_album_end, |el| {
+                    el.child(load_more_end_row(&t!("load_more.end")))
+                })
+                .when(
+                    !show_album_end
+                        && self.use_button_load()
+                        && self.search_can_advance(Some(SearchFilter::Albums)),
+                    |el| {
+                        el.child(load_more_row(
+                            load_more_button(
+                                "search-albums-load-more",
+                                self.search.album_more_loading,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.load_more_search(SearchFilter::Albums, cx)
+                            })),
+                        ))
+                    },
+                );
+            body = body.child(album_section);
+        }
+
+        if matches!(
+            self.search.filter,
+            SearchFilter::All | SearchFilter::Artists
+        ) && !artists_empty
+        {
+            let artist_loaded = self.search.artists.len();
+            let artist_visible_count = self.search.artist_cursor.min(artist_loaded);
+            let show_artist_end = self.search.artist_end_notice && !self.search.artists.is_empty();
+            let artist_section = div()
+                .mb(px(28.0))
+                .v_flex()
+                .child(search_result_heading(
+                    cx,
+                    &t!("search.filter_artists"),
+                    artist_total,
+                ))
+                .child(windowed_search_artist_grid(
+                    self,
+                    cx,
+                    &self.smooth_scroll,
+                    window,
+                    profile_columns,
+                    profile_card_width,
+                    profile_avatar_size,
+                    profile_row_height,
+                    artist_visible_count,
+                    self.scroll.search_artist_scroll.clone(),
+                ))
+                .when(show_artist_end, |el| {
+                    el.child(load_more_end_row(&t!("load_more.end")))
+                })
+                .when(
+                    !show_artist_end
+                        && self.use_button_load()
+                        && self.search_can_advance(Some(SearchFilter::Artists)),
+                    |el| {
+                        el.child(load_more_row(
+                            load_more_button(
+                                "search-artists-load-more",
+                                self.search.artist_more_loading,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.load_more_search(SearchFilter::Artists, cx)
+                            })),
+                        ))
+                    },
+                );
+            body = body.child(artist_section);
+        }
+
+        if matches!(
+            self.search.filter,
+            SearchFilter::All | SearchFilter::Playlists
+        ) && !playlists_empty
+        {
+            // 歌单需要先转换成共享卡片模型；缓存键与专辑区块保持一致。
+            let playlist_loaded = self.search.playlists.len();
+            let playlist_visible_count = self.search.playlist_cursor.min(playlist_loaded);
+            let playlist_views = {
+                let mut cache = self.search.playlist_views.borrow_mut();
+                match cached_search_playlist_views(
+                    &*cache,
+                    self.search.revision,
+                    playlist_visible_count,
+                    playlist_loaded,
+                ) {
+                    Some(views) => views,
+                    None => {
+                        let views = Rc::new(
+                            self.search
+                                .playlists
+                                .iter()
+                                .take(playlist_visible_count)
+                                .map(search_playlist_view)
+                                .collect::<Vec<_>>(),
+                        );
+                        *cache = Some((
+                            self.search.revision,
+                            playlist_visible_count,
+                            playlist_loaded,
+                            views.clone(),
+                        ));
+                        views
+                    }
+                }
+            };
+            let show_playlist_end =
+                self.search.playlist_end_notice && !self.search.playlists.is_empty();
+            let playlist_section = div()
+                .mb(px(28.0))
+                .v_flex()
+                .child(search_result_heading(
+                    cx,
+                    &t!("search.filter_playlists"),
+                    playlist_total,
+                ))
+                .child(windowed_search_playlist_grid(
+                    self,
+                    cx,
+                    &self.smooth_scroll,
+                    window,
+                    cover_grid.columns,
+                    cover_grid.card_width,
+                    playlist_views,
+                    self.scroll.search_playlist_scroll.clone(),
+                ))
+                .when(show_playlist_end, |el| {
+                    el.child(load_more_end_row(&t!("load_more.end")))
+                })
+                .when(
+                    !show_playlist_end
+                        && self.use_button_load()
+                        && self.search_can_advance(Some(SearchFilter::Playlists)),
+                    |el| {
+                        el.child(load_more_row(
+                            load_more_button(
+                                "search-playlists-load-more",
+                                self.search.playlist_more_loading,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.load_more_search(SearchFilter::Playlists, cx)
+                            })),
+                        ))
+                    },
+                );
+            body = body.child(playlist_section);
+        }
+
+        if matches!(self.search.filter, SearchFilter::All | SearchFilter::Users) && !users_empty {
+            let user_loaded = self.search.users.len();
+            let user_visible_count = self.search.user_cursor.min(user_loaded);
+            let user_rows = windowed_search_user_grid(
+                self,
+                cx,
+                &self.smooth_scroll,
+                window,
+                profile_columns,
+                profile_card_width,
+                profile_avatar_size,
+                profile_row_height,
+                user_visible_count,
+                self.scroll.search_user_scroll.clone(),
+            );
+            let show_user_end = self.search.user_end_notice && !self.search.users.is_empty();
+            let user_section = div()
+                .mb(px(28.0))
+                .v_flex()
+                .child(search_result_heading(
+                    cx,
+                    &t!("search.filter_users"),
+                    user_total,
+                ))
+                .child(user_rows)
+                .when(show_user_end, |el| {
+                    el.child(load_more_end_row(&t!("load_more.end")))
+                })
+                .when(
+                    !show_user_end
+                        && self.use_button_load()
+                        && self.search_can_advance(Some(SearchFilter::Users)),
+                    |el| {
+                        el.child(load_more_row(
+                            load_more_button(
+                                "search-users-load-more",
+                                self.search.user_more_loading,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.load_more_search(SearchFilter::Users, cx)
+                            })),
+                        ))
+                    },
+                );
+            body = body.child(user_section);
+        }
+
+        body
+    }
+}
+
+pub(crate) struct SearchSong {
+    id: u64,
+    title: SharedString,
+    artist: SharedString,
+    artist_id: Option<u64>,
+    album: SharedString,
+    published: SharedString,
+    thumbnail_url: Option<SharedString>,
+    duration: SharedString,
+    mark: SharedString,
+    color: Hsla,
+}
+
+/// 用 ID 派生一个稳定的单色封面占位，避免为真实结果编造封面色值。
+fn cover_color(id: u64) -> Hsla {
+    const COLORS: [u32; 4] = [0x303035, 0x45454B, 0x5A5A61, 0x77777E];
+    let index = (id % COLORS.len() as u64) as usize;
+    Hsla::from(rgb(COLORS[index]))
+}
+
+fn cover_mark(text: &str, fallback: char, suffix: &str) -> String {
+    let initial = text
+        .chars()
+        .find(|c| !c.is_whitespace())
+        .unwrap_or(fallback)
+        .to_uppercase()
+        .next()
+        .unwrap_or(fallback);
+    format!("{initial}{suffix}")
+}
+
+/// 把接口返回的 Unix 毫秒转为 `YYYY-MM-DD`，不引入额外日期依赖。
+fn format_publish_date(millis: Option<u64>) -> String {
+    let Some(millis) = millis.filter(|value| *value > 0) else {
+        return "—".to_string();
+    };
+    let days = (millis / 86_400_000) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    format!(
+        "{:04}-{:02}-{:02}",
+        year + i64::from(month <= 2),
+        month,
+        day
+    )
+}
+
+fn search_song_view(song: &CoreSong) -> SearchSong {
+    let title = song.title().to_string();
+    SearchSong {
+        id: song.id(),
+        mark: cover_mark(&title, '♪', "").into(),
+        color: cover_color(song.id()),
+        title: title.clone().into(),
+        artist: song.artist().into(),
+        artist_id: song.artist_id(),
+        album: if song.album().is_empty() {
+            "—".into()
+        } else {
+            song.album().into()
+        },
+        published: format_publish_date(song.publish_time_ms()).into(),
+        // 保留空串为 Some("")，与原来的缩略图回退行为一致。
+        thumbnail_url: song
+            .cover_url()
+            .map(crate::image_url::row)
+            .map(SharedString::from),
+        duration: format_duration(song.duration()).into(),
+    }
+}
+
+type SearchAlbumViews = Rc<Vec<CatalogAlbum>>;
+
+/// 搜索结果直接转成共享卡片使用的专辑模型，封面只传原始 URL，
+/// 缩略尺寸由共享卡片统一请求。
+fn search_album_view(album: &CoreSearchAlbum) -> CatalogAlbum {
+    CatalogAlbum {
+        id: album.id,
+        name: album.name.clone(),
+        artist: album.artist.name.clone(),
+        artist_id: album.artist.id,
+        cover_url: album.cover_url.clone().unwrap_or_default(),
+        track_count: album.track_count,
+    }
+}
+
+/// 缓存键只由 revision、当前展示数量与已加载数量组成；任一变化都必须重建。
+fn cached_search_album_views(
+    cache: &Option<(u64, usize, usize, SearchAlbumViews)>,
+    revision: u64,
+    count: usize,
+    loaded: usize,
+) -> Option<SearchAlbumViews> {
+    match cache {
+        Some((cached_revision, cached_count, cached_loaded, views))
+            if *cached_revision == revision
+                && *cached_count == count
+                && *cached_loaded == loaded =>
+        {
+            Some(views.clone())
+        }
+        _ => None,
+    }
+}
+
+type SearchPlaylistViews = Rc<Vec<CatalogPlaylist>>;
+
+/// 搜索结果歌单使用共享卡片模型；接口未提供更新时间与收藏标记。
+fn search_playlist_view(playlist: &CoreSearchPlaylist) -> CatalogPlaylist {
+    CatalogPlaylist {
+        id: playlist.id,
+        name: playlist.name.clone(),
+        cover_url: playlist.cover_url.clone().unwrap_or_default(),
+        track_count: playlist.track_count,
+        update_time: 0,
+        is_liked: false,
+        creator_id: 0,
+    }
+}
+
+/// 与专辑缓存同构：revision、当前展示数量或已加载数量任一变化都重建。
+fn cached_search_playlist_views(
+    cache: &Option<(u64, usize, usize, SearchPlaylistViews)>,
+    revision: u64,
+    count: usize,
+    loaded: usize,
+) -> Option<SearchPlaylistViews> {
+    match cache {
+        Some((cached_revision, cached_count, cached_loaded, views))
+            if *cached_revision == revision
+                && *cached_count == count
+                && *cached_loaded == loaded =>
+        {
+            Some(views.clone())
+        }
+        _ => None,
+    }
+}
+
+fn search_result_heading(cx: &mut Context<AppView>, title: &str, count: usize) -> impl IntoElement {
+    h_flex()
+        .mb(px(12.0))
+        .gap(px(8.0))
+        .items_center()
+        .child(
+            div()
+                .text_size(m::text_px(14.0))
+                .font_weight(FontWeight(660.0))
+                .child(title.to_string()),
+        )
+        .child(note_text(cx, &count.to_string()))
+}
+
+fn search_song_row(
+    cx: &mut Context<AppView>,
+    window: &mut Window,
+    images: &Entity<BoundedImageCache>,
+    song: &SearchSong,
+    small: bool,
+) -> Button {
+    let key = format!("search-result-song-{}", song.id);
+    let t = page_hover_t(&key, window, cx, 260);
+    let _view = cx.entity();
+    let bg = m::mix(cx.theme().transparent, m::hover_black(), t);
+    let variant = ButtonCustomVariant::new(cx)
+        .color(bg)
+        .foreground(m::button_neutral_foreground_hover())
+        .hover(bg)
+        .active(m::active_black())
+        .shadow(false);
+    let label = t!("common.play_title", title = song.title.as_ref()).to_string();
+    let cover_color = song.color;
+    let cover_mark = song.mark.clone();
+    let artist_element: AnyElement = match song.artist_id.filter(|_| !song.artist.is_empty()) {
+        Some(artist_id) => {
+            let click_name = song.artist.to_string();
+            div()
+                .id(ElementId::Name(
+                    format!("search-song-artist-{}", song.id).into(),
+                ))
+                .mt(px(4.0))
+                .max_w_full()
+                .truncate()
+                .text_size(m::text_px(10.0))
+                .text_color(m::muted())
+                .cursor_pointer()
+                .hover(|style| style.text_color(m::blue()))
+                .active(|style| style.opacity(0.7))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.go_to_artist(
+                        ArtistRef {
+                            id: artist_id,
+                            name: click_name.clone(),
+                            avatar_url: String::new(),
+                        },
+                        cx,
+                    );
+                }))
+                .child(song.artist.clone())
+                .into_any_element()
+        }
+        None => div()
+            .mt(px(4.0))
+            .w_full()
+            .truncate()
+            .text_size(m::text_px(10.0))
+            .text_color(m::muted())
+            .child(song.artist.clone())
+            .into_any_element(),
+    };
+
+    let mut row = h_flex().w_full().items_center().gap(px(15.0)).child(
+        h_flex()
+            .min_w(px(if small { 0.0 } else { 190.0 }))
+            .flex_1()
+            .items_center()
+            .gap(px(11.0))
+            .child(match song.thumbnail_url.clone() {
+                Some(url) => img(url)
+                    .image_cache(images)
+                    .id(("search-song-cover", song.id))
+                    .w(px(song_cover_size(small)))
+                    .h(px(song_cover_size(small)))
+                    .rounded(m::radius_sm())
+                    .object_fit(ObjectFit::Cover)
+                    .with_fallback({
+                        let mark = cover_mark;
+                        move || {
+                            div()
+                                .w(px(song_cover_size(small)))
+                                .h(px(song_cover_size(small)))
+                                .rounded(m::radius_sm())
+                                .bg(cover_color)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(m::text_px(11.0))
+                                .font_weight(FontWeight(700.0))
+                                .text_color(m::cover_white())
+                                .child(mark.clone())
+                                .into_any_element()
+                        }
+                    })
+                    .into_any_element(),
+                None => div()
+                    .w(px(song_cover_size(small)))
+                    .h(px(song_cover_size(small)))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(m::radius_sm())
+                    .bg(song.color)
+                    .text_size(m::text_px(11.0))
+                    .font_weight(FontWeight(700.0))
+                    .text_color(m::cover_white())
+                    .child(song.mark.clone())
+                    .into_any_element(),
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .v_flex()
+                    .items_start()
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_size(m::text_px(11.0))
+                            .font_weight(FontWeight(650.0))
+                            .child(song.title.clone()),
+                    )
+                    .child(artist_element),
+            ),
+    );
+    if !small {
+        row = row
+            .child(
+                div()
+                    .w(px(180.0))
+                    .min_w(px(120.0))
+                    .truncate()
+                    .text_size(m::text_px(10.0))
+                    .text_color(m::muted())
+                    .child(song.album.clone()),
+            )
+            .child(
+                div()
+                    .w(px(170.0))
+                    .min_w(px(110.0))
+                    .truncate()
+                    .text_size(m::text_px(10.0))
+                    .text_color(m::muted())
+                    .child(song.published.clone()),
+            );
+    }
+    row = row.child(
+        div()
+            .w(px(if small { 50.0 } else { 54.0 }))
+            .flex_shrink_0()
+            .text_right()
+            .text_size(m::text_px(10.0))
+            .text_color(m::muted())
+            .child(song.duration.clone()),
+    );
+
+    let song_id = song.id;
+    Button::new(key.clone())
+        .custom(variant)
+        .accessibility_label(label)
+        .w_full()
+        .h(px(song_row_height(small)))
+        .px(px(12.0))
+        .py(px(if small { 3.0 } else { 5.0 }))
+        .rounded(m::radius_md())
+        .on_hover(page_hover(&key))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.play_search_song(song_id, cx);
+            cx.notify();
+        }))
+        .child(row)
+}
+
+/// 单曲结果使用页面滚动窗口化；列表本身不创建内层滚动条。
+fn windowed_search_song_list(
+    view: &AppView,
+    cx: &mut Context<AppView>,
+    smooth: &Entity<SmoothScroll>,
+    window: &mut Window,
+    songs: Rc<Vec<SearchSong>>,
+    visible: usize,
+    scroll: VirtualListScrollHandle,
+    small: bool,
+) -> AnyElement {
+    let row_height = px(song_row_height(small));
+    windowed_rows(
+        view,
+        cx,
+        smooth,
+        window,
+        WindowedListSpec {
+            id: "search-songs-windowed",
+            scroll,
+            geometry: RowGeometry::uniform(row_height, visible),
+            columns: 1,
+        },
+        move |this, visible_range: Range<usize>, window, cx| {
+            let visible = visible.min(songs.len());
+            songs
+                .iter()
+                .take(visible)
+                .enumerate()
+                .filter(|(index, _)| visible_range.contains(index))
+                .map(|(_, song)| {
+                    search_song_row(cx, window, &this.images, song, small).into_any_element()
+                })
+                .collect()
+        },
+    )
+}
+
+/// 专辑网格跟随页面滚动窗口化，保留完整高度但不再创建内部滚动区。
+fn windowed_search_album_grid(
+    view: &AppView,
+    cx: &mut Context<AppView>,
+    smooth: &Entity<SmoothScroll>,
+    window: &mut Window,
+    columns: usize,
+    max_width: f32,
+    views: SearchAlbumViews,
+    scroll: VirtualListScrollHandle,
+) -> AnyElement {
+    let columns = columns.max(1);
+    let rows = views.len().div_ceil(columns);
+    let row_height =
+        cover_grid_uniform_row_height(max_width, CoverTextLayout::album(), COVER_GRID_ROW_GAP);
+    let geometry = RowGeometry::uniform(row_height, rows);
+    windowed_rows(
+        view,
+        cx,
+        smooth,
+        window,
+        WindowedListSpec {
+            id: "search-albums-windowed",
+            scroll,
+            geometry,
+            columns,
+        },
+        move |this, visible_range: Range<usize>, _window, cx| {
+            // 可见行起点必然是 columns 的整数倍，直接按行切片即可。
+            let start = (visible_range.start * columns).min(views.len());
+            let end = (visible_range.end * columns).min(views.len());
+            if start >= end {
+                return Vec::new();
+            }
+            views[start..end]
+                .chunks(columns)
+                .map(|chunk| {
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_start()
+                        .gap(px(COVER_GRID_COMPACT_GAP))
+                        .children(chunk.iter().map(|album| {
+                            let playing =
+                                this.is_collection_playing(CollectionKind::Album, album.id, cx);
+                            content_album_card(
+                                cx,
+                                &this.images,
+                                album,
+                                "search-albums",
+                                max_width,
+                                playing,
+                            )
+                        }))
+                        .into_any_element()
+                })
+                .collect()
+        },
+    )
+}
+
+/// 歌手资料卡网格：圆形头像 + 关注按钮，仍由页面滚动驱动行窗口化。
+#[allow(clippy::too_many_arguments)]
+fn windowed_search_artist_grid(
+    view: &AppView,
+    cx: &mut Context<AppView>,
+    smooth: &Entity<SmoothScroll>,
+    window: &mut Window,
+    columns: usize,
+    card_width: f32,
+    avatar_size: f32,
+    row_height: Pixels,
+    visible: usize,
+    scroll: VirtualListScrollHandle,
+) -> AnyElement {
+    let columns = columns.max(1);
+    let rows = visible.div_ceil(columns);
+    windowed_rows(
+        view,
+        cx,
+        smooth,
+        window,
+        WindowedListSpec {
+            id: "search-artists-windowed",
+            scroll,
+            geometry: RowGeometry::uniform(row_height, rows),
+            columns,
+        },
+        move |this, visible_range: Range<usize>, _window, cx| {
+            let visible = visible.min(this.search.artists.len());
+            let start = (visible_range.start * columns).min(visible);
+            let end = (visible_range.end * columns).min(visible);
+            if start >= end {
+                return Vec::new();
+            }
+            this.search.artists[start..end]
+                .chunks(columns)
+                .map(|chunk| {
+                    // 行间距由 windowed_rows 的行槽位统一提供，这里不再叠加底边距。
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(m::PROFILE_COLUMN_GAP))
+                        .children(chunk.iter().map(|artist| {
+                            let id = artist.id;
+                            let target = FollowTarget::Artist(id);
+                            let pending = this.search.follow_pending.contains(&target);
+                            let follow = if pending {
+                                FollowState::Pending
+                            } else if artist.followed {
+                                FollowState::Followed
+                            } else {
+                                FollowState::Idle
+                            };
+                            let avatar_url = artist
+                                .avatar_url
+                                .as_deref()
+                                .filter(|url| !url.is_empty())
+                                .map(SharedString::from);
+                            let fallback = artist
+                                .name
+                                .chars()
+                                .find(|c| !c.is_whitespace())
+                                .unwrap_or('♪');
+                            let click_name = artist.name.clone();
+                            let click_avatar = artist.avatar_url.clone().unwrap_or_default();
+                            ProfileCard::new(
+                                id,
+                                "search-artists",
+                                artist.name.clone().into(),
+                                avatar_url,
+                                fallback,
+                                avatar_size,
+                                card_width,
+                                this.images.clone(),
+                            )
+                            .follow(follow)
+                            .follow_hovered(this.search.follow_hovered.contains(&target))
+                            .on_follow_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.toggle_follow_artist(id, cx)
+                                }),
+                            )
+                            .on_follow_hover(cx.listener(move |this, hovered, _, cx| {
+                                let target = FollowTarget::Artist(id);
+                                let changed = if *hovered {
+                                    this.search.follow_hovered.insert(target)
+                                } else {
+                                    this.search.follow_hovered.remove(&target)
+                                };
+                                if changed {
+                                    cx.notify();
+                                }
+                            }))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.go_to_artist(
+                                        ArtistRef {
+                                            id,
+                                            name: click_name.clone(),
+                                            avatar_url: click_avatar.clone(),
+                                        },
+                                        cx,
+                                    );
+                                },
+                            ))
+                        }))
+                        .into_any_element()
+                })
+                .collect()
+        },
+    )
+}
+
+/// 歌单网格只接收已按游标截断的共享卡片模型，与专辑网格保持同一套几何。
+fn windowed_search_playlist_grid(
+    view: &AppView,
+    cx: &mut Context<AppView>,
+    smooth: &Entity<SmoothScroll>,
+    window: &mut Window,
+    columns: usize,
+    max_width: f32,
+    views: SearchPlaylistViews,
+    scroll: VirtualListScrollHandle,
+) -> AnyElement {
+    let columns = columns.max(1);
+    let rows = views.len().div_ceil(columns);
+    let row_height =
+        cover_grid_uniform_row_height(max_width, CoverTextLayout::playlist(), COVER_GRID_ROW_GAP);
+    let geometry = RowGeometry::uniform(row_height, rows);
+    windowed_rows(
+        view,
+        cx,
+        smooth,
+        window,
+        WindowedListSpec {
+            id: "search-playlists-windowed",
+            scroll,
+            geometry,
+            columns,
+        },
+        move |this, visible_range: Range<usize>, _window, cx| {
+            let start = (visible_range.start * columns).min(views.len());
+            let end = (visible_range.end * columns).min(views.len());
+            if start >= end {
+                return Vec::new();
+            }
+            views[start..end]
+                .chunks(columns)
+                .map(|chunk| {
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_start()
+                        .gap(px(COVER_GRID_COMPACT_GAP))
+                        .children(chunk.iter().map(|playlist| {
+                            let playing = this.is_collection_playing(
+                                CollectionKind::Playlist,
+                                playlist.id,
+                                cx,
+                            );
+                            content_playlist_card(
+                                cx,
+                                &this.images,
+                                playlist,
+                                "search-playlists",
+                                max_width,
+                                playing,
+                            )
+                        }))
+                        .into_any_element()
+                })
+                .collect()
+        },
+    )
+}
+
+/// 用户资料卡网格：与歌手共用圆形卡片与页面滚动的行窗口化。
+#[allow(clippy::too_many_arguments)]
+fn windowed_search_user_grid(
+    view: &AppView,
+    cx: &mut Context<AppView>,
+    smooth: &Entity<SmoothScroll>,
+    window: &mut Window,
+    columns: usize,
+    card_width: f32,
+    avatar_size: f32,
+    row_height: Pixels,
+    visible: usize,
+    scroll: VirtualListScrollHandle,
+) -> AnyElement {
+    let columns = columns.max(1);
+    let rows = visible.div_ceil(columns);
+    windowed_rows(
+        view,
+        cx,
+        smooth,
+        window,
+        WindowedListSpec {
+            id: "search-users-windowed",
+            scroll,
+            geometry: RowGeometry::uniform(row_height, rows),
+            columns,
+        },
+        move |this, visible_range: Range<usize>, _window, cx| {
+            let visible = visible.min(this.search.users.len());
+            let start = (visible_range.start * columns).min(visible);
+            let end = (visible_range.end * columns).min(visible);
+            if start >= end {
+                return Vec::new();
+            }
+            let self_uid = this.home.user.as_ref().map(|user| user.uid);
+            this.search.users[start..end]
+                .chunks(columns)
+                .map(|chunk| {
+                    // 行间距由 windowed_rows 的行槽位统一提供，这里不再叠加底边距。
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(m::PROFILE_COLUMN_GAP))
+                        .children(chunk.iter().map(|user| {
+                            let id = user.uid;
+                            let target = FollowTarget::User(id);
+                            let pending = this.search.follow_pending.contains(&target);
+                            let follow = if self_uid == Some(id) {
+                                FollowState::Hidden
+                            } else if pending {
+                                FollowState::Pending
+                            } else if user.followed {
+                                FollowState::Followed
+                            } else {
+                                FollowState::Idle
+                            };
+                            let avatar_url = user
+                                .avatar_url
+                                .as_deref()
+                                .filter(|url| !url.is_empty())
+                                .map(SharedString::from);
+                            let fallback = user
+                                .nickname
+                                .chars()
+                                .find(|c| !c.is_whitespace())
+                                .unwrap_or('♪');
+                            let click_nickname = user.nickname.clone();
+                            let click_avatar = user.avatar_url.clone().unwrap_or_default();
+                            ProfileCard::new(
+                                id,
+                                "search-users",
+                                user.nickname.clone().into(),
+                                avatar_url,
+                                fallback,
+                                avatar_size,
+                                card_width,
+                                this.images.clone(),
+                            )
+                            .follow(follow)
+                            .follow_hovered(this.search.follow_hovered.contains(&target))
+                            .on_follow_click(
+                                cx.listener(move |this, _, _, cx| this.toggle_follow_user(id, cx)),
+                            )
+                            .on_follow_hover(cx.listener(move |this, hovered, _, cx| {
+                                let target = FollowTarget::User(id);
+                                let changed = if *hovered {
+                                    this.search.follow_hovered.insert(target)
+                                } else {
+                                    this.search.follow_hovered.remove(&target)
+                                };
+                                if changed {
+                                    cx.notify();
+                                }
+                            }))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.go_to_user(
+                                        UserRef {
+                                            uid: id,
+                                            nickname: click_nickname.clone(),
+                                            avatar_url: click_avatar.clone(),
+                                        },
+                                        cx,
+                                    );
+                                },
+                            ))
+                        }))
+                        .into_any_element()
+                })
+                .collect()
+        },
+    )
+}
+
+#[cfg(test)]
+mod search_album_cache_tests {
+    use super::*;
+
+    fn album(id: u64) -> CatalogAlbum {
+        CatalogAlbum {
+            id,
+            name: format!("专辑 {id}"),
+            artist: "艺人".to_string(),
+            artist_id: 0,
+            cover_url: String::new(),
+            track_count: 0,
+        }
+    }
+
+    #[test]
+    fn cache_hit_requires_same_revision_count_and_loaded_len() {
+        let views: SearchAlbumViews = Rc::new(vec![album(1), album(2)]);
+        let cache = Some((7, 2, 5, views));
+        assert!(cached_search_album_views(&cache, 7, 2, 5).is_some());
+        // 新搜索：revision 变化。
+        assert!(cached_search_album_views(&cache, 8, 2, 5).is_none());
+        // 游标推进：展示数量变化。
+        assert!(cached_search_album_views(&cache, 7, 3, 5).is_none());
+        // 防御性失效：已加载数量变化。
+        assert!(cached_search_album_views(&cache, 7, 2, 6).is_none());
+    }
+
+    #[test]
+    fn empty_cache_never_hits() {
+        let cache: Option<(u64, usize, usize, SearchAlbumViews)> = None;
+        assert!(cached_search_album_views(&cache, 0, 0, 0).is_none());
+    }
+
+    fn playlist(id: u64) -> CatalogPlaylist {
+        CatalogPlaylist {
+            id,
+            name: format!("歌单 {id}"),
+            cover_url: String::new(),
+            track_count: 0,
+            update_time: 0,
+            is_liked: false,
+            creator_id: 0,
+        }
+    }
+
+    #[test]
+    fn playlist_cache_hit_requires_same_revision_count_and_loaded_len() {
+        let views: SearchPlaylistViews = Rc::new(vec![playlist(1), playlist(2)]);
+        let cache = Some((7, 2, 5, views));
+        assert!(cached_search_playlist_views(&cache, 7, 2, 5).is_some());
+        assert!(cached_search_playlist_views(&cache, 8, 2, 5).is_none());
+        assert!(cached_search_playlist_views(&cache, 7, 3, 5).is_none());
+        assert!(cached_search_playlist_views(&cache, 7, 2, 6).is_none());
+    }
+}

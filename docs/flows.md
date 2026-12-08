@@ -91,7 +91,7 @@ flowchart TB
 
 ### 参与方
 
-- **AuthFlow**：登录页与启动恢复的状态机，位于 `crates/app/src/app/auth.rs`；持有任务、revision、按钮状态与错误文案。
+- **AuthFlow**：登录页与启动恢复的状态机，位于 `crates/app/src/auth.rs`；持有任务、revision、按钮状态与错误文案。
 - **AppView**：持有 `AuthState`、用户资料缓存入口和 `MusicService`，负责首页/标题栏/个人页渲染。
 - **MusicService**：封装 `ncm-api-rs`，负责登录请求、cookie 提取与共享 API 客户端。
 - **CookieStore / ProfileStore**：分别持久化 `cookie.txt` 与 `session.json`，权限均为 `0600`。

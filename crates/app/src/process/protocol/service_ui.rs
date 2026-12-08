@@ -6,7 +6,7 @@ use reyalpcisum_core::player::controller::{PlayerControllerCommand, PlayerContro
 use reyalpcisum_core::service::dto::AudioQuality;
 use serde::{Deserialize, Serialize};
 
-use crate::app::update::UpdateStatus;
+use crate::update::UpdateStatus;
 
 /// UI 子进程发给 service 的命令。播放命令直接复用领域类型，避免两套协议漂移。
 #[derive(Clone, Debug, Serialize, Deserialize)]

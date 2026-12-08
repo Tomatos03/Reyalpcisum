@@ -13,9 +13,9 @@ use tokio::sync::mpsc;
 
 use super::ipc::{self, PROTOCOL_VERSION};
 use super::protocol::service_ui::{PlayerStateIpc, ProgressIpc, ServiceCommand, UiCommand};
-use crate::app::host::AppHost;
-use crate::app::runtime;
-use crate::app::state::NavPage;
+use crate::host::AppHost;
+use crate::runtime;
+use crate::state::NavPage;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);

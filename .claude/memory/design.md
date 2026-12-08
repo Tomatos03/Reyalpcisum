@@ -12,7 +12,7 @@ Apple Style：生成的代码必须遵守以下约束。
 
 ## 尺寸与布局
 
-- 样式尺寸禁止魔法数字：圆角优先使用 `m::radius_xs()` / `radius_sm()` / `radius_md()` / `radius_lg()` / `radius_xl()` / `radius_2xl()`（胶囊形用 `.rounded_full()`）；需要新档位时先在 `crates/app/src/app/metrics.rs` 增加命名 token，不许在视图里直接写 `.rounded(px(10.0))` 之类的固定值。
+- 样式尺寸禁止魔法数字：圆角优先使用 `m::radius_xs()` / `radius_sm()` / `radius_md()` / `radius_lg()` / `radius_xl()` / `radius_2xl()`（胶囊形用 `.rounded_full()`）；需要新档位时先在 `crates/app/src/metrics.rs` 增加命名 token，不许在视图里直接写 `.rounded(px(10.0))` 之类的固定值。
 - 间距、内边距、字号、行高、容器尺寸一律使用固定逻辑像素（直接 `px()` 或 `m::text_px()` / `m::line_px()`）；**禁止**按窗口宽高缩放字号、间距、圆角或图标。响应式变化通过断点、动态列数与最大宽度实现。
 - 沉浸页/MV 覆盖层同样使用固定 token；窗口尺寸只用于“装下/堆叠”的分支判断，不得作为字号或间距的乘数。
 - 大量留白（`py-20`、`py-24`）。

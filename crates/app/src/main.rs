@@ -9,9 +9,44 @@
 //! cargo run -p reyalpcisum-app --release   # 低内存发布构建
 //! ```
 
-mod app;
+mod app_view;
+mod auth;
+mod close_action;
+mod close_dialog;
+mod component;
+mod dialog;
+mod format;
+pub mod host;
+pub mod http;
+pub(crate) mod i18n;
+pub(crate) mod image_cache;
+pub(crate) mod image_url;
+mod immersive;
 mod instance;
+mod metrics;
+mod motion;
+mod mv;
+mod mv_client;
+pub(crate) mod perf;
+mod playback;
+mod player;
+mod presentation;
 mod process;
+mod queue_store;
+pub mod runtime;
+mod settings_store;
+mod sidebar;
+mod smooth_scroll;
+pub mod state;
+pub mod theme;
+mod titlebar;
+mod tray;
+pub(crate) mod update;
+mod views;
+mod volume;
+pub(crate) mod window_rounding;
+
+pub(crate) use app_view::*;
 
 // 应用自己的文案词库；组件层词库由 gpui-component 自身注册。
 rust_i18n::i18n!("locales", fallback = "en");
@@ -74,9 +109,7 @@ fn acquire_instance() -> Option<(
     Option<tokio::sync::mpsc::UnboundedReceiver<instance::ShowRequest>>,
 )> {
     match instance::acquire() {
-        instance::Acquired::Primary(guard, requests) => {
-            Some((Arc::new(guard), Some(requests)))
-        }
+        instance::Acquired::Primary(guard, requests) => Some((Arc::new(guard), Some(requests))),
         // 已通知运行中的实例显示窗口，本进程不再创建第二个托盘/播放器。
         instance::Acquired::Forwarded => None,
         instance::Acquired::Failed(error) => {
@@ -99,7 +132,7 @@ fn create_runtime(worker_threads: usize) -> tokio::runtime::Runtime {
         .enable_all()
         .build()
         .expect("创建 tokio 运行时失败");
-    app::runtime::install(runtime.handle().clone());
+    runtime::install(runtime.handle().clone());
     runtime
 }
 
@@ -128,14 +161,14 @@ fn run_service() {
         .with_windowing(gpui::WindowingRequest::Headless)
         .run(move |cx| {
             // 只保留文案与身份；主题、字体和 gpui-component 图层都留给 UI 进程。
-            app::i18n::apply(app::initial_locale());
+            i18n::apply(app_view::initial_locale());
             cx.set_app_identity(APP_ID, APP_NAME);
 
-            let service = app::restored_service();
-            let shared = cx.new(|_| app::state::SharedState::new());
-            let progress = cx.new(|_| app::state::ProgressState::new());
+            let service = app_view::restored_service();
+            let shared = cx.new(|_| state::SharedState::new());
+            let progress = cx.new(|_| state::ProgressState::new());
             let ui = Arc::new(process::service::UiSupervisor::new());
-            let host = app::host::AppHost::start_service(
+            let host = host::AppHost::start_service(
                 service,
                 shared,
                 progress,
@@ -174,7 +207,7 @@ fn run_ui(launch: process::ui::Launch) {
         }
     };
 
-    let http_client: Arc<dyn gpui::http_client::HttpClient> = app::http::NativeHttpClient::shared();
+    let http_client: Arc<dyn gpui::http_client::HttpClient> = http::NativeHttpClient::shared();
 
     gpui::application()
         .with_http_client(http_client)
@@ -182,12 +215,12 @@ fn run_ui(launch: process::ui::Launch) {
         .with_quit_mode(gpui::QuitMode::Explicit)
         .run(move |cx| {
             configure_ui(cx);
-            let service = app::restored_service();
-            let shared = cx.new(|_| app::state::SharedState::new());
-            let progress = cx.new(|_| app::state::ProgressState::new());
+            let service = app_view::restored_service();
+            let shared = cx.new(|_| state::SharedState::new());
+            let progress = cx.new(|_| state::ProgressState::new());
             // 窗口创建后重放首帧事件，恢复队列选中行与收藏态。
             let initial_events = connection.snapshot.player.events.clone();
-            let host = app::host::AppHost::start_remote(
+            let host = host::AppHost::start_remote(
                 service,
                 shared,
                 progress,
@@ -196,7 +229,7 @@ fn run_ui(launch: process::ui::Launch) {
                 cx,
             );
 
-            let (handle, view) = app::open_main_window(cx, host.clone(), launch.token.clone())
+            let (handle, view) = app_view::open_main_window(cx, host.clone(), launch.token.clone())
                 .expect("打开主窗口失败");
             let _ = view.update(cx, |view, cx| {
                 for event in &initial_events {
@@ -212,7 +245,7 @@ fn run_ui(launch: process::ui::Launch) {
             if launch.open_settings {
                 let _ = handle.update(cx, |_root, _window, cx| {
                     view.update(cx, |view, cx| {
-                        view.go_to_view(app::state::NavPage::Profile, None, None, cx)
+                        view.go_to_view(state::NavPage::Profile, None, None, cx)
                     })
                 });
             }
@@ -226,18 +259,18 @@ fn run_ui(launch: process::ui::Launch) {
 /// 窗口进程共用的 GPUI 初始化；service 不创建窗口，因此不调用。
 fn configure_ui(cx: &mut gpui::App) {
     // locale 是 GPUI 响应式系统之外的全局状态，必须在组件与窗口创建前设好。
-    app::i18n::apply(app::initial_locale());
+    i18n::apply(app_view::initial_locale());
     // 必须先 init，再创建任何 gpui-kit 组件 / 窗口。
     gpui::init(cx);
-    app::theme::apply(cx);
+    theme::apply(cx);
     cx.set_app_identity(APP_ID, APP_NAME);
 
     // Root 表面透明：内容层圆角外的四角要透出桌面（参考 mditor）。
-    gpui::component::Root::register_plugin::<app::window_rounding::TransparentRootSurface>(
+    gpui::component::Root::register_plugin::<window_rounding::TransparentRootSurface>(
         cx,
-        app::window_rounding::transparent_root_surface,
+        window_rounding::transparent_root_surface,
     );
-    app::window_rounding::sync_border_radius();
+    window_rounding::sync_border_radius();
     // 方形 1px 外框会在圆角外露出白边；vendored patch 允许关掉它。
     gpui::component::set_window_border_size(px(0.0));
 }
