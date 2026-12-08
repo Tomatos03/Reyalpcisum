@@ -1,18 +1,17 @@
-//! service 与 UI 子进程之间的本地 IPC。
+//! service 与 UI 子进程之间的 Unix socket 与帧传输。
 //!
 //! 传输格式固定为「4 字节大端长度 + JSON」，只走 `$XDG_RUNTIME_DIR` 下的
 //! Unix socket。socket 只允许同一 UID 连接；协议版本不匹配时由调用方拒绝。
 
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use reyalpcisum_core::player::controller::{PlayerControllerCommand, PlayerControllerEvent};
-use reyalpcisum_core::service::dto::AudioQuality;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-
-use super::update::UpdateStatus;
+use tokio::net::UnixListener;
 
 pub(crate) const PROTOCOL_VERSION: u32 = 4;
 /// 单帧上限：歌词/大队列也能放下，同时避免异常长度把内存打满。
@@ -20,100 +19,91 @@ pub(crate) const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 const SOCKET_DIR: &str = "reyalpcisum";
 const SOCKET_FILE: &str = "ui.sock";
 
-/// UI 子进程发给 service 的命令。播放命令直接复用领域类型，避免两套协议漂移。
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) enum UiCommand {
-    /// 连接后的第一帧；版本不匹配由 service 关闭连接。
-    Hello {
-        protocol: u32,
-    },
-    /// UI 已创建窗口，可用于托盘/第二实例的激活确认。
-    Ready,
-    /// UI 已处理对应 `seq` 的 Activate，window 已激活/聚焦。
-    Activated {
-        seq: u64,
-    },
-    /// UI 主动关闭到托盘；service 保留播放/托盘/OSD。
-    Detach,
-    /// 退出整个应用。
-    Quit,
-    Player(PlayerControllerCommand),
-    SetOsdEnabled(bool),
-    SetSystemDark(bool),
-    SetLiked(bool),
-    SetTrayTheme(bool),
-    SetLocale(String),
-    SetAudioQuality(AudioQuality),
-    /// MV 覆盖层开关：service 的播放循环据此拒绝启动音乐，避免叠音。
-    SetMvActive(bool),
-    /// UI 的桌面歌词外观已写入本地配置；service 以这份快照为准。
-    SetLyricsConfig(LyricsConfigIpc),
-    /// UI 登录/登出/刷新后写入了 cookie，service 需要重新加载会话。
-    SyncSession,
-    /// 设置页请求检查更新；网络请求只能由 service 发起。
-    CheckUpdate,
-}
-
-/// 设置页可修改的桌面歌词外观字段；OSD 的位置/锁定等运行时状态仍归 service。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct LyricsConfigIpc {
-    pub theme: u8,
-    pub opacity: u8,
-    pub base: [u8; 4],
-    pub active: [u8; 4],
-}
-
-/// 当前播放状态的完整投影；`revision` 用于 UI 丢弃重复快照。
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct PlayerStateIpc {
-    pub revision: u64,
-    pub events: Vec<PlayerControllerEvent>,
-}
-
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct ProgressIpc {
-    pub position_ms: u64,
-    pub duration_ms: u64,
-}
-
-/// service 发给 UI 的事件。
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) enum ServiceEvent {
-    /// 首连/重连的完整状态；之后只发送变化项。
-    Snapshot {
-        player: PlayerStateIpc,
-        progress: ProgressIpc,
-        volume: u32,
-        osd_enabled: bool,
-    },
-    Player(PlayerStateIpc),
-    Progress(ProgressIpc),
-    Volume(u32),
-    OsdEnabled(bool),
-    /// 托盘/第二实例要求显示窗口；窗口不存在时 service 自己拉起 UI。
-    Activate {
-        token: Option<String>,
-        open_settings: bool,
-        /// 显示请求序号；UI 以 `UiCommand::Activated { seq }` 确认处理完毕。
-        seq: u64,
-    },
-    /// 托盘「加入喜欢」：喜欢列表逻辑在 UI 进程，service 只转发动作。
-    ToggleLike,
-    /// 更新检查结果；`manual` 区分设置页点击与启动后台检查。
-    UpdateStatus {
-        manual: bool,
-        status: UpdateStatus,
-    },
-    /// service 正在退出，UI 应清理窗口并结束。
-    Shutdown,
-}
-
 /// `$XDG_RUNTIME_DIR/reyalpcisum/ui.sock`；没有运行时目录时返回 `None`。
 pub(crate) fn socket_path() -> Option<PathBuf> {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|path| path.is_dir())
         .map(|base| base.join(SOCKET_DIR).join(SOCKET_FILE))
+}
+
+/// 在 `timeout` 内重试连接 Unix socket；UI 启动时用来等待 service 完成 bind。
+pub(crate) fn connect_blocking(
+    path: &Path,
+    timeout: Duration,
+) -> io::Result<std::os::unix::net::UnixStream> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match std::os::unix::net::UnixStream::connect(path) {
+            Ok(stream) => return Ok(stream),
+            Err(error) if Instant::now() >= deadline => return Err(error),
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+/// socket 路径的 `(dev, ino)`。`fstat` 监听 fd 得到的是 sockfs 的 inode，
+/// 与路径上的文件 inode 不同，所以必须在 bind 之后记录路径本身。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SocketId {
+    dev: u64,
+    ino: u64,
+}
+
+fn socket_id(path: &Path) -> io::Result<SocketId> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let metadata = std::fs::metadata(path)?;
+    Ok(SocketId {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+    })
+}
+
+/// `0700`（`rwx------`）：只有所有者能进入和写入 socket 目录，其他用户无法抢占入口。
+const SOCKET_DIR_MODE: u32 = 0o700;
+/// `0600`（`rw-------`）：Unix socket 能否连接由文件权限位决定，只允许同 UID。
+const SOCKET_FILE_MODE: u32 = 0o600;
+
+pub(crate) fn bind(path: &Path) -> io::Result<(UnixListener, SocketId)> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("IPC socket 没有父目录"))?;
+    std::fs::create_dir_all(dir)?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(SOCKET_DIR_MODE))?;
+
+    // 有活监听者时绝不 unlink：那会把正在运行的 service 的 UI 入口偷走。
+    match std::os::unix::net::UnixStream::connect(path) {
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!("IPC socket 已被其他 service 占用: {}", path.display()),
+            ));
+        }
+        // 不存在或只是残留 socket 文件，可以安全清理。
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) => {}
+        Err(error) => return Err(error),
+    }
+
+    // socket 文件可能是残留的旧 socket, 先尝试删除后再执行 bind。
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(SOCKET_FILE_MODE))?;
+    let id = socket_id(path)?;
+    Ok((listener, id))
+}
+
+/// 路径是否仍是 bind 时那个 socket；被删除或被别的进程替换时返回 `false`。
+pub(crate) fn socket_path_is(path: &Path, expected: SocketId) -> bool {
+    socket_id(path).is_ok_and(|id| id == expected)
 }
 
 /// 当前 UID；用于校验 Unix socket 对端。
@@ -249,12 +239,13 @@ fn read_len_blocking<R: Read>(reader: &mut R) -> io::Result<Option<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reyalpcisum_core::player::controller::PlayerControllerCommand;
-    use reyalpcisum_core::player::model::{PlaybackState, TrackInfo};
+    use crate::process::protocol::service_ui::{PlayerStateIpc, ServiceCommand, UiCommand};
+    use reyalpcisum_core::player::controller::{PlayerControllerCommand, PlayerControllerEvent};
+    use reyalpcisum_core::player::model::TrackInfo;
     use std::time::Duration;
 
-    fn sample_event() -> ServiceEvent {
-        ServiceEvent::Player(PlayerStateIpc {
+    fn sample_command() -> ServiceCommand {
+        ServiceCommand::Player(PlayerStateIpc {
             revision: 1,
             events: vec![PlayerControllerEvent::TrackInfoChanged {
                 track: Some(
@@ -285,10 +276,10 @@ mod tests {
                 if song_ids == vec![1, 2, 3]
         ));
 
-        let event = sample_event();
+        let event = sample_command();
         write_frame(&mut server, &event).await.unwrap();
-        let received: ServiceEvent = read_frame(&mut client).await.unwrap().unwrap();
-        assert!(matches!(received, ServiceEvent::Player(_)));
+        let received: ServiceCommand = read_frame(&mut client).await.unwrap().unwrap();
+        assert!(matches!(received, ServiceCommand::Player(_)));
     }
 
     #[tokio::test]
@@ -320,43 +311,80 @@ mod tests {
     }
 
     #[test]
-    fn lyrics_config_round_trips_as_a_command() {
-        let config = LyricsConfigIpc {
-            theme: 2,
-            opacity: 40,
-            base: [0xFF, 0xFF, 0xFF, 0xFF],
-            active: [0x00, 0x71, 0xE3, 0xFF],
-        };
-        let bytes = serde_json::to_vec(&UiCommand::SetLyricsConfig(config)).unwrap();
-        let decoded: UiCommand = serde_json::from_slice(&bytes).unwrap();
-        match decoded {
-            UiCommand::SetLyricsConfig(decoded) => assert_eq!(decoded, config),
-            other => panic!("unexpected command: {other:?}"),
-        }
-    }
-
-    #[test]
     fn blocking_frame_round_trips_ui_handshake() {
         let mut buffer = Vec::new();
-        let command = UiCommand::Hello {
-            protocol: PROTOCOL_VERSION,
+        let command = UiCommand::VersionCheck {
+            protocol_version: PROTOCOL_VERSION,
         };
         write_frame_blocking(&mut buffer, &command).unwrap();
         let mut reader = buffer.as_slice();
         let decoded: UiCommand = read_frame_blocking(&mut reader).unwrap().unwrap();
-        assert!(matches!(decoded, UiCommand::Hello { protocol } if protocol == PROTOCOL_VERSION));
+        assert!(
+            matches!(decoded, UiCommand::VersionCheck { protocol_version } if protocol_version == PROTOCOL_VERSION)
+        );
         assert!(read_frame_blocking::<_, UiCommand>(&mut reader)
             .unwrap()
             .is_none());
     }
 
+    /// 只有残留文件可以被清理；仍在监听的 socket 绝不能被第二个 service 抢走。
     #[test]
-    fn playback_state_round_trips_as_part_of_event() {
-        let event = PlayerControllerEvent::StateChanged {
-            state: PlaybackState::Failed("boom".into()),
-        };
-        let encoded = serde_json::to_vec(&event).unwrap();
-        let decoded: PlayerControllerEvent = serde_json::from_slice(&encoded).unwrap();
-        assert_eq!(decoded, event);
+    fn bind_never_steals_a_live_socket() {
+        // `bind` 使用 tokio 的 UnixListener，必须在 runtime 上下文中调用。
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let _guard = runtime.enter();
+
+        let dir =
+            std::env::temp_dir().join(format!("reyalpcisum-ipc-test-{}-steal", std::process::id()));
+        let path = dir.join("ui.sock");
+
+        let (live, _) = bind(&path).expect("首次绑定");
+        let stolen = bind(&path);
+        assert!(
+            matches!(
+                stolen,
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse
+            ),
+            "必须拒绝覆盖仍在监听的 socket"
+        );
+        drop(live);
+
+        // 监听者退出后只剩残留文件，应允许接管。
+        let (rebind, _) = bind(&path).expect("残留 socket 应可清理");
+        drop(rebind);
+
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn socket_id_detects_path_removal_and_replacement() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let _guard = runtime.enter();
+
+        let dir =
+            std::env::temp_dir().join(format!("reyalpcisum-ipc-test-{}-id", std::process::id()));
+        let path = dir.join("ui.sock");
+
+        let (listener, id) = bind(&path).expect("bind");
+        assert!(socket_path_is(&path, id), "自己绑定的 socket 应匹配");
+
+        std::fs::remove_file(&path).ok();
+        assert!(!socket_path_is(&path, id), "路径被删后应不匹配");
+
+        // 同一路径被重新绑定后 inode 改变，也必须判定为「不再是我的」。
+        let (replacement, _) = bind(&path).expect("replacement bind");
+        assert!(!socket_path_is(&path, id), "路径被替换后应不匹配");
+
+        drop(replacement);
+        drop(listener);
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

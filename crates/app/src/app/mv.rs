@@ -36,12 +36,12 @@ use super::format::{format_count, format_date};
 use super::image_cache::BoundedImageCache;
 use super::metrics as m;
 use super::mv_client::{MvClient, MvEventReceiver};
-use super::mv_proto::{MvIpcCommand, MvIpcEvent};
 use super::player::volume_icon;
 use super::runtime;
 use super::smooth_scroll::SmoothScroll;
 use super::state::format_duration;
 use super::volume::{VolumeDragSource, VolumeState};
+use crate::process::protocol::ui_mv::{MvHelperCommand, MvHelperEvent};
 
 const PAGE_PADDING_X: f32 = 48.0;
 const VIDEO_MAX_WIDTH: f32 = 980.0;
@@ -1473,7 +1473,7 @@ async fn run(
                         // 立即停掉上一个 MV 的声音；子进程保留，Loaded 后再通过 Load 重建管线。
                         active_request = active_request.wrapping_add(1);
                         if let Some(client) = client.as_mut() {
-                            let _ = client.send(&MvIpcCommand::Stop).await;
+                            let _ = client.send(&MvHelperCommand::Stop).await;
                         }
                         spawn_load(cx, service.clone(), command_tx.clone(), id, generation, quality);
                         spawn_load_related(cx, service.clone(), command_tx.clone(), id, generation);
@@ -1540,7 +1540,7 @@ async fn run(
                                     Some(client) => {
                                         active_request = active_request.wrapping_add(1);
                                         client
-                                            .send(&MvIpcCommand::Switch {
+                                            .send(&MvHelperCommand::Switch {
                                                 request: active_request,
                                                 url: stream.url,
                                                 position_ms: to_millis(position),
@@ -1658,7 +1658,7 @@ async fn run(
                                 let sent = match client.as_mut() {
                                     Some(client) => {
                                         client
-                                            .send(&MvIpcCommand::Load {
+                                            .send(&MvHelperCommand::Load {
                                                 request: active_request,
                                                 url: stream.url,
                                                 volume: initial_volume,
@@ -1713,7 +1713,7 @@ async fn run(
                         let request = active_request;
                         match state {
                             PlaybackState::Playing => {
-                                match client.send(&MvIpcCommand::Pause { request }).await {
+                                match client.send(&MvHelperCommand::Pause { request }).await {
                                     Ok(()) => {
                                         state = PlaybackState::Paused;
                                         update_view(&this, cx, generation, |view, cx| {
@@ -1727,7 +1727,7 @@ async fn run(
                                 }
                             }
                             PlaybackState::Paused | PlaybackState::Loading => {
-                                match client.send(&MvIpcCommand::Play { request }).await {
+                                match client.send(&MvHelperCommand::Play { request }).await {
                                     Ok(()) => {
                                         state = PlaybackState::Playing;
                                         update_view(&this, cx, generation, |view, cx| {
@@ -1742,12 +1742,12 @@ async fn run(
                             }
                             PlaybackState::Ended => {
                                 let seek = client
-                                    .send(&MvIpcCommand::Seek {
+                                    .send(&MvHelperCommand::Seek {
                                         request,
                                         position_ms: 0,
                                     })
                                     .await;
-                                let play = client.send(&MvIpcCommand::Play { request }).await;
+                                let play = client.send(&MvHelperCommand::Play { request }).await;
                                 if let Err(message) = seek.and(play) {
                                     report_failure(&this, cx, generation, message);
                                 } else {
@@ -1769,7 +1769,7 @@ async fn run(
                         }
                         let Some(client) = client.as_mut() else { continue };
                         match client
-                            .send(&MvIpcCommand::Seek {
+                            .send(&MvHelperCommand::Seek {
                                 request: active_request,
                                 position_ms: to_millis(position),
                             })
@@ -1797,8 +1797,8 @@ async fn run(
                         release_client(&mut client, &mut events);
                         report_failure(&this, cx, generation, message);
                     }
-                    Ok(MvIpcEvent::Ready { .. }) => {}
-                    Ok(MvIpcEvent::Bye) => {
+                    Ok(MvHelperEvent::Ready { .. }) => {}
+                    Ok(MvHelperEvent::Bye) => {
                         release_client(&mut client, &mut events);
                         if current_id.is_some() {
                             report_failure(
@@ -1809,7 +1809,7 @@ async fn run(
                             );
                         }
                     }
-                    Ok(MvIpcEvent::StateChanged { request, state: next }) => {
+                    Ok(MvHelperEvent::StateChanged { request, state: next }) => {
                         if request != active_request {
                             continue;
                         }
@@ -1838,7 +1838,7 @@ async fn run(
                             release_client(&mut client, &mut events);
                         }
                     }
-                    Ok(MvIpcEvent::EndOfStream { request }) => {
+                    Ok(MvHelperEvent::EndOfStream { request }) => {
                         if request != active_request {
                             continue;
                         }
@@ -1848,7 +1848,7 @@ async fn run(
                             cx.notify();
                         });
                     }
-                    Ok(MvIpcEvent::Duration { request, ms }) => {
+                    Ok(MvHelperEvent::Duration { request, ms }) => {
                         if request != active_request {
                             continue;
                         }
@@ -1861,7 +1861,7 @@ async fn run(
                             }
                         });
                     }
-                    Ok(MvIpcEvent::Position { request, ms }) => {
+                    Ok(MvHelperEvent::Position { request, ms }) => {
                         if request != active_request {
                             continue;
                         }
@@ -1874,13 +1874,13 @@ async fn run(
                             }
                         });
                     }
-                    Ok(MvIpcEvent::Frame { request, slot, width, height, .. }) => {
+                    Ok(MvHelperEvent::Frame { request, slot, width, height, .. }) => {
                         // 槽位必须尽快归还，即使这一帧属于已经过期的请求。
                         let bytes = client
                             .as_ref()
                             .and_then(|client| client.copy_frame(slot, width, height));
                         if let Some(client) = client.as_mut() {
-                            let _ = client.send(&MvIpcCommand::Ack { slot }).await;
+                            let _ = client.send(&MvHelperCommand::Ack { slot }).await;
                         }
                         if request != active_request {
                             continue;
@@ -1917,7 +1917,7 @@ fn release_client(client: &mut Option<MvClient>, events: &mut Option<MvEventRece
 
 async fn next_client_event(
     receiver: &mut Option<MvEventReceiver>,
-) -> Option<Result<MvIpcEvent, String>> {
+) -> Option<Result<MvHelperEvent, String>> {
     match receiver {
         Some(receiver) => receiver.recv().await,
         None => std::future::pending().await,

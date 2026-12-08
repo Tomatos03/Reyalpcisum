@@ -15,8 +15,8 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
-use super::mv_proto::{
-    MvIpcCommand, MvIpcEvent, MAX_FRAME_BYTES, PROTOCOL_VERSION, SHARED_BYTES, SLOT_COUNT,
+use crate::process::protocol::ui_mv::{
+    MvHelperCommand, MvHelperEvent, MAX_FRAME_BYTES, PROTOCOL_VERSION, SHARED_BYTES, SLOT_COUNT,
 };
 
 /// 子进程完成映射并报告 `Ready` 的等待上限。
@@ -25,7 +25,7 @@ const READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// helper 事件流。`Err` 表示子进程退出、协议损坏或读取失败。
-pub(super) type MvEventReceiver = UnboundedReceiver<Result<MvIpcEvent, String>>;
+pub(super) type MvEventReceiver = UnboundedReceiver<Result<MvHelperEvent, String>>;
 
 /// 一个已启动并完成握手的 MV helper 进程。
 pub(super) struct MvClient {
@@ -80,7 +80,7 @@ impl MvClient {
         };
 
         let ready = match tokio::time::timeout(READY_TIMEOUT, rx.recv()).await {
-            Ok(Some(Ok(MvIpcEvent::Ready {
+            Ok(Some(Ok(MvHelperEvent::Ready {
                 version,
                 slot_count,
                 frame_bytes,
@@ -102,7 +102,7 @@ impl MvClient {
     }
 
     /// 写入一行 JSON 命令。
-    pub(super) async fn send(&mut self, command: &MvIpcCommand) -> Result<(), String> {
+    pub(super) async fn send(&mut self, command: &MvHelperCommand) -> Result<(), String> {
         let mut line = serde_json::to_vec(command).map_err(|error| error.to_string())?;
         line.push(b'\n');
         let stdin = self
@@ -141,7 +141,7 @@ impl MvClient {
 
     /// 请求子进程退出；超时后强制 kill。共享内存文件同时清理。
     pub(super) async fn shutdown(mut self) {
-        let _ = self.send(&MvIpcCommand::Shutdown).await;
+        let _ = self.send(&MvHelperCommand::Shutdown).await;
         // 关闭 stdin 让 helper 即使没读到 Shutdown 也会因 EOF 退出。
         self.stdin = None;
         let Some(mut child) = self.child.take() else {
@@ -194,7 +194,7 @@ fn validate_ready(version: u32, slot_count: u32, frame_bytes: u64) -> Result<(),
     Ok(())
 }
 
-async fn read_events(stdout: ChildStdout, tx: UnboundedSender<Result<MvIpcEvent, String>>) {
+async fn read_events(stdout: ChildStdout, tx: UnboundedSender<Result<MvHelperEvent, String>>) {
     let mut lines = BufReader::new(stdout).lines();
     loop {
         match lines.next_line().await {
@@ -203,7 +203,7 @@ async fn read_events(stdout: ChildStdout, tx: UnboundedSender<Result<MvIpcEvent,
                 if line.is_empty() {
                     continue;
                 }
-                match serde_json::from_str::<MvIpcEvent>(line) {
+                match serde_json::from_str::<MvHelperEvent>(line) {
                     Ok(event) => {
                         if tx.send(Ok(event)).is_err() {
                             break;

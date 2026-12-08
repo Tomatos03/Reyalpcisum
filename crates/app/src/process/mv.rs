@@ -11,8 +11,8 @@ use reyalpcisum_core::player::model::PlaybackState;
 use reyalpcisum_core::player::video::{MvVideoCommand, MvVideoEvent, MvVideoFrame, MvVideoPlayer};
 use tokio::sync::mpsc::{self, Receiver, UnboundedReceiver, UnboundedSender};
 
-use super::mv_proto::{
-    MvIpcCommand, MvIpcEvent, MvIpcState, MAX_FRAME_BYTES, PROTOCOL_VERSION, SHARED_BYTES,
+use super::protocol::ui_mv::{
+    MvHelperCommand, MvHelperEvent, MvHelperState, MAX_FRAME_BYTES, PROTOCOL_VERSION, SHARED_BYTES,
     SLOT_COUNT,
 };
 
@@ -76,7 +76,7 @@ async fn event_loop(mut shm: MmapMut) {
     let mut last_duration = Duration::ZERO;
     let mut seek_target: Option<(Duration, Instant)> = None;
 
-    let ready = MvIpcEvent::Ready {
+    let ready = MvHelperEvent::Ready {
         version: PROTOCOL_VERSION,
         slot_count: SLOT_COUNT as u32,
         frame_bytes: MAX_FRAME_BYTES as u64,
@@ -94,10 +94,10 @@ async fn event_loop(mut shm: MmapMut) {
                 match command {
                     // None：读线程已结束；Err：父进程退出或协议损坏。
                     None | Some(Err(_)) => break,
-                    Some(Ok(MvIpcCommand::Shutdown)) => break,
+                    Some(Ok(MvHelperCommand::Shutdown)) => break,
                     Some(Ok(command)) => {
                         match command {
-                            MvIpcCommand::Load { request: next, url, volume, device } => {
+                            MvHelperCommand::Load { request: next, url, volume, device } => {
                                 request = next;
                                 last_position = Duration::ZERO;
                                 last_duration = Duration::ZERO;
@@ -130,7 +130,7 @@ async fn event_loop(mut shm: MmapMut) {
                                     }
                                 }
                             }
-                            MvIpcCommand::Play { request: target } => {
+                            MvHelperCommand::Play { request: target } => {
                                 if target != request {
                                     continue;
                                 }
@@ -151,7 +151,7 @@ async fn event_loop(mut shm: MmapMut) {
                                     }
                                 }
                             }
-                            MvIpcCommand::Pause { request: target } => {
+                            MvHelperCommand::Pause { request: target } => {
                                 if target != request {
                                     continue;
                                 }
@@ -172,7 +172,7 @@ async fn event_loop(mut shm: MmapMut) {
                                     }
                                 }
                             }
-                            MvIpcCommand::Seek { request: target, position_ms } => {
+                            MvHelperCommand::Seek { request: target, position_ms } => {
                                 if target != request {
                                     continue;
                                 }
@@ -192,7 +192,7 @@ async fn event_loop(mut shm: MmapMut) {
                                     }
                                 }
                             }
-                            MvIpcCommand::Switch { request: next, url, position_ms, autoplay } => {
+                            MvHelperCommand::Switch { request: next, url, position_ms, autoplay } => {
                                 request = next;
                                 let position = Duration::from_millis(position_ms);
                                 let Some(active) = player.as_ref() else {
@@ -223,7 +223,7 @@ async fn event_loop(mut shm: MmapMut) {
                                     }
                                 }
                             }
-                            MvIpcCommand::Stop => {
+                            MvHelperCommand::Stop => {
                                 if let Some(active) = player.as_ref() {
                                     let _ = active.handle(&MvVideoCommand::Stop);
                                 }
@@ -234,12 +234,12 @@ async fn event_loop(mut shm: MmapMut) {
                                     break 'session;
                                 }
                             }
-                            MvIpcCommand::Ack { slot } => {
+                            MvHelperCommand::Ack { slot } => {
                                 if let Some(free) = slots.get_mut(slot as usize) {
                                     *free = false;
                                 }
                             }
-                            MvIpcCommand::Shutdown => break 'session,
+                            MvHelperCommand::Shutdown => break 'session,
                         }
                     }
                 }
@@ -264,7 +264,7 @@ async fn event_loop(mut shm: MmapMut) {
                     }
                     Some(MvVideoEvent::EndOfStream) => {
                         state = PlaybackState::Ended;
-                        if write_event(&mut out, &MvIpcEvent::EndOfStream { request }).is_err() {
+                        if write_event(&mut out, &MvHelperEvent::EndOfStream { request }).is_err() {
                             break 'session;
                         }
                     }
@@ -306,7 +306,7 @@ async fn event_loop(mut shm: MmapMut) {
                 target.copy_from_slice(&frame.bytes);
                 slots[slot] = true;
 
-                let event = MvIpcEvent::Frame {
+                let event = MvHelperEvent::Frame {
                     request,
                     slot: slot as u32,
                     width: frame.width,
@@ -341,10 +341,10 @@ async fn event_loop(mut shm: MmapMut) {
     }
 
     release_player(&mut player, &mut events, &mut frames);
-    let _ = write_event(&mut out, &MvIpcEvent::Bye);
+    let _ = write_event(&mut out, &MvHelperEvent::Bye);
 }
 
-fn spawn_command_reader(tx: UnboundedSender<Result<MvIpcCommand, String>>) {
+fn spawn_command_reader(tx: UnboundedSender<Result<MvHelperCommand, String>>) {
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
         for line in stdin.lock().lines() {
@@ -354,7 +354,7 @@ fn spawn_command_reader(tx: UnboundedSender<Result<MvIpcCommand, String>>) {
                     if line.is_empty() {
                         continue;
                     }
-                    match serde_json::from_str::<MvIpcCommand>(line) {
+                    match serde_json::from_str::<MvHelperCommand>(line) {
                         Ok(command) => {
                             if tx.send(Ok(command)).is_err() {
                                 return;
@@ -397,9 +397,9 @@ fn send_state(
 ) -> std::io::Result<()> {
     write_event(
         out,
-        &MvIpcEvent::StateChanged {
+        &MvHelperEvent::StateChanged {
             request,
-            state: MvIpcState::from(state.clone()),
+            state: MvHelperState::from(state.clone()),
         },
     )
 }
@@ -413,14 +413,14 @@ fn fail(
     *state = PlaybackState::Failed(message.clone());
     write_event(
         out,
-        &MvIpcEvent::StateChanged {
+        &MvHelperEvent::StateChanged {
             request,
-            state: MvIpcState::Failed(message),
+            state: MvHelperState::Failed(message),
         },
     )
 }
 
-fn write_event(out: &mut impl std::io::Write, event: &MvIpcEvent) -> std::io::Result<()> {
+fn write_event(out: &mut impl std::io::Write, event: &MvHelperEvent) -> std::io::Result<()> {
     let line = serde_json::to_string(event)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, error))?;
     out.write_all(line.as_bytes())?;
@@ -463,14 +463,14 @@ fn publish_position(
     *last_duration = duration;
     write_event(
         out,
-        &MvIpcEvent::Position {
+        &MvHelperEvent::Position {
             request,
             ms: to_millis(position),
         },
     )?;
     write_event(
         out,
-        &MvIpcEvent::Duration {
+        &MvHelperEvent::Duration {
             request,
             ms: to_millis(duration),
         },

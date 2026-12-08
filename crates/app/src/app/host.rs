@@ -18,13 +18,13 @@ use reyalpcisum_core::player::controller::{PlayerControllerCommand, PlayerContro
 
 use super::close_action::CloseAction;
 use super::close_dialog::{self, CloseDialogRequest};
-use super::service_ipc::{LyricsConfigIpc, UiCommand};
-use super::service_process::UiSupervisor;
-use super::single_instance::{self, ShowRequest};
 use super::state::{osd_frame, NavPage, ProgressState, SharedState};
-use super::ui_process::HostIpc;
 use super::volume::VolumeState;
 use super::{playback, runtime, tray, AppView};
+use crate::process::protocol::service_ui::{LyricsConfigIpc, UiCommand};
+use crate::process::service::UiSupervisor;
+use crate::instance::{self, ShowRequest};
+use crate::process::ui::HostIpc;
 
 /// 所有任务共用的当前窗口引用；新窗口创建时替换，旧窗口失效后由 GPUI 拒绝更新。
 pub type ActiveView = Arc<Mutex<Option<WeakEntity<AppView>>>>;
@@ -45,7 +45,7 @@ pub struct AppHost {
     close_dialog_open: Arc<AtomicBool>,
     dialog_window: Arc<Mutex<Option<WindowId>>>,
     /// D-Bus bus name 所有权；`quit` 最先释放它。
-    instance: Arc<single_instance::InstanceGuard>,
+    instance: Arc<instance::InstanceGuard>,
     /// 仅 service 模式持有；UI 子进程不创建第二份托盘。
     tray: Option<Arc<Mutex<tray::AppTray>>>,
     /// 仅 service 模式持有：拉起、激活与关闭 UI 子进程。
@@ -68,13 +68,13 @@ impl AppHost {
         service: MusicService,
         shared: Entity<SharedState>,
         progress: Entity<ProgressState>,
-        instance: Arc<single_instance::InstanceGuard>,
+        instance: Arc<instance::InstanceGuard>,
         show_requests: Option<UnboundedReceiver<ShowRequest>>,
         ui: Arc<UiSupervisor>,
         cx: &mut App,
     ) -> Self {
         let host = Self::build(service, shared, progress, instance, show_requests, ui, cx);
-        // OSD 只属于 service 进程；必须在 `service_process::start` 读取首帧
+        // OSD 只属于 service 进程；必须在 `service::start` 读取首帧
         // 快照前恢复，UI 子进程才能拿到 osd_enabled=true。
         if super::settings_store::desktop_lyrics_on_start() {
             host.set_desktop_lyrics(cx, true);
@@ -87,7 +87,7 @@ impl AppHost {
         service: MusicService,
         shared: Entity<SharedState>,
         progress: Entity<ProgressState>,
-        instance: Arc<single_instance::InstanceGuard>,
+        instance: Arc<instance::InstanceGuard>,
         show_requests: Option<UnboundedReceiver<ShowRequest>>,
         ui: Arc<UiSupervisor>,
         cx: &mut App,
@@ -152,7 +152,7 @@ impl AppHost {
         service: MusicService,
         shared: Entity<SharedState>,
         progress: Entity<ProgressState>,
-        initial: super::ui_process::Snapshot,
+        initial: crate::process::ui::Snapshot,
         ipc: Arc<HostIpc>,
         cx: &mut App,
     ) -> Self {
@@ -170,7 +170,7 @@ impl AppHost {
             close_dialog_commands,
             close_dialog_open: Arc::new(AtomicBool::new(false)),
             dialog_window: Arc::new(Mutex::new(None)),
-            instance: Arc::new(single_instance::InstanceGuard::disabled()),
+            instance: Arc::new(instance::InstanceGuard::disabled()),
             tray: None,
             ui: None,
             ipc: Some(Arc::clone(&ipc)),
@@ -677,7 +677,7 @@ fn spawn_instance_requests(
 ) {
     let task = cx.spawn(async move |_| {
         while let Some(request) = runtime::scope(requests.recv()).await {
-            // 窗口 Ready 后才回应 D-Bus，发起方据此决定是退出还是重试。
+            // 窗口确认激活后才回应 D-Bus，发起方据此决定是退出还是重试。
             host.request_show(request.token, None, Some(request.ack));
         }
     });

@@ -6,17 +6,16 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use reyalpcisum_core::player::controller::PlayerControllerEvent;
 use tokio::sync::mpsc;
 
-use super::host::AppHost;
-use super::runtime;
-use super::service_ipc::{
-    self, PlayerStateIpc, ProgressIpc, ServiceEvent, UiCommand, PROTOCOL_VERSION,
-};
-use super::state::NavPage;
+use super::ipc::{self, PROTOCOL_VERSION};
+use super::protocol::service_ui::{PlayerStateIpc, ProgressIpc, ServiceCommand, UiCommand};
+use crate::app::host::AppHost;
+use crate::app::runtime;
+use crate::app::state::NavPage;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -73,7 +72,7 @@ impl HostIpc {
         }
     }
 
-    /// 窗口已创建；service 据此回复等待中的第二实例。
+    /// 窗口已创建；service 据此把连接标记为 ready 并调整激活确认超时。
     pub(crate) fn ready(&self) {
         self.send(UiCommand::Ready);
     }
@@ -87,34 +86,26 @@ impl HostIpc {
 pub(crate) struct Connection {
     pub snapshot: Snapshot,
     pub ipc: Arc<HostIpc>,
-    pub events: mpsc::UnboundedReceiver<ServiceEvent>,
+    pub events: mpsc::UnboundedReceiver<ServiceCommand>,
 }
 
-/// 连接 service 并完成 Hello/Snapshot 握手。只在创建 GPUI 应用之前调用。
+/// 连接 service 并完成 VersionCheck/Snapshot 握手。只在创建 GPUI 应用之前调用。
 pub(crate) fn connect() -> anyhow::Result<Connection> {
-    let path = service_ipc::socket_path()
+    let path = ipc::socket_path()
         .ok_or_else(|| anyhow::anyhow!("XDG_RUNTIME_DIR 不可用，无法连接 service"))?;
 
-    let deadline = Instant::now() + CONNECT_TIMEOUT;
-    let mut stream = loop {
-        match std::os::unix::net::UnixStream::connect(&path) {
-            Ok(stream) => break stream,
-            Err(error) if Instant::now() >= deadline => {
-                return Err(anyhow::anyhow!("连接 service IPC 失败: {error}"))
-            }
-            Err(_) => std::thread::sleep(Duration::from_millis(50)),
-        }
-    };
+    let mut stream = ipc::connect_blocking(&path, CONNECT_TIMEOUT)
+        .map_err(|error| anyhow::anyhow!("连接 service IPC 失败: {error}"))?;
 
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    service_ipc::write_frame_blocking(
+    ipc::write_frame_blocking(
         &mut stream,
-        &UiCommand::Hello {
-            protocol: PROTOCOL_VERSION,
+        &UiCommand::VersionCheck {
+            protocol_version: PROTOCOL_VERSION,
         },
     )?;
-    let snapshot = match service_ipc::read_frame_blocking::<_, ServiceEvent>(&mut stream)? {
-        Some(ServiceEvent::Snapshot {
+    let snapshot = match ipc::read_frame_blocking::<_, ServiceCommand>(&mut stream)? {
+        Some(ServiceCommand::Snapshot {
             player,
             progress,
             volume,
@@ -150,21 +141,21 @@ pub(crate) fn connect() -> anyhow::Result<Connection> {
 fn spawn_writer(
     mut writer: tokio::io::WriteHalf<tokio::net::UnixStream>,
     mut outbound: mpsc::UnboundedReceiver<Outbound>,
-    events: mpsc::UnboundedSender<ServiceEvent>,
+    events: mpsc::UnboundedSender<ServiceCommand>,
 ) {
     runtime::handle().spawn(async move {
         while let Some(message) = outbound.recv().await {
             let result = match message {
-                Outbound::Command(command) => service_ipc::write_frame(&mut writer, &command).await,
+                Outbound::Command(command) => ipc::write_frame(&mut writer, &command).await,
                 Outbound::Flush(command, ack) => {
-                    let result = service_ipc::write_frame(&mut writer, &command).await;
+                    let result = ipc::write_frame(&mut writer, &command).await;
                     let _ = ack.send(());
                     result
                 }
             };
             if result.is_err() {
                 // 写端已断时 UI 无法再发命令；主动退出，让 service 按需重新拉起。
-                let _ = events.send(ServiceEvent::Shutdown);
+                let _ = events.send(ServiceCommand::Shutdown);
                 break;
             }
         }
@@ -173,11 +164,11 @@ fn spawn_writer(
 
 fn spawn_socket_reader(
     mut reader: tokio::io::ReadHalf<tokio::net::UnixStream>,
-    events: mpsc::UnboundedSender<ServiceEvent>,
+    events: mpsc::UnboundedSender<ServiceCommand>,
 ) {
     runtime::handle().spawn(async move {
         loop {
-            match service_ipc::read_frame::<_, ServiceEvent>(&mut reader).await {
+            match ipc::read_frame::<_, ServiceCommand>(&mut reader).await {
                 Ok(Some(event)) => {
                     if events.send(event).is_err() {
                         break;
@@ -186,6 +177,9 @@ fn spawn_socket_reader(
                 _ => break,
             }
         }
+        // 读端结束意味着 service 已断开。writer 也持有 events 发送端，只释放这里
+        // 的 sender 不会关闭 channel；不主动注入 Shutdown 时 UI 会一直挂着死窗口。
+        let _ = events.send(ServiceCommand::Shutdown);
     });
 }
 
@@ -193,7 +187,7 @@ fn spawn_socket_reader(
 pub(crate) fn spawn_reader(
     cx: &mut gpui::App,
     host: AppHost,
-    mut events: mpsc::UnboundedReceiver<ServiceEvent>,
+    mut events: mpsc::UnboundedReceiver<ServiceCommand>,
 ) {
     let task = cx.spawn(async move |cx| {
         while let Some(event) = runtime::scope(events.recv()).await {
@@ -207,9 +201,9 @@ pub(crate) fn spawn_reader(
     task.detach();
 }
 
-fn apply_event(host: &AppHost, event: ServiceEvent, cx: &mut gpui::AsyncApp) -> bool {
+fn apply_event(host: &AppHost, event: ServiceCommand, cx: &mut gpui::AsyncApp) -> bool {
     match event {
-        ServiceEvent::Snapshot {
+        ServiceCommand::Snapshot {
             player,
             progress,
             volume,
@@ -230,15 +224,15 @@ fn apply_event(host: &AppHost, event: ServiceEvent, cx: &mut gpui::AsyncApp) -> 
                 })
             });
         }
-        ServiceEvent::Player(player) => apply_player(host, player, cx),
-        ServiceEvent::Progress(progress) => apply_progress(host, progress, cx),
-        ServiceEvent::Volume(volume) => {
+        ServiceCommand::Player(player) => apply_player(host, player, cx),
+        ServiceCommand::Progress(progress) => apply_progress(host, progress, cx),
+        ServiceCommand::Volume(volume) => {
             let _ = cx.update(|cx| {
                 host.volume
                     .update(cx, |state, cx| state.apply_returned(volume, cx))
             });
         }
-        ServiceEvent::OsdEnabled(enabled) => {
+        ServiceCommand::OsdEnabled(enabled) => {
             let _ = cx.update(|cx| {
                 host.shared.update(cx, |shared, cx| {
                     if shared.osd_enabled() != enabled {
@@ -248,7 +242,7 @@ fn apply_event(host: &AppHost, event: ServiceEvent, cx: &mut gpui::AsyncApp) -> 
                 })
             });
         }
-        ServiceEvent::Activate {
+        ServiceCommand::Activate {
             token,
             open_settings,
             seq,
@@ -257,13 +251,13 @@ fn apply_event(host: &AppHost, event: ServiceEvent, cx: &mut gpui::AsyncApp) -> 
                 host.activated(seq);
             }
         }
-        ServiceEvent::ToggleLike => {
+        ServiceCommand::ToggleLike => {
             let view = host.active_view.lock().ok().and_then(|guard| guard.clone());
             if let Some(view) = view {
                 let _ = cx.update(|cx| view.update(cx, |view, cx| view.toggle_like(cx)));
             }
         }
-        ServiceEvent::UpdateStatus { manual, status } => {
+        ServiceCommand::UpdateStatus { manual, status } => {
             let view = host.active_view.lock().ok().and_then(|guard| guard.clone());
             if let Some(view) = view {
                 let _ = cx.update(|cx| {
@@ -271,7 +265,7 @@ fn apply_event(host: &AppHost, event: ServiceEvent, cx: &mut gpui::AsyncApp) -> 
                 });
             }
         }
-        ServiceEvent::Shutdown => return false,
+        ServiceCommand::Shutdown => return false,
     }
     true
 }
@@ -350,7 +344,7 @@ fn activate_window(
                 window.set_activation_token(token);
             }
             window.activate_window();
-            view.focus_handle.focus(window, cx);
+            view.focus_handle().focus(window, cx);
             if open_settings {
                 view.go_to_view(NavPage::Profile, None, None, cx);
             }

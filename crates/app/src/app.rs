@@ -26,26 +26,20 @@ mod metrics;
 mod motion;
 mod mv;
 mod mv_client;
-pub(crate) mod mv_helper;
-mod mv_proto;
-mod perf;
+pub(crate) mod perf;
 mod playback;
 mod player;
 mod presentation;
 mod queue_store;
 pub mod runtime;
-pub(crate) mod service_ipc;
-pub(crate) mod service_process;
 mod settings_store;
 mod sidebar;
-pub mod single_instance;
 mod smooth_scroll;
 pub mod state;
 pub mod theme;
 mod titlebar;
 mod tray;
-pub(crate) mod ui_process;
-mod update;
+pub(crate) mod update;
 mod views;
 mod volume;
 pub(crate) mod window_rounding;
@@ -758,6 +752,11 @@ pub(super) enum SongListSource {
 }
 
 impl AppView {
+    /// 托盘/第二实例激活时由 `process::ui` 聚焦主窗口。
+    pub(crate) fn focus_handle(&self) -> &gpui::FocusHandle {
+        &self.focus_handle
+    }
+
     pub fn new(
         window: &mut Window,
         cx: &mut Context<Self>,

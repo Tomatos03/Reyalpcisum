@@ -10,6 +10,8 @@
 //! ```
 
 mod app;
+mod instance;
+mod process;
 
 // 应用自己的文案词库；组件层词库由 gpui-component 自身注册。
 rust_i18n::i18n!("locales", fallback = "en");
@@ -58,8 +60,8 @@ fn main() {
     match args.first().map(String::as_str) {
         // `--mv-helper` 是 MV 解码子进程入口：必须在单实例仲裁、tokio 与 GPUI
         // 初始化之前分流，否则会抢主实例锁或创建窗口。
-        Some("--mv-helper") => app::mv_helper::run(),
-        Some("--ui") => run_ui(app::ui_process::Launch::parse(&args[1..])),
+        Some("--mv-helper") => process::mv::run(),
+        Some("--ui") => run_ui(process::ui::Launch::parse(&args[1..])),
         // 默认就是 service；`--service` 仍会被当成 service（显式别名）。
         _ => run_service(),
     }
@@ -68,21 +70,21 @@ fn main() {
 /// 单实例仲裁必须在创建 tokio runtime 之前：zbus 自己管理运行时，
 /// 第二实例只需转交请求后立刻退出。
 fn acquire_instance() -> Option<(
-    Arc<app::single_instance::InstanceGuard>,
-    Option<tokio::sync::mpsc::UnboundedReceiver<app::single_instance::ShowRequest>>,
+    Arc<instance::InstanceGuard>,
+    Option<tokio::sync::mpsc::UnboundedReceiver<instance::ShowRequest>>,
 )> {
-    match app::single_instance::acquire() {
-        app::single_instance::Acquired::Primary(guard, requests) => {
+    match instance::acquire() {
+        instance::Acquired::Primary(guard, requests) => {
             Some((Arc::new(guard), Some(requests)))
         }
         // 已通知运行中的实例显示窗口，本进程不再创建第二个托盘/播放器。
-        app::single_instance::Acquired::Forwarded => None,
-        app::single_instance::Acquired::Failed(error) => {
+        instance::Acquired::Forwarded => None,
+        instance::Acquired::Failed(error) => {
             eprintln!("Reyalpcisum is already running but did not accept activation: {error}");
             std::process::exit(1);
         }
         // 仲裁不可用时启动副本会产生两个托盘与两份播放器；宁可明确失败。
-        app::single_instance::Acquired::Unavailable(error) => {
+        instance::Acquired::Unavailable(error) => {
             eprintln!("Single instance unavailable: {error}");
             std::process::exit(1);
         }
@@ -132,7 +134,7 @@ fn run_service() {
             let service = app::restored_service();
             let shared = cx.new(|_| app::state::SharedState::new());
             let progress = cx.new(|_| app::state::ProgressState::new());
-            let ui = Arc::new(app::service_process::UiSupervisor::new());
+            let ui = Arc::new(process::service::UiSupervisor::new());
             let host = app::host::AppHost::start_service(
                 service,
                 shared,
@@ -142,7 +144,7 @@ fn run_service() {
                 Arc::clone(&ui),
                 cx,
             );
-            app::service_process::start(cx, host, ui, startup_token);
+            process::service::start(cx, host, ui, startup_token);
         });
 
     // GPUI 已返回：托盘/OSD/UI 子进程都已在 quit 路径收尾。
@@ -151,7 +153,7 @@ fn run_service() {
 }
 
 /// UI 子进程：先完成 IPC 握手，再创建窗口。
-fn run_ui(launch: app::ui_process::Launch) {
+fn run_ui(launch: process::ui::Launch) {
     // 父进程 service 会带上该标记；UI 需要完整字体系统与常规 worker 数量。
     std::env::remove_var("REYALPCISUM_SERVICE");
     // 线程数显式指定，避免跟随核数使用桌面无关的 16 个 worker。
@@ -163,7 +165,7 @@ fn run_ui(launch: app::ui_process::Launch) {
     let _runtime = create_runtime(UI_TOKIO_WORKERS);
     let _runtime_guard = _runtime.enter();
 
-    let connection = match app::ui_process::connect() {
+    let connection = match process::ui::connect() {
         Ok(connection) => connection,
         Err(error) => {
             eprintln!("UI 无法连接 service: {error}");
@@ -204,7 +206,7 @@ fn run_ui(launch: app::ui_process::Launch) {
             });
 
             // 事件循环在窗口创建后才开始消费积压的 service 事件。
-            app::ui_process::spawn_reader(cx, host.clone(), connection.events);
+            process::ui::spawn_reader(cx, host.clone(), connection.events);
             connection.ipc.ready();
 
             if launch.open_settings {
