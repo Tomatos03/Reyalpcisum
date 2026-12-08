@@ -31,13 +31,13 @@ use super::super::smooth_scroll::SmoothScroll;
 use super::super::state::{
     format_duration, ArtistRef, CollectionKind, FollowTarget, NavPage, SearchFilter, UserRef,
 };
-use super::super::{AppView, SearchStatus};
+use super::super::{AppShell, SearchStatus};
 use gpui::px;
 
 use crate::component::*;
 use crate::component::{FollowState, ProfileCard};
 
-impl AppView {
+impl AppShell {
     pub(super) fn render_search_page(
         &self,
         layout: &m::Layout,
@@ -679,7 +679,11 @@ fn cached_search_playlist_views(
     }
 }
 
-fn search_result_heading(cx: &mut Context<AppView>, title: &str, count: usize) -> impl IntoElement {
+fn search_result_heading(
+    cx: &mut Context<AppShell>,
+    title: &str,
+    count: usize,
+) -> impl IntoElement {
     h_flex()
         .mb(px(12.0))
         .gap(px(8.0))
@@ -694,7 +698,7 @@ fn search_result_heading(cx: &mut Context<AppView>, title: &str, count: usize) -
 }
 
 fn search_song_row(
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     window: &mut Window,
     images: &Entity<BoundedImageCache>,
     song: &SearchSong,
@@ -868,8 +872,8 @@ fn search_song_row(
 
 /// 单曲结果使用页面滚动窗口化；列表本身不创建内层滚动条。
 fn windowed_search_song_list(
-    view: &AppView,
-    cx: &mut Context<AppView>,
+    view: &AppShell,
+    cx: &mut Context<AppShell>,
     smooth: &Entity<SmoothScroll>,
     window: &mut Window,
     songs: Rc<Vec<SearchSong>>,
@@ -906,8 +910,8 @@ fn windowed_search_song_list(
 
 /// 专辑网格跟随页面滚动窗口化，保留完整高度但不再创建内部滚动区。
 fn windowed_search_album_grid(
-    view: &AppView,
-    cx: &mut Context<AppView>,
+    view: &AppShell,
+    cx: &mut Context<AppShell>,
     smooth: &Entity<SmoothScroll>,
     window: &mut Window,
     columns: usize,
@@ -968,8 +972,8 @@ fn windowed_search_album_grid(
 /// 歌手资料卡网格：圆形头像 + 关注按钮，仍由页面滚动驱动行窗口化。
 #[allow(clippy::too_many_arguments)]
 fn windowed_search_artist_grid(
-    view: &AppView,
-    cx: &mut Context<AppView>,
+    view: &AppShell,
+    cx: &mut Context<AppShell>,
     smooth: &Entity<SmoothScroll>,
     window: &mut Window,
     columns: usize,
@@ -1080,8 +1084,8 @@ fn windowed_search_artist_grid(
 
 /// 歌单网格只接收已按游标截断的共享卡片模型，与专辑网格保持同一套几何。
 fn windowed_search_playlist_grid(
-    view: &AppView,
-    cx: &mut Context<AppView>,
+    view: &AppShell,
+    cx: &mut Context<AppShell>,
     smooth: &Entity<SmoothScroll>,
     window: &mut Window,
     columns: usize,
@@ -1144,8 +1148,8 @@ fn windowed_search_playlist_grid(
 /// 用户资料卡网格：与歌手共用圆形卡片与页面滚动的行窗口化。
 #[allow(clippy::too_many_arguments)]
 fn windowed_search_user_grid(
-    view: &AppView,
-    cx: &mut Context<AppView>,
+    view: &AppShell,
+    cx: &mut Context<AppShell>,
     smooth: &Entity<SmoothScroll>,
     window: &mut Window,
     columns: usize,

@@ -11,7 +11,7 @@ use reyalpcisum_core::service::catalog::{CatalogAlbum, CatalogPlaylist, UserSumm
 
 use super::super::smooth_scroll::SmoothScroll;
 use super::super::state::{CollectionKind, FollowTarget, UserRef};
-use super::super::AppView;
+use super::super::AppShell;
 use super::cover_card::{
     content_album_card, content_playlist_card, content_song_card, CoverTextLayout,
 };
@@ -50,14 +50,14 @@ pub(crate) struct VirtualCoverGrid {
 /// 不创建内部滚动条；具体卡片由调用方闭包提供。
 #[allow(clippy::too_many_arguments)]
 fn virtual_cover_grid<T>(
-    view: &AppView,
-    cx: &mut Context<AppView>,
+    view: &AppShell,
+    cx: &mut Context<AppShell>,
     smooth: &Entity<SmoothScroll>,
     window: &mut Window,
     spec: VirtualCoverGrid,
     items: &[T],
     text_layout: CoverTextLayout,
-    render_card: impl Fn(&AppView, &T, f32, &mut Window, &mut Context<AppView>) -> AnyElement,
+    render_card: impl Fn(&AppShell, &T, f32, &mut Window, &mut Context<AppShell>) -> AnyElement,
 ) -> AnyElement {
     let natural_columns = spec.columns.max(1);
     let natural_width = spec.max_width;
@@ -116,8 +116,8 @@ fn virtual_cover_grid<T>(
 
 /// 相关专辑网格：播放态由当前合集与专辑 ID 决定。
 pub(crate) fn virtual_album_grid_from(
-    view: &AppView,
-    cx: &mut Context<AppView>,
+    view: &AppShell,
+    cx: &mut Context<AppShell>,
     smooth: &Entity<SmoothScroll>,
     window: &mut Window,
     spec: VirtualCoverGrid,
@@ -142,8 +142,8 @@ pub(crate) fn virtual_album_grid_from(
 
 /// 相似歌曲网格：卡片不绑定播放态，点击直接以该歌曲为种子继续播放。
 pub(crate) fn virtual_song_grid(
-    view: &AppView,
-    cx: &mut Context<AppView>,
+    view: &AppShell,
+    cx: &mut Context<AppShell>,
     smooth: &Entity<SmoothScroll>,
     window: &mut Window,
     spec: VirtualCoverGrid,
@@ -166,8 +166,8 @@ pub(crate) fn virtual_song_grid(
 
 /// 相关歌单网格：卡片带播放态，口径与专辑网格一致。
 pub(crate) fn virtual_playlist_grid_from(
-    view: &AppView,
-    cx: &mut Context<AppView>,
+    view: &AppShell,
+    cx: &mut Context<AppShell>,
     smooth: &Entity<SmoothScroll>,
     window: &mut Window,
     spec: VirtualCoverGrid,
@@ -193,8 +193,8 @@ pub(crate) fn virtual_playlist_grid_from(
 /// 用户资料卡网格：关注与粉丝共用同一套圆形卡片与行窗口化。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn virtual_user_grid_from(
-    view: &AppView,
-    cx: &mut Context<AppView>,
+    view: &AppShell,
+    cx: &mut Context<AppShell>,
     smooth: &Entity<SmoothScroll>,
     window: &mut Window,
     spec: VirtualCoverGrid,
@@ -301,7 +301,7 @@ pub(crate) fn virtual_user_grid_from(
     )
 }
 
-/// 虚拟化网格的数据源：从 AppView 读完整列表，列表增长时不重建整页。
+/// 虚拟化网格的数据源：从 AppShell 读完整列表，列表增长时不重建整页。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VirtualAlbumSource {
     Library,
@@ -319,8 +319,8 @@ pub(crate) struct VirtualAlbumGrid {
 
 /// 专辑卡片跟随页面滚动窗口化：容器保留完整高度，页面只有一个滚动条。
 pub(crate) fn virtual_album_grid(
-    view: &AppView,
-    cx: &mut Context<AppView>,
+    view: &AppShell,
+    cx: &mut Context<AppShell>,
     smooth: &Entity<SmoothScroll>,
     window: &mut Window,
     spec: VirtualAlbumGrid,
@@ -399,8 +399,8 @@ pub(crate) fn virtual_album_grid(
 /// Discover「为你精选」跟随页面滚动，不再使用单独的内部滚动条。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn virtual_discover_playlist_grid(
-    view: &AppView,
-    cx: &mut Context<AppView>,
+    view: &AppShell,
+    cx: &mut Context<AppShell>,
     smooth: &Entity<SmoothScroll>,
     window: &mut Window,
     columns: usize,
@@ -460,8 +460,8 @@ pub(crate) fn virtual_discover_playlist_grid(
 
 /// 歌单广场：真实歌单网格，跟随页面滚动。
 pub(crate) fn virtual_square_playlist_grid(
-    view: &AppView,
-    cx: &mut Context<AppView>,
+    view: &AppShell,
+    cx: &mut Context<AppShell>,
     smooth: &Entity<SmoothScroll>,
     window: &mut Window,
     columns: usize,

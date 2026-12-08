@@ -7,7 +7,7 @@ use gpui::base::ElementExt as _;
 use gpui::{div, Bounds, Context, IntoElement, ParentElement as _, Pixels, Styled as _};
 
 use super::super::state::LazySection;
-use super::super::AppView;
+use super::super::AppShell;
 
 /// 判断区块是否与页面视口相交。
 ///
@@ -25,9 +25,9 @@ fn bounds_intersect_viewport(bounds: Bounds<Pixels>, viewport: Bounds<Pixels>) -
 /// 区块进入视口时才触发一次加载；外层不引入额外布局。
 ///
 /// `pending` 由调用方在 render 中直接读取自身状态传入：render 期间
-/// `AppView` 已被 GPUI 的 update 租约占用，不能再通过 `read(cx)` 读回。
+/// `AppShell` 已被 GPUI 的 update 租约占用，不能再通过 `read(cx)` 读回。
 pub(crate) fn lazy_section(
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     section: LazySection,
     pending: bool,
     content: impl IntoElement,

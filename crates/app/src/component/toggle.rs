@@ -10,11 +10,11 @@ use gpui::{
 
 // 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::super::metrics as m;
-use super::super::AppView;
+use super::super::AppShell;
 use gpui::px;
 
 pub(crate) fn toggle(
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     window: &mut Window,
     id: &'static str,
     label: &str,
@@ -68,7 +68,7 @@ pub(crate) fn toggle(
 
 /// 与外部配置后端联动的开关；样式与 `toggle` 完全一致，但不写入应用 settings map。
 pub(crate) fn toggle_with(
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     window: &mut Window,
     id: &'static str,
     label: &str,

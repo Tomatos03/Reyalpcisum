@@ -711,7 +711,7 @@ fn trace_enabled() -> bool {
     })
 }
 
-/// 托盘可能在没有主窗口时仍需同步，因此不依赖 `AppView::apply_playback_event`。
+/// 托盘可能在没有主窗口时仍需同步，因此不依赖 `AppShell::apply_playback_event`。
 fn sync_tray(
     tray: &Arc<Mutex<tray::AppTray>>,
     shared: &Entity<SharedState>,
@@ -747,12 +747,12 @@ fn is_progress_event(event: &PlayerControllerEvent) -> bool {
     )
 }
 
-/// 低频事件是否必须让当前 AppView 重绘。
+/// 低频事件是否必须让当前 AppShell 重绘。
 ///
-/// 播放条与沉浸页的播放按钮在 `AppView::render` 中直接读取 SharedState；
+/// 播放条与沉浸页的播放按钮在 `AppShell::render` 中直接读取 SharedState；
 /// vendored GPUI 对普通 Entity 的 notify 不会失效已缓存的根视图，
 /// 所以共享快照变化时必须显式 notify 根视图。视图本地状态变化同理。
-/// 高频进度由 ProgressState 单独刷新，不触发整棵 AppView 重建。
+/// 高频进度由 ProgressState 单独刷新，不触发整棵 AppShell 重建。
 fn view_refresh_needed(
     event: &PlayerControllerEvent,
     shared_changed: bool,
@@ -789,7 +789,7 @@ fn publish(
         return;
     }
 
-    // 低频快照先写入；高频进度走独立实体，避免带着整棵 AppView 重绘。
+    // 低频快照先写入；高频进度走独立实体，避免带着整棵 AppShell 重绘。
     // SharedState 只在真正变化时 notify。
     let shared_changed =
         cx.update(|cx| shared.update(cx, |shared, _| shared.apply_playback_event(&event)));
@@ -1153,7 +1153,7 @@ mod tests {
     }
 
     #[test]
-    fn low_frequency_events_refresh_the_app_view() {
+    fn low_frequency_events_refresh_the_app_shell() {
         let events = [
             PlayerControllerEvent::StateChanged {
                 state: PlaybackState::Playing,
@@ -1180,7 +1180,7 @@ mod tests {
     }
 
     #[test]
-    fn progress_events_never_refresh_the_whole_app_view() {
+    fn progress_events_never_refresh_the_whole_app_shell() {
         let events = [
             PlayerControllerEvent::PositionChanged {
                 position: Duration::from_secs(5),

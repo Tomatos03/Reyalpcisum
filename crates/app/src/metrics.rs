@@ -5,7 +5,7 @@ use std::cell::Cell;
 use gpui::{px, rgb, rgba, Hsla, Pixels, Rgba, Window};
 
 thread_local! {
-    /// 当前是否使用暗色主题；由 `AppView` 按「跟随系统」等设置切换。
+    /// 当前是否使用暗色主题；由 `AppShell` 按「跟随系统」等设置切换。
     static DARK_THEME: Cell<bool> = const { Cell::new(false) };
 }
 

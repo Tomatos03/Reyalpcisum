@@ -20,14 +20,14 @@ use super::close_action::CloseAction;
 use super::close_dialog::{self, CloseDialogRequest};
 use super::state::{osd_frame, NavPage, ProgressState, SharedState};
 use super::volume::VolumeState;
-use super::{playback, runtime, tray, AppView};
+use super::{playback, runtime, tray, AppShell};
 use crate::instance::{self, ShowRequest};
 use crate::process::protocol::service_ui::{LyricsConfigIpc, UiCommand};
 use crate::process::service::UiSupervisor;
 use crate::process::ui::HostIpc;
 
 /// 所有任务共用的当前窗口引用；新窗口创建时替换，旧窗口失效后由 GPUI 拒绝更新。
-pub type ActiveView = Arc<Mutex<Option<WeakEntity<AppView>>>>;
+pub type ActiveView = Arc<Mutex<Option<WeakEntity<AppShell>>>>;
 
 #[derive(Clone)]
 pub struct AppHost {
@@ -211,7 +211,7 @@ impl AppHost {
         host
     }
 
-    pub fn bind_view(&self, view: WeakEntity<AppView>) {
+    pub fn bind_view(&self, view: WeakEntity<AppShell>) {
         if let Ok(mut active) = self.active_view.lock() {
             *active = Some(view);
         }

@@ -346,7 +346,7 @@ fn description_title(title: String) -> AnyElement {
 }
 
 /// 弹窗右上角的关闭按钮：无文字，悬停时才浮出浅灰底盘。
-fn description_close_button(cx: &mut Context<AppView>, window: &mut Window) -> AnyElement {
+fn description_close_button(cx: &mut Context<AppShell>, window: &mut Window) -> AnyElement {
     let key = "description-close";
     let t = component::page_hover_t(key, window, cx, 200);
     div()
@@ -396,7 +396,7 @@ fn overlay_surface(surface: gpui::Div) -> AnyElement {
         .into_any_element()
 }
 
-pub struct AppView {
+pub struct AppShell {
     pub(crate) query: Entity<InputState>,
     pub(crate) new_playlist_input: Entity<InputState>,
     /// 侧边栏歌单与当前账号红心歌单 ID。
@@ -475,7 +475,7 @@ pub struct AppView {
     pub(crate) smooth_scroll: Entity<smooth_scroll::SmoothScroll>,
 
     pub(crate) shared: Entity<SharedState>,
-    /// 高频进度独立实体；进度刷新时不应连带整个 AppView。
+    /// 高频进度独立实体；进度刷新时不应连带整个 AppShell。
     pub(crate) progress: Entity<ProgressState>,
     /// 播放条里的进度条/时间由独立 Entity 渲染，隔离 20Hz 的失效范围。
     pub(crate) player_progress: Entity<player::PlayerProgressView>,
@@ -722,7 +722,7 @@ pub(super) enum SongListSource {
     Liked,
 }
 
-impl AppView {
+impl AppShell {
     /// 托盘/第二实例激活时由 `process::ui` 聚焦主窗口。
     pub(crate) fn focus_handle(&self) -> &gpui::FocusHandle {
         &self.focus_handle
@@ -7304,7 +7304,7 @@ impl AppView {
     }
 }
 
-impl Render for AppView {
+impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let perf_frame = perf::begin_frame();
         self.sync_smooth_scroll(cx);
@@ -7659,7 +7659,7 @@ pub(crate) fn open_main_window(
     cx: &mut App,
     host: AppHost,
     token: Option<String>,
-) -> anyhow::Result<(gpui::WindowHandle<gpui::base::Root>, gpui::Entity<AppView>)> {
+) -> anyhow::Result<(gpui::WindowHandle<gpui::base::Root>, gpui::Entity<AppShell>)> {
     let shared = host.shared.clone();
     let service = host.service.clone();
     let bounds = Bounds::centered(None, size(gpui::px(1480.0), gpui::px(940.0)), cx);
@@ -7674,12 +7674,12 @@ pub(crate) fn open_main_window(
 
     let host_for_view = host.clone();
     // gpui-component 的 tooltip / dialog / notification 图层挂在 gpui-base::Root 上；
-    // 直接 cx.open_window 会让 AppView 成为窗口根视图，这些图层不存在。
+    // 直接 cx.open_window 会让 AppShell 成为窗口根视图，这些图层不存在。
     let (handle, view) = gpui::open_window(options, cx, move |window, cx| {
         if let Some(token) = token.clone() {
             window.set_activation_token(token);
         }
-        cx.new(|cx| AppView::new(window, cx, shared, host_for_view.clone(), service))
+        cx.new(|cx| AppShell::new(window, cx, shared, host_for_view.clone(), service))
     })?;
     let main_id = handle.window_id();
     let host_for_close = host;

@@ -23,13 +23,13 @@ use super::super::i18n;
 use super::super::metrics as m;
 use super::super::settings_store::{AUTOPLAY_QUEUE_KEY, DESKTOP_LYRICS_ON_START_KEY};
 use super::super::update;
-use super::super::AppView;
+use super::super::AppShell;
 use gpui::px;
 
 use super::desktop_lyrics_settings::appearance_rows;
 use crate::component::*;
 
-impl AppView {
+impl AppShell {
     /// 首次进入设置页时异步枚举输出设备。
     ///
     /// 枚举需要启动 GStreamer 设备监视器，耗时可达数十到数百毫秒；放在渲染
@@ -468,7 +468,7 @@ impl AppView {
 }
 
 /// 设置页页脚：GitHub 图标 + 作者，点击打开项目主页。
-fn github_footer(cx: &mut Context<AppView>) -> impl IntoElement {
+fn github_footer(cx: &mut Context<AppShell>) -> impl IntoElement {
     let color = cx.theme().muted_foreground;
     h_flex()
         .id("settings-github-link")

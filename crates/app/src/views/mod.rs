@@ -22,10 +22,10 @@ use gpui::{div, AnyElement, Context, IntoElement, ParentElement as _, Styled as 
 // 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::metrics as m;
 use super::state::{CollectionKind, NavPage};
-use super::AppView;
+use super::AppShell;
 use gpui::px;
 
-impl AppView {
+impl AppShell {
     pub(super) fn render_page(
         &mut self,
         layout: &m::Layout,

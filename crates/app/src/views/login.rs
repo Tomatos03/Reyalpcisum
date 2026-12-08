@@ -14,11 +14,11 @@ use gpui::{
 
 use super::super::metrics as m;
 use super::super::state::{LoginTab, QrStatus};
-use super::super::AppView;
+use super::super::AppShell;
 use crate::component::*;
 use gpui::px;
 
-impl AppView {
+impl AppShell {
     pub(super) fn render_login_page(
         &self,
         layout: &m::Layout,
@@ -408,7 +408,7 @@ impl AppView {
     }
 }
 
-fn tab_variant(selected: bool, cx: &mut Context<AppView>) -> ButtonCustomVariant {
+fn tab_variant(selected: bool, cx: &mut Context<AppShell>) -> ButtonCustomVariant {
     ButtonCustomVariant::new(cx)
         .color(cx.theme().transparent)
         .foreground(if selected {
@@ -426,7 +426,7 @@ fn text_field(
     id: &'static str,
     label: &str,
     masked: bool,
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
     div()
         .h_flex()

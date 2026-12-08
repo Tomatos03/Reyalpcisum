@@ -13,11 +13,11 @@ use super::super::metrics as m;
 use gpui::px;
 
 use super::super::state::SquareTab;
-use super::super::AppView;
+use super::super::AppShell;
 
 use crate::component::*;
 
-impl AppView {
+impl AppShell {
     pub(super) fn render_square_page(
         &self,
         layout: &m::Layout,
@@ -152,7 +152,7 @@ impl AppView {
                 action: None,
             },
             "square-retry",
-            AppView::load_square,
+            AppShell::load_square,
             !has_playlists,
             ContentSkeleton::Grid {
                 cards: 6,

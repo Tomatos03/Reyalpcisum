@@ -18,7 +18,7 @@ use rust_i18n::t;
 
 use super::runtime;
 use super::state::{AuthState, LoginTab, NavPage, QrStatus};
-use super::AppView;
+use super::AppShell;
 
 /// 二维码轮询间隔。太短会浪费请求，太长会让确认已经完成后还要等待。
 const QR_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -97,7 +97,7 @@ impl QrCodeImage {
     }
 }
 
-impl AppView {
+impl AppShell {
     /// 启动时先使用缓存展示资料，再后台刷新 session 并校验登录状态。
     /// 只有已确认或已有缓存才会进入已登录分支，避免仅有 cookie 时的幽灵登录态。
     pub(super) fn restore_session(&mut self, cx: &mut Context<Self>) {

@@ -14,7 +14,7 @@ use gpui::{
 
 use super::metrics as m;
 use super::motion::{motion, set_hovered};
-use super::AppView;
+use super::AppShell;
 
 /// 对齐 HTML 对话框按钮的 `hover/active` 180–260ms 过渡，取中值 220ms。
 const DIALOG_MOTION_MS: u64 = 220;
@@ -29,14 +29,14 @@ pub(super) enum DialogAction {
 
 /// 对话框按钮的渲染代理。
 ///
-/// 调用点只有 `Context<AppView>`；`RenderOnce` 在真正绘制时才拿到 `Window`，
+/// 调用点只有 `Context<AppShell>`；`RenderOnce` 在真正绘制时才拿到 `Window`，
 /// 这样才能把 hover/active 的颜色交给 `transition` 逐帧求值。
 #[derive(IntoElement)]
 pub(super) struct DialogButton {
     id: SharedString,
     label: SharedString,
     action: DialogAction,
-    view: Entity<AppView>,
+    view: Entity<AppShell>,
     click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
 }
 
@@ -145,7 +145,7 @@ impl RenderOnce for DialogButton {
 
 /// 对话框统一按钮外观。调用方再用 `.on_click(cx.listener(...))` 绑定行为。
 pub(super) fn dialog_button(
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     action: DialogAction,

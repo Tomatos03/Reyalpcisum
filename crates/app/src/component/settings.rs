@@ -10,11 +10,11 @@ use gpui::{
 
 // 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::super::metrics as m;
-use super::super::AppView;
+use super::super::AppShell;
 use gpui::px;
 
 pub(crate) fn setting_row(
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     name: &str,
     description: &str,
     control: AnyElement,

@@ -8,11 +8,11 @@ use gpui::{div, AnyElement, Context, FontWeight, IntoElement, ParentElement as _
 // 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::super::format::format_count;
 use super::super::metrics as m;
-use super::super::AppView;
+use super::super::AppShell;
 use gpui::px;
 
 pub(crate) fn heading(
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     layout: &m::Layout,
     eyebrow: Option<&str>,
     title: &str,
@@ -90,7 +90,7 @@ pub(crate) fn section_heading(title: &str, trailing: Option<AnyElement>) -> impl
         .when_some(trailing, |el, trailing| el.child(trailing))
 }
 
-pub(crate) fn note_text(cx: &mut Context<AppView>, text: &str) -> impl IntoElement {
+pub(crate) fn note_text(cx: &mut Context<AppShell>, text: &str) -> impl IntoElement {
     div()
         .text_size(m::text_px(11.0))
         .text_color(cx.theme().muted_foreground)
@@ -98,7 +98,7 @@ pub(crate) fn note_text(cx: &mut Context<AppView>, text: &str) -> impl IntoEleme
 }
 
 /// 头部的一个统计项：图标只作提示，数值保持同一个对齐基线。
-pub(crate) fn stat_item(cx: &mut Context<AppView>, icon: Icon, value: u64) -> impl IntoElement {
+pub(crate) fn stat_item(cx: &mut Context<AppShell>, icon: Icon, value: u64) -> impl IntoElement {
     h_flex()
         .items_center()
         .gap(px(5.0))

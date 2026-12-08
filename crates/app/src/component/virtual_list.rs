@@ -13,7 +13,7 @@ use gpui::{
 };
 
 use super::super::smooth_scroll::{self, SmoothScroll};
-use super::super::AppView;
+use super::super::AppShell;
 
 /// 固定行高的虚拟列表接线规格；只描述几何与身份，不描述行内容。
 pub(crate) struct VirtualListSpec {
@@ -29,10 +29,10 @@ pub(crate) struct VirtualListSpec {
 /// 所有虚拟列表共用的构造入口：尺寸表、高度、滚动跟踪与平滑接入。
 /// 行内容由调用方的闭包决定，避免各页面重复复制样板。
 pub(crate) fn virtual_rows(
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     smooth: &Entity<SmoothScroll>,
     spec: VirtualListSpec,
-    render: impl Fn(&mut AppView, Range<usize>, &mut Window, &mut Context<AppView>) -> Vec<AnyElement>
+    render: impl Fn(&mut AppShell, Range<usize>, &mut Window, &mut Context<AppShell>) -> Vec<AnyElement>
         + 'static,
 ) -> AnyElement {
     let view = cx.entity();
@@ -311,12 +311,12 @@ pub(crate) fn windowed_range(
 /// 与行槽位共用同一套实际像素，行内容顶部对齐，剩余高度即设计规定的
 /// 行间距；wrapper 不裁剪溢出，允许悬停上浮与阴影越界。
 pub(crate) fn windowed_rows(
-    view: &AppView,
-    cx: &mut Context<AppView>,
+    view: &AppShell,
+    cx: &mut Context<AppShell>,
     smooth: &Entity<SmoothScroll>,
     window: &mut Window,
     spec: WindowedListSpec,
-    render: impl Fn(&AppView, Range<usize>, &mut Window, &mut Context<AppView>) -> Vec<AnyElement>,
+    render: impl Fn(&AppShell, Range<usize>, &mut Window, &mut Context<AppShell>) -> Vec<AnyElement>,
 ) -> AnyElement {
     let rows = spec.geometry.rows();
     let page = &view.scroll.content_scroll;

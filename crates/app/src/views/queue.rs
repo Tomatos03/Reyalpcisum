@@ -26,7 +26,7 @@ use super::super::image_cache::BoundedImageCache;
 use super::super::metrics as m;
 use super::super::presentation::{cover_color, cover_mark, SongRowCache};
 use super::super::state::{ArtistRef, NavPage};
-use super::super::AppView;
+use super::super::AppShell;
 use crate::component::*;
 use gpui::px;
 
@@ -119,8 +119,8 @@ fn upcoming_ids(queue_ids: &[u64], current_id: Option<u64>) -> &[u64] {
 
 /// 队列页使用与窗口化列表相同的锚点算法估算可见区间，只用于按需补详情。
 fn queue_visible_range(
-    view: &AppView,
-    cx: &Context<AppView>,
+    view: &AppShell,
+    cx: &Context<AppShell>,
     window: &Window,
     geometry: &RowGeometry,
 ) -> Range<usize> {
@@ -175,11 +175,11 @@ fn reorder_indices(
 
 /// 在视图侧交换顺序，并把完整队列交给控制器；控制器不会重新加载当前曲目。
 fn move_queue_track(
-    this: &mut AppView,
+    this: &mut AppShell,
     current_id: Option<u64>,
     upcoming_index: usize,
     direction: isize,
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
 ) {
     let mut song_ids = this.shared.read(cx).player().queue_ids().to_vec();
     let base = current_id
@@ -194,7 +194,7 @@ fn move_queue_track(
     cx.notify();
 }
 
-impl AppView {
+impl AppShell {
     pub(super) fn render_queue_page(
         &mut self,
         layout: &m::Layout,
@@ -473,7 +473,7 @@ fn queue_head(small: bool) -> impl IntoElement {
 
 #[allow(clippy::too_many_arguments)]
 fn queue_row(
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     window: &mut Window,
     images: &Entity<BoundedImageCache>,
     rows: &SongRowCache,

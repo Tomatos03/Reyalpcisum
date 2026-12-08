@@ -12,7 +12,7 @@ use gpui::{
 
 // 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::super::metrics as m;
-use super::super::AppView;
+use super::super::AppShell;
 use super::hover::{page_hover, page_hover_t};
 use gpui::px;
 
@@ -263,7 +263,7 @@ pub(crate) fn load_more_end_row(text: &str) -> AnyElement {
 }
 
 pub(crate) fn primary_button(
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     window: &mut Window,
     id: impl Into<ElementId>,
     label: &str,
@@ -295,7 +295,7 @@ pub(crate) fn primary_button(
 
 /// 详情页按钮：Apple 胶囊形，主按钮蓝色、次按钮中性灰，沿用项目 hover/active 过渡。
 pub(crate) fn detail_button(
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     window: &mut Window,
     id: impl Into<ElementId>,
     label: &str,
@@ -344,7 +344,7 @@ pub(crate) fn detail_button(
 }
 
 pub(crate) fn link_button(
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     id: impl Into<ElementId>,
     label: &str,
 ) -> Button {

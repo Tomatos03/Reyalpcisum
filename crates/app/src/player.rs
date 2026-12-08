@@ -651,7 +651,7 @@ fn hover_variant(
         .active(active)
 }
 
-impl super::AppView {
+impl super::AppShell {
     /// 进度条按下/拖动：只更新预览，不改播放位置。
     pub(super) fn update_scrub(&self, fraction: f32, cx: &mut Context<Self>) {
         let duration = self.progress.read(cx).duration();
@@ -1904,7 +1904,7 @@ fn register_progress_hover(
 /// 进度条拖动：按下开始预览，窗口内任意位置的 move 继续跟手，松手时才 seek。
 pub(super) fn register_scrub_pointer(
     window: &mut Window,
-    view: &WeakEntity<super::AppView>,
+    view: &WeakEntity<super::AppShell>,
     hitbox: &Hitbox,
 ) {
     let left = hitbox.bounds.left().as_f32();

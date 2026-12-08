@@ -28,7 +28,7 @@ pub(crate) fn log_memory(tag: &str) {
     );
 }
 
-/// 一帧 `AppView::render` 的计时令牌；未开启时为空。
+/// 一帧 `AppShell::render` 的计时令牌；未开启时为空。
 pub(crate) struct FrameTimer(Option<Instant>);
 
 pub(crate) fn begin_frame() -> FrameTimer {

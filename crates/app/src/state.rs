@@ -36,7 +36,7 @@ use super::{i18n, HeartbeatState, HomeLoadState, SearchStatus, LIST_PAGE_STEP};
 /// 高频播放进度：播放中每秒变化约 20 次。
 ///
 /// 单独放在一个 Entity 里，让进度只失效真正显示进度的视图，
-/// 避免 `SharedState` 的变更连带整棵 AppView 每帧重建。
+/// 避免 `SharedState` 的变更连带整棵 AppShell 每帧重建。
 #[derive(Clone, Copy, Debug)]
 pub struct ProgressState {
     position: Duration,
@@ -512,7 +512,7 @@ impl PlayerSnapshot {
 
 /// 主窗口全部滚动位置。
 ///
-/// 这些句柄只承载布局偏移，不参与账号失效；分组后让 AppView 的根字段只保留
+/// 这些句柄只承载布局偏移，不参与账号失效；分组后让 AppShell 的根字段只保留
 /// 页面级状态，滚动与分页任务各自归位。
 pub(super) struct ScrollHandles {
     pub(super) content_scroll: gpui::ScrollHandle,

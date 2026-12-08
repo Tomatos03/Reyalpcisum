@@ -21,7 +21,7 @@ use super::super::format::{format_count, format_date};
 use super::super::image_cache::BoundedImageCache;
 use super::super::metrics as m;
 use super::super::state::{LazySection, UserRef};
-use super::super::{AppView, HomeLoadState};
+use super::super::{AppShell, HomeLoadState};
 use gpui::px;
 
 use crate::component::*;
@@ -48,12 +48,12 @@ const HERO_STATS_ICON: f32 = 12.0;
 const HERO_TAG_PADDING_Y: f32 = 4.0;
 
 /// content_list_state 的 retry 只接受 fn 指针；当前歌单身份已存进视图状态。
-fn retry_playlist(this: &mut AppView, cx: &mut Context<AppView>) {
+fn retry_playlist(this: &mut AppShell, cx: &mut Context<AppShell>) {
     this.load_playlist(cx);
 }
 
 /// 相似歌曲只在区块滚动可见后加载，重试同样经由懒加载入口重新触发。
-fn retry_similar_songs(this: &mut AppView, cx: &mut Context<AppView>) {
+fn retry_similar_songs(this: &mut AppShell, cx: &mut Context<AppShell>) {
     this.trigger_lazy_section(LazySection::PlaylistSimilarSongs, cx);
 }
 
@@ -134,7 +134,7 @@ fn tag_chip(tag: &str) -> AnyElement {
         .into_any_element()
 }
 
-impl AppView {
+impl AppShell {
     pub(super) fn render_playlist_page(
         &self,
         layout: &m::Layout,
@@ -543,7 +543,7 @@ impl AppView {
                         .min(self.playlist_detail.visible),
                     songs: &self.playlist_detail.songs,
                     show_artist: true,
-                    play: AppView::play_playlist_song,
+                    play: AppShell::play_playlist_song,
                     current,
                     playing,
                 },

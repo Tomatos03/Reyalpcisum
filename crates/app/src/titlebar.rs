@@ -22,13 +22,13 @@ use super::metrics as m;
 use super::motion::{motion, set_hovered};
 use super::state::NavPage;
 use super::window_rounding;
-use super::AppView;
+use super::AppShell;
 use gpui::px;
 
 /// 标题栏品牌在侧栏进入图标档后切换为居中按钮。
 const TITLEBAR_SIDEBAR_COMPACT_MAX: f32 = 100.0;
 
-impl AppView {
+impl AppShell {
     pub(super) fn render_titlebar(
         &self,
         layout: &m::Layout,
@@ -651,7 +651,7 @@ fn window_control(
     kind: WindowControl,
     hovered: bool,
     window: &mut Window,
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
 ) -> AnyElement {
     let key = kind.key();
     let close = kind == WindowControl::Close;
@@ -725,7 +725,7 @@ fn window_control(
         .into_any_element()
 }
 
-impl AppView {
+impl AppShell {
     /// 用户菜单放在根视图末尾渲染，避免被内容区覆盖。
     pub(super) fn render_user_menu(
         &self,

@@ -18,7 +18,7 @@ use reyalpcisum_core::service::catalog::{CatalogPlaylist, UserSummary};
 use super::super::format::format_count;
 use super::super::metrics as m;
 use super::super::state::{FollowTarget, UserTab};
-use super::super::{AppView, HomeLoadState};
+use super::super::{AppShell, HomeLoadState};
 use gpui::px;
 
 use crate::component::*;
@@ -29,27 +29,27 @@ const HERO_DESCRIPTION_GAP: f32 = 8.0;
 const HERO_ACTIONS_GAP: f32 = 10.0;
 const BRIEF_MAX_LINES: usize = 3;
 
-fn retry_user(this: &mut AppView, cx: &mut Context<AppView>) {
+fn retry_user(this: &mut AppShell, cx: &mut Context<AppShell>) {
     this.load_user(cx);
 }
 
-fn retry_user_playlists(this: &mut AppView, cx: &mut Context<AppView>) {
+fn retry_user_playlists(this: &mut AppShell, cx: &mut Context<AppShell>) {
     this.load_user_playlists(cx);
 }
 
-fn retry_user_following(this: &mut AppView, cx: &mut Context<AppView>) {
+fn retry_user_following(this: &mut AppShell, cx: &mut Context<AppShell>) {
     this.load_user_following(cx);
 }
 
-fn retry_user_followers(this: &mut AppView, cx: &mut Context<AppView>) {
+fn retry_user_followers(this: &mut AppShell, cx: &mut Context<AppShell>) {
     this.load_user_followers(cx);
 }
 
-fn load_more_user_following(this: &mut AppView, cx: &mut Context<AppView>) {
+fn load_more_user_following(this: &mut AppShell, cx: &mut Context<AppShell>) {
     this.load_more_user_following(cx);
 }
 
-fn load_more_user_followers(this: &mut AppView, cx: &mut Context<AppView>) {
+fn load_more_user_followers(this: &mut AppShell, cx: &mut Context<AppShell>) {
     this.load_more_user_followers(cx);
 }
 
@@ -80,7 +80,7 @@ fn user_avatar_placeholder(size: f32, glyph: &str) -> AnyElement {
 
 /// 详情弹窗按钮与艺人页保持同一高度与圆角。
 fn hero_button(
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     window: &mut Window,
     id: &'static str,
     label: &str,
@@ -91,7 +91,7 @@ fn hero_button(
         .rounded(m::radius_sm())
 }
 
-impl AppView {
+impl AppShell {
     pub(super) fn render_user_page(
         &self,
         layout: &m::Layout,
@@ -597,7 +597,7 @@ struct UserPeople<'a> {
     scroll: VirtualListScrollHandle,
     id_prefix: &'static str,
     retry_id: &'static str,
-    retry: fn(&mut AppView, &mut Context<AppView>),
+    retry: fn(&mut AppShell, &mut Context<AppShell>),
     loading: &'a str,
     empty_title: &'a str,
     heading: &'a str,
@@ -605,7 +605,7 @@ struct UserPeople<'a> {
     more_loading: bool,
     has_more: bool,
     more_id: &'static str,
-    load_more: fn(&mut AppView, &mut Context<AppView>),
+    load_more: fn(&mut AppShell, &mut Context<AppShell>),
 }
 
 #[cfg(test)]

@@ -24,7 +24,7 @@ use super::metrics as m;
 use super::motion::set_hovered;
 use super::state::{CollectionKind, CollectionRef, NavPage};
 use super::window_rounding;
-use super::AppView;
+use super::AppShell;
 use gpui::px;
 
 /// 参考 HTML `.nav-item`：背景 / 文字色 320ms 缓动。
@@ -52,7 +52,7 @@ fn count_badge(count: usize) -> Option<String> {
     (count > 0).then(|| format_count(count as u64))
 }
 
-impl AppView {
+impl AppShell {
     pub(super) fn render_sidebar(
         &self,
         layout: &m::Layout,
@@ -306,7 +306,7 @@ fn section_label(
 
 fn create_playlist_button(
     window: &mut Window,
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     hovered: bool,
 ) -> impl IntoElement {
     let hover_t = transition(
@@ -354,7 +354,7 @@ fn text_width(
     font_size: Pixels,
     weight: FontWeight,
     window: &Window,
-    cx: &Context<AppView>,
+    cx: &Context<AppShell>,
 ) -> Pixels {
     let style = window.text_style();
     let run = TextRun {
@@ -376,7 +376,7 @@ fn text_width(
 }
 
 fn nav_item(
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     window: &mut Window,
     key: String,
     label: String,

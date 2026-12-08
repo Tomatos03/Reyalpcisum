@@ -11,7 +11,7 @@ use gpui::{
 };
 
 use super::super::metrics as m;
-use super::super::{AppView, HomeLoadState};
+use super::super::{AppShell, HomeLoadState};
 use super::button::link_button;
 use super::cover_card::CoverTextLayout;
 use super::media::symbol_square;
@@ -105,7 +105,7 @@ fn skeleton_song_row(index: usize, small: bool) -> AnyElement {
 
 /// 骨架屏只使用中性灰阶，宽度与真实行/卡片对位，避免加载完成时的跳动。
 pub(crate) fn content_skeleton(
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     kind: ContentSkeleton,
     label: &str,
 ) -> AnyElement {
@@ -169,7 +169,7 @@ pub(crate) fn content_skeleton(
 
 /// 独立空页面：图标、标题、说明与可选动作，避免只剩一行提示文本。
 pub(crate) fn content_empty_state(
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     glyph: &str,
     title: &str,
     detail: &str,
@@ -209,7 +209,7 @@ pub(crate) fn content_empty_state(
 
 /// 请求失败：与空态区分，明确告知失败原因并提供重试入口。
 pub(crate) fn content_error_state(
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     message: &str,
     action: Option<AnyElement>,
 ) -> AnyElement {
@@ -219,12 +219,12 @@ pub(crate) fn content_error_state(
 /// 各 API 区块共用的状态渲染：骨架 / 失败重试 / 空页面 / 正常内容。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn content_list_state(
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     state: &HomeLoadState,
     loading: &str,
     empty: ContentEmpty<'_>,
     retry_id: &'static str,
-    retry: fn(&mut AppView, &mut Context<AppView>),
+    retry: fn(&mut AppShell, &mut Context<AppShell>),
     is_empty: bool,
     skeleton: ContentSkeleton,
     content: AnyElement,

@@ -14,7 +14,7 @@ use gpui::{
 
 use super::super::metrics as m;
 use super::super::state::ArtistRef;
-use super::super::{AppView, SongListSource};
+use super::super::{AppShell, SongListSource};
 use gpui::px;
 
 use crate::component::*;
@@ -33,7 +33,7 @@ fn cover_mark(text: &str, fallback: char) -> String {
         .to_string()
 }
 
-impl AppView {
+impl AppShell {
     pub(super) fn render_recent_page(
         &self,
         layout: &m::Layout,
@@ -87,7 +87,7 @@ impl AppView {
                     small: layout.compact_song_rows(),
                     source: SongListSource::Library,
                     limit: self.library.visible,
-                    play: AppView::play_library_song,
+                    play: AppShell::play_library_song,
                     scroll: self.scroll.library_song_scroll.clone(),
                     rows: self.library.songs.len(),
                     current,
@@ -117,7 +117,7 @@ impl AppView {
                     action: None,
                 },
                 "recent-retry",
-                AppView::load_library,
+                AppShell::load_library,
                 self.library.songs.is_empty(),
                 ContentSkeleton::Songs { rows: 5, small },
                 content,

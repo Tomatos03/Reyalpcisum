@@ -9,7 +9,7 @@
 //! cargo run -p reyalpcisum-app --release   # 低内存发布构建
 //! ```
 
-mod app_view;
+mod app_shell;
 mod auth;
 mod close_action;
 mod close_dialog;
@@ -46,7 +46,7 @@ mod views;
 mod volume;
 pub(crate) mod window_rounding;
 
-pub(crate) use app_view::*;
+pub(crate) use app_shell::*;
 
 // 应用自己的文案词库；组件层词库由 gpui-component 自身注册。
 rust_i18n::i18n!("locales", fallback = "en");
@@ -161,10 +161,10 @@ fn run_service() {
         .with_windowing(gpui::WindowingRequest::Headless)
         .run(move |cx| {
             // 只保留文案与身份；主题、字体和 gpui-component 图层都留给 UI 进程。
-            i18n::apply(app_view::initial_locale());
+            i18n::apply(app_shell::initial_locale());
             cx.set_app_identity(APP_ID, APP_NAME);
 
-            let service = app_view::restored_service();
+            let service = app_shell::restored_service();
             let shared = cx.new(|_| state::SharedState::new());
             let progress = cx.new(|_| state::ProgressState::new());
             let ui = Arc::new(process::service::UiSupervisor::new());
@@ -215,7 +215,7 @@ fn run_ui(launch: process::ui::Launch) {
         .with_quit_mode(gpui::QuitMode::Explicit)
         .run(move |cx| {
             configure_ui(cx);
-            let service = app_view::restored_service();
+            let service = app_shell::restored_service();
             let shared = cx.new(|_| state::SharedState::new());
             let progress = cx.new(|_| state::ProgressState::new());
             // 窗口创建后重放首帧事件，恢复队列选中行与收藏态。
@@ -229,8 +229,9 @@ fn run_ui(launch: process::ui::Launch) {
                 cx,
             );
 
-            let (handle, view) = app_view::open_main_window(cx, host.clone(), launch.token.clone())
-                .expect("打开主窗口失败");
+            let (handle, view) =
+                app_shell::open_main_window(cx, host.clone(), launch.token.clone())
+                    .expect("打开主窗口失败");
             let _ = view.update(cx, |view, cx| {
                 for event in &initial_events {
                     view.apply_playback_event(event, cx);
@@ -259,7 +260,7 @@ fn run_ui(launch: process::ui::Launch) {
 /// 窗口进程共用的 GPUI 初始化；service 不创建窗口，因此不调用。
 fn configure_ui(cx: &mut gpui::App) {
     // locale 是 GPUI 响应式系统之外的全局状态，必须在组件与窗口创建前设好。
-    i18n::apply(app_view::initial_locale());
+    i18n::apply(app_shell::initial_locale());
     // 必须先 init，再创建任何 gpui-kit 组件 / 窗口。
     gpui::init(cx);
     theme::apply(cx);

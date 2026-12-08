@@ -21,7 +21,7 @@ use reyalpcisum_core::service::catalog::CatalogAlbum;
 use super::super::format::format_count;
 use super::super::metrics as m;
 use super::super::state::{ArtistTab, FollowTarget};
-use super::super::{AppView, HomeLoadState};
+use super::super::{AppShell, HomeLoadState};
 use gpui::px;
 
 use crate::component::*;
@@ -32,19 +32,19 @@ const HERO_DESCRIPTION_GAP: f32 = 8.0;
 const HERO_ACTIONS_GAP: f32 = 10.0;
 const BRIEF_MAX_LINES: usize = 3;
 
-fn retry_artist(this: &mut AppView, cx: &mut Context<AppView>) {
+fn retry_artist(this: &mut AppShell, cx: &mut Context<AppShell>) {
     this.load_artist(cx);
 }
 
-fn retry_artist_songs(this: &mut AppView, cx: &mut Context<AppView>) {
+fn retry_artist_songs(this: &mut AppShell, cx: &mut Context<AppShell>) {
     this.load_artist_songs(cx);
 }
 
-fn retry_artist_albums(this: &mut AppView, cx: &mut Context<AppView>) {
+fn retry_artist_albums(this: &mut AppShell, cx: &mut Context<AppShell>) {
     this.load_artist_albums(cx);
 }
 
-fn retry_artist_mvs(this: &mut AppView, cx: &mut Context<AppView>) {
+fn retry_artist_mvs(this: &mut AppShell, cx: &mut Context<AppShell>) {
     this.load_artist_mvs(cx);
 }
 
@@ -74,7 +74,7 @@ fn artist_placeholder(size: f32, radius: f32, glyph: &str) -> AnyElement {
 }
 
 fn hero_button(
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     window: &mut Window,
     id: &'static str,
     label: &str,
@@ -86,7 +86,7 @@ fn hero_button(
         .rounded(m::radius_sm())
 }
 
-impl AppView {
+impl AppShell {
     pub(super) fn render_artist_page(
         &self,
         layout: &m::Layout,
@@ -430,7 +430,7 @@ impl AppView {
                     rows: loaded,
                     songs: &self.artist.songs,
                     show_artist: false,
-                    play: AppView::play_artist_song,
+                    play: AppShell::play_artist_song,
                     current,
                     playing,
                 },

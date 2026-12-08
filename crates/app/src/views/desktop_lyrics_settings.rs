@@ -17,7 +17,7 @@ use gpui::{
 };
 
 use super::super::metrics as m;
-use super::super::{i18n, state::ThemeChoice, AppView};
+use super::super::{i18n, state::ThemeChoice, AppShell};
 use crate::component::*;
 use gpui::px;
 use reyalpcisum_desktop_lyrics as lyrics;
@@ -47,7 +47,7 @@ const GUIDE_COLORS: [(u8, (u8, u8, u8), &str, &str); 2] = [
 ];
 
 pub(super) fn appearance_rows(
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     window: &mut Window,
     transparency_slider: &Entity<SliderState>,
     lyrics_theme_select: &Entity<SelectState<SearchableVec<i18n::ChoiceItem<ThemeChoice>>>>,
@@ -201,7 +201,7 @@ pub(super) fn appearance_rows(
 }
 
 fn choices(
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     _window: &mut Window,
     prefix: &str,
     items: &[(u8, &'static str)],
@@ -228,7 +228,7 @@ fn choices(
 }
 
 fn stepper(
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     window: &mut Window,
     id: &str,
     value: i32,
@@ -276,7 +276,7 @@ fn stepper(
 
 /// 复用内置 Lucide 图标的纯图标按钮。
 fn icon_button(
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     window: &mut Window,
     id: impl Into<ElementId>,
     icon: IconName,
@@ -355,7 +355,7 @@ fn swatch(
 }
 
 /// 虚线辅助边框颜色：两个微圆角矩形色块，顺序为灰黑、白色。
-fn guide_colors(cx: &mut Context<AppView>) -> AnyElement {
+fn guide_colors(cx: &mut Context<AppShell>) -> AnyElement {
     let current = lyrics::transparent_guide_color();
     let mut row = h_flex().gap(px(10.0));
     for (value, (r, g, b), name, label_key) in GUIDE_COLORS {

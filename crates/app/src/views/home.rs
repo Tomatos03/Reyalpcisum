@@ -23,13 +23,13 @@ use super::super::presentation::{cover_mark, SongRowCache};
 use gpui::px;
 
 use super::super::state::{ArtistRef, AuthState, CollectionKind, NavPage};
-use super::super::{AppView, HomeLoadState};
+use super::super::{AppShell, HomeLoadState};
 
 use crate::component::*;
 
 /// 三块内容共用的状态渲染：骨架 / 失败重试 / 空 / 正常内容。
 fn home_section_content(
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     state: &HomeLoadState,
     loading: &str,
     empty: ContentEmpty<'_>,
@@ -44,7 +44,7 @@ fn home_section_content(
         loading,
         empty,
         retry_id,
-        AppView::load_home,
+        AppShell::load_home,
         is_empty,
         skeleton,
         content,
@@ -53,7 +53,7 @@ fn home_section_content(
 
 /// 最近播放磁贴：用曲目 ID 做 ElementId，封面走共享图片缓存，首字灰阶兜底。
 fn recent_song_tile(
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     window: &mut Window,
     images: &Entity<BoundedImageCache>,
     rows: &SongRowCache,
@@ -187,7 +187,7 @@ fn recent_song_tile(
         )
 }
 
-impl AppView {
+impl AppShell {
     /// 未登录时的首页分支：只保留引导与探索入口，不加载账号数据。
     pub(super) fn render_signed_out_home_page(
         &self,

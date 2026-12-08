@@ -79,7 +79,7 @@ flowchart TB
 关键边界：
 
 - `MusicService` 不依赖播放器；只返回领域数据或可显示错误。
-- 登录页状态机在 `AppView / AuthFlow`；`MusicService` 只负责请求、cookie 与共享客户端，不做界面状态判断。
+- 登录页状态机在 `AppShell / AuthFlow`；`MusicService` 只负责请求、cookie 与共享客户端，不做界面状态判断。
 - `GstreamerPlayer` 不访问网络；它只播放已解析出的 URL。
 - `PlayerController` 是 MPRIS 与 UI 的共同入口，避免两套控制逻辑各自改状态。
 
@@ -92,7 +92,7 @@ flowchart TB
 ### 参与方
 
 - **AuthFlow**：登录页与启动恢复的状态机，位于 `crates/app/src/auth.rs`；持有任务、revision、按钮状态与错误文案。
-- **AppView**：持有 `AuthState`、用户资料缓存入口和 `MusicService`，负责首页/标题栏/个人页渲染。
+- **AppShell**：持有 `AuthState`、用户资料缓存入口和 `MusicService`，负责首页/标题栏/个人页渲染。
 - **MusicService**：封装 `ncm-api-rs`，负责登录请求、cookie 提取与共享 API 客户端。
 - **CookieStore / ProfileStore**：分别持久化 `cookie.txt` 与 `session.json`，权限均为 `0600`。
 - **ApiClient**：所有 `MusicService` 克隆共享同一个实例；cookie 变化对下一次请求生效。
@@ -161,7 +161,7 @@ sequenceDiagram
 
 `MusicService` 内部把 `ApiClient` 放在 `Arc<Mutex<...>>` 中。请求前只克隆客户端快照，不持锁跨 `await`。
 
-因此 `AppView`、`AppHost`、播放控制器持有的服务克隆共享登录态：登录、刷新或退出后，**下一次请求**使用新 cookie；已经发出的请求仍可能使用旧快照，这是可接受的最终一致行为。
+因此 `AppShell`、`AppHost`、播放控制器持有的服务克隆共享登录态：登录、刷新或退出后，**下一次请求**使用新 cookie；已经发出的请求仍可能使用旧快照，这是可接受的最终一致行为。
 
 ### 退出登录
 
@@ -315,7 +315,7 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
     autonumber
-    participant App as AppView / AuthFlow
+    participant App as AppShell / AuthFlow
     participant Store as CookieStore
     participant Profile as ProfileStore
     participant SVC as MusicService

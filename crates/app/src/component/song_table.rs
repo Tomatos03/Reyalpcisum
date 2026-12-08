@@ -1,7 +1,7 @@
 //! 曲目表控件：共享曲目行、编号曲目表与页面滚动窗口化。
 //!
 //! 行内只使用黑白灰、蓝色当前播放标识与悬停播放符号；数据来自调用方
-//! 预先算好的展示结构，组件本身不依赖 `AppView`。
+//! 预先算好的展示结构，组件本身不依赖 `AppShell`。
 
 use rust_i18n::t;
 
@@ -25,7 +25,7 @@ use super::super::metrics as m;
 use super::super::motion::{hovered_page, motion};
 use super::super::smooth_scroll::SmoothScroll;
 use super::super::state::{format_duration, ArtistRef};
-use super::super::{AppView, SongListSource};
+use super::super::{AppShell, SongListSource};
 use super::hover::{page_hover, page_hover_t};
 use super::virtual_list::{windowed_rows, RowGeometry, WindowedListSpec};
 use gpui::px;
@@ -95,7 +95,7 @@ pub(crate) struct VirtualSongTable {
     pub small: bool,
     pub source: SongListSource,
     pub limit: usize,
-    pub play: fn(&mut AppView, u64, &mut Context<AppView>),
+    pub play: fn(&mut AppShell, u64, &mut Context<AppShell>),
     pub scroll: VirtualListScrollHandle,
     /// 本帧可见的曲目数，调用方按筛选/游标算好后传入。
     pub rows: usize,
@@ -149,7 +149,7 @@ impl SongRow {
     }
 
     /// 艺人点击回调由调用方预绑定，因为本组件在 `&mut App` 上渲染，
-    /// 无法直接调用需要 `Context<AppView>` 的 `go_to_artist`。
+    /// 无法直接调用需要 `Context<AppShell>` 的 `go_to_artist`。
     fn on_artist(
         mut self,
         listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -369,8 +369,8 @@ impl RenderOnce for SongRow {
 
 /// 曲目列表跟随页面滚动窗口化；仅构建可见行，行内数据来自展示缓存。
 pub(crate) fn song_virtual_table(
-    view: &AppView,
-    cx: &mut Context<AppView>,
+    view: &AppShell,
+    cx: &mut Context<AppShell>,
     smooth: &Entity<SmoothScroll>,
     window: &mut Window,
     spec: VirtualSongTable,
@@ -479,7 +479,7 @@ pub(crate) struct NumberedSongTable<'a> {
     pub songs: &'a [Song],
     /// 详情页默认显示艺人副标题；艺人页的歌全部归属同一人，隐藏副标题。
     pub show_artist: bool,
-    pub play: fn(&mut AppView, u64, &mut Context<AppView>),
+    pub play: fn(&mut AppShell, u64, &mut Context<AppShell>),
     /// 当前播放曲目 ID；不在本列表时不标记任何行。
     pub current: Option<u64>,
     /// 当前曲目是否处于播放中；暂停只影响指示条不透明度。
@@ -489,8 +489,8 @@ pub(crate) struct NumberedSongTable<'a> {
 /// 编号曲目使用页面滚动窗口化；仅构建可见行，行内只有黑白灰、蓝色当前
 /// 播放标识与悬停播放符号。
 pub(crate) fn numbered_song_table(
-    view: &AppView,
-    cx: &mut Context<AppView>,
+    view: &AppShell,
+    cx: &mut Context<AppShell>,
     smooth: &Entity<SmoothScroll>,
     window: &mut Window,
     spec: NumberedSongTable<'_>,
@@ -545,14 +545,14 @@ pub(crate) fn numbered_song_table(
 
 #[allow(clippy::too_many_arguments)]
 fn numbered_song_row(
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     window: &mut Window,
     id_prefix: &'static str,
     small: bool,
     show_artist: bool,
     index: usize,
     song: &Song,
-    play: fn(&mut AppView, u64, &mut Context<AppView>),
+    play: fn(&mut AppShell, u64, &mut Context<AppShell>),
     current: bool,
     playing: bool,
 ) -> AnyElement {

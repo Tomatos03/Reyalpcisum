@@ -104,7 +104,7 @@ const QUALITY_TEXT_SIZE: f32 = 11.0;
 const RETRY_HEIGHT: f32 = 34.0;
 const RETRY_PADDING_X: f32 = 16.0;
 
-/// 关闭请求由覆盖层发出，窗口级 `AppView` 负责真正隐藏覆盖层。
+/// 关闭请求由覆盖层发出，窗口级 `AppShell` 负责真正隐藏覆盖层。
 pub(super) enum MvPlayerEvent {
     CloseRequested,
     OpenDescription,

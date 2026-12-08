@@ -14,12 +14,12 @@ use gpui::{div, Context, FontWeight, IntoElement, ParentElement as _, Styled as 
 // 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::super::format::format_count;
 use super::super::metrics as m;
-use super::super::{AppView, SongListSource};
+use super::super::{AppShell, SongListSource};
 use gpui::px;
 
 use crate::component::*;
 
-impl AppView {
+impl AppShell {
     pub(super) fn render_favorites_page(
         &self,
         layout: &m::Layout,
@@ -68,7 +68,7 @@ impl AppView {
                     small: layout.compact_song_rows(),
                     source: SongListSource::Liked,
                     limit: self.liked.visible,
-                    play: AppView::play_liked_song,
+                    play: AppShell::play_liked_song,
                     scroll: self.scroll.liked_song_scroll.clone(),
                     rows: self.liked.songs.len(),
                     current,
@@ -116,7 +116,7 @@ impl AppView {
                     action: None,
                 },
                 "favorites-retry",
-                AppView::retry_liked_songs,
+                AppShell::retry_liked_songs,
                 self.liked.songs.is_empty(),
                 ContentSkeleton::Songs { rows: 5, small },
                 content,

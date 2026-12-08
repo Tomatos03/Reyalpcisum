@@ -27,7 +27,7 @@ use super::super::metrics as m;
 use gpui::px;
 
 use super::super::state::{CollectionKind, DiscoverTab};
-use super::super::{AppView, HomeLoadState};
+use super::super::{AppShell, HomeLoadState};
 
 use crate::component::*;
 
@@ -62,7 +62,7 @@ fn discover_section_head(title: &str, trailing: Option<AnyElement>) -> AnyElemen
         .into_any_element()
 }
 
-fn discover_notice(cx: &mut Context<AppView>, text: &str) -> AnyElement {
+fn discover_notice(cx: &mut Context<AppShell>, text: &str) -> AnyElement {
     div()
         .mb(px(12.0))
         .text_size(m::text_px(10.0))
@@ -81,7 +81,7 @@ fn hero_backdrop_placeholder() -> AnyElement {
         .into_any_element()
 }
 
-fn hero_play_button(cx: &mut Context<AppView>, window: &mut Window) -> Button {
+fn hero_play_button(cx: &mut Context<AppShell>, window: &mut Window) -> Button {
     let key = "discover-hero-play";
     let t = page_hover_t(key, window, cx, 300);
     let bg = m::mix(
@@ -105,7 +105,7 @@ fn hero_play_button(cx: &mut Context<AppView>, window: &mut Window) -> Button {
         .on_hover(page_hover(key))
 }
 
-impl AppView {
+impl AppShell {
     fn discover_genre_filter(&self, cx: &mut Context<Self>) -> AnyElement {
         let key = "discover-genre-filter";
         // 静态实色胶囊：分得出卡片边界，压在封面上也保证文字对比。
@@ -466,7 +466,7 @@ impl AppView {
                 action: None,
             },
             "discover-playlists-retry",
-            AppView::load_discover,
+            AppShell::load_discover,
             self.discover.playlists.is_empty(),
             ContentSkeleton::Grid {
                 cards: 6,
@@ -550,7 +550,7 @@ impl AppView {
                 action: None,
             },
             "discover-albums-retry",
-            AppView::load_discover,
+            AppShell::load_discover,
             self.discover.albums.is_empty(),
             ContentSkeleton::Grid {
                 cards: 6,
@@ -625,7 +625,7 @@ impl AppView {
                 action: None,
             },
             "discover-charts-retry",
-            AppView::load_discover,
+            AppShell::load_discover,
             self.discover.charts.is_empty(),
             ContentSkeleton::Grid {
                 cards: DISCOVER_CHART_LIMIT,

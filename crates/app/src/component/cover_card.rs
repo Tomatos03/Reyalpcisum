@@ -1,7 +1,7 @@
 //! 封面卡片：方形封面 + 按布局声明的标题/副标题行数，对齐参考稿的专辑/歌单网格。
 //!
 //! 卡片本身不铺底色、不加内边距；悬停只在封面右下角浮现真实可用的「打开」提示。
-//! 组件不依赖 `AppView`，跳转回调由调用方用 `cx.listener` 预绑定。
+//! 组件不依赖 `AppShell`，跳转回调由调用方用 `cx.listener` 预绑定。
 
 use rust_i18n::t;
 
@@ -24,7 +24,7 @@ use reyalpcisum_core::service::catalog::{CatalogAlbum, CatalogPlaylist};
 use crate::image_cache::BoundedImageCache;
 use crate::presentation::{cover_color, cover_mark};
 use crate::state::{ArtistRef, CollectionRef, NavPage};
-use crate::AppView;
+use crate::AppShell;
 
 use super::super::format::format_count;
 use super::super::metrics as m;
@@ -569,7 +569,7 @@ fn push_rounded_bar(path: &mut PathBuilder, x: f32, y: f32, width: f32, height: 
 }
 
 pub(crate) fn content_album_card(
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     images: &Entity<BoundedImageCache>,
     album: &CatalogAlbum,
     id_prefix: &'static str,
@@ -647,7 +647,7 @@ pub(crate) fn content_album_card(
 
 /// 相似歌曲卡片：点击卡片或播放徽标都直接以该歌曲为种子继续播放相似歌曲。
 pub(crate) fn content_song_card(
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     images: &Entity<BoundedImageCache>,
     song: &Song,
     id_prefix: &'static str,
@@ -701,7 +701,7 @@ pub(crate) fn content_song_card(
 
 /// 推荐歌单卡片；点击跳转到真实歌单详情。
 pub(crate) fn content_playlist_card(
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     images: &Entity<BoundedImageCache>,
     playlist: &CatalogPlaylist,
     id_prefix: &'static str,

@@ -10,7 +10,7 @@ use gpui::base::{Easing, Transition};
 use gpui::App;
 
 thread_local! {
-    /// 渲染期可直接读取的悬停快照：渲染 `AppView` 时不能再 `read` 它自身。
+    /// 渲染期可直接读取的悬停快照：渲染 `AppShell` 时不能再 `read` 它自身。
     static HOVERED_PAGE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
@@ -34,7 +34,7 @@ pub fn motion(milliseconds: u64) -> Transition {
     Transition::new(Duration::from_millis(milliseconds)).easing(ease())
 }
 
-/// 悬停状态只写局部快照，不再 `AppView::notify()` 触发整棵树重建。
+/// 悬停状态只写局部快照，不再 `AppShell::notify()` 触发整棵树重建。
 /// GPUI 自身的 hover 命中会请求重绘，过渡由 keyed state 自行插值。
 pub fn set_hovered(_cx: &mut App, key: &str, hovered: bool) {
     HOVERED_PAGE.with(|slot| {

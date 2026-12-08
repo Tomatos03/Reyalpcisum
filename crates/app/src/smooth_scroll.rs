@@ -17,7 +17,7 @@ use gpui::{
 };
 
 use super::component::virtual_list::RowGeometry;
-use super::AppView;
+use super::AppShell;
 
 /// 弹簧刚度；越大越快贴近目标。
 const STIFFNESS: f32 = 420.0;
@@ -172,8 +172,8 @@ pub(super) struct SmoothScroll {
     enabled: bool,
     animations: HashMap<&'static str, WheelAnimation>,
     areas: HashMap<&'static str, ScrollHandle>,
-    /// 动画帧里回查分页状态；由 `AppView::sync_smooth_scroll` 每帧登记。
-    view: Option<WeakEntity<AppView>>,
+    /// 动画帧里回查分页状态；由 `AppShell::sync_smooth_scroll` 每帧登记。
+    view: Option<WeakEntity<AppShell>>,
     /// 虚拟列表（行虚拟化网格）上一帧的行高与列数。
     row_metrics: HashMap<&'static str, RowMetrics>,
     /// 页面滚动窗口化列表上一帧的行几何与视口高度。
@@ -332,7 +332,7 @@ impl SmoothScroll {
     }
 
     /// 登记主视图，供动画帧在弹簧到边界后再次检查是否该补页。
-    pub(super) fn set_view(&mut self, view: WeakEntity<AppView>) {
+    pub(super) fn set_view(&mut self, view: WeakEntity<AppShell>) {
         self.view = Some(view);
     }
 
@@ -579,7 +579,7 @@ struct CaptureOutcome {
 /// 覆盖窗口的透明 canvas：在捕获阶段接管滚轮，再让事件按 GPUI 原生路径流转。
 pub(super) fn capture_layer(
     smooth: &Entity<SmoothScroll>,
-    view: &Entity<AppView>,
+    view: &Entity<AppShell>,
 ) -> impl IntoElement {
     let smooth = smooth.clone();
     let view = view.downgrade();
@@ -638,7 +638,7 @@ pub(super) fn capture_layer(
 
 /// 虚拟列表自带滚动容器：注册其 handle 后原样返回，捕获层会统一处理滚轮。
 pub(super) fn smooth_virtual_list(
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     smooth: &Entity<SmoothScroll>,
     key: &'static str,
     scroll: &VirtualListScrollHandle,

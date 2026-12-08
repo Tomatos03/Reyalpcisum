@@ -242,7 +242,7 @@ fn transition_lyric_row(
 
 /// 沉浸页歌词列：唯一每帧读取进度的 UI 块。
 ///
-/// 父视图保留静态外壳，只在这里重建歌词行，避免 20Hz 进度把整棵 AppView
+/// 父视图保留静态外壳，只在这里重建歌词行，避免 20Hz 进度把整棵 AppShell
 /// 都标脏。滚动、居中动画和点击跳转也归它自己管理。
 pub(super) struct ImmersiveLyricsView {
     shared: Entity<SharedState>,
@@ -1021,7 +1021,7 @@ impl gpui::Render for ImmersiveVolumeView {
     }
 }
 
-impl super::AppView {
+impl super::AppShell {
     /// 当前曲目封面主色。优先使用播放条/卡片已经解码的缩略图，避免沉浸页
     /// 大图尚未加载时背景退回纯中性色；大图作为最后的兜底。
     pub(super) fn cover_tint(&mut self, cx: &mut Context<Self>) -> Option<Hsla> {

@@ -24,7 +24,7 @@ use reyalpcisum_core::service::catalog::CatalogAlbum;
 use super::super::format::format_count;
 use super::super::metrics as m;
 use super::super::state::{ArtistRef, LazySection};
-use super::super::{AppView, HomeLoadState};
+use super::super::{AppShell, HomeLoadState};
 use gpui::px;
 
 use crate::component::*;
@@ -45,12 +45,12 @@ const HERO_DESCRIPTION_GAP: f32 = 8.0;
 const HERO_ACTIONS_GAP: f32 = 10.0;
 
 /// `content_list_state` 的 retry 只接受 fn 指针；当前专辑身份已经存在视图状态里。
-fn retry_album(this: &mut AppView, cx: &mut Context<AppView>) {
+fn retry_album(this: &mut AppShell, cx: &mut Context<AppShell>) {
     this.load_playlist(cx);
 }
 
 /// 相关专辑只在区块滚动可见后加载，重试同样经由懒加载入口重新触发。
-fn retry_album_related(this: &mut AppView, cx: &mut Context<AppView>) {
+fn retry_album_related(this: &mut AppShell, cx: &mut Context<AppShell>) {
     this.trigger_lazy_section(LazySection::AlbumRelated, cx);
 }
 
@@ -88,7 +88,7 @@ fn album_placeholder(size: f32, radius: f32, glyph: &str) -> AnyElement {
 
 /// 头部按钮使用 34px 行高，保证右列高度预算可预测。
 fn album_header_button(
-    cx: &mut Context<AppView>,
+    cx: &mut Context<AppShell>,
     window: &mut Window,
     id: &'static str,
     label: &str,
@@ -100,7 +100,7 @@ fn album_header_button(
         .rounded(m::radius_sm())
 }
 
-impl AppView {
+impl AppShell {
     pub(super) fn render_albums_page(
         &self,
         layout: &m::Layout,
@@ -154,7 +154,7 @@ impl AppView {
                     action: None,
                 },
                 "albums-retry",
-                AppView::load_library_albums,
+                AppShell::load_library_albums,
                 self.library_albums.is_empty(),
                 ContentSkeleton::Grid {
                     cards: 6,
@@ -543,7 +543,7 @@ impl AppView {
                         .min(self.playlist_detail.visible),
                     songs: &self.playlist_detail.songs,
                     show_artist: true,
-                    play: AppView::play_playlist_song,
+                    play: AppShell::play_playlist_song,
                     current,
                     playing,
                 },
