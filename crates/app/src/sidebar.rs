@@ -34,6 +34,9 @@ const NAV_MOTION: Duration = Duration::from_millis(320);
 const NAV_TEXT_SIZE: f32 = 13.0;
 const NAV_ICON_SIZE: f32 = 16.0;
 
+/// 侧栏进入图标档后，品牌区收窄为只显示折叠按钮。
+const SIDEBAR_BRAND_COMPACT_MAX: f32 = 100.0;
+
 fn nav_ease() -> Easing {
     Easing::CubicBezier {
         x1: 0.25,
@@ -57,6 +60,7 @@ impl AppShell {
         &self,
         layout: &m::Layout,
         expanded: f32,
+        immersive: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -242,35 +246,183 @@ impl AppShell {
             .flex_shrink_0()
             .v_flex()
             .bg(m::sidebar())
+            // 侧栏是整列容器：brand 占据顶部，与导航区共用同一底色与左上圆角。
             .when(!layout.fullscreen, |el| {
-                el.rounded_bl(window_rounding::radius())
+                el.rounded_tl(window_rounding::radius())
+                    .rounded_bl(window_rounding::radius())
             })
-            .pt(px(15.0))
-            .px(px(9.0 + 5.0 * expanded))
-            .pb(px(60.0 - 43.0 * expanded))
+            .when(immersive, |el| el.opacity(0.0))
             .text_color(cx.theme().foreground)
-            .child(library)
-            .child(drag_spacer("sidebar-gap-library", 25.0))
-            .child(explore)
-            .child(drag_spacer("sidebar-gap-explore", 25.0))
-            .child(playlists_label)
-            // 歌单过多时只滚动列表，不移动底部拖拽区；滚动条隐藏以保持简洁。
+            .child(self.render_brand(layout, cx))
             .child(
+                // 内边距从整列移到这里：brand 需要铺满侧栏宽度与标题栏等高。
                 div()
-                    .id("sidebar-playlists-scroll")
                     .v_flex()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .scrollbar_width(px(0.0))
-                    .child(playlists),
+                    .pt(px(15.0))
+                    .px(px(9.0 + 5.0 * expanded))
+                    .pb(px(60.0 - 43.0 * expanded))
+                    .child(library)
+                    .child(drag_spacer("sidebar-gap-library", 25.0))
+                    .child(explore)
+                    .child(drag_spacer("sidebar-gap-explore", 25.0))
+                    .child(playlists_label)
+                    // 歌单过多时只滚动列表，不移动底部拖拽区；滚动条隐藏以保持简洁。
+                    .child(
+                        div()
+                            .id("sidebar-playlists-scroll")
+                            .v_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .scrollbar_width(px(0.0))
+                            .child(playlists),
+                    )
+                    .child(div().h(px(12.0)).id("sidebar-bottom-drag").on_mouse_down(
+                        MouseButton::Left,
+                        |_, window, _| {
+                            window.start_window_move();
+                        },
+                    )),
             )
-            .child(div().h(px(12.0)).id("sidebar-bottom-drag").on_mouse_down(
-                MouseButton::Left,
-                |_, window, _| {
-                    window.start_window_move();
-                },
-            ))
+    }
+
+    /// 侧栏顶部品牌：高度与标题栏一致，贯穿到窗口左上角。
+    ///
+    /// 折叠成图标档时只保留折叠按钮，保证还能恢复展开。
+    fn render_brand(&self, layout: &m::Layout, cx: &mut Context<Self>) -> impl IntoElement {
+        // 品牌沿用应用名与托盘同款主题波形；直接绘制避免位图/矢量资源的缩放裁切。
+        let brand_bar = cx.theme().foreground;
+        let brand_accent = cx.theme().primary;
+        let brand_icon = div()
+            .relative()
+            .w(px(27.0))
+            .h(px(27.0))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .absolute()
+                    .left(px(4.0))
+                    .top(px(8.0))
+                    .w(px(5.0))
+                    .h(px(12.0))
+                    .rounded_full()
+                    .bg(brand_bar),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(11.0))
+                    .top(px(4.0))
+                    .w(px(5.0))
+                    .h(px(19.0))
+                    .rounded_full()
+                    .bg(brand_accent),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(18.0))
+                    .top(px(8.0))
+                    .w(px(5.0))
+                    .h(px(12.0))
+                    .rounded_full()
+                    .bg(brand_bar),
+            );
+        let sidebar_collapsed = layout.sidebar_width <= SIDEBAR_BRAND_COMPACT_MAX;
+        let sidebar_toggled = self.setting_enabled("settings-sidebar-collapsed");
+        // 按钮在折叠状态下也必须可见，否则没法恢复展开。
+        let sidebar_button = |collapsed: bool| {
+            div()
+                .id("titlebar-sidebar-toggle")
+                .cursor_pointer()
+                .w(px(25.0))
+                .h(px(25.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(m::radius_sm())
+                .bg(if sidebar_toggled {
+                    m::blue_soft()
+                } else {
+                    m::alpha(0x00000000)
+                })
+                .text_color(if sidebar_toggled {
+                    m::blue()
+                } else {
+                    m::secondary()
+                })
+                .hover(|style| style.bg(m::hover_black()).text_color(m::text()))
+                .active(|style| style.opacity(0.92))
+                // brand 整体用于拖动窗口，按钮上的按下不能冒泡过去。
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let enabled = !this.setting_enabled("settings-sidebar-collapsed");
+                    this.settings_ui
+                        .settings
+                        .insert("settings-sidebar-collapsed", enabled);
+                    this.save_settings();
+                    cx.notify();
+                }))
+                .child(
+                    Icon::new(if collapsed {
+                        IconName::PanelLeftOpen
+                    } else {
+                        IconName::PanelLeftClose
+                    })
+                    .w(px(14.0))
+                    .h(px(14.0)),
+                )
+        };
+
+        h_flex()
+            .h(px(layout.titlebar_height))
+            .w_full()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(10.0))
+            .when(!sidebar_collapsed, |el| el.px(px(22.0)))
+            .when(sidebar_collapsed, |el| el.justify_center())
+            .child(if sidebar_collapsed {
+                sidebar_button(true).into_any_element()
+            } else {
+                h_flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        h_flex()
+                            .id("titlebar-brand-link")
+                            .items_center()
+                            .gap(px(10.0))
+                            .cursor_pointer()
+                            .rounded(m::radius_sm())
+                            // 品牌区域用于拖动窗口，点击链接时不要启动拖拽。
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.open_url(crate::PROJECT_URL);
+                            }))
+                            .hover(|style| style.opacity(0.72))
+                            .active(|style| style.opacity(0.6))
+                            .child(brand_icon)
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(m::text_px(14.0))
+                                    .font_weight(FontWeight(650.0))
+                                    .text_color(cx.theme().foreground)
+                                    .child(crate::APP_NAME),
+                            ),
+                    )
+                    .child(sidebar_button(false))
+                    .into_any_element()
+            })
+            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                window.start_window_move();
+            })
     }
 }
 

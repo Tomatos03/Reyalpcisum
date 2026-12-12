@@ -7302,6 +7302,115 @@ impl AppShell {
             smooth.register_area("immersive-overlay", overlay);
         });
     }
+
+    /// 根视图外壳：铺满窗口、横向两列布局，并挂上全局按键与点击处理器。
+    ///
+    /// 左列是贯穿到底的侧栏（顶部为 brand），右列是标题栏 + 内容区；
+    /// 播放条与各覆盖层是根节点上的绝对定位子元素。
+    /// 各区域与覆盖层由 `Render::render` 继续用 `.child(...)` 挂载。
+    fn root_surface(&self, background: Hsla, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .flex()
+            .flex_row()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if this.mv_open && event.keystroke.key == "escape" {
+                    let video_fullscreen = this.mv_player.read(cx).is_video_fullscreen();
+                    if video_fullscreen {
+                        this.mv_player
+                            .update(cx, |view, cx| view.exit_video_fullscreen(cx));
+                    } else {
+                        this.close_mv(window, cx);
+                    }
+                    cx.stop_propagation();
+                }
+            }))
+            .bg(background)
+            .text_color(cx.theme().foreground)
+            // 参考稿的搜索框靠浏览器原生焦点失焦；GPUI 需要手动处理：
+            // 点击任意非搜索框位置时让输入框失焦（搜索框自身会 stop_propagation）。
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.blur_search(window, cx);
+                    this.close_user_menu(cx);
+                }),
+            )
+    }
+
+    /// 内容区：可滚动页面 + 独立滚动条。
+    ///
+    /// `layout` 提供窗口级留白与全屏状态；`page_layout` 使用实际生效的侧栏宽度，
+    /// 页面内部的响应式断点按它计算。
+    fn render_content(
+        &mut self,
+        layout: &metrics::Layout,
+        page_layout: &metrics::Layout,
+        immersive: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .when(immersive, |el| el.opacity(0.0))
+            .child(
+                div()
+                    .id("app-content-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll.content_scroll)
+                    .when(!layout.fullscreen, |el| {
+                        el.rounded_br(window_rounding::radius())
+                    })
+                    .px(px(layout.content_padding_x))
+                    .pt(px(layout.content_padding_top))
+                    .pb(px(layout.content_padding_bottom))
+                    .child(
+                        div()
+                            .w_full()
+                            .child(self.render_page(page_layout, window, cx))
+                            // 对齐 HTML `.page`：320ms 淡入 + 5px 上移。
+                            .with_animation(
+                                ElementId::Name(
+                                    format!(
+                                        "page-{}-{}",
+                                        self.navigation.nav.label(),
+                                        self.navigation.playlist_name
+                                    )
+                                    .into(),
+                                ),
+                                Animation::new(Duration::from_millis(320))
+                                    .with_easing(ease_out_quint()),
+                                |el, delta| {
+                                    el.opacity(0.65 + 0.35 * delta).top(px(5.0 * (1.0 - delta)))
+                                },
+                            ),
+                    ),
+            )
+            // 滚动条必须放在滚动容器外面：放到里面会跟着内容一起滚走。
+            // 右侧 8px 让给缩放手柄：滚动条的滑块/轨道整体向内收，
+            // 避免按下时被透明命中区抢走事件（滚轮不受影响）。
+            .child(
+                div()
+                    .absolute()
+                    .top(px(0.0))
+                    .bottom(px(0.0))
+                    .left(px(0.0))
+                    .right(px(RESIZE_EDGE))
+                    .child(
+                        Scrollbar::new(&self.scroll.content_scroll)
+                            .id("app-content-scrollbar")
+                            .axis(ScrollbarAxis::Vertical)
+                            .viewport_from_layout(),
+                    ),
+            )
+    }
 }
 
 impl Render for AppShell {
@@ -7497,104 +7606,19 @@ impl Render for AppShell {
         } else {
             metrics::surface()
         };
-        let root = div()
-            .relative()
-            .size_full()
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if this.mv_open && event.keystroke.key == "escape" {
-                    let video_fullscreen = this.mv_player.read(cx).is_video_fullscreen();
-                    if video_fullscreen {
-                        this.mv_player
-                            .update(cx, |view, cx| view.exit_video_fullscreen(cx));
-                    } else {
-                        this.close_mv(window, cx);
-                    }
-                    cx.stop_propagation();
-                }
-            }))
-            .bg(root_background)
-            .text_color(cx.theme().foreground)
-            // 参考稿的搜索框靠浏览器原生焦点失焦；GPUI 需要手动处理：
-            // 点击任意非搜索框位置时让输入框失焦（搜索框自身会 stop_propagation）。
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.blur_search(window, cx);
-                    this.close_user_menu(cx);
-                }),
-            )
-            .child(self.render_titlebar(&layout, immersive_open, window, cx))
+        let root = self
+            .root_surface(root_background, cx)
+            // 左列：brand + 侧栏，贯穿整个窗口高度。
+            .child(self.render_sidebar(&layout, sidebar_expanded, immersive_open, window, cx))
+            // 右列：标题栏只覆盖这一列，内容区在其下方。
             .child(
                 div()
                     .flex_1()
-                    .min_h_0()
                     .min_w_0()
-                    .flex()
-                    .when(immersive_open, |el| el.opacity(0.0))
-                    .child(self.render_sidebar(&layout, sidebar_expanded, window, cx))
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .child(
-                                div()
-                                    .id("app-content-scroll")
-                                    .size_full()
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.scroll.content_scroll)
-                                    .when(!layout.fullscreen, |el| {
-                                        el.rounded_br(window_rounding::radius())
-                                    })
-                                    .px(px(layout.content_padding_x))
-                                    .pt(px(layout.content_padding_top))
-                                    .pb(px(layout.content_padding_bottom))
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .child(self.render_page(&page_layout, window, cx))
-                                            // 对齐 HTML `.page`：320ms 淡入 + 5px 上移。
-                                            .with_animation(
-                                                ElementId::Name(
-                                                    format!(
-                                                        "page-{}-{}",
-                                                        self.navigation.nav.label(),
-                                                        self.navigation.playlist_name
-                                                    )
-                                                    .into(),
-                                                ),
-                                                Animation::new(Duration::from_millis(320))
-                                                    .with_easing(ease_out_quint()),
-                                                |el, delta| {
-                                                    el.opacity(0.65 + 0.35 * delta)
-                                                        .top(px(5.0 * (1.0 - delta)))
-                                                },
-                                            ),
-                                    ),
-                            )
-                            // 滚动条必须放在滚动容器外面：放到里面会跟着内容一起滚走。
-                            // 右侧 8px 让给缩放手柄：滚动条的滑块/轨道整体向内收，
-                            // 避免按下时被透明命中区抢走事件（滚轮不受影响）。
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top(px(0.0))
-                                    .bottom(px(0.0))
-                                    .left(px(0.0))
-                                    .right(px(RESIZE_EDGE))
-                                    .child(
-                                        Scrollbar::new(&self.scroll.content_scroll)
-                                            .id("app-content-scrollbar")
-                                            .axis(ScrollbarAxis::Vertical)
-                                            .viewport_from_layout(),
-                                    ),
-                            ),
-                    ),
+                    .min_h_0()
+                    .v_flex()
+                    .child(self.render_titlebar(&layout, immersive_open, window, cx))
+                    .child(self.render_content(&layout, &page_layout, immersive_open, window, cx)),
             )
             .child(self.render_player_bar(&layout, immersive_open, window, cx))
             // 菜单放在内容之后渲染，避免被滚动内容/播放条盖住。

@@ -1,4 +1,6 @@
-//! 顶部标题栏：左侧品牌单元格延续侧栏底色，右侧是搜索框、账户与窗口控件。
+//! 顶部标题栏：只覆盖内容右列，包含搜索框、导航历史、账户与窗口控件。
+//!
+//! 左侧品牌区已移入侧栏（`sidebar::render_brand`），标题栏不再包含它。
 
 use rust_i18n::t;
 
@@ -25,9 +27,6 @@ use super::window_rounding;
 use super::AppShell;
 use gpui::px;
 
-/// 标题栏品牌在侧栏进入图标档后切换为居中按钮。
-const TITLEBAR_SIDEBAR_COMPACT_MAX: f32 = 100.0;
-
 impl AppShell {
     pub(super) fn render_titlebar(
         &self,
@@ -36,143 +35,8 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        // 标题栏品牌沿用应用名与托盘同款主题波形；直接绘制避免位图/矢量资源的缩放裁切。
-        let brand_bar = cx.theme().foreground;
-        let brand_accent = cx.theme().primary;
-        let brand_icon = div()
-            .relative()
-            .w(px(27.0))
-            .h(px(27.0))
-            .flex_shrink_0()
-            .child(
-                div()
-                    .absolute()
-                    .left(px(4.0))
-                    .top(px(8.0))
-                    .w(px(5.0))
-                    .h(px(12.0))
-                    .rounded_full()
-                    .bg(brand_bar),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(11.0))
-                    .top(px(4.0))
-                    .w(px(5.0))
-                    .h(px(19.0))
-                    .rounded_full()
-                    .bg(brand_accent),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(18.0))
-                    .top(px(8.0))
-                    .w(px(5.0))
-                    .h(px(12.0))
-                    .rounded_full()
-                    .bg(brand_bar),
-            );
-        let sidebar_collapsed = layout.sidebar_width <= TITLEBAR_SIDEBAR_COMPACT_MAX;
-        let sidebar_toggled = self.setting_enabled("settings-sidebar-collapsed");
-        // 按钮在折叠状态下也必须可见，否则没法恢复展开。
-        let sidebar_button = |collapsed: bool| {
-            div()
-                .id("titlebar-sidebar-toggle")
-                .cursor_pointer()
-                .w(px(25.0))
-                .h(px(25.0))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(m::radius_sm())
-                .bg(if sidebar_toggled {
-                    m::blue_soft()
-                } else {
-                    m::alpha(0x00000000)
-                })
-                .text_color(if sidebar_toggled {
-                    m::blue()
-                } else {
-                    m::secondary()
-                })
-                .hover(|style| style.bg(m::hover_black()).text_color(m::text()))
-                .active(|style| style.opacity(0.92))
-                // brand 整体用于拖动窗口，按钮上的按下不能冒泡过去。
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let enabled = !this.setting_enabled("settings-sidebar-collapsed");
-                    this.settings_ui
-                        .settings
-                        .insert("settings-sidebar-collapsed", enabled);
-                    this.save_settings();
-                    cx.notify();
-                }))
-                .child(
-                    Icon::new(if collapsed {
-                        IconName::PanelLeftOpen
-                    } else {
-                        IconName::PanelLeftClose
-                    })
-                    .w(px(14.0))
-                    .h(px(14.0)),
-                )
-        };
-
-        let brand = h_flex()
-            .h_full()
-            .w(px(layout.sidebar_width))
-            .flex_shrink_0()
-            .items_center()
-            .gap(px(10.0))
-            .when(!sidebar_collapsed, |el| el.px(px(22.0)))
-            .when(sidebar_collapsed, |el| el.justify_center())
-            .bg(m::sidebar())
-            .when(!layout.fullscreen, |el| {
-                el.rounded_tl(window_rounding::radius())
-            })
-            .child(if sidebar_collapsed {
-                sidebar_button(true).into_any_element()
-            } else {
-                h_flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(
-                        h_flex()
-                            .id("titlebar-brand-link")
-                            .items_center()
-                            .gap(px(10.0))
-                            .cursor_pointer()
-                            .rounded(m::radius_sm())
-                            // 品牌区域用于拖动窗口，点击链接时不要启动拖拽。
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                cx.open_url(crate::PROJECT_URL);
-                            }))
-                            .hover(|style| style.opacity(0.72))
-                            .active(|style| style.opacity(0.6))
-                            .child(brand_icon)
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(m::text_px(14.0))
-                                    .font_weight(FontWeight(650.0))
-                                    .text_color(cx.theme().foreground)
-                                    .child(crate::APP_NAME),
-                            ),
-                    )
-                    .child(sidebar_button(false))
-                    .into_any_element()
-            })
-            .on_mouse_down(MouseButton::Left, |_, window, _| {
-                window.start_window_move();
-            });
-
-        // 搜索框在整条标题栏上居中，宽度上限与参考 HTML 一致。
+        // 搜索框放在导航与账户/窗口控件之间的弹性区域里居中，宽度上限与参考 HTML 一致。
+        // 由 flex 分配宽度，保证窄窗时先收窄搜索框，而不是压到账户按钮上。
         let compact = layout.titlebar_height <= 50.0;
         let search_width = if compact {
             (layout.viewport_width - 285.0).max(0.0)
@@ -180,11 +44,6 @@ impl AppShell {
             (layout.viewport_width * 0.4).min(300.0)
         } else {
             (layout.viewport_width * 0.34).min(340.0)
-        };
-        let search_left = if compact {
-            168.0
-        } else {
-            (layout.viewport_width - search_width) / 2.0
         };
 
         let has_value = !self.query.read(cx).value().is_empty();
@@ -262,10 +121,9 @@ impl AppShell {
             );
 
         let search: AnyElement = div()
-            .absolute()
-            .left(px(search_left))
-            .top(px((layout.titlebar_height - 34.0) / 2.0))
             .w(px(search_width))
+            .max_w_full()
+            .min_w_0()
             .h(px(34.0))
             .h_flex()
             .items_center()
@@ -564,11 +422,10 @@ impl AppShell {
             // 沉浸页完全展开时整体透明：避免覆盖层圆角的抗锯齿叠在浅色标题栏上。
             .when(immersive, |el| el.opacity(0.0))
             .text_color(cx.theme().foreground)
+            // 左列由侧栏自己负责左上圆角，标题栏只覆盖右列。
             .when(!layout.fullscreen, |el| {
-                el.rounded_tl(window_rounding::radius())
-                    .rounded_tr(window_rounding::radius())
+                el.rounded_tr(window_rounding::radius())
             })
-            .child(brand)
             .child(
                 h_flex()
                     .flex_1()
@@ -584,21 +441,27 @@ impl AppShell {
                     })
                     .child(nav_history)
                     .child(
+                        // 搜索框作为该弹性区域的子元素居中：宽度由 flex 剩余空间约束，
+                        // 不会像绝对定位那样压到右侧的账户/窗口控件上。
                         div()
+                            .relative()
                             .flex_1()
                             .min_w_0()
                             .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .id("titlebar-main-drag")
                             .on_mouse_down(MouseButton::Left, |_, window, _| {
                                 window.start_window_move();
-                            }),
+                            })
+                            .child(search),
                     )
                     .when(layout.titlebar_height > 50.0, |row| {
                         row.child(user_container)
                     })
                     .child(control_row),
             )
-            .child(search)
     }
 }
 
