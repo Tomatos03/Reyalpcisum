@@ -1,6 +1,6 @@
 //! 播放控制器：把队列、歌曲 ID、播放 URL 与 GStreamer 播放器接起来。
 //!
-//! UI 只发送 `PlayerControllerCommand` 并消费 `PlayerControllerEvent`，不直接调用服务层或 GStreamer。
+//! 播放链路上 UI 只发送 `PlayerControllerCommand` 并消费 `PlayerControllerEvent`，不直接调用播放器或 GStreamer。
 
 use std::collections::HashMap;
 use std::fmt;

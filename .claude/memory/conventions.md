@@ -40,5 +40,5 @@
 ## 平台与进程边界
 
 - 桌面歌词仅支持 X11 / XWayland；原生 Wayland 会话下不可用，不要按原生 Wayland 窗口修。
-- UI 不直接发网络请求；登录态由 service 持有，经 IPC 同步。
+- UI 与 service 都直接访问网络：UI 持有 `MusicService` 负责登录、浏览、搜索，并用自带 HTTP 客户端取封面；service 持有另一个 `MusicService` 负责播放地址与歌词。cookie 由 UI 写入，登录/登出后经 `UiCommand::SyncSession` 让 service 重新加载。
 - 托盘、MPRIS、桌面歌词和单实例都属于 service；不要把它们挪进 UI 进程。

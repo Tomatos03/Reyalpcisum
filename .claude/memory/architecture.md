@@ -12,8 +12,8 @@
 ## 进程模型
 
 - 默认启动无窗口 service；UI 是 `reyalpcisum --ui` 子进程，只在连上 service 后创建窗口。
-- service 持有播放器、队列、登录态、托盘、MPRIS、桌面歌词与单实例仲裁，并且不连接 Wayland/X11。
-- UI 不直接发网络请求；请求经 service 处理，再以事件回到视图。
+- service 持有播放器、队列、托盘、MPRIS、桌面歌词与单实例仲裁，并且不连接 Wayland/X11。
+- UI 与 service 各持有一个 `MusicService`：UI 负责登录、浏览、搜索与封面图，service 负责播放地址与歌词。cookie 由 UI 写入，登录/登出后 UI 发 `UiCommand::SyncSession`，service 重新加载会话。
 - 关闭到托盘时 UI 进程直接退出，由 service 按需重新拉起；不要假设 UI 进程常驻。
 - `--mv-helper` 仅在打开 MV 时创建，只承载视频管线；关闭覆盖层或主窗口时直接终止。
 - 单实例仲裁在创建 tokio runtime 之前完成；第二个实例只负责转发显示请求后退出。

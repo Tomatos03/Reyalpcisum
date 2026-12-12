@@ -14,6 +14,7 @@ flowchart TB
     BUS[Session D-Bus]
 
     UI <-->|"ui.sock：快照与命令"| SVC
+    UI -->|"登录 / 浏览 / 搜索 / 封面"| NCM
     SVC --> NCM
     SVC --> GST
     SVC <--> BUS
@@ -83,7 +84,7 @@ IPC 协议版本为 4，单帧上限 8 MiB。socket 目录权限 `0700`、socket
 
 ## 播放与登录流程
 
-- UI 不直接发网络请求；请求先经服务层，再以事件回到视图。
+- UI 与 service 都直接访问网易云：UI 持有 `MusicService` 负责登录、浏览与搜索，并用自带 HTTP 客户端取封面；service 持有另一个 `MusicService` 负责播放地址与歌词。cookie 由 UI 写入 `cookie.txt`，登录/登出/刷新后经 `UiCommand::SyncSession` 通知 service 重新加载会话。
 - 更新检查由 service 在启动后与设置页请求时发起，UI 只显示结果并负责打开 Release 页。
 - `PlayerController` 是播放状态、队列与循环模式的唯一拥有者；`GstreamerPlayer` 只执行播放命令并上报底层事件。
 - MPRIS 只把 D-Bus 方法转成控制器命令，并把控制器事件同步回 D-Bus。

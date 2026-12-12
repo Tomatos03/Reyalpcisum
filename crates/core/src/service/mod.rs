@@ -1,6 +1,7 @@
 //! 服务层：把外部 API 的错误与数据转成领域类型。
 //!
-//! UI 不直接调用这里的具体客户端；后续通过事件/命令把结果送回视图。
+//! UI 与 service 进程各持有一个 `MusicService`，共享同一份 cookie 文件；
+//! 调用方在异步任务里发请求，再把结果写回各自的视图状态。
 
 pub mod catalog;
 pub mod cookie;

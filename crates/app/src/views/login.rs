@@ -203,7 +203,7 @@ impl AppShell {
                         self.auth.qr_status == QrStatus::Loading
                             || self.auth.qr_status == QrStatus::Refreshing,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| this.start_qr_login(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.qr_login(cx))),
             )
     }
 
