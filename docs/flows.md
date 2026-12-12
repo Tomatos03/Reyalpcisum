@@ -1,9 +1,4 @@
-# API 与播放流程说明
-
-本文说明 Reyalpcisum 中五类运行时流程：账号登录与会话恢复、二维码登录、Cookie 与会话缓存生命周期、GStreamer 播放、MPRIS 桌面媒体控制。
-
-本文是流程说明，不是参数字典。具体字段以 `crates/core/src/service/dto.rs` 和 SDK 响应为准。
-
+# 相关流程
 ## 目录
 
 - [读图约定](#读图约定)

@@ -11,7 +11,8 @@ use gpui::{
 };
 
 use super::super::metrics as m;
-use super::super::{AppShell, HomeLoadState};
+use super::super::AppShell;
+use crate::state::HomeLoadState;
 use super::button::link_button;
 use super::cover_card::CoverTextLayout;
 use super::media::symbol_square;

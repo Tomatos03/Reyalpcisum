@@ -23,7 +23,7 @@ use reyalpcisum_core::service::catalog::{CatalogAlbum, CatalogPlaylist};
 
 use crate::image_cache::BoundedImageCache;
 use crate::presentation::{cover_color, cover_mark};
-use crate::state::{ArtistRef, CollectionRef, NavPage};
+use crate::state::{ArtistRef, CollectionRef, View};
 use crate::AppShell;
 
 use super::super::format::format_count;
@@ -610,14 +610,12 @@ pub(crate) fn content_album_card(
     )
     .playing(playing)
     .on_click(cx.listener(move |this, _, _, cx| {
-        this.go_to_view(
-            NavPage::Playlist,
-            Some(CollectionRef::album(
+        this.push_view(
+            View::Playlist(CollectionRef::album(
                 id,
                 click_name.clone(),
                 click_cover_url.clone(),
             )),
-            None,
             cx,
         );
     }))
@@ -737,14 +735,12 @@ pub(crate) fn content_playlist_card(
     )
     .playing(playing)
     .on_click(cx.listener(move |this, _, _, cx| {
-        this.go_to_view(
-            NavPage::Playlist,
-            Some(CollectionRef::playlist(
+        this.push_view(
+            View::Playlist(CollectionRef::playlist(
                 id,
                 click_name.clone(),
                 click_cover_url.clone(),
             )),
-            None,
             cx,
         );
     }))

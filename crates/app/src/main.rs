@@ -23,10 +23,12 @@ pub(crate) mod image_cache;
 pub(crate) mod image_url;
 mod immersive;
 mod instance;
+mod load;
 mod metrics;
 mod motion;
 mod mv;
 mod mv_client;
+mod navigation;
 pub(crate) mod perf;
 mod playback;
 mod player;
@@ -246,7 +248,7 @@ fn run_ui(launch: process::ui::Launch) {
             if launch.open_settings {
                 let _ = handle.update(cx, |_root, _window, cx| {
                     view.update(cx, |view, cx| {
-                        view.go_to_view(state::NavPage::Profile, None, None, cx)
+                        view.push_view(state::View::Profile, cx)
                     })
                 });
             }

@@ -15,6 +15,12 @@ use gpui::{
 use super::super::metrics as m;
 use super::super::state::ArtistRef;
 use super::super::{AppShell, SongListSource};
+use crate::load::offload_request;
+use reyalpcisum_core::library::model::Song;
+use crate::state::{
+    AuthState, HomeLoadState, HOME_RECENT_LIMIT, LIBRARY_SONG_LIMIT, LIST_PAGE_STEP,
+};
+use reyalpcisum_core::service::music::ServiceError;
 use gpui::px;
 
 use crate::component::*;
@@ -69,7 +75,7 @@ impl AppShell {
         let show_end = self.library.end_notice && !self.library.songs.is_empty();
         let busy = matches!(
             self.library.songs_state,
-            super::super::HomeLoadState::Loading
+            crate::state::HomeLoadState::Loading
         );
 
         let content = div()
@@ -302,5 +308,63 @@ impl AppShell {
             )
             .child(play)
             .into_any_element()
+    }
+}
+
+
+
+impl AppShell {
+    /// 曲目页数据：最近播放来自真实接口，未登录时保持空状态。
+    pub(crate) fn load_library(&mut self, cx: &mut Context<Self>) {
+        self.song_row_cache.clear();
+        self.library.revision += 1;
+        let revision = self.library.revision;
+        self.library.songs.clear();
+        self.library.visible = LIST_PAGE_STEP;
+        self.library.end_notice = false;
+        self.library.last_list_scroll_load = None;
+        if self.auth.auth_state == AuthState::SignedOut {
+            self.library.songs_state = HomeLoadState::Idle;
+            return;
+        }
+        self.library.songs_state = HomeLoadState::Loading;
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.tasks.library_task = cx.spawn(async move |_, cx| {
+            let result =
+                offload_request(
+                    async move { service.recently_played_songs(LIBRARY_SONG_LIMIT).await },
+                )
+                .await;
+            let _ = view.update(cx, |this, cx| {
+                if this.library.revision != revision {
+                    return;
+                }
+                match result {
+                    Ok(songs) => {
+                        this.library.songs = songs;
+                        this.library.songs_state = HomeLoadState::Ready;
+                        // 首页只展示前几条，直接复用列表页结果，避免重复请求。
+                        let recent: Vec<Song> = this
+                            .library
+                            .songs
+                            .iter()
+                            .take(HOME_RECENT_LIMIT as usize)
+                            .cloned()
+                            .collect();
+                        this.home.recent = recent;
+                        this.home.recent_state = HomeLoadState::Ready;
+                    }
+                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(error) => {
+                        eprintln!("Library songs failed: {error}");
+                        let message = error.to_string();
+                        this.library.songs_state = HomeLoadState::Failed(message.clone());
+                        this.home.recent_state = HomeLoadState::Failed(message);
+                    }
+                }
+                cx.notify();
+            });
+        });
     }
 }

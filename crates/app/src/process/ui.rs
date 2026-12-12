@@ -15,7 +15,7 @@ use super::ipc::{self, PROTOCOL_VERSION};
 use super::protocol::service_ui::{PlayerStateIpc, ProgressIpc, ServiceCommand, UiCommand};
 use crate::host::AppHost;
 use crate::runtime;
-use crate::state::NavPage;
+use crate::state::View;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -346,7 +346,7 @@ fn activate_window(
             window.activate_window();
             view.focus_handle().focus(window, cx);
             if open_settings {
-                view.go_to_view(NavPage::Profile, None, None, cx);
+                view.push_view(View::Profile, cx);
             }
         })
         .is_ok()

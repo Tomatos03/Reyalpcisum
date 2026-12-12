@@ -22,7 +22,7 @@ use gpui::{
 use super::format::format_count;
 use super::metrics as m;
 use super::motion::set_hovered;
-use super::state::{CollectionKind, CollectionRef, NavPage};
+use super::state::{CollectionKind, CollectionRef, NavPage, View};
 use super::window_rounding;
 use super::AppShell;
 use gpui::px;
@@ -67,8 +67,8 @@ impl AppShell {
         // 动画结束时宽度才到折叠档，此时才真正移除文字节点；过渡期间靠透明度淡化。
         let compact = layout.sidebar_width <= m::SIDEBAR_COMPACT_WIDTH;
         // 专辑详情借用了 Playlist 视图状态，侧边栏仍然属于 Albums。
-        let showing_album = self.navigation.nav == NavPage::Playlist
-            && self.navigation.playlist_kind == CollectionKind::Album;
+        let showing_album = self.router.page() == NavPage::Playlist
+            && self.router.current().playlist_kind() == CollectionKind::Album;
         // 导航项可用宽度：侧栏内边距之外的整行宽度，文字测量与截断判断共用。
         let nav_content_width = layout.sidebar_width - 2.0 * (9.0 + 5.0 * expanded);
         let library = div()
@@ -83,10 +83,9 @@ impl AppShell {
                 t!("nav.home").to_string(),
                 IconName::House,
                 None,
-                self.navigation.nav == NavPage::Home,
+                self.router.page() == NavPage::Home,
                 crate::motion::hovered_page("sidebar-home"),
-                NavPage::Home,
-                None,
+                View::Home,
                 compact,
                 expanded,
                 nav_content_width,
@@ -99,10 +98,9 @@ impl AppShell {
                 t!("nav.recent").to_string(),
                 IconName::ListMusic,
                 count_badge(self.library.songs.len()),
-                self.navigation.nav == NavPage::RecentlyPlayed,
+                self.router.page() == NavPage::RecentlyPlayed,
                 crate::motion::hovered_page("sidebar-recent"),
-                NavPage::RecentlyPlayed,
-                None,
+                View::RecentlyPlayed,
                 compact,
                 expanded,
                 nav_content_width,
@@ -115,10 +113,9 @@ impl AppShell {
                 t!("nav.albums").to_string(),
                 IconName::Disc3,
                 count_badge(self.library_albums.len()),
-                self.navigation.nav == NavPage::Albums || showing_album,
+                self.router.page() == NavPage::Albums || showing_album,
                 crate::motion::hovered_page("sidebar-albums"),
-                NavPage::Albums,
-                None,
+                View::Albums,
                 compact,
                 expanded,
                 nav_content_width,
@@ -131,10 +128,9 @@ impl AppShell {
                 t!("nav.favorites").to_string(),
                 IconName::Heart,
                 count_badge(self.liked.song_ids.len()),
-                self.navigation.nav == NavPage::Favorites,
+                self.router.page() == NavPage::Favorites,
                 crate::motion::hovered_page("sidebar-favorites"),
-                NavPage::Favorites,
-                None,
+                View::Favorites,
                 compact,
                 expanded,
                 nav_content_width,
@@ -153,10 +149,9 @@ impl AppShell {
                 t!("nav.discover").to_string(),
                 IconName::Compass,
                 None,
-                self.navigation.nav == NavPage::Discover,
+                self.router.page() == NavPage::Discover,
                 crate::motion::hovered_page("sidebar-discover"),
-                NavPage::Discover,
-                None,
+                View::Discover,
                 compact,
                 expanded,
                 nav_content_width,
@@ -169,10 +164,9 @@ impl AppShell {
                 t!("nav.playlist_square").to_string(),
                 IconName::Grid2x2,
                 None,
-                self.navigation.nav == NavPage::PlaylistSquare,
+                self.router.page() == NavPage::PlaylistSquare,
                 crate::motion::hovered_page("sidebar-square"),
-                NavPage::PlaylistSquare,
-                None,
+                View::PlaylistSquare,
                 compact,
                 expanded,
                 nav_content_width,
@@ -198,8 +192,8 @@ impl AppShell {
         for playlist in &self.catalog.playlists {
             let name = &playlist.name;
             let active = !showing_album
-                && self.navigation.nav == NavPage::Playlist
-                && self.navigation.playlist_id == Some(playlist.id);
+                && self.router.page() == NavPage::Playlist
+                && self.router.current().playlist_id() == Some(playlist.id);
             let icon = match name.as_str() {
                 "Recently Played" => IconName::ListMusic,
                 "Chill" => IconName::Disc,
@@ -226,8 +220,7 @@ impl AppShell {
                 None,
                 active,
                 hovered,
-                NavPage::Playlist,
-                Some(CollectionRef::playlist(
+                View::Playlist(CollectionRef::playlist(
                     playlist.id,
                     playlist.name.clone(),
                     playlist.cover_url.clone(),
@@ -536,8 +529,7 @@ fn nav_item(
     count: Option<String>,
     active: bool,
     hovered: bool,
-    page: NavPage,
-    playlist: Option<CollectionRef>,
+    view: View,
     compact: bool,
     expanded: f32,
     content_width: f32,
@@ -594,7 +586,14 @@ fn nav_item(
     let count_fg = m::mix(m::mix(m::muted(), m::text(), hover_t), m::blue(), active_t);
     let _view = cx.entity();
     let hover_key = key.clone();
-    let menu_playlist = can_edit_playlist.then(|| playlist.clone()).flatten();
+    let menu_playlist = if can_edit_playlist {
+        match &view {
+            View::Playlist(collection) => Some(collection.clone()),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let row = div()
         .id(ElementId::Name(key.into()))
         .cursor_pointer()
@@ -625,7 +624,7 @@ fn nav_item(
             window.refresh();
         })
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.go_to_view(page, playlist.clone(), None, cx);
+            this.push_view(view.clone(), cx);
         }))
         .child(
             h_flex()

@@ -22,8 +22,14 @@ use super::super::metrics as m;
 use super::super::presentation::{cover_mark, SongRowCache};
 use gpui::px;
 
-use super::super::state::{ArtistRef, AuthState, CollectionKind, NavPage};
-use super::super::{AppShell, HomeLoadState};
+use super::super::state::{ArtistRef, AuthState, CollectionKind, NavPage, View};
+use super::super::AppShell;
+use crate::load::offload_request;
+use crate::runtime;
+use crate::state::{HomeLoadState, PLAYLIST_LIMIT};
+use reyalpcisum_core::service::catalog::UserPlaylistRequest;
+use reyalpcisum_core::service::music::ServiceError;
+use reyalpcisum_core::service::profile::CachedSession;
 
 use crate::component::*;
 
@@ -198,7 +204,7 @@ impl AppShell {
         let restoring = self.auth.auth_state == AuthState::Restoring;
         let explore = SoftButton::new("home-guest-explore", t!("home.explore_music")).on_click(
             cx.listener(|this, _, _, cx| {
-                this.go_to_view(NavPage::Discover, None, None, cx);
+                this.push_view(View::Discover, cx);
             }),
         );
         let sign_in = primary_button(cx, window, "home-guest-sign-in", &t!("auth.sign_in"))
@@ -288,12 +294,12 @@ impl AppShell {
     ) -> impl IntoElement {
         let see_all = link_button(cx, "home-see-all", &t!("common.see_all")).on_click(cx.listener(
             |this, _, _, cx| {
-                this.go_to_view(NavPage::RecentlyPlayed, None, None, cx);
+                this.push_view(View::RecentlyPlayed, cx);
             },
         ));
         let view_albums = link_button(cx, "home-view-albums", &t!("home.view_albums")).on_click(
             cx.listener(|this, _, _, cx| {
-                this.go_to_view(NavPage::Albums, None, None, cx);
+                this.push_view(View::Albums, cx);
             }),
         );
 
@@ -533,5 +539,149 @@ impl AppShell {
                     ))
                     .child(album_content),
             )
+    }
+}
+
+
+
+impl AppShell {
+    /// 首页用户资料在 tokio 运行时请求；最近播放与收藏专辑复用列表页的
+    /// 200 条结果（首页只截取前几条），避免同一接口在启动时请求两遍。
+    /// 已缓存的头像与昵称会保留到服务端确认，避免启动时闪烁。
+    pub(crate) fn load_home(&mut self, cx: &mut Context<Self>) {
+        self.song_row_cache.clear();
+        self.home.revision += 1;
+        let revision = self.home.revision;
+        self.home.recent.clear();
+        self.home.albums.clear();
+        // Restoring 也需要发起校验请求，只有明确的 SignedOut 才跳过。
+        if self.auth.auth_state == AuthState::SignedOut {
+            self.clear_account_data();
+            // Discover 页不依赖登录：游客也能看到推荐歌单与新碟。
+            self.load_discover(cx);
+            cx.notify();
+            return;
+        }
+        self.home.user_state = HomeLoadState::Loading;
+        self.home.recent_state = HomeLoadState::Loading;
+        self.home.albums_state = HomeLoadState::Loading;
+        // 列表页与首页并行取数；侧边栏计数等它们回来后统一刷新。
+        self.load_library(cx);
+        self.load_library_albums(cx);
+        self.load_discover(cx);
+        cx.notify();
+
+        let service = self.service.clone();
+        let (user_tx, user_rx) = tokio::sync::oneshot::channel();
+        runtime::handle().spawn(async move {
+            let result = service.login_status().await;
+            let _ = user_tx.send(result);
+        });
+
+        self.tasks.home_task = cx.spawn(async move |this, cx| {
+            let user = match user_rx.await {
+                Ok(result) => result,
+                Err(_) => Err(ServiceError::Request(
+                    t!("auth.login_status_cancelled").to_string(),
+                )),
+            };
+            let _ = this.update(cx, |view, cx| {
+                if view.home.revision != revision {
+                    return;
+                }
+                let mut invalid_session = false;
+                match user {
+                    Ok(Some(profile)) => {
+                        let session =
+                            CachedSession::new(profile.clone(), view.auth.session_refreshable);
+                        if let Some(store) = &view.auth.profile_store {
+                            if let Err(error) = store.save(&session) {
+                                eprintln!("Saving session cache failed: {error}");
+                            }
+                        }
+                        view.home.user = Some(profile);
+                        view.home.user_state = HomeLoadState::Ready;
+                        view.auth.auth_state = AuthState::SignedIn;
+                        // 喜欢成员集合只依赖 uid，与歌单列表并行加载；
+                        // 心形不必等收藏页排序与详情。
+                        view.load_liked_members(cx);
+                        view.load_playlists(cx);
+                        if view.router.page() == NavPage::Playlist {
+                            view.load_playlist(cx);
+                        }
+                    }
+                    Ok(None) => invalid_session = true,
+                    Err(error) => {
+                        if matches!(error, ServiceError::AuthRequired(_)) {
+                            invalid_session = true;
+                        } else {
+                            eprintln!("Home profile failed: {error}");
+                            view.home.user_state = HomeLoadState::Failed(error.to_string());
+                        }
+                    }
+                }
+                if invalid_session {
+                    view.invalidate_session();
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// 侧边栏歌单；需要在登录资料拿到 uid 之后调用。
+    fn load_playlists(&mut self, cx: &mut Context<Self>) {
+        self.catalog.revision += 1;
+        let revision = self.catalog.revision;
+        self.catalog.playlists.clear();
+        let Some(uid) = self.home.user.as_ref().map(|user| user.uid) else {
+            self.catalog.state = HomeLoadState::Idle;
+            return;
+        };
+        self.catalog.state = HomeLoadState::Loading;
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.tasks.playlists_task = cx.spawn(async move |_, cx| {
+            let request = UserPlaylistRequest::new(uid).with_page(PLAYLIST_LIMIT, 0);
+            let result =
+                offload_request(async move { service.user_playlists(&request).await }).await;
+            let _ = view.update(cx, |this, cx| {
+                if this.catalog.revision != revision {
+                    return;
+                }
+                match result {
+                    Ok(playlists) => {
+                        let favorite_id = playlists
+                            .iter()
+                            .find(|item| item.is_liked)
+                            .map(|item| item.id);
+                        let favorite_changed = this.catalog.favorite_playlist_id != favorite_id;
+                        this.catalog.favorite_playlist_id = favorite_id;
+                        this.catalog.favorite_playlist_known = favorite_id.is_some();
+                        this.catalog.playlists = playlists;
+                        this.catalog.state = HomeLoadState::Ready;
+                        // 红心歌单 ID 已解析，可以给成员快照补排序与详情。
+                        this.maybe_load_liked_details(cx);
+                        // 冷启动时详情可能先于歌单列表加载，此时要用刚解析出的红心 ID 重拉，
+                        // 否则该入口会停留在未重排的 trackIds 之外的顺序。
+                        let showing_favorite =
+                            favorite_id.is_some() && this.router.current().playlist_id() == favorite_id;
+                        if this.router.page() == NavPage::Playlist
+                            && ((favorite_changed && showing_favorite)
+                                || matches!(this.playlist_detail.detail_state, HomeLoadState::Idle))
+                        {
+                            this.load_playlist(cx);
+                        }
+                    }
+                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(error) => {
+                        eprintln!("User playlists failed: {error}");
+                        this.catalog.state = HomeLoadState::Failed(error.to_string());
+                        // 歌单列表失败时成员快照照常可用；详情退回 `likelist` 顺序。
+                        this.maybe_load_liked_details(cx);
+                    }
+                }
+                cx.notify();
+            });
+        });
     }
 }

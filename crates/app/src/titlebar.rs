@@ -22,7 +22,7 @@ use gpui::{
 
 use super::metrics as m;
 use super::motion::{motion, set_hovered};
-use super::state::NavPage;
+use super::state::View;
 use super::window_rounding;
 use super::AppShell;
 use gpui::px;
@@ -317,7 +317,7 @@ impl AppShell {
                     ),
             )
             .on_click(cx.listener(|this, _, _, cx| {
-                this.go_to_view(NavPage::Profile, None, None, cx);
+                this.push_view(View::Profile, cx);
             }));
 
         let user_container = div().relative().flex_shrink_0().child(user_button);
@@ -377,14 +377,14 @@ impl AppShell {
                 "titlebar-history-back",
                 IconName::ArrowLeft,
                 "nav.back",
-                self.history_back_available(),
+                self.router.back_available(),
                 -1,
             ))
             .child(history_button(
                 "titlebar-history-forward",
                 IconName::ArrowRight,
                 "nav.forward",
-                self.history_forward_available(),
+                self.router.forward_available(),
                 1,
             ));
 
@@ -680,7 +680,7 @@ impl AppShell {
                     .on_click(cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
                         this.close_user_menu(cx);
-                        this.go_to_view(NavPage::Profile, None, None, cx);
+                        this.push_view(View::Profile, cx);
                     }))
                     .child(
                         Icon::new(IconName::Settings)

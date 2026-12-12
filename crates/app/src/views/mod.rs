@@ -21,7 +21,7 @@ use gpui::{div, AnyElement, Context, IntoElement, ParentElement as _, Styled as 
 
 // 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::metrics as m;
-use super::state::{CollectionKind, NavPage};
+use super::state::{CollectionKind, View};
 use super::AppShell;
 use gpui::px;
 
@@ -32,8 +32,10 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let body: AnyElement = match self.navigation.nav {
-            NavPage::Home => {
+        // 先克隆当前路由，避免 match 的不可变借用横跨后面会修改 `self` 的渲染调用。
+        let view = self.router.current().clone();
+        let body: AnyElement = match view {
+            View::Home => {
                 if self.auth.auth_state.is_signed_in() {
                     self.render_home_page(layout, window, cx).into_any_element()
                 } else {
@@ -41,32 +43,32 @@ impl AppShell {
                         .into_any_element()
                 }
             }
-            NavPage::Queue => self
+            View::Queue => self
                 .render_queue_page(layout, window, cx)
                 .into_any_element(),
-            NavPage::RecentlyPlayed => self
+            View::RecentlyPlayed => self
                 .render_recent_page(layout, window, cx)
                 .into_any_element(),
-            NavPage::Albums => self
+            View::Albums => self
                 .render_albums_page(layout, window, cx)
                 .into_any_element(),
-            NavPage::Favorites => self
+            View::Favorites => self
                 .render_favorites_page(layout, window, cx)
                 .into_any_element(),
-            NavPage::Discover => self
+            View::Discover => self
                 .render_discover_page(layout, window, cx)
                 .into_any_element(),
-            NavPage::PlaylistSquare => self
+            View::PlaylistSquare => self
                 .render_square_page(layout, window, cx)
                 .into_any_element(),
-            NavPage::Search => self
+            View::Search => self
                 .render_search_page(layout, window, cx)
                 .into_any_element(),
-            NavPage::Profile => self
+            View::Profile => self
                 .render_profile_page(layout, window, cx)
                 .into_any_element(),
-            NavPage::Playlist => {
-                if self.navigation.playlist_kind == CollectionKind::Album {
+            View::Playlist(collection) => {
+                if collection.kind == CollectionKind::Album {
                     self.render_album_detail_page(layout, window, cx)
                         .into_any_element()
                 } else {
@@ -74,13 +76,13 @@ impl AppShell {
                         .into_any_element()
                 }
             }
-            NavPage::Login => self
+            View::Login => self
                 .render_login_page(layout, window, cx)
                 .into_any_element(),
-            NavPage::Artist => self
+            View::Artist(_) => self
                 .render_artist_page(layout, window, cx)
                 .into_any_element(),
-            NavPage::User => self.render_user_page(layout, window, cx).into_any_element(),
+            View::User(_) => self.render_user_page(layout, window, cx).into_any_element(),
         };
 
         div()

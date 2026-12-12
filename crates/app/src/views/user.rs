@@ -2,6 +2,8 @@
 //!
 //! 所有内容都来自接口；缺失字段直接省略，不使用演示数据，也不铺背景图。
 
+use std::collections::HashSet;
+
 use rust_i18n::t;
 
 use gpui::base::{h_flex, StyledExt as _, VirtualListScrollHandle};
@@ -12,13 +14,18 @@ use gpui::{
     div, img, AnyElement, BoxShadow, Context, FontWeight, InteractiveElement as _, IntoElement,
     ObjectFit, ParentElement as _, Styled as _, StyledImage as _, Window,
 };
-use reyalpcisum_core::service::catalog::{CatalogPlaylist, UserSummary};
+use reyalpcisum_core::service::catalog::{
+    CatalogPlaylist, UserFollowRequest, UserPlaylistRequest, UserRequest, UserSummary,
+};
+use reyalpcisum_core::service::music::ServiceError;
 
 // 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::super::format::format_count;
 use super::super::metrics as m;
-use super::super::state::{FollowTarget, UserTab};
-use super::super::{AppShell, HomeLoadState};
+use super::super::state::{FollowTarget, NavPage, UserTab};
+use super::super::AppShell;
+use crate::load::offload_request;
+use crate::state::HomeLoadState;
 use gpui::px;
 
 use crate::component::*;
@@ -141,7 +148,7 @@ impl AppShell {
         let small = layout.small;
         let meta = &self.user.meta;
         let name = if meta.nickname.is_empty() {
-            self.navigation.user_name.clone()
+            self.router.current().user_name().to_string()
         } else {
             meta.nickname.clone()
         };
@@ -617,5 +624,321 @@ mod tests {
         assert_eq!(user_initial("  tomato"), "T");
         assert_eq!(user_initial("张三"), "张");
         assert_eq!(user_initial("   "), "♪");
+    }
+}
+
+/// 用户页歌单、关注与粉丝每页数量。
+const USER_PAGE: u32 = 30;
+
+impl AppShell {
+    /// 加载当前用户公开资料；成功后只加载当前 tab。
+    pub(crate) fn load_user(&mut self, cx: &mut Context<Self>) {
+        let Some(uid) = self.router.current().user_id() else {
+            return;
+        };
+        // 返回同一个用户时保留之前停留的 tab；切换用户则回到歌单。
+        let previous_tab = (self.user.meta.uid == uid).then_some(self.user.tab);
+        self.user.reset();
+        if let Some(tab) = previous_tab {
+            self.user.tab = tab;
+        }
+        let revision = self.user.revision;
+        self.user.meta_state = HomeLoadState::Loading;
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.tasks.user_detail_task = cx.spawn(async move |_, cx| {
+            let result =
+                offload_request(async move { service.user_profile(&UserRequest::new(uid)).await })
+                    .await;
+            let _ = view.update(cx, |this, cx| {
+                if this.user.revision != revision {
+                    return;
+                }
+                match result {
+                    Ok(mut detail) => {
+                        // 跳转瞬间带来的昵称与头像只用于补全详情缺失的字段。
+                        if detail.nickname.is_empty() {
+                            detail.nickname = this.router.current().user_name().to_string();
+                        }
+                        if detail.avatar_url.is_empty() {
+                            detail.avatar_url = this.router.current().user_avatar().to_string();
+                        }
+                        this.user.meta = detail;
+                        this.user.meta_state = HomeLoadState::Ready;
+                        this.ensure_user_tab(cx);
+                    }
+                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(error) => {
+                        eprintln!("User profile failed: {error}");
+                        this.user.meta_state = HomeLoadState::Failed(error.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// 切到某个 tab；仅首次进入时请求数据，不进入全局导航历史。
+    pub(crate) fn select_user_tab(&mut self, tab: UserTab, cx: &mut Context<Self>) {
+        if self.user.tab == tab {
+            return;
+        }
+        self.user.tab = tab;
+        self.ensure_user_tab(cx);
+        cx.notify();
+    }
+
+    /// 当前 tab 尚未加载时发起首屏请求。
+    fn ensure_user_tab(&mut self, cx: &mut Context<Self>) {
+        match self.user.tab {
+            UserTab::Playlists if matches!(self.user.playlists_state, HomeLoadState::Idle) => {
+                self.load_user_playlists(cx);
+            }
+            UserTab::Following if matches!(self.user.following_state, HomeLoadState::Idle) => {
+                self.load_user_following(cx);
+            }
+            UserTab::Followers if matches!(self.user.followers_state, HomeLoadState::Idle) => {
+                self.load_user_followers(cx);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn load_user_playlists(&mut self, cx: &mut Context<Self>) {
+        self.load_user_playlists_page(false, cx);
+    }
+
+    pub(crate) fn load_more_user_playlists(&mut self, cx: &mut Context<Self>) {
+        self.load_user_playlists_page(true, cx);
+    }
+
+    fn load_user_playlists_page(&mut self, more: bool, cx: &mut Context<Self>) {
+        if more && (self.user.playlists_more_loading || !self.user.playlist_has_more) {
+            return;
+        }
+        let Some(uid) = self.router.current().user_id() else {
+            return;
+        };
+        let offset = if more { self.user.playlist_offset } else { 0 };
+        if !more {
+            self.user.playlists.clear();
+            self.user.playlist_offset = 0;
+            self.user.playlist_has_more = false;
+            self.user.playlists_state = HomeLoadState::Loading;
+        } else {
+            self.user.playlists_more_loading = true;
+        }
+        let revision = self.user.revision;
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.tasks.user_playlists_task = cx.spawn(async move |_, cx| {
+            let request = UserPlaylistRequest::new(uid).with_page(USER_PAGE, offset);
+            let result =
+                offload_request(async move { service.user_playlists_page(&request).await }).await;
+            let _ = view.update(cx, |this, cx| {
+                if this.user.revision != revision {
+                    return;
+                }
+                this.user.playlists_more_loading = false;
+                match result {
+                    Ok(page) => {
+                        let known: HashSet<u64> = this
+                            .user
+                            .playlists
+                            .iter()
+                            .map(|playlist| playlist.id)
+                            .collect();
+                        this.user.playlists.extend(
+                            page.items
+                                .into_iter()
+                                .filter(|playlist| !known.contains(&playlist.id)),
+                        );
+                        this.user.playlist_offset = page.next_cursor.min(u32::MAX as u64) as u32;
+                        this.user.playlist_has_more = page.has_more;
+                        // 已到末页时用实际返回的歌单数校正资料计数：接口的
+                        // playlistCount 可能包含对当前查看者不可见的歌单。
+                        if !page.has_more && !this.user.playlists.is_empty() {
+                            this.user.meta.playlist_count = this.user.playlists.len() as u64;
+                        }
+                        this.user.playlists_state = HomeLoadState::Ready;
+                    }
+                    Err(error) => {
+                        eprintln!("User playlists failed: {error}");
+                        if this.user.playlists.is_empty() {
+                            this.user.playlists_state = HomeLoadState::Failed(error.to_string());
+                        } else {
+                            this.show_preview_toast(t!("user.load_failed").to_string(), cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    pub(crate) fn load_user_following(&mut self, cx: &mut Context<Self>) {
+        self.load_user_following_page(false, cx);
+    }
+
+    pub(crate) fn load_more_user_following(&mut self, cx: &mut Context<Self>) {
+        self.load_user_following_page(true, cx);
+    }
+
+    fn load_user_following_page(&mut self, more: bool, cx: &mut Context<Self>) {
+        if more && (self.user.following_more_loading || !self.user.following_has_more) {
+            return;
+        }
+        let Some(uid) = self.router.current().user_id() else {
+            return;
+        };
+        let offset = if more { self.user.following_offset } else { 0 };
+        if !more {
+            self.user.following.clear();
+            self.user.following_offset = 0;
+            self.user.following_has_more = false;
+            self.user.following_private = false;
+            self.user.following_state = HomeLoadState::Loading;
+        } else {
+            self.user.following_more_loading = true;
+        }
+        let revision = self.user.revision;
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.tasks.user_following_task = cx.spawn(async move |_, cx| {
+            let request = UserFollowRequest::new(uid).with_page(USER_PAGE, offset);
+            let result =
+                offload_request(async move { service.user_following(&request).await }).await;
+            let _ = view.update(cx, |this, cx| {
+                if this.user.revision != revision {
+                    return;
+                }
+                this.user.following_more_loading = false;
+                match result {
+                    Ok(page) => {
+                        let known: HashSet<u64> =
+                            this.user.following.iter().map(|user| user.uid).collect();
+                        this.user.following.extend(
+                            page.items
+                                .into_iter()
+                                .filter(|user| !known.contains(&user.uid)),
+                        );
+                        this.user.following_offset = page.next_cursor.min(u32::MAX as u64) as u32;
+                        this.user.following_has_more = page.has_more;
+                        this.user.following_private = false;
+                        if !page.has_more && !this.user.following.is_empty() {
+                            this.user.meta.follows = this.user.following.len() as u64;
+                        }
+                        this.user.following_state = HomeLoadState::Ready;
+                    }
+                    Err(ServiceError::PrivateContent(_)) => {
+                        // 用户设置了隐私权限：按空列表展示，不弹错误提示。
+                        this.user.following.clear();
+                        this.user.following_offset = 0;
+                        this.user.following_has_more = false;
+                        this.user.following_private = true;
+                        this.user.following_state = HomeLoadState::Ready;
+                    }
+                    Err(error) => {
+                        eprintln!("User following failed: {error}");
+                        if this.user.following.is_empty() {
+                            this.user.following_state = HomeLoadState::Failed(error.to_string());
+                        } else {
+                            this.show_preview_toast(t!("user.load_failed").to_string(), cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    pub(crate) fn load_user_followers(&mut self, cx: &mut Context<Self>) {
+        self.load_user_followers_page(false, cx);
+    }
+
+    pub(crate) fn load_more_user_followers(&mut self, cx: &mut Context<Self>) {
+        self.load_user_followers_page(true, cx);
+    }
+
+    fn load_user_followers_page(&mut self, more: bool, cx: &mut Context<Self>) {
+        if more && (self.user.followers_more_loading || !self.user.followers_has_more) {
+            return;
+        }
+        let Some(uid) = self.router.current().user_id() else {
+            return;
+        };
+        let offset = if more { self.user.followers_offset } else { 0 };
+        if !more {
+            self.user.followers.clear();
+            self.user.followers_offset = 0;
+            self.user.followers_has_more = false;
+            self.user.followers_private = false;
+            self.user.followers_state = HomeLoadState::Loading;
+        } else {
+            self.user.followers_more_loading = true;
+        }
+        let revision = self.user.revision;
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.tasks.user_followers_task = cx.spawn(async move |_, cx| {
+            let request = UserFollowRequest::new(uid).with_page(USER_PAGE, offset);
+            let result =
+                offload_request(async move { service.user_followers(&request).await }).await;
+            let _ = view.update(cx, |this, cx| {
+                if this.user.revision != revision {
+                    return;
+                }
+                this.user.followers_more_loading = false;
+                match result {
+                    Ok(page) => {
+                        let known: HashSet<u64> =
+                            this.user.followers.iter().map(|user| user.uid).collect();
+                        this.user.followers.extend(
+                            page.items
+                                .into_iter()
+                                .filter(|user| !known.contains(&user.uid)),
+                        );
+                        this.user.followers_offset = page.next_cursor.min(u32::MAX as u64) as u32;
+                        this.user.followers_has_more = page.has_more;
+                        this.user.followers_private = false;
+                        if !page.has_more && !this.user.followers.is_empty() {
+                            this.user.meta.followeds = this.user.followers.len() as u64;
+                        }
+                        this.user.followers_state = HomeLoadState::Ready;
+                    }
+                    Err(ServiceError::PrivateContent(_)) => {
+                        // 用户设置了隐私权限：按空列表展示，不弹错误提示。
+                        this.user.followers.clear();
+                        this.user.followers_offset = 0;
+                        this.user.followers_has_more = false;
+                        this.user.followers_private = true;
+                        this.user.followers_state = HomeLoadState::Ready;
+                    }
+                    Err(error) => {
+                        eprintln!("User followers failed: {error}");
+                        if this.user.followers.is_empty() {
+                            this.user.followers_state = HomeLoadState::Failed(error.to_string());
+                        } else {
+                            this.show_preview_toast(t!("user.load_failed").to_string(), cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+}
+
+impl AppShell {
+    /// 用户页虽然固定用按钮，这里仍按当前 tab 保留滚动补页入口。
+    pub(crate) fn maybe_load_more_user(&mut self, cx: &mut Context<Self>) {
+        if self.router.page() != NavPage::User || !self.content_near_bottom() {
+            return;
+        }
+        match self.user.tab {
+            UserTab::Playlists => self.load_more_user_playlists(cx),
+            UserTab::Following => self.load_more_user_following(cx),
+            UserTab::Followers => self.load_more_user_followers(cx),
+        }
     }
 }

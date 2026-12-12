@@ -8,6 +8,10 @@
 //!
 //! 所有可见数量、时长、歌名、曲风都来自接口响应；没有字段支撑的「更新于」不展示。
 
+use std::collections::HashSet;
+use std::future::Future;
+use std::time::Duration;
+
 use rust_i18n::t;
 
 use gpui::assets::IconName;
@@ -21,15 +25,18 @@ use gpui::{
     IntoElement, ObjectFit, ParentElement as _, Styled as _, StyledImage as _, Window,
 };
 use reyalpcisum_core::library::model::Song;
+use reyalpcisum_core::service::catalog::{CatalogPage, CatalogPlaylist, PageRequest};
+use reyalpcisum_core::service::music::ServiceError;
 
-// 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::super::metrics as m;
-use gpui::px;
-
 use super::super::state::{CollectionKind, DiscoverTab};
-use super::super::{AppShell, HomeLoadState};
+use super::super::AppShell;
+use crate::load::offload_request;
+use crate::runtime;
+use crate::state::HomeLoadState;
 
 use crate::component::*;
+use gpui::px;
 
 /// Discover 网格末尾到下一区块标题之间的留白（逻辑像素）。
 const DISCOVER_GRID_SECTION_GAP: f32 = 14.0;
@@ -701,5 +708,591 @@ impl AppShell {
             .child(self.discover_playlist_section(layout, window, cx))
             .child(self.discover_album_section(layout, window, cx))
             .child(self.discover_charts_section(layout, window, cx))
+    }
+}
+
+/// Discover 的每次网络请求都单独套 15 秒超时，避免某个接口卡住骨架屏。
+pub(super) async fn discover_request<T>(
+    future: impl Future<Output = Result<T, ServiceError>>,
+) -> Result<T, ServiceError> {
+    tokio::time::timeout(Duration::from_secs(15), future)
+        .await
+        .unwrap_or_else(|_| Err(ServiceError::Request(t!("common.timeout").to_string())))
+}
+
+/// 日推 Hero 没有 offset，包装成不可继续翻页的分页结果。
+fn daily_page(items: Vec<Song>) -> CatalogPage<Song> {
+    CatalogPage {
+        items,
+        next_cursor: 0,
+        has_more: false,
+    }
+}
+
+/// 把单个区块的结果转成独立状态；游客的 301 只提示登录，不视为会话失效。
+fn apply_discover_section<T>(
+    result: Result<T, ServiceError>,
+    signed_in: bool,
+    apply: impl FnOnce(T),
+) -> HomeLoadState {
+    match result {
+        Ok(value) => {
+            apply(value);
+            HomeLoadState::Ready
+        }
+        Err(ServiceError::AuthRequired(_)) if !signed_in => {
+            HomeLoadState::Failed(t!("discover.sign_in_hint").to_string())
+        }
+        Err(error) => {
+            eprintln!("Discover section failed: {error}");
+            HomeLoadState::Failed(error.to_string())
+        }
+    }
+}
+
+fn same_songs(old: &[Song], new: &[Song]) -> bool {
+    !old.is_empty() && old.len() == new.len() && old.iter().zip(new).all(|(a, b)| a.id() == b.id())
+}
+
+fn same_playlists(old: &[CatalogPlaylist], new: &[CatalogPlaylist]) -> bool {
+    !old.is_empty() && old.len() == new.len() && old.iter().zip(new).all(|(a, b)| a.id == b.id)
+}
+
+/// Discover Hero 一次展示的曲目数。
+const DISCOVER_HERO_LIMIT: u32 = 20;
+/// Discover「为你精选」与「换一批」每页的歌单数。
+const DISCOVER_PLAYLIST_LIMIT: u32 = 9;
+/// Discover「查看全部」每页的新碟数。
+const DISCOVER_ALBUM_PAGE: u32 = 12;
+
+impl AppShell {
+    /// Discover 完整刷新：曲风标签、Hero、为你精选与新碟互不阻塞。
+    pub(crate) fn load_discover(&mut self, cx: &mut Context<Self>) {
+        self.discover.revision = self.discover.revision.wrapping_add(1);
+        self.discover.aux_revision = self.discover.aux_revision.wrapping_add(1);
+        let revision = self.discover.revision;
+        let aux_revision = self.discover.aux_revision;
+        let signed_in = self.auth.auth_state.is_signed_in();
+        let tab = self.discover.tab.clone();
+
+        self.discover.hero_songs.clear();
+        self.discover.playlists.clear();
+        self.discover.albums.clear();
+        self.discover.charts.clear();
+        self.discover.style_tags.clear();
+        self.discover.hero_state = HomeLoadState::Loading;
+        self.discover.playlists_state = HomeLoadState::Loading;
+        self.discover.albums_state = HomeLoadState::Loading;
+        self.discover.charts_state = HomeLoadState::Loading;
+        self.discover.hero_cursor = 0;
+        self.discover.hero_has_more = false;
+        self.discover.playlist_cursor = 0;
+        self.discover.playlist_before = 0;
+        self.discover.playlists_has_more = false;
+        self.discover.playlists_loading = false;
+        self.discover.playlists_notice = None;
+        self.discover.album_offset = 0;
+        self.discover.albums_expanded = false;
+        self.discover.albums_has_more = false;
+        self.discover.albums_loading = false;
+        self.discover.albums_notice = None;
+
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        let task_tab = tab.clone();
+        self.tasks.discover_task = cx.spawn(async move |_, cx| {
+            let (tags, hero, playlists, albums, charts) = match runtime::offload(async move {
+                let hero = async {
+                    match &task_tab {
+                        DiscoverTab::Daily if signed_in => {
+                            discover_request(service.recommended_songs())
+                                .await
+                                .map(daily_page)
+                        }
+                        DiscoverTab::Daily => {
+                            discover_request(service.recommended_new_songs(DISCOVER_HERO_LIMIT))
+                                .await
+                                .map(daily_page)
+                        }
+                        DiscoverTab::Style { tag_id, .. } => {
+                            discover_request(service.style_songs(*tag_id, DISCOVER_HERO_LIMIT, 0))
+                                .await
+                        }
+                    }
+                };
+                let playlists =
+                    async {
+                        match &task_tab {
+                            DiscoverTab::Daily => discover_request(service.recommended_playlists(
+                                &PageRequest::new(DISCOVER_PLAYLIST_LIMIT, 0),
+                            ))
+                            .await
+                            .map(|items| CatalogPage {
+                                items,
+                                next_cursor: 0,
+                                has_more: true,
+                            }),
+                            DiscoverTab::Style { tag_id, .. } => {
+                                discover_request(service.style_playlists(
+                                    *tag_id,
+                                    DISCOVER_PLAYLIST_LIMIT,
+                                    0,
+                                ))
+                                .await
+                            }
+                        }
+                    };
+                futures::join!(
+                    discover_request(service.style_tags()),
+                    hero,
+                    playlists,
+                    discover_request(service.newest_albums()),
+                    discover_request(service.chart_overview()),
+                )
+            })
+            .await
+            {
+                Some(results) => results,
+                None => {
+                    // worker 被取消 / panic：五个区块都按失败处理，避免半截状态。
+                    let error = || ServiceError::Request("后台请求异常终止".to_string());
+                    (
+                        Err(error()),
+                        Err(error()),
+                        Err(error()),
+                        Err(error()),
+                        Err(error()),
+                    )
+                }
+            };
+
+            let _ = view.update(cx, |this, cx| {
+                let hero_current = this.discover.revision == revision;
+                let aux_current = this.discover.aux_revision == aux_revision;
+                if !hero_current && !aux_current {
+                    return;
+                }
+                // 只有当前代际的鉴权失败才清理会话，避免切换场景后的旧响应误伤账号。
+                let auth_failed = hero_current
+                    && (matches!(&hero, Err(ServiceError::AuthRequired(_)))
+                        || matches!(&playlists, Err(ServiceError::AuthRequired(_))))
+                    || aux_current
+                        && (matches!(&tags, Err(ServiceError::AuthRequired(_)))
+                            || matches!(&albums, Err(ServiceError::AuthRequired(_))));
+                if auth_failed && signed_in && this.auth.auth_state.is_signed_in() {
+                    this.invalidate_session();
+                    this.load_discover(cx);
+                    cx.notify();
+                    return;
+                }
+
+                if hero_current {
+                    let daily = matches!(tab, DiscoverTab::Daily);
+                    let hero_state = apply_discover_section(hero, signed_in, |page| {
+                        this.discover.hero_songs = page.items;
+                        this.discover.hero_cursor = page.next_cursor;
+                        this.discover.hero_has_more = page.has_more;
+                    });
+                    this.discover.hero_state = hero_state;
+
+                    let playlists_state = apply_discover_section(playlists, signed_in, |page| {
+                        this.discover.playlists = page.items;
+                        if daily {
+                            // 日推歌单来自无 offset 的 personalized；「换一批」改走精品歌单。
+                            this.discover.playlist_before = 0;
+                            this.discover.playlist_cursor = 0;
+                            this.discover.playlists_has_more = true;
+                        } else {
+                            this.discover.playlist_cursor = page.next_cursor;
+                            this.discover.playlists_has_more = page.has_more;
+                        }
+                    });
+                    this.discover.playlists_state = playlists_state;
+                }
+
+                if aux_current {
+                    let albums_state = apply_discover_section(albums, signed_in, |items| {
+                        this.discover.album_offset = items.len() as u32;
+                        this.discover.albums_has_more = true;
+                        this.discover.albums = items;
+                    });
+                    this.discover.albums_state = albums_state;
+                    if !matches!(this.discover.albums_state, HomeLoadState::Ready) {
+                        // 首屏新碟失败时仍允许「查看全部」直接尝试 `album_new`。
+                        this.discover.albums_has_more = true;
+                    }
+
+                    apply_discover_section(tags, signed_in, |tags| {
+                        this.discover.style_tags = tags;
+                    });
+
+                    // 榜单是只读速览：失败不参与鉴权失效判定，也不提示登录。
+                    this.discover.charts_state = match charts {
+                        Ok(charts) => {
+                            this.discover.charts = charts;
+                            HomeLoadState::Ready
+                        }
+                        Err(error) => {
+                            eprintln!("Discover charts failed: {error}");
+                            HomeLoadState::Failed(error.to_string())
+                        }
+                    };
+                }
+                cx.notify();
+            });
+        });
+    }
+    /// 切换 Discover 场景：只重载 Hero 与「为你精选」，新碟与曲风标签保持不动。
+    pub(crate) fn select_discover_tab(&mut self, tab: DiscoverTab, cx: &mut Context<Self>) {
+        if self.discover.tab == tab {
+            return;
+        }
+        self.discover.tab = tab.clone();
+        self.discover.revision = self.discover.revision.wrapping_add(1);
+        let revision = self.discover.revision;
+        let signed_in = self.auth.auth_state.is_signed_in();
+
+        self.discover.hero_songs.clear();
+        self.discover.playlists.clear();
+        self.discover.hero_state = HomeLoadState::Loading;
+        self.discover.playlists_state = HomeLoadState::Loading;
+        self.discover.hero_cursor = 0;
+        self.discover.hero_has_more = false;
+        self.discover.playlist_cursor = 0;
+        self.discover.playlist_before = 0;
+        self.discover.playlists_has_more = false;
+        self.discover.playlists_loading = false;
+        self.discover.playlists_notice = None;
+
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        let task_tab = tab.clone();
+        self.tasks.discover_tab_task = cx.spawn(async move |_, cx| {
+            let (hero, playlists) = match runtime::offload(async move {
+                let hero = async {
+                    match &task_tab {
+                        DiscoverTab::Daily if signed_in => {
+                            discover_request(service.recommended_songs())
+                                .await
+                                .map(daily_page)
+                        }
+                        DiscoverTab::Daily => {
+                            discover_request(service.recommended_new_songs(DISCOVER_HERO_LIMIT))
+                                .await
+                                .map(daily_page)
+                        }
+                        DiscoverTab::Style { tag_id, .. } => {
+                            discover_request(service.style_songs(*tag_id, DISCOVER_HERO_LIMIT, 0))
+                                .await
+                        }
+                    }
+                };
+                let playlists =
+                    async {
+                        match &task_tab {
+                            DiscoverTab::Daily => discover_request(service.recommended_playlists(
+                                &PageRequest::new(DISCOVER_PLAYLIST_LIMIT, 0),
+                            ))
+                            .await
+                            .map(|items| CatalogPage {
+                                items,
+                                next_cursor: 0,
+                                has_more: true,
+                            }),
+                            DiscoverTab::Style { tag_id, .. } => {
+                                discover_request(service.style_playlists(
+                                    *tag_id,
+                                    DISCOVER_PLAYLIST_LIMIT,
+                                    0,
+                                ))
+                                .await
+                            }
+                        }
+                    };
+                futures::join!(hero, playlists)
+            })
+            .await
+            {
+                Some(results) => results,
+                None => {
+                    let error = || ServiceError::Request("后台请求异常终止".to_string());
+                    (Err(error()), Err(error()))
+                }
+            };
+
+            let _ = view.update(cx, |this, cx| {
+                if this.discover.revision != revision {
+                    return;
+                }
+                let auth_failed = matches!(&hero, Err(ServiceError::AuthRequired(_)))
+                    || matches!(&playlists, Err(ServiceError::AuthRequired(_)));
+                if auth_failed && signed_in {
+                    this.invalidate_session();
+                    this.load_discover(cx);
+                    cx.notify();
+                    return;
+                }
+                let daily = matches!(tab, DiscoverTab::Daily);
+                this.discover.hero_state = apply_discover_section(hero, signed_in, |page| {
+                    this.discover.hero_songs = page.items;
+                    this.discover.hero_cursor = page.next_cursor;
+                    this.discover.hero_has_more = page.has_more;
+                });
+                this.discover.playlists_state =
+                    apply_discover_section(playlists, signed_in, |page| {
+                        this.discover.playlists = page.items;
+                        if daily {
+                            this.discover.playlist_before = 0;
+                            this.discover.playlist_cursor = 0;
+                            this.discover.playlists_has_more = true;
+                        } else {
+                            this.discover.playlist_cursor = page.next_cursor;
+                            this.discover.playlists_has_more = page.has_more;
+                        }
+                    });
+                cx.notify();
+            });
+        });
+    }
+
+    /// 「换一批」：日推场景轮换精品歌单；曲风场景推进歌曲与歌单游标。
+    pub(crate) fn refresh_discover_playlists(&mut self, cx: &mut Context<Self>) {
+        if self.discover.playlists_loading {
+            return;
+        }
+        let tab = self.discover.tab.clone();
+        if matches!(tab, DiscoverTab::Daily) {
+            if !self.discover.playlists_has_more && !self.discover.playlists.is_empty() {
+                self.discover.playlists_notice = Some(t!("load_more.end_hint").to_string());
+                cx.notify();
+                return;
+            }
+        } else if !self.discover.playlists_has_more && !self.discover.hero_has_more {
+            self.discover.playlists_notice = Some(t!("load_more.end_hint").to_string());
+            cx.notify();
+            return;
+        }
+
+        let revision = self.discover.revision;
+        let signed_in = self.auth.auth_state.is_signed_in();
+        let before = self.discover.playlist_before;
+        let playlist_cursor = self.discover.playlist_cursor;
+        let hero_cursor = self.discover.hero_cursor;
+        let hero_has_more = self.discover.hero_has_more;
+        let playlists_has_more = self.discover.playlists_has_more;
+        self.discover.playlists_loading = true;
+        self.discover.playlists_notice = None;
+
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        let task_tab = tab.clone();
+        self.tasks.discover_more_task = cx.spawn(async move |_, cx| {
+            let daily = matches!(task_tab, DiscoverTab::Daily);
+            let (hero, playlists) = match runtime::offload(async move {
+                match task_tab {
+                    DiscoverTab::Daily => {
+                        let page = discover_request(service.highquality_playlists(
+                            "全部",
+                            before,
+                            DISCOVER_PLAYLIST_LIMIT,
+                        ))
+                        .await;
+                        (None::<Result<CatalogPage<Song>, ServiceError>>, Some(page))
+                    }
+                    DiscoverTab::Style { tag_id, .. } => {
+                        let hero = async {
+                            if hero_has_more {
+                                Some(
+                                    discover_request(service.style_songs(
+                                        tag_id,
+                                        DISCOVER_HERO_LIMIT,
+                                        hero_cursor,
+                                    ))
+                                    .await,
+                                )
+                            } else {
+                                None
+                            }
+                        };
+                        let playlists = async {
+                            if playlists_has_more {
+                                Some(
+                                    discover_request(service.style_playlists(
+                                        tag_id,
+                                        DISCOVER_PLAYLIST_LIMIT,
+                                        playlist_cursor,
+                                    ))
+                                    .await,
+                                )
+                            } else {
+                                None
+                            }
+                        };
+                        futures::join!(hero, playlists)
+                    }
+                }
+            })
+            .await
+            {
+                Some(results) => results,
+                None => {
+                    let error = || ServiceError::Request("后台请求异常终止".to_string());
+                    if daily {
+                        (None, Some(Err(error())))
+                    } else {
+                        (
+                            hero_has_more.then(|| Err(error())),
+                            playlists_has_more.then(|| Err(error())),
+                        )
+                    }
+                }
+            };
+            let _ = view.update(cx, |this, cx| {
+                if this.discover.revision != revision {
+                    return;
+                }
+                this.discover.playlists_loading = false;
+                let auth_failed = matches!(&hero, Some(Err(ServiceError::AuthRequired(_))))
+                    || matches!(&playlists, Some(Err(ServiceError::AuthRequired(_))));
+                if auth_failed && signed_in {
+                    this.invalidate_session();
+                    this.load_discover(cx);
+                    cx.notify();
+                    return;
+                }
+
+                let mut notice = None;
+                if let Some(result) = hero {
+                    match result {
+                        Ok(page) => {
+                            let same = same_songs(&this.discover.hero_songs, &page.items);
+                            this.discover.hero_songs = page.items;
+                            this.discover.hero_cursor = page.next_cursor;
+                            this.discover.hero_has_more = page.has_more;
+                            this.discover.hero_state = HomeLoadState::Ready;
+                            if same {
+                                notice = Some(t!("discover.no_new_batch").to_string());
+                            }
+                        }
+                        Err(ServiceError::AuthRequired(_)) if !signed_in => {
+                            notice = Some(t!("discover.sign_in_hint").to_string());
+                        }
+                        Err(error) => {
+                            eprintln!("Discover hero refresh failed: {error}");
+                            notice = Some(error.to_string());
+                        }
+                    }
+                }
+                if let Some(result) = playlists {
+                    match result {
+                        Ok(page) => {
+                            let same = same_playlists(&this.discover.playlists, &page.items);
+                            let next = page.next_cursor;
+                            this.discover.playlists = page.items;
+                            this.discover.playlists_has_more = page.has_more;
+                            if matches!(tab, DiscoverTab::Daily) {
+                                this.discover.playlist_before = next;
+                            } else {
+                                this.discover.playlist_cursor = next;
+                            }
+                            this.discover.playlists_state = HomeLoadState::Ready;
+                            if same {
+                                notice = Some(t!("discover.no_new_batch").to_string());
+                            }
+                        }
+                        Err(ServiceError::AuthRequired(_)) if !signed_in => {
+                            notice = Some(t!("discover.sign_in_hint").to_string());
+                        }
+                        Err(error) => {
+                            eprintln!("Discover playlists refresh failed: {error}");
+                            notice = Some(error.to_string());
+                        }
+                    }
+                }
+                if notice.is_none()
+                    && !this.discover.playlists_has_more
+                    && !this.discover.hero_has_more
+                {
+                    notice = Some(t!("load_more.end_hint").to_string());
+                }
+                this.discover.playlists_notice = notice;
+                cx.notify();
+            });
+        });
+    }
+
+    /// 「查看全部」：通过 `album_new` 继续加载真实专辑，并按 ID 去重。
+    pub(crate) fn load_more_discover_albums(&mut self, cx: &mut Context<Self>) {
+        if self.discover.albums_loading {
+            return;
+        }
+        if !self.discover.albums_has_more {
+            if !self.discover.albums.is_empty() {
+                self.discover.albums_notice = Some(t!("load_more.end_hint").to_string());
+                cx.notify();
+            }
+            return;
+        }
+        let aux_revision = self.discover.aux_revision;
+        let signed_in = self.auth.auth_state.is_signed_in();
+        let offset = self.discover.album_offset;
+        self.discover.albums_loading = true;
+        self.discover.albums_notice = None;
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.tasks.discover_album_more_task = cx.spawn(async move |_, cx| {
+            let result = offload_request(async move {
+                discover_request(service.new_albums("ALL", DISCOVER_ALBUM_PAGE, offset)).await
+            })
+            .await;
+            let _ = view.update(cx, |this, cx| {
+                if this.discover.aux_revision != aux_revision {
+                    return;
+                }
+                this.discover.albums_loading = false;
+                if matches!(&result, Err(ServiceError::AuthRequired(_))) && signed_in {
+                    this.invalidate_session();
+                    this.load_discover(cx);
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(items) => {
+                        let returned = items.len() as u32;
+                        let mut seen: HashSet<u64> =
+                            this.discover.albums.iter().map(|album| album.id).collect();
+                        let mut added = 0usize;
+                        for album in items {
+                            if seen.insert(album.id) {
+                                this.discover.albums.push(album);
+                                added += 1;
+                            }
+                        }
+                        this.discover.album_offset =
+                            this.discover.album_offset.saturating_add(returned);
+                        if added > 0 {
+                            this.discover.albums_expanded = true;
+                        }
+                        this.discover.albums_has_more = returned >= DISCOVER_ALBUM_PAGE;
+                        this.discover.albums_state = HomeLoadState::Ready;
+                        if returned == 0 {
+                            this.discover.albums_notice =
+                                Some(t!("load_more.end_hint").to_string());
+                        } else if added == 0 {
+                            this.discover.albums_notice =
+                                Some(t!("discover.no_new_batch").to_string());
+                        }
+                    }
+                    Err(ServiceError::AuthRequired(_)) if !signed_in => {
+                        this.discover.albums_notice = Some(t!("discover.sign_in_hint").to_string());
+                    }
+                    Err(error) => {
+                        eprintln!("Discover albums load more failed: {error}");
+                        this.discover.albums_notice = Some(error.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        });
     }
 }

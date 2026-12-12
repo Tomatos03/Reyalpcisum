@@ -25,7 +25,7 @@ use super::super::format::format_count;
 use super::super::image_cache::BoundedImageCache;
 use super::super::metrics as m;
 use super::super::presentation::{cover_color, cover_mark, SongRowCache};
-use super::super::state::{ArtistRef, NavPage};
+use super::super::state::{ArtistRef, View};
 use super::super::AppShell;
 use crate::component::*;
 use gpui::px;
@@ -372,7 +372,7 @@ impl AppShell {
         let count = t!("common.count_tracks", count = format_count(total as u64)).to_string();
         let browse = SoftButton::new("queue-browse-recent", t!("queue.browse_recent")).on_click(
             cx.listener(|this, _, _, cx| {
-                this.go_to_view(NavPage::RecentlyPlayed, None, None, cx);
+                this.push_view(View::RecentlyPlayed, cx);
             }),
         );
         let empty = content_empty_state(

@@ -18,13 +18,18 @@ use gpui::{
     ObjectFit, ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
     Window,
 };
-use reyalpcisum_core::service::catalog::CatalogAlbum;
+use reyalpcisum_core::service::catalog::{CatalogAlbum, PageRequest};
 
 // 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::super::format::format_count;
 use super::super::metrics as m;
 use super::super::state::{ArtistRef, LazySection};
-use super::super::{AppShell, HomeLoadState};
+use super::super::AppShell;
+use crate::load::offload_request;
+use crate::state::{
+    AuthState, HomeLoadState, HOME_ALBUM_LIMIT, LIBRARY_ALBUM_LIMIT,
+};
+use reyalpcisum_core::service::music::ServiceError;
 use gpui::px;
 
 use crate::component::*;
@@ -194,13 +199,13 @@ impl AppShell {
             let player = self.shared.read(cx).player();
             (player.song_id(), player.state().is_playing())
         };
-        let id = self.navigation.playlist_id.unwrap_or(0);
-        let name = self.navigation.playlist_name.clone();
+        let id = self.router.current().playlist_id().unwrap_or(0);
+        let name = self.router.current().playlist_name().to_string();
         let artist = self.album_artist(id, &self.playlist_detail.songs);
         let artist_id = self.album_detail.meta.artist_id;
         let track_count = self.playlist_detail.song_ids.len();
         let track_count_label = format_count(track_count as u64);
-        let cover_url = Some(self.navigation.playlist_cover.clone())
+        let cover_url = Some(self.router.current().playlist_cover().to_string())
             .filter(|url| !url.is_empty())
             .or_else(|| {
                 self.library_albums
@@ -755,5 +760,56 @@ impl AppShell {
             });
         }
         related
+    }
+}
+
+
+
+impl AppShell {
+    /// 专辑页数据：已收藏专辑的完整列表。
+    pub(crate) fn load_library_albums(&mut self, cx: &mut Context<Self>) {
+        self.albums_revision += 1;
+        let revision = self.albums_revision;
+        self.library_albums.clear();
+        if self.auth.auth_state == AuthState::SignedOut {
+            self.library_albums_state = HomeLoadState::Idle;
+            return;
+        }
+        self.library_albums_state = HomeLoadState::Loading;
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.tasks.albums_task = cx.spawn(async move |_, cx| {
+            let request = PageRequest::new(LIBRARY_ALBUM_LIMIT, 0);
+            let result =
+                offload_request(async move { service.favorited_albums(&request).await }).await;
+            let _ = view.update(cx, |this, cx| {
+                if this.albums_revision != revision {
+                    return;
+                }
+                match result {
+                    Ok(albums) => {
+                        this.library_albums = albums;
+                        this.library_albums_state = HomeLoadState::Ready;
+                        // 首页只展示前几张，直接复用专辑页结果，避免重复请求。
+                        let home_albums: Vec<CatalogAlbum> = this
+                            .library_albums
+                            .iter()
+                            .take(HOME_ALBUM_LIMIT as usize)
+                            .cloned()
+                            .collect();
+                        this.home.albums = home_albums;
+                        this.home.albums_state = HomeLoadState::Ready;
+                    }
+                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(error) => {
+                        eprintln!("Saved albums failed: {error}");
+                        let message = error.to_string();
+                        this.library_albums_state = HomeLoadState::Failed(message.clone());
+                        this.home.albums_state = HomeLoadState::Failed(message);
+                    }
+                }
+                cx.notify();
+            });
+        });
     }
 }

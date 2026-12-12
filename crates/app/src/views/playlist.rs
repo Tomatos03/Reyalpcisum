@@ -2,6 +2,8 @@
 //!
 //! 页面只保留真实可执行的动作：播放整份歌单、收藏歌单、查看简介、播放单曲、登录。
 
+use std::time::{Duration, Instant};
+
 use rust_i18n::t;
 
 use gpui::assets::IconName;
@@ -12,16 +14,28 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     div, img, AnyElement, BoxShadow, Context, ElementId, Entity, FontWeight,
     InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Task, Window,
 };
-use reyalpcisum_core::library::model::PlaylistUser;
+use reyalpcisum_core::library::model::{PlaylistMeta, PlaylistUser, Song};
+use reyalpcisum_core::service::catalog::{
+    ordered_liked_song_ids_from, AlbumDetail, AlbumDynamic, AlbumRequest, UserRequest,
+};
+use reyalpcisum_core::service::dto::PlaylistDetailRequest;
+use reyalpcisum_core::service::music::ServiceError;
 
 // 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::super::format::{format_count, format_date};
 use super::super::image_cache::BoundedImageCache;
 use super::super::metrics as m;
 use super::super::state::{LazySection, UserRef};
-use super::super::{AppShell, HomeLoadState};
+use super::super::AppShell;
+use crate::load::{
+    end_notice_for_result, offload_request, should_auto_load, visible_after_append,
+    LOAD_MORE_THROTTLE,
+};
+use crate::state::{
+    CollectionKind, HomeLoadState, NavPage, View, LIST_PAGE_STEP, PLAYLIST_PAGE_SONGS,
+};
 use gpui::px;
 
 use crate::component::*;
@@ -147,13 +161,14 @@ impl AppShell {
             (player.song_id(), player.state().is_playing())
         };
         let signed_in = self.auth.auth_state.is_signed_in();
-        let name = self.navigation.playlist_name.clone();
+        let name = self.router.current().playlist_name().to_string();
         let meta = &self.playlist_detail.meta;
 
         // 数量优先取歌单接口的 trackCount，缺失时用详情接口加载的完整 ID 数兜底。
         let catalog_playlist = self
-            .navigation
-            .playlist_id
+            .router
+            .current()
+            .playlist_id()
             .and_then(|id| self.catalog.playlists.iter().find(|item| item.id == id));
         let track_count = if meta.track_count > 0 {
             meta.track_count
@@ -180,8 +195,8 @@ impl AppShell {
             .filter(|url| !url.is_empty())
             .or_else(|| catalog_playlist.map(|item| item.cover_url.clone()))
             .filter(|url| !url.is_empty())
-            .unwrap_or_else(|| self.navigation.playlist_cover.clone());
-        let cover_id = self.navigation.playlist_id.unwrap_or(0);
+            .unwrap_or_else(|| self.router.current().playlist_cover().to_string());
+        let cover_id = self.router.current().playlist_id().unwrap_or(0);
         let cover: AnyElement = if cover_url.is_empty() {
             playlist_placeholder(cover_size, cover_radius)
         } else {
@@ -435,7 +450,7 @@ impl AppShell {
                 Some(creator.id()) == self.home.user.as_ref().map(|u| u.uid)
             });
             let is_favorite_playlist = self.catalog.favorite_playlist_id.is_some()
-                && self.catalog.favorite_playlist_id == self.navigation.playlist_id;
+                && self.catalog.favorite_playlist_id == self.router.current().playlist_id();
             if is_own_playlist && !is_favorite_playlist {
                 actions = actions
                     .child(
@@ -675,5 +690,246 @@ impl AppShell {
         }
 
         root
+    }
+}
+
+/// 详情页一次请求拿到的曲目、元数据与附加区块。
+///
+/// 歌单与专辑共用同一套加载流程，用具名结构体代替长元组。
+struct CollectionDetailLoad {
+    detail: AlbumDetail,
+    playlist_meta: Option<PlaylistMeta>,
+    songs: Vec<Song>,
+    dynamic: Option<AlbumDynamic>,
+}
+
+impl AppShell {
+    /// 打开歌单或专辑：两者共用同一个详情页，只是取曲目 ID 的接口不同。
+    /// 详情按 ID 请求，不依赖它是否出现在侧边栏列表里。
+    pub(crate) fn load_playlist(&mut self, cx: &mut Context<Self>) {
+        self.song_row_cache.clear();
+        // 新详情页会让旧推荐结果失效；同时取消仍在飞行的推荐请求，避免无谓网络开销。
+        self.tasks.playlist_similar_task = Task::ready(());
+        self.tasks.album_related_task = Task::ready(());
+        self.playlist_detail.revision += 1;
+        let revision = self.playlist_detail.revision;
+        self.playlist_detail.songs.clear();
+        self.playlist_detail.song_ids.clear();
+        self.playlist_detail.similar_songs.clear();
+        self.playlist_detail.similar_state = HomeLoadState::Idle;
+        self.playlist_detail.meta = PlaylistMeta::default();
+        self.album_detail.similar.clear();
+        self.album_detail.similar_state = HomeLoadState::Idle;
+        self.album_detail.meta = AlbumDetail::default();
+        self.album_detail.dynamic = None;
+        self.playlist_detail.visible = LIST_PAGE_STEP;
+        self.playlist_detail.song_cursor = 0;
+        self.playlist_detail.more_loading = false;
+        self.playlist_detail.more_error = None;
+        self.playlist_detail.end_notice = false;
+        self.playlist_detail.last_scroll_load = None;
+        let Some(id) = self.router.current().playlist_id() else {
+            self.playlist_detail.detail_state = HomeLoadState::Idle;
+            return;
+        };
+        let kind = self.router.current().playlist_kind();
+        // 只有红心歌单详情页改用喜欢列表的服务端顺序；普通歌单与专辑保持原接口顺序。
+        let favorite_order_uid = if matches!(kind, CollectionKind::Playlist)
+            && Some(id) == self.catalog.favorite_playlist_id
+        {
+            self.home.user.as_ref().map(|user| user.uid)
+        } else {
+            None
+        };
+        self.playlist_detail.detail_state = HomeLoadState::Loading;
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.tasks.playlist_task = cx.spawn(async move |_, cx| {
+            let result: Result<CollectionDetailLoad, ServiceError> = offload_request(async move {
+                let (detail, playlist_meta) = match kind {
+                    CollectionKind::Album => {
+                        (service.album_detail(&AlbumRequest::new(id)).await?, None)
+                    }
+                    CollectionKind::Playlist => {
+                        let playlist = service
+                            .playlist_detail(&PlaylistDetailRequest::new(id))
+                            .await?;
+                        // 详情请求仍保留歌单标题与头部元数据；曲目顺序由唯一来源覆盖。
+                        let song_ids = match favorite_order_uid {
+                            Some(uid) => {
+                                let liked = service.liked_song_ids(&UserRequest::new(uid)).await?;
+                                ordered_liked_song_ids_from(&liked, &playlist)
+                            }
+                            None => playlist.song_ids().to_vec(),
+                        };
+                        (
+                            AlbumDetail {
+                                name: playlist.name().to_string(),
+                                song_ids,
+                                ..Default::default()
+                            },
+                            Some(playlist.meta().clone()),
+                        )
+                    }
+                };
+                let first_ids: Vec<u64> = detail
+                    .song_ids
+                    .iter()
+                    .take(PLAYLIST_PAGE_SONGS)
+                    .copied()
+                    .collect();
+                let songs = if first_ids.is_empty() {
+                    Vec::new()
+                } else {
+                    service.songs_by_ids(&first_ids).await?
+                };
+                // 动态信息是附加字段，失败不应让曲目详情一起失败。
+                let dynamic = if kind == CollectionKind::Album {
+                    let request = AlbumRequest::new(id);
+                    service.album_dynamic(&request).await.ok()
+                } else {
+                    None
+                };
+                Ok(CollectionDetailLoad {
+                    detail,
+                    playlist_meta,
+                    songs,
+                    dynamic,
+                })
+            })
+            .await;
+            let _ = view.update(cx, |this, cx| {
+                if this.playlist_detail.revision != revision {
+                    return;
+                }
+                match result {
+                    Ok(CollectionDetailLoad {
+                        detail,
+                        playlist_meta,
+                        songs,
+                        dynamic,
+                    }) => {
+                        this.router.update_current(|view| {
+                            if let View::Playlist(collection) = view {
+                                collection.name = detail.name.clone();
+                            }
+                        });
+                        this.playlist_detail.song_ids = detail.song_ids.clone();
+                        this.playlist_detail.meta = playlist_meta.unwrap_or_default();
+                        this.playlist_detail.songs = songs;
+                        this.album_detail.meta = detail;
+                        this.album_detail.dynamic = dynamic;
+                        // 游标按 ID 推进：详情可能缺项，不能用歌曲数当游标。
+                        this.playlist_detail.song_cursor =
+                            this.playlist_detail.song_ids.len().min(PLAYLIST_PAGE_SONGS);
+                        this.playlist_detail.more_loading = false;
+                        this.playlist_detail.more_error = None;
+                        this.playlist_detail.detail_state = HomeLoadState::Ready;
+                    }
+                    Err(ServiceError::AuthRequired(_)) => {
+                        this.invalidate_session();
+                    }
+                    Err(error) => {
+                        eprintln!("Collection detail failed: {error}");
+                        this.playlist_detail.detail_state =
+                            HomeLoadState::Failed(error.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+
+    /// 还有未展开的曲目且没有并发请求时才允许推进游标。
+    pub(crate) fn playlist_can_advance(&self) -> bool {
+        self.router.page() == NavPage::Playlist
+            && !self.playlist_detail.more_loading
+            && !self.playlist_detail.end_notice
+            && self.playlist_detail.more_error.is_none()
+            && !matches!(self.playlist_detail.detail_state, HomeLoadState::Failed(_))
+            && self.playlist_detail.song_cursor < self.playlist_detail.song_ids.len()
+    }
+
+    /// 把下一页曲目 ID 补成歌曲详情并追加到列表。
+    pub(crate) fn advance_playlist_cursor(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.playlist_can_advance() {
+            return false;
+        }
+        let start = self.playlist_detail.song_cursor;
+        let end = (start + PLAYLIST_PAGE_SONGS).min(self.playlist_detail.song_ids.len());
+        let ids = self.playlist_detail.song_ids[start..end].to_vec();
+        let first_page = start == 0;
+        self.playlist_detail.more_loading = true;
+        self.playlist_detail.more_error = None;
+        self.playlist_detail.last_scroll_load = Some(Instant::now());
+        let revision = self.playlist_detail.revision;
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.tasks.playlist_task = cx.spawn(async move |_, cx| {
+            let result = offload_request(async move { service.songs_by_ids(&ids).await }).await;
+            let _ = view.update(cx, |this, cx| {
+                this.playlist_detail.more_loading = false;
+                if this.playlist_detail.revision != revision {
+                    return;
+                }
+                match result {
+                    Ok(songs) => {
+                        let added = songs.len();
+                        // 缺失详情的 ID 也跳过，避免失败时游标停在同一页反复请求。
+                        this.playlist_detail.song_cursor = end;
+                        this.playlist_detail.songs.extend(songs);
+                        let immediate = this.use_button_load() || this.content_near_bottom();
+                        this.playlist_detail.visible = visible_after_append(
+                            immediate,
+                            this.playlist_detail.visible,
+                            this.playlist_detail.songs.len(),
+                        );
+                        this.playlist_detail.end_notice = end_notice_for_result(
+                            added,
+                            this.playlist_detail.song_cursor < this.playlist_detail.song_ids.len(),
+                        );
+                        this.playlist_detail.detail_state = HomeLoadState::Ready;
+                    }
+                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(error) => {
+                        eprintln!("Playlist songs failed: {error}");
+                        let message = error.to_string();
+                        if first_page {
+                            this.playlist_detail.detail_state = HomeLoadState::Failed(message);
+                        } else {
+                            this.playlist_detail.more_error = Some(message);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        });
+        true
+    }
+
+    /// 滚动到底部附近时推进一页；短间隔内只触发一次。
+    pub(crate) fn maybe_load_playlist_more(&mut self, cx: &mut Context<Self>) {
+        if !should_auto_load(
+            self.settings_ui.load_more_on_scroll,
+            self.page_forces_button_load(),
+            self.content_near_bottom(),
+            self.playlist_detail.more_loading,
+            self.playlist_detail
+                .last_scroll_load
+                .is_some_and(|at| at.elapsed() < LOAD_MORE_THROTTLE),
+        ) {
+            return;
+        }
+        if self.playlist_detail.more_error.is_some()
+            && self
+                .playlist_detail
+                .last_scroll_load
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(3))
+        {
+            return;
+        }
+        self.playlist_detail.more_error = None;
+        self.advance_playlist_cursor(cx);
     }
 }

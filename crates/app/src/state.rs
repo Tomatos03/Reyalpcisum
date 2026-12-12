@@ -31,7 +31,7 @@ use rust_i18n::t;
 
 use super::close_action::CloseAction;
 use super::views::search::SearchSong;
-use super::{i18n, HeartbeatState, HomeLoadState, SearchStatus, LIST_PAGE_STEP};
+use super::i18n;
 
 /// 高频播放进度：播放中每秒变化约 20 次。
 ///
@@ -287,15 +287,107 @@ impl CollectionRef {
     }
 }
 
-/// One browser-like history entry for the main window's views.
+/// 主窗口的导航目标：每个页面只携带自己需要的数据，非法组合无法构造。
 #[derive(Clone, Debug, PartialEq)]
-pub struct ViewState {
-    pub(super) nav: NavPage,
-    pub(super) playlist: Option<CollectionRef>,
-    pub(super) artist: Option<ArtistRef>,
-    pub(super) user: Option<UserRef>,
-    pub(super) query: String,
-    pub(super) filter: SearchFilter,
+pub(super) enum View {
+    Home,
+    Queue,
+    RecentlyPlayed,
+    Albums,
+    Favorites,
+    Discover,
+    PlaylistSquare,
+    Search,
+    Profile,
+    Playlist(CollectionRef),
+    Artist(ArtistRef),
+    User(UserRef),
+    Login,
+}
+
+impl View {
+    /// 渲染分派与首屏加载使用的页面标签。
+    pub(super) fn page(&self) -> NavPage {
+        match self {
+            Self::Home => NavPage::Home,
+            Self::Queue => NavPage::Queue,
+            Self::RecentlyPlayed => NavPage::RecentlyPlayed,
+            Self::Albums => NavPage::Albums,
+            Self::Favorites => NavPage::Favorites,
+            Self::Discover => NavPage::Discover,
+            Self::PlaylistSquare => NavPage::PlaylistSquare,
+            Self::Search => NavPage::Search,
+            Self::Profile => NavPage::Profile,
+            Self::Playlist(_) => NavPage::Playlist,
+            Self::Artist(_) => NavPage::Artist,
+            Self::User(_) => NavPage::User,
+            Self::Login => NavPage::Login,
+        }
+    }
+
+    pub(super) fn playlist(&self) -> Option<&CollectionRef> {
+        match self {
+            Self::Playlist(collection) => Some(collection),
+            _ => None,
+        }
+    }
+
+    pub(super) fn playlist_id(&self) -> Option<u64> {
+        self.playlist().map(|collection| collection.id)
+    }
+
+    pub(super) fn playlist_kind(&self) -> CollectionKind {
+        self.playlist()
+            .map_or(CollectionKind::Playlist, |collection| collection.kind)
+    }
+
+    pub(super) fn playlist_cover(&self) -> &str {
+        self.playlist()
+            .map_or("", |collection| collection.cover_url.as_str())
+    }
+
+    pub(super) fn playlist_name(&self) -> &str {
+        self.playlist().map_or("", |collection| collection.name.as_str())
+    }
+
+    pub(super) fn artist(&self) -> Option<&ArtistRef> {
+        match self {
+            Self::Artist(artist) => Some(artist),
+            _ => None,
+        }
+    }
+
+    pub(super) fn artist_id(&self) -> Option<u64> {
+        self.artist().map(|artist| artist.id)
+    }
+
+    pub(super) fn artist_name(&self) -> &str {
+        self.artist().map_or("", |artist| artist.name.as_str())
+    }
+
+    pub(super) fn artist_avatar(&self) -> &str {
+        self.artist()
+            .map_or("", |artist| artist.avatar_url.as_str())
+    }
+
+    pub(super) fn user(&self) -> Option<&UserRef> {
+        match self {
+            Self::User(user) => Some(user),
+            _ => None,
+        }
+    }
+
+    pub(super) fn user_id(&self) -> Option<u64> {
+        self.user().map(|user| user.uid)
+    }
+
+    pub(super) fn user_name(&self) -> &str {
+        self.user().map_or("", |user| user.nickname.as_str())
+    }
+
+    pub(super) fn user_avatar(&self) -> &str {
+        self.user().map_or("", |user| user.avatar_url.as_str())
+    }
 }
 
 impl NavPage {
@@ -1267,6 +1359,46 @@ pub(crate) enum FollowTarget {
     User(u64),
 }
 
+/// 搜索结果区的加载状态。
+#[derive(Clone, Debug)]
+pub(crate) enum SearchStatus {
+    Idle,
+    Loading,
+    Failed(String),
+}
+
+/// 页面区块统一的加载状态。
+#[derive(Clone, Debug)]
+pub(crate) enum HomeLoadState {
+    Idle,
+    Loading,
+    Ready,
+    Failed(String),
+}
+
+/// 播放条心动模式的会话状态；不是 `PlaybackMode` 的第四种模式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum HeartbeatState {
+    #[default]
+    Off,
+    Pending,
+    On,
+}
+
+/// 曲目列表首屏行数，也是滚动到底时一次展开的行数。
+pub(crate) const LIST_PAGE_STEP: usize = 40;
+
+/// 首页各区块一次取几条：足够铺满两行（最宽 8 列时两行 16 条）。
+pub(crate) const HOME_RECENT_LIMIT: u32 = 16;
+pub(crate) const HOME_ALBUM_LIMIT: u32 = 16;
+/// 列表页一次取几条，避免一次请求把整个音乐库拉进内存。
+pub(crate) const LIBRARY_SONG_LIMIT: u32 = 200;
+pub(crate) const LIBRARY_ALBUM_LIMIT: u32 = 200;
+pub(crate) const PLAYLIST_LIMIT: u32 = 60;
+pub(crate) const LIKED_DETAIL_LIMIT: usize = 200;
+/// 喜欢列表详情按页补齐的后续页大小。
+pub(crate) const LIKED_DETAIL_PAGE: usize = 100;
+
 /// 搜索页：查询、多区块结果、分页游标与视图缓存。
 ///
 /// 单曲、专辑、歌手、歌单、用户五类结果各自持有补页状态与任务，
@@ -1334,36 +1466,6 @@ impl SearchState {
         // drop 任务即取消尚未返回的关注请求。
         self.follow_tasks.clear();
         self.revision = self.revision.wrapping_add(1);
-    }
-}
-
-/// 主导航位置、历史栈与详情页身份。
-///
-/// 账号失效不重置导航历史；只清空“当前打开的歌单/专辑”身份。
-pub(super) struct NavigationState {
-    pub(super) nav: NavPage,
-    pub(super) selected_song_id: Option<u64>,
-    pub(super) playlist_name: String,
-    /// 详情页按 ID 取数据；歌单与专辑共用这一页面。
-    pub(super) playlist_id: Option<u64>,
-    pub(super) playlist_kind: CollectionKind,
-    pub(super) playlist_cover: String,
-    pub(super) artist_id: Option<u64>,
-    pub(super) artist_name: String,
-    pub(super) artist_avatar: String,
-    pub(super) user_id: Option<u64>,
-    pub(super) user_name: String,
-    pub(super) user_avatar: String,
-    pub(super) view_history: Vec<ViewState>,
-    pub(super) history_index: usize,
-}
-
-impl NavigationState {
-    /// 丢掉当前详情页身份，但保留标题与浏览历史（与现有登出行为一致）。
-    pub(super) fn clear_collection(&mut self) {
-        self.playlist_id = None;
-        self.playlist_kind = CollectionKind::Playlist;
-        self.playlist_cover.clear();
     }
 }
 

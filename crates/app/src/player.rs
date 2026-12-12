@@ -31,8 +31,11 @@ use super::motion::motion;
 use super::volume::{ratio_from_y, VolumeDragSource, VolumeState};
 use super::{
     metrics,
-    state::{favorite_for, format_duration, ArtistRef, NavPage, ProgressState, SharedState},
-    window_rounding, HeartbeatState,
+    state::{
+        favorite_for, format_duration, ArtistRef, HeartbeatState, ProgressState, SharedState,
+        View,
+    },
+    window_rounding,
 };
 use gpui::px;
 
@@ -1471,7 +1474,7 @@ impl super::AppShell {
                                 .p(px(0.0))
                                 .rounded(m::radius_lg())
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.go_to_view(NavPage::Queue, None, None, cx);
+                                    this.push_view(View::Queue, cx);
                                 })),
                         ))
                     })

@@ -15,6 +15,20 @@ use gpui::{div, Context, FontWeight, IntoElement, ParentElement as _, Styled as 
 use super::super::format::format_count;
 use super::super::metrics as m;
 use super::super::{AppShell, SongListSource};
+use crate::load::{
+    end_notice_for_result, offload_request, should_auto_load, visible_after_append,
+    LOAD_MORE_THROTTLE,
+};
+use crate::state::{
+    HomeLoadState, NavPage, LIKED_DETAIL_LIMIT, LIKED_DETAIL_PAGE, LIST_PAGE_STEP,
+};
+use reyalpcisum_core::library::model::Song;
+use reyalpcisum_core::service::catalog::{
+    ordered_liked_song_ids_from, UserPlaylistRequest, UserRequest,
+};
+use reyalpcisum_core::service::dto::PlaylistDetailRequest;
+use reyalpcisum_core::service::music::ServiceError;
+use std::time::{Duration, Instant};
 use gpui::px;
 
 use crate::component::*;
@@ -188,5 +202,311 @@ impl AppShell {
                 )),
             )
             .child(list)
+    }
+}
+
+
+
+impl AppShell {
+    /// 喜欢成员集合：只取 `likelist` 的 ID，心形、托盘与收藏计数只依赖它。
+    /// 与歌单列表并行加载，不等待收藏页排序与详情。
+    pub(crate) fn load_liked_members(&mut self, cx: &mut Context<Self>) {
+        let Some(uid) = self.home.user.as_ref().map(|user| user.uid) else {
+            self.liked.members_state = HomeLoadState::Idle;
+            self.liked.state = HomeLoadState::Idle;
+            return;
+        };
+        self.song_row_cache.clear();
+        self.liked.members_revision = self.liked.members_revision.wrapping_add(1);
+        let revision = self.liked.members_revision;
+        let epoch = self.liked.epoch;
+        let mutation_seq = self.liked.mutation_seq;
+        // 新的成员快照会让旧详情使用的 ID 集合过期。
+        self.liked.revision = self.liked.revision.wrapping_add(1);
+        self.liked.details_loading = false;
+        self.liked.members_state = HomeLoadState::Loading;
+        self.liked.state = HomeLoadState::Loading;
+        // 刷新期间保留旧 `song_ids`：切歌仍要从已喜欢的权威集合派生按钮状态。
+        self.liked.song_cursor = 0;
+        self.liked.more_loading = false;
+        self.liked.more_error = None;
+        self.liked.last_load = None;
+        self.liked.visible = LIST_PAGE_STEP;
+        self.liked.end_notice = false;
+        self.library.last_list_scroll_load = None;
+
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.tasks.liked_members_task = cx.spawn(async move |_, cx| {
+            let result =
+                offload_request(
+                    async move { service.liked_song_ids(&UserRequest::new(uid)).await },
+                )
+                .await;
+            let _ = view.update(cx, |this, cx| {
+                if this.liked.epoch != epoch || this.liked.members_revision != revision {
+                    return;
+                }
+                match result {
+                    Ok(ids) => {
+                        if this.liked.mutation_seq != mutation_seq {
+                            // 拉取期间有点赞写入：本次快照可能已过期，
+                            // 由写回路径触发的新一轮成员加载接管。
+                            return;
+                        }
+                        this.liked.song_ids = ids;
+                        this.liked.members_state = HomeLoadState::Ready;
+                        let current_song_id = this.shared.read(cx).player().song_id();
+                        this.sync_favorite(current_song_id);
+                        this.maybe_load_liked_details(cx);
+                    }
+                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(error) => {
+                        eprintln!("Liked song ids failed: {error}");
+                        let message = error.to_string();
+                        this.liked.members_state = HomeLoadState::Failed(message.clone());
+                        this.liked.state = HomeLoadState::Failed(message);
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// 收藏页详情：红心歌单排序 + 前 200 首详情。依赖成员快照与歌单列表，
+    /// 但成员快照本身不等这一步，心形不会被详情请求拖慢。
+    pub(crate) fn maybe_load_liked_details(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.liked.members_state, HomeLoadState::Ready) || self.liked.details_loading {
+            return;
+        }
+        // 歌单列表仍在解析红心 ID 时先等一轮，避免收藏页退回未排序顺序。
+        if matches!(self.catalog.state, HomeLoadState::Loading) {
+            return;
+        }
+        let Some(uid) = self.home.user.as_ref().map(|user| user.uid) else {
+            return;
+        };
+        self.song_row_cache.clear();
+        self.liked.details_loading = true;
+        let revision = self.liked.revision;
+        let epoch = self.liked.epoch;
+        let mutation_seq = self.liked.mutation_seq;
+        let liked_ids = self.liked.song_ids.clone();
+        // `Some(None)` 表示已确认没有红心歌单；`None` 表示前 60 个歌单里没找到，
+        // 详情阶段再全量探测一次，保持与旧加载路径一致的排序回退。
+        let favorite_playlist: Option<Option<u64>> = self
+            .catalog
+            .favorite_playlist_known
+            .then_some(self.catalog.favorite_playlist_id);
+        self.liked.state = HomeLoadState::Loading;
+        self.liked.song_cursor = 0;
+        self.liked.more_loading = false;
+        self.liked.more_error = None;
+        self.liked.last_load = None;
+        self.liked.visible = LIST_PAGE_STEP;
+        self.liked.end_notice = false;
+        self.library.last_list_scroll_load = None;
+
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.tasks.liked_details_task = cx.spawn(async move |_, cx| {
+            let result: Result<(Vec<u64>, Vec<Song>), ServiceError> = offload_request(async move {
+                let favorite_id = match favorite_playlist {
+                    Some(known) => known,
+                    None => {
+                        let request = UserPlaylistRequest::new(uid).with_page(1000, 0);
+                        match service.favorite_playlist_id(&request).await {
+                            Ok(id) => id,
+                            Err(error)
+                                if matches!(
+                                    &error,
+                                    ServiceError::AuthRequired(_)
+                                        | ServiceError::Api { code: 301, .. }
+                                ) =>
+                            {
+                                return Err(error);
+                            }
+                            Err(error) => {
+                                eprintln!("Favorite playlist lookup failed: {error}");
+                                None
+                            }
+                        }
+                    }
+                };
+                let ids = match favorite_id {
+                    Some(playlist_id) if !liked_ids.is_empty() => {
+                        match service
+                            .playlist_detail(&PlaylistDetailRequest::new(playlist_id))
+                            .await
+                        {
+                            Ok(detail) => ordered_liked_song_ids_from(&liked_ids, &detail),
+                            Err(error)
+                                if matches!(
+                                    &error,
+                                    ServiceError::AuthRequired(_)
+                                        | ServiceError::Api { code: 301, .. }
+                                ) =>
+                            {
+                                return Err(error);
+                            }
+                            Err(error) => {
+                                eprintln!("Favorite playlist detail failed: {error}");
+                                liked_ids
+                            }
+                        }
+                    }
+                    _ => liked_ids,
+                };
+                let shown: Vec<u64> = ids.iter().take(LIKED_DETAIL_LIMIT).copied().collect();
+                let songs = service.songs_by_ids(&shown).await?;
+                Ok((ids, songs))
+            })
+            .await;
+            let _ = view.update(cx, |this, cx| {
+                if this.liked.epoch != epoch || this.liked.revision != revision {
+                    return;
+                }
+                this.liked.details_loading = false;
+                if this.liked.mutation_seq != mutation_seq {
+                    // 已有更新的本地点赞写入，旧快照不能把它们覆盖回去。
+                    this.liked.state = HomeLoadState::Ready;
+                    let current = this.shared.read(cx).player().song_id();
+                    this.sync_favorite(current);
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok((ids, songs)) => {
+                        this.liked.song_ids = ids;
+                        this.liked.songs = songs;
+                        // 游标按 ID 推进：接口返回的详情可能缺项，不能用歌曲数当游标。
+                        this.liked.song_cursor = this.liked.song_ids.len().min(LIKED_DETAIL_LIMIT);
+                        this.liked.more_loading = false;
+                        this.liked.more_error = None;
+                        this.liked.state = HomeLoadState::Ready;
+                        let current_song_id = this.shared.read(cx).player().song_id();
+                        this.sync_favorite(current_song_id);
+                    }
+                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(error) => {
+                        eprintln!("Liked songs failed: {error}");
+                        this.liked.state = HomeLoadState::Failed(error.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// 收藏页失败重试：成员快照失败时先重拉成员，只有详情失败时只重拉详情。
+    pub(crate) fn retry_liked_songs(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.liked.members_state, HomeLoadState::Ready) {
+            self.reload_liked_details(cx);
+        } else {
+            self.load_liked_members(cx);
+        }
+    }
+
+    /// 成员快照已就绪但详情未跟上时，作废旧详情并重新拉取。
+    pub(crate) fn reload_liked_details(&mut self, cx: &mut Context<Self>) {
+        self.liked.revision = self.liked.revision.wrapping_add(1);
+        self.liked.details_loading = false;
+        self.liked.state = HomeLoadState::Loading;
+        self.liked.song_cursor = 0;
+        self.liked.more_loading = false;
+        self.liked.more_error = None;
+        self.liked.last_load = None;
+        self.liked.visible = LIST_PAGE_STEP;
+        self.liked.end_notice = false;
+        self.maybe_load_liked_details(cx);
+    }
+
+    /// 喜欢列表还有未展开详情的 ID 时可以继续补页。
+    /// 首次详情未就绪时不能补页：首屏行还没建立，游标推进会让两者互相覆盖。
+    pub(crate) fn liked_can_advance(&self) -> bool {
+        matches!(self.liked.state, HomeLoadState::Ready)
+            && !self.liked.details_loading
+            && !self.liked.more_loading
+            && !self.liked.end_notice
+            && self.liked.more_error.is_none()
+            && self.liked.song_cursor < self.liked.song_ids.len()
+    }
+
+    /// 把下一页喜欢的歌曲 ID 补成详情；虚拟列表滚到接近末尾时自动调用。
+    pub(crate) fn advance_liked_cursor(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.liked_can_advance() {
+            return false;
+        }
+        let start = self.liked.song_cursor;
+        let end = (start + LIKED_DETAIL_PAGE).min(self.liked.song_ids.len());
+        let ids = self.liked.song_ids[start..end].to_vec();
+        self.liked.more_loading = true;
+        self.liked.more_error = None;
+        self.liked.last_load = Some(Instant::now());
+        let revision = self.liked.revision;
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.tasks.likes_task = cx.spawn(async move |_, cx| {
+            let result = offload_request(async move { service.songs_by_ids(&ids).await }).await;
+            let _ = view.update(cx, |this, cx| {
+                this.liked.more_loading = false;
+                if this.liked.revision != revision {
+                    return;
+                }
+                match result {
+                    Ok(songs) => {
+                        let added = songs.len();
+                        this.liked.song_cursor = end;
+                        this.liked.songs.extend(songs);
+                        // 按钮模式一次点击就应看到新行；滚动模式在底部同样立即补显，
+                        // 避免“数据已到但界面还停在旧长度”的空窗。
+                        let immediate = this.use_button_load() || this.content_near_bottom();
+                        this.liked.visible = visible_after_append(
+                            immediate,
+                            this.liked.visible,
+                            this.liked.songs.len(),
+                        );
+                        this.liked.end_notice = end_notice_for_result(
+                            added,
+                            this.liked.song_cursor < this.liked.song_ids.len(),
+                        );
+                    }
+                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(error) => {
+                        eprintln!("More liked songs failed: {error}");
+                        this.liked.more_error = Some(error.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        });
+        true
+    }
+
+    /// 列表复用页面滚动条：滚到阈值就推进喜欢列表的下一页。
+    pub(crate) fn maybe_load_liked_more(&mut self, cx: &mut Context<Self>) {
+        let viewing_liked = self.router.page() == NavPage::Favorites;
+        if !should_auto_load(
+            self.settings_ui.load_more_on_scroll,
+            self.page_forces_button_load(),
+            viewing_liked && self.content_near_bottom(),
+            self.liked.more_loading,
+            self.liked
+                .last_load
+                .is_some_and(|at| at.elapsed() < LOAD_MORE_THROTTLE),
+        ) {
+            return;
+        }
+        // 失败后允许继续滚动重试，但要留出冷却时间避免逐帧重发。
+        if self.liked.more_error.is_some()
+            && self
+                .liked
+                .last_load
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(3))
+        {
+            return;
+        }
+        self.liked.more_error = None;
+        self.advance_liked_cursor(cx);
     }
 }

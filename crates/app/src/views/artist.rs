@@ -2,6 +2,8 @@
 //!
 //! 所有内容都来自接口；缺少的字段直接省略，不使用演示数据，也不铺背景图。
 
+use std::collections::HashSet;
+
 use rust_i18n::t;
 
 use gpui::assets::IconName;
@@ -15,13 +17,18 @@ use gpui::{
     Window,
 };
 
-use reyalpcisum_core::service::catalog::CatalogAlbum;
+use reyalpcisum_core::library::model::Song;
+use reyalpcisum_core::service::catalog::{
+    ArtistAlbumRequest, ArtistMvRequest, ArtistRequest, ArtistSongRequest, CatalogAlbum,
+};
 
 // 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::super::format::format_count;
 use super::super::metrics as m;
-use super::super::state::{ArtistTab, FollowTarget};
-use super::super::{AppShell, HomeLoadState};
+use super::super::state::{ArtistTab, FollowTarget, NavPage};
+use super::super::AppShell;
+use crate::load::offload_request;
+use crate::state::HomeLoadState;
 use gpui::px;
 
 use crate::component::*;
@@ -134,7 +141,7 @@ impl AppShell {
         let small = layout.small;
         let meta = &self.artist.meta;
         let name = if meta.name.is_empty() {
-            self.navigation.artist_name.clone()
+            self.router.current().artist_name().to_string()
         } else {
             meta.name.clone()
         };
@@ -638,5 +645,291 @@ mod tests {
         assert_eq!(artist_initial("  jay chou"), "J");
         assert_eq!(artist_initial("周杰伦"), "周");
         assert_eq!(artist_initial("   "), "♫");
+    }
+}
+
+/// 艺人热门歌曲首次与后续每页数量。
+const ARTIST_SONG_PAGE: u32 = 50;
+/// 艺人专辑与 MV 的分页大小。
+const ARTIST_ALBUM_PAGE: u32 = 30;
+const ARTIST_MV_PAGE: u32 = 30;
+
+impl AppShell {
+    /// 加载当前艺人资料。三个区块互不依赖：资料成功后只加载当前 tab。
+    pub(crate) fn load_artist(&mut self, cx: &mut Context<Self>) {
+        self.song_row_cache.clear();
+        let Some(id) = self.router.current().artist_id() else {
+            return;
+        };
+        // 从专辑详情返回同一个艺人时保留之前停留的 tab；切换艺人则回到单曲。
+        let previous_tab = (self.artist.meta.id == id).then_some(self.artist.tab);
+        self.artist.reset();
+        if let Some(tab) = previous_tab {
+            self.artist.tab = tab;
+        }
+        let revision = self.artist.revision;
+        self.artist.meta_state = HomeLoadState::Loading;
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.tasks.artist_detail_task = cx.spawn(async move |_, cx| {
+            let result =
+                offload_request(
+                    async move { service.artist_detail(&ArtistRequest::new(id)).await },
+                )
+                .await;
+            let _ = view.update(cx, |this, cx| {
+                if this.artist.revision != revision {
+                    return;
+                }
+                match result {
+                    Ok(mut detail) => {
+                        // 跳转瞬间带来的头像与名字只用于补全详情缺失的字段。
+                        if detail.name.is_empty() {
+                            detail.name = this.router.current().artist_name().to_string();
+                        }
+                        if detail.avatar_url.as_deref().unwrap_or_default().is_empty() {
+                            detail.avatar_url = Some(this.router.current().artist_avatar().to_string())
+                                .filter(|url| !url.is_empty());
+                        }
+                        this.artist.meta = detail;
+                        this.artist.meta_state = HomeLoadState::Ready;
+                        this.ensure_artist_tab(cx);
+                    }
+                    Err(error) => {
+                        eprintln!("Artist detail failed: {error}");
+                        this.artist.meta_state = HomeLoadState::Failed(error.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// 切到某个 tab；仅首次进入时请求数据，不进入全局导航历史。
+    pub(crate) fn select_artist_tab(&mut self, tab: ArtistTab, cx: &mut Context<Self>) {
+        if self.artist.tab == tab {
+            return;
+        }
+        self.artist.tab = tab;
+        self.ensure_artist_tab(cx);
+        cx.notify();
+    }
+
+    /// 当前 tab 尚未加载时发起首屏请求。
+    fn ensure_artist_tab(&mut self, cx: &mut Context<Self>) {
+        match self.artist.tab {
+            ArtistTab::Songs if matches!(self.artist.songs_state, HomeLoadState::Idle) => {
+                self.load_artist_songs(cx);
+            }
+            ArtistTab::Albums if matches!(self.artist.albums_state, HomeLoadState::Idle) => {
+                self.load_artist_albums(cx);
+            }
+            ArtistTab::Mvs if matches!(self.artist.mvs_state, HomeLoadState::Idle) => {
+                self.load_artist_mvs(cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// 艺人热门单曲首页（重试同样走这里）。
+    pub(crate) fn load_artist_songs(&mut self, cx: &mut Context<Self>) {
+        self.load_artist_songs_page(false, cx);
+    }
+
+    pub(crate) fn load_more_artist_songs(&mut self, cx: &mut Context<Self>) {
+        self.load_artist_songs_page(true, cx);
+    }
+
+    fn load_artist_songs_page(&mut self, more: bool, cx: &mut Context<Self>) {
+        if more && (self.artist.songs_more_loading || !self.artist.song_has_more) {
+            return;
+        }
+        let Some(id) = self.router.current().artist_id() else {
+            return;
+        };
+        let offset = if more { self.artist.song_offset } else { 0 };
+        if !more {
+            self.artist.songs.clear();
+            self.artist.song_offset = 0;
+            self.artist.song_has_more = false;
+            self.artist.songs_state = HomeLoadState::Loading;
+        } else {
+            self.artist.songs_more_loading = true;
+        }
+        let revision = self.artist.revision;
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.tasks.artist_songs_task = cx.spawn(async move |_, cx| {
+            let request = ArtistSongRequest::new(id).with_page(ARTIST_SONG_PAGE, offset);
+            let result = offload_request(async move { service.artist_songs(&request).await }).await;
+            let _ = view.update(cx, |this, cx| {
+                if this.artist.revision != revision {
+                    return;
+                }
+                this.artist.songs_more_loading = false;
+                match result {
+                    Ok(page) => {
+                        let known: HashSet<u64> = this.artist.songs.iter().map(Song::id).collect();
+                        this.artist.songs.extend(
+                            page.items
+                                .into_iter()
+                                .filter(|song| !known.contains(&song.id())),
+                        );
+                        this.artist.song_offset = page.next_cursor.min(u32::MAX as u64) as u32;
+                        this.artist.song_has_more = page.has_more;
+                        this.artist.songs_state = HomeLoadState::Ready;
+                    }
+                    Err(error) => {
+                        eprintln!("Artist songs failed: {error}");
+                        if this.artist.songs.is_empty() {
+                            this.artist.songs_state = HomeLoadState::Failed(error.to_string());
+                        } else {
+                            this.show_preview_toast(t!("artist.load_failed").to_string(), cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// 艺人专辑首页（重试同样走这里）。
+    pub(crate) fn load_artist_albums(&mut self, cx: &mut Context<Self>) {
+        self.load_artist_albums_page(false, cx);
+    }
+
+    pub(crate) fn load_more_artist_albums(&mut self, cx: &mut Context<Self>) {
+        self.load_artist_albums_page(true, cx);
+    }
+
+    fn load_artist_albums_page(&mut self, more: bool, cx: &mut Context<Self>) {
+        if more && (self.artist.albums_more_loading || !self.artist.album_has_more) {
+            return;
+        }
+        let Some(id) = self.router.current().artist_id() else {
+            return;
+        };
+        let offset = if more { self.artist.album_offset } else { 0 };
+        if !more {
+            self.artist.albums.clear();
+            self.artist.album_offset = 0;
+            self.artist.album_has_more = false;
+            self.artist.albums_state = HomeLoadState::Loading;
+        } else {
+            self.artist.albums_more_loading = true;
+        }
+        let revision = self.artist.revision;
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.tasks.artist_albums_task = cx.spawn(async move |_, cx| {
+            let request = ArtistAlbumRequest::new(id).with_page(ARTIST_ALBUM_PAGE, offset);
+            let result =
+                offload_request(async move { service.artist_albums(&request).await }).await;
+            let _ = view.update(cx, |this, cx| {
+                if this.artist.revision != revision {
+                    return;
+                }
+                this.artist.albums_more_loading = false;
+                match result {
+                    Ok(albums) => {
+                        let returned = albums.len();
+                        let known: HashSet<u64> =
+                            this.artist.albums.iter().map(|album| album.id).collect();
+                        this.artist.albums.extend(
+                            albums
+                                .into_iter()
+                                .filter(|album| !known.contains(&album.id)),
+                        );
+                        this.artist.album_offset = offset.saturating_add(returned as u32);
+                        this.artist.album_has_more =
+                            returned > 0 && returned as u32 >= ARTIST_ALBUM_PAGE;
+                        this.artist.albums_state = HomeLoadState::Ready;
+                    }
+                    Err(error) => {
+                        eprintln!("Artist albums failed: {error}");
+                        if this.artist.albums.is_empty() {
+                            this.artist.albums_state = HomeLoadState::Failed(error.to_string());
+                        } else {
+                            this.show_preview_toast(t!("artist.load_failed").to_string(), cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// 艺人 MV 首页（重试同样走这里）。
+    pub(crate) fn load_artist_mvs(&mut self, cx: &mut Context<Self>) {
+        self.load_artist_mvs_page(false, cx);
+    }
+
+    pub(crate) fn load_more_artist_mvs(&mut self, cx: &mut Context<Self>) {
+        self.load_artist_mvs_page(true, cx);
+    }
+
+    fn load_artist_mvs_page(&mut self, more: bool, cx: &mut Context<Self>) {
+        if more && (self.artist.mvs_more_loading || !self.artist.mv_has_more) {
+            return;
+        }
+        let Some(id) = self.router.current().artist_id() else {
+            return;
+        };
+        let offset = if more { self.artist.mv_offset } else { 0 };
+        if !more {
+            self.artist.mvs.clear();
+            self.artist.mv_offset = 0;
+            self.artist.mv_has_more = false;
+            self.artist.mvs_state = HomeLoadState::Loading;
+        } else {
+            self.artist.mvs_more_loading = true;
+        }
+        let revision = self.artist.revision;
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.tasks.artist_mvs_task = cx.spawn(async move |_, cx| {
+            let request = ArtistMvRequest::new(id).with_page(ARTIST_MV_PAGE, offset);
+            let result = offload_request(async move { service.artist_mvs(&request).await }).await;
+            let _ = view.update(cx, |this, cx| {
+                if this.artist.revision != revision {
+                    return;
+                }
+                this.artist.mvs_more_loading = false;
+                match result {
+                    Ok(page) => {
+                        let known: HashSet<u64> = this.artist.mvs.iter().map(|mv| mv.id).collect();
+                        this.artist
+                            .mvs
+                            .extend(page.items.into_iter().filter(|mv| !known.contains(&mv.id)));
+                        this.artist.mv_offset = page.next_cursor.min(u32::MAX as u64) as u32;
+                        this.artist.mv_has_more = page.has_more;
+                        this.artist.mvs_state = HomeLoadState::Ready;
+                    }
+                    Err(error) => {
+                        eprintln!("Artist MVs failed: {error}");
+                        if this.artist.mvs.is_empty() {
+                            this.artist.mvs_state = HomeLoadState::Failed(error.to_string());
+                        } else {
+                            this.show_preview_toast(t!("artist.load_failed").to_string(), cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+}
+
+impl AppShell {
+    /// 艺人页虽然固定用按钮，这里仍按当前 tab 保留滚动补页入口。
+    pub(crate) fn maybe_load_more_artist(&mut self, cx: &mut Context<Self>) {
+        if self.router.page() != NavPage::Artist || !self.content_near_bottom() {
+            return;
+        }
+        match self.artist.tab {
+            ArtistTab::Songs => self.load_more_artist_songs(cx),
+            ArtistTab::Albums => self.load_more_artist_albums(cx),
+            ArtistTab::Mvs => self.load_more_artist_mvs(cx),
+        }
     }
 }

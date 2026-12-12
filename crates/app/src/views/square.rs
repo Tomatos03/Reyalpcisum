@@ -12,8 +12,13 @@ use gpui::{div, Context, ElementId, IntoElement, ParentElement as _, Styled as _
 use super::super::metrics as m;
 use gpui::px;
 
+use super::discover::discover_request;
 use super::super::state::SquareTab;
 use super::super::AppShell;
+use crate::load::offload_request;
+use crate::runtime;
+use crate::state::HomeLoadState;
+use reyalpcisum_core::service::music::ServiceError;
 
 use crate::component::*;
 
@@ -170,5 +175,215 @@ impl AppShell {
             .child(primary)
             .children(secondary)
             .child(content)
+    }
+}
+
+/// 歌单广场首屏/分页每页的歌单数。
+const SQUARE_PLAYLIST_LIMIT: u32 = 24;
+
+impl AppShell {
+    /// 歌单广场完整刷新：分类树按需加载一次，首屏歌单按当前 tab 与标签重载。
+    pub(crate) fn load_square(&mut self, cx: &mut Context<Self>) {
+        self.square.revision = self.square.revision.wrapping_add(1);
+        let revision = self.square.revision;
+        let tab = self.square.tab;
+        let cat = self
+            .square
+            .tag
+            .clone()
+            .unwrap_or_else(|| "全部".to_string());
+        // 分类树与网格互不阻塞：分类失败只影响 chip 行。
+        let load_categories = self.square.categories.is_empty()
+            && !matches!(self.square.categories_state, HomeLoadState::Loading);
+
+        self.square.playlists.clear();
+        self.square.state = HomeLoadState::Loading;
+        self.square.cursor = 0;
+        self.square.has_more = false;
+        self.square.loading_more = false;
+        self.square.notice = None;
+        if load_categories {
+            self.square.categories_state = HomeLoadState::Loading;
+        }
+
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.tasks.square_task = cx.spawn(async move |_, cx| {
+            let (categories, page) = match runtime::offload(async move {
+                let categories = async {
+                    if load_categories {
+                        Some(discover_request(service.playlist_categories()).await)
+                    } else {
+                        None
+                    }
+                };
+                let page = async {
+                    match tab {
+                        SquareTab::Hot => {
+                            discover_request(service.top_playlists(
+                                &cat,
+                                "hot",
+                                SQUARE_PLAYLIST_LIMIT,
+                                0,
+                            ))
+                            .await
+                        }
+                        SquareTab::HighQuality => {
+                            discover_request(service.highquality_playlists(
+                                &cat,
+                                0,
+                                SQUARE_PLAYLIST_LIMIT,
+                            ))
+                            .await
+                        }
+                    }
+                };
+                futures::join!(categories, page)
+            })
+            .await
+            {
+                Some(results) => results,
+                None => {
+                    let error = || ServiceError::Request("后台请求异常终止".to_string());
+                    (load_categories.then(|| Err(error())), Err(error()))
+                }
+            };
+
+            let _ = view.update(cx, |this, cx| {
+                if this.square.revision != revision {
+                    return;
+                }
+                if let Some(result) = categories {
+                    match result {
+                        Ok(categories) => {
+                            this.square.categories = categories;
+                            this.square.categories_state = HomeLoadState::Ready;
+                        }
+                        Err(error) => {
+                            // 分类只是辅助筛选：失败后网格仍可继续使用「全部」。
+                            eprintln!("Playlist categories failed: {error}");
+                            this.square.categories_state = HomeLoadState::Failed(error.to_string());
+                        }
+                    }
+                }
+                match page {
+                    Ok(page) => {
+                        this.square.playlists = page.items;
+                        this.square.cursor = page.next_cursor;
+                        this.square.has_more = page.has_more;
+                        this.square.state = HomeLoadState::Ready;
+                    }
+                    Err(error) => {
+                        eprintln!("Playlist square load failed: {error}");
+                        this.square.state = HomeLoadState::Failed(error.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// 切换热门/精品：清空二级筛选并重载首屏。
+    pub(crate) fn select_square_tab(&mut self, tab: SquareTab, cx: &mut Context<Self>) {
+        self.square.tab = tab;
+        self.square.category = None;
+        self.square.tag = None;
+        self.load_square(cx);
+    }
+
+    /// 选中一级分类：自动落到该组第一个标签；无标签时退回「全部」。
+    pub(crate) fn select_square_category(&mut self, name: String, cx: &mut Context<Self>) {
+        let tag = self
+            .square
+            .categories
+            .iter()
+            .find(|category| category.name == name)
+            .and_then(|category| category.tags.first().cloned());
+        self.square.category = Some(name);
+        self.square.tag = tag;
+        self.load_square(cx);
+    }
+
+    /// 选中二级标签：只重载网格的首屏。
+    pub(crate) fn select_square_tag(&mut self, tag: String, cx: &mut Context<Self>) {
+        self.square.tag = Some(tag);
+        self.load_square(cx);
+    }
+
+    /// 歌单广场追加一页；按 ID 去重，返回空页时终止分页。
+    pub(crate) fn load_more_square(&mut self, cx: &mut Context<Self>) {
+        if self.square.loading_more || !self.square.has_more {
+            return;
+        }
+        let revision = self.square.revision;
+        let tab = self.square.tab;
+        let cat = self
+            .square
+            .tag
+            .clone()
+            .unwrap_or_else(|| "全部".to_string());
+        let cursor = self.square.cursor;
+        self.square.loading_more = true;
+        self.square.notice = None;
+
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.tasks.square_more_task = cx.spawn(async move |_, cx| {
+            let result = offload_request(async move {
+                match tab {
+                    SquareTab::Hot => {
+                        discover_request(service.top_playlists(
+                            &cat,
+                            "hot",
+                            SQUARE_PLAYLIST_LIMIT,
+                            cursor as u32,
+                        ))
+                        .await
+                    }
+                    SquareTab::HighQuality => {
+                        discover_request(service.highquality_playlists(
+                            &cat,
+                            cursor,
+                            SQUARE_PLAYLIST_LIMIT,
+                        ))
+                        .await
+                    }
+                }
+            })
+            .await;
+
+            let _ = view.update(cx, |this, cx| {
+                if this.square.revision != revision {
+                    return;
+                }
+                this.square.loading_more = false;
+                match result {
+                    Ok(page) => {
+                        let incoming = page.items.len();
+                        for playlist in page.items {
+                            if !this
+                                .square
+                                .playlists
+                                .iter()
+                                .any(|existing| existing.id == playlist.id)
+                            {
+                                this.square.playlists.push(playlist);
+                            }
+                        }
+                        this.square.cursor = page.next_cursor;
+                        this.square.has_more = page.has_more;
+                        if incoming == 0 {
+                            this.square.has_more = false;
+                            this.square.notice = Some(t!("load_more.end_hint").to_string());
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("Playlist square more failed: {error}");
+                        this.square.notice = Some(error.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        });
     }
 }

@@ -17,21 +17,33 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
 };
 
+use std::time::{Duration, Instant};
+
 use reyalpcisum_core::library::model::Song as CoreSong;
 use reyalpcisum_core::service::catalog::{CatalogAlbum, CatalogPlaylist};
 use reyalpcisum_core::service::dto::{
     SearchAlbum as CoreSearchAlbum, SearchPlaylist as CoreSearchPlaylist,
 };
 
+use reyalpcisum_core::service::dto::{SearchRequest, SearchType};
+use reyalpcisum_core::service::music::ServiceError;
+
+use crate::load::{end_notice_for_result, should_auto_load, LOAD_MORE_THROTTLE};
+use crate::runtime;
 use crate::image_cache::BoundedImageCache;
 
 // 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::super::metrics as m;
 use super::super::smooth_scroll::SmoothScroll;
 use super::super::state::{
-    format_duration, ArtistRef, CollectionKind, FollowTarget, NavPage, SearchFilter, UserRef,
+    format_duration, ArtistRef, CollectionKind, FollowTarget, SearchFilter, UserRef,
 };
-use super::super::{AppShell, SearchStatus};
+use super::super::AppShell;
+use gpui::Task;
+use crate::state::{
+    NavPage, SearchStatus, SEARCH_PAGE_ALBUMS, SEARCH_PAGE_ARTISTS, SEARCH_PAGE_PLAYLISTS,
+    SEARCH_PAGE_SONGS, SEARCH_PAGE_USERS,
+};
 use gpui::px;
 
 use crate::component::*;
@@ -138,15 +150,6 @@ impl AppShell {
                     this.search.artist_end_notice = false;
                     this.search.playlist_end_notice = false;
                     this.search.user_end_notice = false;
-                    if let Some(view) = this
-                        .navigation
-                        .view_history
-                        .get_mut(this.navigation.history_index)
-                    {
-                        if view.nav == NavPage::Search {
-                            view.filter = filter;
-                        }
-                    }
                     // 单曲结果由虚拟列表的可见区间推进游标，其余区块走各自的分页。
                     cx.notify();
                 }))
@@ -1313,5 +1316,492 @@ mod search_album_cache_tests {
         assert!(cached_search_playlist_views(&cache, 8, 2, 5).is_none());
         assert!(cached_search_playlist_views(&cache, 7, 3, 5).is_none());
         assert!(cached_search_playlist_views(&cache, 7, 2, 6).is_none());
+    }
+}
+
+/// 搜索命中的首次冷却时长，连续命中按 2 的幂递增。
+const SEARCH_RATE_LIMIT_BASE_COOLDOWN: Duration = Duration::from_secs(10);
+/// 搜索冷却上限，避免连续命中后无限等待。
+const SEARCH_RATE_LIMIT_MAX_COOLDOWN: Duration = Duration::from_secs(300);
+
+/// 连续被限流的搜索请求需要等待多久；命中次数越多等待越久，并封顶。
+fn search_cooldown(strikes: u32) -> Duration {
+    let factor = 1u32 << strikes.saturating_sub(1).min(5);
+    (SEARCH_RATE_LIMIT_BASE_COOLDOWN * factor).min(SEARCH_RATE_LIMIT_MAX_COOLDOWN)
+}
+
+impl AppShell {
+    /// 搜索是否仍在限流冷却中。
+    fn search_rate_limited(&self) -> bool {
+        self.search
+            .rate_limit_until
+            .is_some_and(|until| until > Instant::now())
+    }
+
+    /// 记录一次限流：连续命中次数递增，并按次数拉长冷却时长。
+    pub(crate) fn note_search_rate_limited(&mut self) {
+        self.search.rate_limit_strikes = self.search.rate_limit_strikes.saturating_add(1);
+        let cooldown = search_cooldown(self.search.rate_limit_strikes);
+        self.search.rate_limit_until = Some(Instant::now() + cooldown);
+    }
+
+    /// 冷却结束或有完整成功响应后清除限流状态。
+    pub(crate) fn clear_search_rate_limit(&mut self) {
+        self.search.rate_limit_until = None;
+        self.search.rate_limit_strikes = 0;
+    }
+
+    pub(crate) fn start_search(&mut self, query: String, cx: &mut Context<Self>) {
+        self.clear_search_rate_limit();
+        let keywords = query.trim().to_string();
+        if keywords.is_empty() {
+            return;
+        }
+
+        self.search.query = keywords.clone();
+        self.search.filter = SearchFilter::All;
+        self.search.song_cursor = 0;
+        self.search.album_cursor = 0;
+        self.search.artist_cursor = 0;
+        self.search.playlist_cursor = 0;
+        self.search.user_cursor = 0;
+        self.search.songs.clear();
+        self.search.albums.clear();
+        self.search.artists.clear();
+        self.search.playlists.clear();
+        self.search.users.clear();
+        self.search.song_count = 0;
+        self.search.album_count = 0;
+        self.search.artist_count = 0;
+        self.search.playlist_count = 0;
+        self.search.user_count = 0;
+        self.search.song_has_more = false;
+        self.search.album_has_more = false;
+        self.search.artist_has_more = false;
+        self.search.playlist_has_more = false;
+        self.search.user_has_more = false;
+        self.search.song_more_loading = false;
+        self.search.album_more_loading = false;
+        self.search.artist_more_loading = false;
+        self.search.playlist_more_loading = false;
+        self.search.user_more_loading = false;
+        self.search.song_end_notice = false;
+        self.search.album_end_notice = false;
+        self.search.artist_end_notice = false;
+        self.search.playlist_end_notice = false;
+        self.search.user_end_notice = false;
+        self.search.last_scroll_load = None;
+        self.search.song_more_task = Task::ready(());
+        self.search.album_more_task = Task::ready(());
+        self.search.artist_more_task = Task::ready(());
+        self.search.playlist_more_task = Task::ready(());
+        self.search.user_more_task = Task::ready(());
+        // 新搜索开始：旧关注请求不得再回写结果。
+        self.search.follow_pending.clear();
+        self.search.follow_hovered.clear();
+        self.search.follow_tasks.clear();
+        self.search.revision += 1;
+        let revision = self.search.revision;
+        self.search.status = SearchStatus::Loading;
+        cx.notify();
+
+        let service = self.service.clone();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let song_request =
+            SearchRequest::new(keywords.clone()).with_limit(SEARCH_PAGE_SONGS as u32);
+        let album_request = SearchRequest::new(keywords.clone())
+            .with_limit(SEARCH_PAGE_ALBUMS as u32)
+            .with_kind(SearchType::Album);
+        let artist_request = SearchRequest::new(keywords.clone())
+            .with_limit(SEARCH_PAGE_ARTISTS as u32)
+            .with_kind(SearchType::Artist);
+        let playlist_request = SearchRequest::new(keywords.clone())
+            .with_limit(SEARCH_PAGE_PLAYLISTS as u32)
+            .with_kind(SearchType::Playlist);
+        let user_request = SearchRequest::new(keywords)
+            .with_limit(SEARCH_PAGE_USERS as u32)
+            .with_kind(SearchType::User);
+        runtime::handle().spawn(async move {
+            let (songs, albums, artists, playlists, users) = tokio::join!(
+                service.search(&song_request),
+                service.search(&album_request),
+                service.search(&artist_request),
+                service.search(&playlist_request),
+                service.search(&user_request),
+            );
+            let _ = sender.send((songs, albums, artists, playlists, users));
+        });
+
+        self.search.search_task = cx.spawn(async move |this, cx| {
+            let result = match receiver.await {
+                Ok(result) => result,
+                Err(_) => {
+                    let cancelled =
+                        || Err(ServiceError::Request(t!("search.cancelled").to_string()));
+                    (
+                        cancelled(),
+                        cancelled(),
+                        cancelled(),
+                        cancelled(),
+                        cancelled(),
+                    )
+                }
+            };
+            let _ = this.update(cx, |view, cx| {
+                if view.search.revision != revision {
+                    return;
+                }
+                match result {
+                    (Ok(songs), Ok(albums), Ok(artists), Ok(playlists), Ok(users)) => {
+                        view.search.song_count = songs.song_count;
+                        view.search.album_count = albums.album_count;
+                        view.search.artist_count = artists.artist_count;
+                        view.search.playlist_count = playlists.playlist_count;
+                        view.search.user_count = users.user_count;
+                        view.search.song_has_more = songs
+                            .has_more
+                            .unwrap_or(songs.song_count > songs.songs.len() as u64);
+                        view.search.album_has_more = albums
+                            .has_more
+                            .unwrap_or(albums.album_count > albums.albums.len() as u64);
+                        view.search.artist_has_more = artists
+                            .has_more
+                            .unwrap_or(artists.artist_count > artists.artists.len() as u64);
+                        view.search.playlist_has_more = playlists
+                            .has_more
+                            .unwrap_or(playlists.playlist_count > playlists.playlists.len() as u64);
+                        view.search.user_has_more = users
+                            .has_more
+                            .unwrap_or(users.user_count > users.users.len() as u64);
+                        view.search.song_cursor = songs.songs.len();
+                        view.search.album_cursor = albums.albums.len();
+                        view.search.artist_cursor = artists.artists.len();
+                        view.search.playlist_cursor = playlists.playlists.len();
+                        view.search.user_cursor = users.users.len();
+                        view.search.songs = songs.songs;
+                        view.search.albums = albums.albums;
+                        view.search.artists = artists.artists;
+                        view.search.playlists = playlists.playlists;
+                        view.search.users = users.users;
+                        view.search.status = SearchStatus::Idle;
+                    }
+                    (Err(error), _, _, _, _)
+                    | (_, Err(error), _, _, _)
+                    | (_, _, Err(error), _, _)
+                    | (_, _, _, Err(error), _)
+                    | (_, _, _, _, Err(error)) => {
+                        eprintln!("Search failed: {error}");
+                        if error.is_rate_limited() {
+                            view.note_search_rate_limited();
+                        }
+                        view.search.status = SearchStatus::Failed(error.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    pub(crate) fn search_more_loading(&self, filter: SearchFilter) -> bool {
+        match filter {
+            SearchFilter::Songs => self.search.song_more_loading,
+            SearchFilter::Albums => self.search.album_more_loading,
+            SearchFilter::Artists => self.search.artist_more_loading,
+            SearchFilter::Playlists => self.search.playlist_more_loading,
+            SearchFilter::Users => self.search.user_more_loading,
+            SearchFilter::All => false,
+        }
+    }
+
+    pub(crate) fn set_search_end_notice(&mut self, filter: SearchFilter, value: bool) {
+        match filter {
+            SearchFilter::Songs => self.search.song_end_notice = value,
+            SearchFilter::Albums => self.search.album_end_notice = value,
+            SearchFilter::Artists => self.search.artist_end_notice = value,
+            SearchFilter::Playlists => self.search.playlist_end_notice = value,
+            SearchFilter::Users => self.search.user_end_notice = value,
+            SearchFilter::All => {}
+        }
+    }
+
+    /// 搜索页的单个结果区按按钮补下一页。
+    pub(crate) fn load_more_search(&mut self, filter: SearchFilter, cx: &mut Context<Self>) {
+        if self.search_more_loading(filter) {
+            return;
+        }
+        if self.search_rate_limited() {
+            self.show_preview_toast(t!("search.rate_limited").to_string(), cx);
+            return;
+        }
+        if !self.advance_search_cursor(Some(filter), cx) {
+            self.set_search_end_notice(filter, true);
+        }
+        cx.notify();
+    }
+
+    /// 单分类 tab 的搜索结果是滚动加载的，这里推进一页游标。
+    /// 返回是否真的前进了（到底后返回 false，避免自动填充死循环）。
+    fn advance_search_cursor(
+        &mut self,
+        filter: Option<SearchFilter>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.router.page() != NavPage::Search {
+            return false;
+        }
+        let filter = filter.unwrap_or(self.search.filter);
+        if self.search_more_loading(filter) || !self.search_can_advance(Some(filter)) {
+            return false;
+        }
+
+        let (kind, limit, offset, total) = match filter {
+            SearchFilter::Songs => (
+                SearchType::Single,
+                SEARCH_PAGE_SONGS as u32,
+                self.search.song_cursor as u32,
+                self.search.song_count,
+            ),
+            SearchFilter::Albums => (
+                SearchType::Album,
+                SEARCH_PAGE_ALBUMS as u32,
+                self.search.album_cursor as u32,
+                self.search.album_count,
+            ),
+            SearchFilter::Artists => (
+                SearchType::Artist,
+                SEARCH_PAGE_ARTISTS as u32,
+                self.search.artist_cursor as u32,
+                self.search.artist_count,
+            ),
+            SearchFilter::Playlists => (
+                SearchType::Playlist,
+                SEARCH_PAGE_PLAYLISTS as u32,
+                self.search.playlist_cursor as u32,
+                self.search.playlist_count,
+            ),
+            SearchFilter::Users => (
+                SearchType::User,
+                SEARCH_PAGE_USERS as u32,
+                self.search.user_cursor as u32,
+                self.search.user_count,
+            ),
+            SearchFilter::All => return false,
+        };
+        if offset as u64 >= total {
+            return false;
+        }
+
+        match filter {
+            SearchFilter::Songs => self.search.song_more_loading = true,
+            SearchFilter::Albums => self.search.album_more_loading = true,
+            SearchFilter::Artists => self.search.artist_more_loading = true,
+            SearchFilter::Playlists => self.search.playlist_more_loading = true,
+            SearchFilter::Users => self.search.user_more_loading = true,
+            SearchFilter::All => {}
+        }
+        self.search.last_scroll_load = Some(Instant::now());
+        let revision = self.search.revision;
+        let request = SearchRequest::new(self.search.query.clone())
+            .with_limit(limit)
+            .with_offset(offset)
+            .with_kind(kind);
+        let service = self.service.clone();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        runtime::handle().spawn(async move {
+            let result = service.search(&request).await;
+            let _ = sender.send((kind, result));
+        });
+
+        let task = cx.spawn(async move |this, cx| {
+            let result = match receiver.await {
+                Ok(result) => result,
+                Err(_) => (
+                    kind,
+                    Err(ServiceError::Request(t!("search.cancelled").to_string())),
+                ),
+            };
+            let _ = this.update(cx, |view, cx| {
+                match kind {
+                    SearchType::Single => view.search.song_more_loading = false,
+                    SearchType::Album => view.search.album_more_loading = false,
+                    SearchType::Artist => view.search.artist_more_loading = false,
+                    SearchType::Playlist => view.search.playlist_more_loading = false,
+                    SearchType::User => view.search.user_more_loading = false,
+                    _ => {}
+                }
+                if view.search.revision != revision {
+                    return;
+                }
+                // 任意分类补页成功说明限流已解除；失败分支自己处理限流计数。
+                if matches!(&result, (_, Ok(_))) {
+                    view.clear_search_rate_limit();
+                }
+                match result {
+                    (SearchType::Single, Ok(result)) => {
+                        let added = result.songs.len();
+                        let total = result.song_count;
+                        let cursor = view.search.song_cursor + added;
+                        let has_more =
+                            added > 0 && result.has_more.unwrap_or(total > cursor as u64);
+                        view.search.song_has_more = has_more;
+                        view.search.song_count = total;
+                        view.search.songs.extend(result.songs);
+                        view.search.song_cursor = cursor;
+                        view.search.song_end_notice = end_notice_for_result(added, has_more);
+                        view.search.status = SearchStatus::Idle;
+                    }
+                    (SearchType::Album, Ok(result)) => {
+                        let added = result.albums.len();
+                        let total = result.album_count;
+                        let cursor = view.search.album_cursor + added;
+                        let has_more =
+                            added > 0 && result.has_more.unwrap_or(total > cursor as u64);
+                        view.search.album_has_more = has_more;
+                        view.search.album_count = total;
+                        view.search.albums.extend(result.albums);
+                        view.search.album_cursor = cursor;
+                        view.search.album_end_notice = end_notice_for_result(added, has_more);
+                        view.search.status = SearchStatus::Idle;
+                    }
+                    (SearchType::Artist, Ok(result)) => {
+                        let added = result.artists.len();
+                        let total = result.artist_count;
+                        let cursor = view.search.artist_cursor + added;
+                        let has_more =
+                            added > 0 && result.has_more.unwrap_or(total > cursor as u64);
+                        view.search.artist_has_more = has_more;
+                        view.search.artist_count = total;
+                        view.search.artists.extend(result.artists);
+                        view.search.artist_cursor = cursor;
+                        view.search.artist_end_notice = end_notice_for_result(added, has_more);
+                        view.search.status = SearchStatus::Idle;
+                    }
+                    (SearchType::Playlist, Ok(result)) => {
+                        let added = result.playlists.len();
+                        let total = result.playlist_count;
+                        let cursor = view.search.playlist_cursor + added;
+                        let has_more =
+                            added > 0 && result.has_more.unwrap_or(total > cursor as u64);
+                        view.search.playlist_has_more = has_more;
+                        view.search.playlist_count = total;
+                        view.search.playlists.extend(result.playlists);
+                        view.search.playlist_cursor = cursor;
+                        view.search.playlist_end_notice = end_notice_for_result(added, has_more);
+                        view.search.status = SearchStatus::Idle;
+                    }
+                    (SearchType::User, Ok(result)) => {
+                        let added = result.users.len();
+                        let total = result.user_count;
+                        let cursor = view.search.user_cursor + added;
+                        let has_more =
+                            added > 0 && result.has_more.unwrap_or(total > cursor as u64);
+                        view.search.user_has_more = has_more;
+                        view.search.user_count = total;
+                        view.search.users.extend(result.users);
+                        view.search.user_cursor = cursor;
+                        view.search.user_end_notice = end_notice_for_result(added, has_more);
+                        view.search.status = SearchStatus::Idle;
+                    }
+                    (_, Err(error)) => {
+                        // 补页失败只保留现有结果并恢复按钮，不能把另一区块也变成错误页。
+                        if error.is_rate_limited() {
+                            // 限流：游标与 end_notice 都不动，等冷却结束后可重试。
+                            eprintln!("Search more rate limited: {error}");
+                            view.note_search_rate_limited();
+                        } else {
+                            eprintln!("Search more failed: {error}");
+                        }
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            });
+        });
+        match kind {
+            SearchType::Single => self.search.song_more_task = task,
+            SearchType::Album => self.search.album_more_task = task,
+            SearchType::Artist => self.search.artist_more_task = task,
+            SearchType::Playlist => self.search.playlist_more_task = task,
+            SearchType::User => self.search.user_more_task = task,
+            _ => {}
+        }
+        true
+    }
+
+    /// 滚动监听：位置到阈值就推进一页（不看滚动方向，向上滚也允许多加载）。
+    pub(crate) fn maybe_load_search_more(&mut self, cx: &mut Context<Self>) {
+        let filter = match self.search.filter {
+            SearchFilter::Songs => SearchFilter::Songs,
+            SearchFilter::Albums => SearchFilter::Albums,
+            SearchFilter::Artists => SearchFilter::Artists,
+            SearchFilter::Playlists => SearchFilter::Playlists,
+            SearchFilter::Users => SearchFilter::Users,
+            SearchFilter::All => return,
+        };
+        if self.search_rate_limited() {
+            return;
+        }
+        if !should_auto_load(
+            self.settings_ui.load_more_on_scroll,
+            self.page_forces_button_load(),
+            self.content_near_bottom(),
+            self.search_more_loading(filter),
+            self.search
+                .last_scroll_load
+                .is_some_and(|at| at.elapsed() < LOAD_MORE_THROTTLE),
+        ) {
+            return;
+        }
+        self.advance_search_cursor(Some(filter), cx);
+    }
+
+    /// 当前 tab 是否还有下一页可加载。
+    pub(crate) fn search_can_advance(&self, filter: Option<SearchFilter>) -> bool {
+        match filter.unwrap_or(self.search.filter) {
+            SearchFilter::Songs => {
+                !self.search.song_end_notice
+                    && self.search.song_has_more
+                    && (self.search.song_cursor as u64) < self.search.song_count
+            }
+            SearchFilter::Albums => {
+                !self.search.album_end_notice
+                    && self.search.album_has_more
+                    && (self.search.album_cursor as u64) < self.search.album_count
+            }
+            SearchFilter::Artists => {
+                !self.search.artist_end_notice
+                    && self.search.artist_has_more
+                    && (self.search.artist_cursor as u64) < self.search.artist_count
+            }
+            SearchFilter::Playlists => {
+                !self.search.playlist_end_notice
+                    && self.search.playlist_has_more
+                    && (self.search.playlist_cursor as u64) < self.search.playlist_count
+            }
+            SearchFilter::Users => {
+                !self.search.user_end_notice
+                    && self.search.user_has_more
+                    && (self.search.user_cursor as u64) < self.search.user_count
+            }
+            SearchFilter::All => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_cooldown_grows_and_caps() {
+        assert_eq!(search_cooldown(1), SEARCH_RATE_LIMIT_BASE_COOLDOWN);
+        assert_eq!(search_cooldown(2), SEARCH_RATE_LIMIT_BASE_COOLDOWN * 2);
+        assert_eq!(search_cooldown(3), SEARCH_RATE_LIMIT_BASE_COOLDOWN * 4);
+        assert!(search_cooldown(4) > search_cooldown(3));
+        assert!(search_cooldown(5) > search_cooldown(4));
+        // 继续命中也只能封顶在最大冷却时长。
+        assert_eq!(search_cooldown(6), SEARCH_RATE_LIMIT_MAX_COOLDOWN);
+        assert_eq!(search_cooldown(64), SEARCH_RATE_LIMIT_MAX_COOLDOWN);
+        assert_eq!(search_cooldown(u32::MAX), SEARCH_RATE_LIMIT_MAX_COOLDOWN);
     }
 }
