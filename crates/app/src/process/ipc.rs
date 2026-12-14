@@ -13,7 +13,7 @@ use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixListener;
 
-pub(crate) const PROTOCOL_VERSION: u32 = 4;
+pub(crate) const PROTOCOL_VERSION: u32 = 5;
 /// 单帧上限：歌词/大队列也能放下，同时避免异常长度把内存打满。
 pub(crate) const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 const SOCKET_DIR: &str = "reyalpcisum";

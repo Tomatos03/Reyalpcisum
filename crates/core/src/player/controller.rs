@@ -18,7 +18,8 @@ use crate::library::model::{Lyric, Song};
 use crate::library::queue::{PlaybackQueue, QueueSnapshot, RepeatMode};
 use crate::player::engine::{GstreamerPlayer, PlayerEngine};
 use crate::player::model::{
-    LyricState, PlaybackState, PlayerCommand, PlayerError, PlayerEvent, TrackInfo,
+    LyricState, PlaybackFailureKind, PlaybackState, PlayerCommand, PlayerError, PlayerEvent,
+    TrackInfo,
 };
 use crate::player::trace_enabled;
 use crate::service::dto::{
@@ -120,8 +121,11 @@ pub enum PlayerControllerEvent {
     QueueChanged { song_ids: Arc<Vec<u64>> },
     /// 队列已播放到末尾；是否继续由 `RepeatMode` 决定。
     EndOfQueue,
-    /// 可显示的错误。
-    Failed { message: String },
+    /// 可显示的错误；`message` 只用于日志与调试，`kind` 供 UI 本地化提示。
+    Failed {
+        message: String,
+        kind: PlaybackFailureKind,
+    },
 }
 
 /// 播放控制器错误，消息可交给 UI 显示。
@@ -142,6 +146,16 @@ impl fmt::Display for ControllerError {
     }
 }
 
+impl ControllerError {
+    /// UI 提示使用的失败类别映射；原始消息不参与分类。
+    pub fn failure_kind(&self) -> PlaybackFailureKind {
+        match self {
+            Self::Player(_) => PlaybackFailureKind::Player,
+            Self::Service(_) | Self::Event(_) => PlaybackFailureKind::Other,
+        }
+    }
+}
+
 impl std::error::Error for ControllerError {}
 
 impl From<ServiceError> for ControllerError {
@@ -156,6 +170,17 @@ impl From<PlayerError> for ControllerError {
     }
 }
 
+/// 服务层错误到 UI 失败类别的映射；只看错误变体与状态码，不看消息文本。
+fn playback_failure_kind(error: &ServiceError) -> PlaybackFailureKind {
+    match error {
+        ServiceError::AuthRequired(_) => PlaybackFailureKind::AuthRequired,
+        ServiceError::RateLimited(_) => PlaybackFailureKind::RateLimited,
+        ServiceError::Request(_) | ServiceError::Redirect { .. } => PlaybackFailureKind::Network,
+        ServiceError::Api { code: 404, .. } => PlaybackFailureKind::Unavailable,
+        _ => PlaybackFailureKind::Other,
+    }
+}
+
 /// 后台加载任务通过通道回传的单个结果。
 ///
 /// 每个结果都携带代际号；控制器只接受与当前 `load_generation` 一致的结果，
@@ -163,7 +188,7 @@ impl From<PlayerError> for ControllerError {
 enum LoadProgress {
     Url {
         generation: u64,
-        result: Result<ResolvedSongUrl, ControllerError>,
+        result: Result<ResolvedSongUrl, ServiceError>,
     },
     Detail {
         generation: u64,
@@ -609,6 +634,7 @@ impl<E: PlayerEngine> PlayerController<E> {
                     self.set_trial(false)?;
                     self.emit(PlayerControllerEvent::Failed {
                         message: message.clone(),
+                        kind: PlaybackFailureKind::Player,
                     })?;
                     self.force_state(PlaybackState::Failed(message))?;
                 }
@@ -751,10 +777,7 @@ impl<E: PlayerEngine> PlayerController<E> {
             let tx = self.load_tx.clone();
             let notify = Arc::clone(&self.load_notify);
             self.load_tasks.push(tokio::spawn(async move {
-                let result = service
-                    .song_url(&SongUrlRequest::new(song_id))
-                    .await
-                    .map_err(ControllerError::from);
+                let result = service.song_url(&SongUrlRequest::new(song_id)).await;
                 let _ = tx.send(LoadProgress::Url { generation, result });
                 notify.notify_one();
             }));
@@ -802,12 +825,14 @@ impl<E: PlayerEngine> PlayerController<E> {
                         Err(error) => {
                             self.url_ready = false;
                             self.set_trial(false)?;
+                            let kind = playback_failure_kind(&error);
                             let message = error.to_string();
                             self.emit(PlayerControllerEvent::LyricChanged {
                                 state: LyricState::Empty,
                             })?;
                             self.emit(PlayerControllerEvent::Failed {
                                 message: message.clone(),
+                                kind,
                             })?;
                             self.force_state(PlaybackState::Failed(message))?;
                         }
@@ -2142,7 +2167,7 @@ mod tests {
             .load_tx
             .send(LoadProgress::Url {
                 generation: 1,
-                result: Err(ControllerError::Service("boom".to_string())),
+                result: Err(ServiceError::Request("boom".to_string())),
             })
             .unwrap();
         controller.poll_load().unwrap();
@@ -2154,6 +2179,102 @@ mod tests {
             lyric_states(&events).as_slice(),
             [LyricState::Empty]
         ));
+    }
+
+    fn failure_kinds(events: &Receiver<PlayerControllerEvent>) -> Vec<PlaybackFailureKind> {
+        let mut kinds = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let PlayerControllerEvent::Failed { kind, .. } = event {
+                kinds.push(kind);
+            }
+        }
+        kinds
+    }
+
+    #[test]
+    fn service_errors_map_to_failure_kinds() {
+        assert_eq!(
+            playback_failure_kind(&ServiceError::AuthRequired("login".to_string())),
+            PlaybackFailureKind::AuthRequired
+        );
+        assert_eq!(
+            playback_failure_kind(&ServiceError::RateLimited("slow down".to_string())),
+            PlaybackFailureKind::RateLimited
+        );
+        assert_eq!(
+            playback_failure_kind(&ServiceError::Request("offline".to_string())),
+            PlaybackFailureKind::Network
+        );
+        assert_eq!(
+            playback_failure_kind(&ServiceError::Redirect {
+                code: 302,
+                message: "moved".to_string(),
+            }),
+            PlaybackFailureKind::Network
+        );
+        assert_eq!(
+            playback_failure_kind(&ServiceError::Api {
+                code: 404,
+                message: "no url".to_string(),
+            }),
+            PlaybackFailureKind::Unavailable
+        );
+        assert_eq!(
+            playback_failure_kind(&ServiceError::Api {
+                code: 500,
+                message: "oops".to_string(),
+            }),
+            PlaybackFailureKind::Other
+        );
+        assert_eq!(
+            playback_failure_kind(&ServiceError::MalformedResponse("bad".to_string())),
+            PlaybackFailureKind::Other
+        );
+    }
+
+    #[tokio::test]
+    async fn url_failure_reports_unavailable_for_server_404() {
+        let (mut controller, events) = test_controller();
+        controller.load_generation = 1;
+        controller.state = PlaybackState::Loading;
+
+        controller
+            .load_tx
+            .send(LoadProgress::Url {
+                generation: 1,
+                result: Err(ServiceError::Api {
+                    code: 404,
+                    message: "该歌曲暂无可用播放地址".to_string(),
+                }),
+            })
+            .unwrap();
+        controller.poll_load().unwrap();
+
+        assert_eq!(
+            failure_kinds(&events),
+            vec![PlaybackFailureKind::Unavailable]
+        );
+    }
+
+    #[tokio::test]
+    async fn engine_failure_reports_player_kind() {
+        let (player_events_tx, player_events) = mpsc::channel();
+        let (mut controller, events) = PlayerController::with_engine(
+            MusicService::new(None),
+            MockEngine::default(),
+            player_events,
+        );
+        controller.queue = PlaybackQueue::new(vec![7]);
+        controller.queue.start();
+
+        player_events_tx
+            .send(PlayerEvent::Failed {
+                message: "boom".to_string(),
+            })
+            .unwrap();
+        controller.poll_events().await.unwrap();
+
+        assert_eq!(failure_kinds(&events), vec![PlaybackFailureKind::Player]);
     }
 
     #[tokio::test]

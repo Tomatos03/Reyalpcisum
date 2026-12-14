@@ -95,6 +95,27 @@ impl TrackInfo {
     }
 }
 
+/// 播放失败的粗分类，供 UI 本地化提示。
+///
+/// 原始错误文本仍保留在事件与 `PlaybackState::Failed` 中，只用于日志与调试；
+/// UI 不得依赖错误字符串内容做分类。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlaybackFailureKind {
+    /// 没有可用的播放地址（服务端 404，含「暂无可用播放地址」）。
+    Unavailable,
+    /// 登录态失效或需要登录。
+    AuthRequired,
+    /// 限流或操作频繁。
+    RateLimited,
+    /// 网络请求失败。
+    Network,
+    /// 本地播放器 / GStreamer / 音频管线错误。
+    Player,
+    /// 其余错误。
+    #[default]
+    Other,
+}
+
 /// 播放器对外暴露的状态。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlaybackState {

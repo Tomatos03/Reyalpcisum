@@ -296,9 +296,16 @@ fn apply_player(host: &AppHost, player: PlayerStateIpc, cx: &mut gpui::AsyncApp)
         if let Some(view) = view {
             let _ = cx.update(|cx| {
                 view.update(cx, |view, cx| {
-                    let changed = view.apply_playback_event(event, cx);
+                    let view_changed = view.apply_playback_event(event, cx);
+                    // 只有真正写入快照的失败才提示一次；同一快照重复投影会被去重。
+                    // 没有活动窗口时 view 为 None，静默跳过。
+                    if changed {
+                        if let PlayerControllerEvent::Failed { kind, .. } = event {
+                            view.show_playback_failure(*kind, cx);
+                        }
+                    }
                     // 根视图直接读 SharedState（播放条/播放状态），快照变化也必须重绘。
-                    if changed || notify_shared {
+                    if view_changed || notify_shared {
                         cx.notify();
                     }
                 })

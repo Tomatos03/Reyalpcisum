@@ -20,9 +20,9 @@ use tokio::sync::Notify;
 use reyalpcisum_core::library::model::Lyric;
 use reyalpcisum_core::library::queue::QueueSnapshot;
 use reyalpcisum_core::player::controller::{
-    PlayerController, PlayerControllerCommand, PlayerControllerEvent,
+    ControllerError, PlayerController, PlayerControllerCommand, PlayerControllerEvent,
 };
-use reyalpcisum_core::player::model::PlaybackState;
+use reyalpcisum_core::player::model::{PlaybackFailureKind, PlaybackState};
 use reyalpcisum_core::player::mpris::MprisBridge;
 use reyalpcisum_core::service::music::MusicService;
 
@@ -109,6 +109,7 @@ pub(super) async fn run(
                 &tray,
                 PlayerControllerEvent::Failed {
                     message: error.to_string(),
+                    kind: PlaybackFailureKind::Player,
                 },
                 cx,
             );
@@ -179,7 +180,7 @@ pub(super) async fn run(
             PlayerControllerCommand::Next
         };
         if let Err(error) = tokio_scope::scope(controller.handle(command)).await {
-            runtime.report_error(error.to_string(), cx);
+            runtime.report_error(error, cx);
         }
     }
 
@@ -350,7 +351,7 @@ impl PlaybackRuntime {
             return;
         }
         if let Err(error) = tokio_scope::scope(controller.handle(command)).await {
-            self.report_error(error.to_string(), cx);
+            self.report_error(error, cx);
         }
     }
 
@@ -378,10 +379,10 @@ impl PlaybackRuntime {
         cx: &mut AsyncApp,
     ) -> Option<Instant> {
         if let Err(error) = tokio_scope::scope(controller.poll_events()).await {
-            self.report_error(error.to_string(), cx);
+            self.report_error(error, cx);
         }
         if let Err(error) = controller.poll_load() {
-            self.report_error(error.to_string(), cx);
+            self.report_error(error, cx);
         }
         self.drain_events(mpris, cx).await;
         if let Some(bridge) = mpris {
@@ -610,14 +611,18 @@ impl PlaybackRuntime {
         )
     }
 
-    fn report_error(&self, message: String, cx: &mut AsyncApp) {
+    fn report_error(&self, error: ControllerError, cx: &mut AsyncApp) {
+        let kind = error.failure_kind();
         publish(
             &self.shared,
             &self.progress,
             &self.volume,
             &self.view,
             &self.tray,
-            PlayerControllerEvent::Failed { message },
+            PlayerControllerEvent::Failed {
+                message: error.to_string(),
+                kind,
+            },
             cx,
         );
     }

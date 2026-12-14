@@ -39,7 +39,7 @@ use reyalpcisum_core::library::model::{PlaylistMeta, Song};
 use reyalpcisum_core::player::controller::{
     track_info_from_song, PlayerControllerCommand, PlayerControllerEvent,
 };
-use reyalpcisum_core::player::model::PlaybackState;
+use reyalpcisum_core::player::model::{PlaybackFailureKind, PlaybackState};
 use reyalpcisum_core::service::catalog::{
     AlbumDetail, AlbumRequest, ArtistAlbumRequest, CatalogAlbum, CatalogPlaylist, SimiSongRequest,
     UserPlaylistRequest, UserRequest,
@@ -160,6 +160,34 @@ mod color_conversion_tests {
 }
 
 #[cfg(test)]
+mod toast_tests {
+    use super::truncate_toast_title;
+
+    #[test]
+    fn short_title_is_unchanged() {
+        assert_eq!(truncate_toast_title("晴天", 24), "晴天");
+    }
+
+    #[test]
+    fn title_at_the_limit_has_no_ellipsis() {
+        let title = "歌".repeat(24);
+        assert_eq!(truncate_toast_title(&title, 24), title);
+    }
+
+    #[test]
+    fn long_title_is_truncated_by_chars_with_ellipsis() {
+        let title = "歌".repeat(25);
+        assert_eq!(
+            truncate_toast_title(&title, 24),
+            format!("{}…", "歌".repeat(24))
+        );
+
+        // 按字符而不是字节计数，多字节字符不会被切坏。
+        assert_eq!(truncate_toast_title("一二三四五", 3), "一二三…");
+    }
+}
+
+#[cfg(test)]
 mod heartbeat_tests {
     use super::{build_heartbeat_queue, same_song_set};
 
@@ -178,6 +206,35 @@ mod heartbeat_tests {
         assert!(!same_song_set(&[1, 2, 3], &[1, 2]));
         assert!(!same_song_set(&[1, 2, 3], &[1, 2, 4]));
     }
+}
+
+/// 失败 Toast 的标题最大字符数；超出时截断，避免单行 pill 撑破窗口。
+const TOAST_TITLE_MAX_CHARS: usize = 24;
+/// 失败 Toast 单行 pill 的最大宽度；固定逻辑像素，不随窗口缩放。
+const TOAST_MAX_WIDTH: f32 = 560.0;
+
+/// 按字符数截断歌名；超出时以省略号收尾。
+fn truncate_toast_title(title: &str, max_chars: usize) -> String {
+    let mut chars = title.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+/// 失败类别到本地化原因的映射；不在 UI 侧解析原始错误文本。
+fn playback_failure_reason(kind: PlaybackFailureKind) -> String {
+    match kind {
+        PlaybackFailureKind::Unavailable => t!("player.failure_unavailable"),
+        PlaybackFailureKind::AuthRequired => t!("player.failure_auth"),
+        PlaybackFailureKind::RateLimited => t!("player.failure_rate_limited"),
+        PlaybackFailureKind::Network => t!("player.failure_network"),
+        PlaybackFailureKind::Player => t!("player.failure_player"),
+        PlaybackFailureKind::Other => t!("player.failure_other"),
+    }
+    .to_string()
 }
 
 fn close_action_items() -> Vec<i18n::ChoiceItem<CloseAction>> {
@@ -3800,10 +3857,43 @@ impl AppShell {
         message: impl Into<String>,
         cx: &mut Context<Self>,
     ) {
+        self.show_toast(message, Duration::from_secs(2), cx);
+    }
+
+    /// 播放失败提示；停留时间比普通预览更长，便于看清原因。
+    pub(super) fn show_playback_failure(
+        &mut self,
+        kind: PlaybackFailureKind,
+        cx: &mut Context<Self>,
+    ) {
+        let (song_id, track) = {
+            let player = self.shared.read(cx).player();
+            (
+                player.song_id(),
+                player
+                    .track()
+                    .map(|track| (track.id(), track.title().to_string())),
+            )
+        };
+        let reason = playback_failure_reason(kind);
+        // URL 失败可能早于详情到达，此时 track 仍是上一首：不能把旧标题当成当前歌曲。
+        let message = match track {
+            Some((track_id, title)) if Some(track_id) == song_id => t!(
+                "player.playback_failed",
+                title = truncate_toast_title(&title, TOAST_TITLE_MAX_CHARS),
+                reason = reason
+            )
+            .to_string(),
+            _ => t!("player.playback_failed_unknown", reason = reason).to_string(),
+        };
+        self.show_toast(message, Duration::from_secs(4), cx);
+    }
+
+    fn show_toast(&mut self, message: impl Into<String>, hold: Duration, cx: &mut Context<Self>) {
         self.toast.message = Some(message.into());
         self.toast.visible = true;
         self.toast.task = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(2)).await;
+            cx.background_executor().timer(hold).await;
             let _ = this.update(cx, |view, cx| {
                 view.toast.visible = false;
                 cx.notify();
@@ -4607,8 +4697,16 @@ impl Render for AppShell {
                         .shadow_xs()
                         .px(px(14.0))
                         .py(px(8.0))
+                        .max_w(px(TOAST_MAX_WIDTH))
+                        .overflow_hidden()
                         .text_size(metrics::text_px(11.0))
-                        .child(message.to_string()),
+                        .child(
+                            div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(message.to_string()),
+                        ),
                 )
         });
         // 确认对话框：220ms 淡入 + 10px 上浮，统一丝滑减速曲线。

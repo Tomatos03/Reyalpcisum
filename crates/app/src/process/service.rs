@@ -322,7 +322,7 @@ fn sync_session(host: &AppHost) {
 }
 
 fn player_events(player: &PlayerSnapshot) -> Vec<PlayerControllerEvent> {
-    vec![
+    let mut events = vec![
         PlayerControllerEvent::StateChanged {
             state: player.state().clone(),
         },
@@ -347,7 +347,16 @@ fn player_events(player: &PlayerSnapshot) -> Vec<PlayerControllerEvent> {
         PlayerControllerEvent::LyricChanged {
             state: player.lyric_state().clone(),
         },
-    ]
+    ];
+    // 失败信息在下次播放尝试前保持有效：引擎报错后总线仍可能发 Idle/Loading 等收尾状态，
+    // 不能因为当前状态不是 Failed 就丢弃提示。UI 按 (message, kind) 去重，不会重复弹。
+    if let Some(failure) = player.failure() {
+        events.push(PlayerControllerEvent::Failed {
+            message: failure.message().to_string(),
+            kind: failure.kind(),
+        });
+    }
+    events
 }
 
 // ---------------------------------------------------------------------------
@@ -1119,4 +1128,84 @@ async fn ui_session(
     // UI 可能一直等不到 EOF。
     reader_task.abort();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reyalpcisum_core::player::model::{PlaybackFailureKind, PlaybackState};
+
+    fn failures(events: &[PlayerControllerEvent]) -> Vec<(&str, PlaybackFailureKind)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                PlayerControllerEvent::Failed { message, kind } => Some((message.as_str(), *kind)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn failure_is_projected_after_state_changed() {
+        let mut player = PlayerSnapshot::new();
+        player.apply(PlayerControllerEvent::Failed {
+            message: "boom".to_string(),
+            kind: PlaybackFailureKind::Unavailable,
+        });
+        player.apply(PlayerControllerEvent::StateChanged {
+            state: PlaybackState::Failed("boom".to_string()),
+        });
+
+        let events = player_events(&player);
+        assert_eq!(
+            failures(&events),
+            vec![("boom", PlaybackFailureKind::Unavailable)]
+        );
+        assert!(matches!(
+            events.first(),
+            Some(PlayerControllerEvent::StateChanged { .. })
+        ));
+        assert!(matches!(
+            events.last(),
+            Some(PlayerControllerEvent::Failed { .. })
+        ));
+    }
+
+    #[test]
+    fn failure_survives_follow_up_bus_state() {
+        let mut player = PlayerSnapshot::new();
+        player.apply(PlayerControllerEvent::Failed {
+            message: "boom".to_string(),
+            kind: PlaybackFailureKind::Player,
+        });
+        player.apply(PlayerControllerEvent::StateChanged {
+            state: PlaybackState::Failed("boom".to_string()),
+        });
+        // 引擎报错后总线还会发收尾状态，投影必须继续带上失败原因。
+        player.apply(PlayerControllerEvent::StateChanged {
+            state: PlaybackState::Idle,
+        });
+
+        let events = player_events(&player);
+        assert_eq!(
+            failures(&events),
+            vec![("boom", PlaybackFailureKind::Player)]
+        );
+    }
+
+    #[test]
+    fn new_playback_attempt_stops_projecting_failure() {
+        let mut player = PlayerSnapshot::new();
+        player.apply(PlayerControllerEvent::Failed {
+            message: "boom".to_string(),
+            kind: PlaybackFailureKind::Network,
+        });
+        player.apply(PlayerControllerEvent::StateChanged {
+            state: PlaybackState::Failed("boom".to_string()),
+        });
+        player.apply(PlayerControllerEvent::CurrentSongChanged { song_id: Some(7) });
+
+        let events = player_events(&player);
+        assert!(failures(&events).is_empty());
+    }
 }

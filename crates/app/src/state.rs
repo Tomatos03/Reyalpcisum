@@ -17,7 +17,9 @@ use gpui::Entity;
 use reyalpcisum_core::library::model::{Lyric, PlaylistMeta, Song};
 use reyalpcisum_core::library::queue::RepeatMode;
 use reyalpcisum_core::player::controller::PlayerControllerEvent;
-use reyalpcisum_core::player::model::{AudioDevice, LyricState, PlaybackState, TrackInfo};
+use reyalpcisum_core::player::model::{
+    AudioDevice, LyricState, PlaybackFailureKind, PlaybackState, TrackInfo,
+};
 use reyalpcisum_core::service::catalog::{
     AlbumDetail, AlbumDynamic, ArtistDetail, ArtistMv, CatalogAlbum, CatalogPlaylist,
     PlaylistCategory, UserDetail, UserProfile, UserSummary,
@@ -421,6 +423,23 @@ pub enum DiscoverTab {
     },
 }
 
+/// 最近一次播放失败：消息只用于日志与调试，类别供 UI 本地化提示。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaybackFailure {
+    message: String,
+    kind: PlaybackFailureKind,
+}
+
+impl PlaybackFailure {
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    pub fn kind(&self) -> PlaybackFailureKind {
+        self.kind
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PlayerSnapshot {
     state: PlaybackState,
@@ -438,7 +457,8 @@ pub struct PlayerSnapshot {
     lyric: Arc<Lyric>,
     /// 歌词生命周期；`lyric` 是它在 `Ready` 时的快照。
     lyric_state: LyricState,
-    error: Option<String>,
+    /// 最近一次播放失败；新的非失败 `StateChanged` 会清除它。
+    failure: Option<PlaybackFailure>,
     /// 低频状态的单调版本号；IPC 用它跳过重复快照。
     revision: u64,
 }
@@ -456,7 +476,7 @@ impl PlayerSnapshot {
             queue_id_set: Arc::new(HashSet::new()),
             lyric: Arc::new(Lyric::default()),
             lyric_state: LyricState::Empty,
-            error: None,
+            failure: None,
             revision: 0,
         }
     }
@@ -501,6 +521,11 @@ impl PlayerSnapshot {
         &self.lyric_state
     }
 
+    /// 最近一次播放失败；没有失败或已被后续状态清除时为 `None`。
+    pub fn failure(&self) -> Option<&PlaybackFailure> {
+        self.failure.as_ref()
+    }
+
     /// 给渲染子实体一份廉价句柄，避免持有整个 SharedState 的借用跨越动画。
     pub fn lyric_arc(&self) -> Arc<Lyric> {
         self.lyric.clone()
@@ -516,14 +541,19 @@ impl PlayerSnapshot {
     pub fn apply(&mut self, event: PlayerControllerEvent) -> bool {
         match event {
             PlayerControllerEvent::StateChanged { state } => {
+                // 状态变化本身不清除失败：GStreamer 报错后还会发 Idle/Loading 等收尾状态，
+                // 若在这里清除，失败提示可能在状态桥采样前就消失。新一次播放尝试由
+                // `CurrentSongChanged` 负责清除。
                 if self.state == state {
                     return false;
                 }
                 self.state = state;
             }
             PlayerControllerEvent::CurrentSongChanged { song_id } => {
+                // 新的播放尝试会取代上一次失败，即使重复播放同一首歌也要允许再次提示。
+                let failure_cleared = self.failure.take().is_some();
                 let song_changed = self.song_id != song_id;
-                if !song_changed {
+                if !song_changed && !failure_cleared {
                     // 已经有歌词时仍然要响应“切到无歌曲”的清理。
                     let no_visible_change = song_id.is_some()
                         || (self.lyric.lines().is_empty() && self.lyric_state == LyricState::Empty);
@@ -590,11 +620,15 @@ impl PlayerSnapshot {
             }
             // 队列末尾只是通知播放循环是否切歌，本身不改变展示状态。
             PlayerControllerEvent::EndOfQueue => return false,
-            PlayerControllerEvent::Failed { message } => {
-                if self.error.as_ref() == Some(&message) {
+            PlayerControllerEvent::Failed { message, kind } => {
+                if self
+                    .failure
+                    .as_ref()
+                    .is_some_and(|failure| failure.message == message && failure.kind == kind)
+                {
                     return false;
                 }
-                self.error = Some(message);
+                self.failure = Some(PlaybackFailure { message, kind });
             }
         }
         self.revision = self.revision.wrapping_add(1);
@@ -1853,6 +1887,78 @@ mod tests {
         player.apply(PlayerControllerEvent::TrialChanged { is_trial: true });
         assert!(player.apply(PlayerControllerEvent::CurrentSongChanged { song_id: None }));
         assert!(!player.trial());
+    }
+
+    #[test]
+    fn failed_event_records_message_and_kind() {
+        let mut player = PlayerSnapshot::new();
+        assert!(player.apply(PlayerControllerEvent::Failed {
+            message: "boom".to_string(),
+            kind: PlaybackFailureKind::Unavailable,
+        }));
+
+        let failure = player.failure().expect("失败应写入快照");
+        assert_eq!(failure.message(), "boom");
+        assert_eq!(failure.kind(), PlaybackFailureKind::Unavailable);
+    }
+
+    #[test]
+    fn identical_failure_is_deduplicated() {
+        let mut player = PlayerSnapshot::new();
+        assert!(player.apply(PlayerControllerEvent::Failed {
+            message: "boom".to_string(),
+            kind: PlaybackFailureKind::Network,
+        }));
+        let revision = player.revision();
+
+        assert!(!player.apply(PlayerControllerEvent::Failed {
+            message: "boom".to_string(),
+            kind: PlaybackFailureKind::Network,
+        }));
+        assert_eq!(player.revision(), revision);
+
+        // 同消息但类别不同（例如重试后换成限流）仍是新的失败，不应被吞掉。
+        assert!(player.apply(PlayerControllerEvent::Failed {
+            message: "boom".to_string(),
+            kind: PlaybackFailureKind::RateLimited,
+        }));
+    }
+
+    #[test]
+    fn failure_survives_follow_up_state_changes() {
+        let mut player = PlayerSnapshot::new();
+        player.apply(PlayerControllerEvent::Failed {
+            message: "boom".to_string(),
+            kind: PlaybackFailureKind::Network,
+        });
+        player.apply(PlayerControllerEvent::StateChanged {
+            state: PlaybackState::Failed("boom".to_string()),
+        });
+        assert!(player.failure().is_some());
+
+        // 引擎报错后总线还会发收尾状态；失败提示不能被这些状态清掉。
+        player.apply(PlayerControllerEvent::StateChanged {
+            state: PlaybackState::Idle,
+        });
+        assert!(player.failure().is_some());
+    }
+
+    #[test]
+    fn new_playback_attempt_clears_failure() {
+        let mut player = PlayerSnapshot::new();
+        player.apply(PlayerControllerEvent::CurrentSongChanged { song_id: Some(1) });
+        player.apply(PlayerControllerEvent::Failed {
+            message: "boom".to_string(),
+            kind: PlaybackFailureKind::Player,
+        });
+        assert!(player.failure().is_some());
+
+        // 重复播放同一首歌也算新的尝试：清除旧失败后，同样的错误可以再次提示。
+        assert!(player.apply(PlayerControllerEvent::CurrentSongChanged { song_id: Some(1) }));
+        assert!(player.failure().is_none());
+
+        // 没有失败时的重复切歌仍然是不可见变化。
+        assert!(!player.apply(PlayerControllerEvent::CurrentSongChanged { song_id: Some(1) }));
     }
 
     #[test]

@@ -402,6 +402,30 @@ player.no_track_to_like:
 player.select_song_first:
   en: Pick a song to play first
   zh-CN: 请先选择一首歌曲播放
+player.playback_failed:
+  en: "Can't play “%{title}”: %{reason}"
+  zh-CN: "无法播放《%{title}》：%{reason}"
+player.playback_failed_unknown:
+  en: "Can't play the current song: %{reason}"
+  zh-CN: "当前歌曲无法播放：%{reason}"
+player.failure_unavailable:
+  en: no playable source is available
+  zh-CN: 该歌曲暂无可用播放地址
+player.failure_auth:
+  en: sign in or sign in again
+  zh-CN: 需要登录或登录已失效
+player.failure_rate_limited:
+  en: too many requests, try again later
+  zh-CN: 操作频繁，请稍后重试
+player.failure_network:
+  en: network request failed, check your connection
+  zh-CN: 网络请求失败，请检查网络
+player.failure_player:
+  en: the player could not play this song
+  zh-CN: 播放器无法播放这首歌
+player.failure_other:
+  en: try again later
+  zh-CN: 请稍后重试
 player.remove_liked:
   en: Remove from Liked
   zh-CN: 从喜欢的音乐中移除
