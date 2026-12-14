@@ -83,6 +83,9 @@ const MAX_BLOCKING_THREADS: usize = 16;
 const UI_GPUI_WORKERS: usize = 6;
 const SERVICE_GPUI_WORKERS: usize = 2;
 const GPUI_WORKERS_ENV: &str = "REYALPCISUM_GPUI_WORKERS";
+/// 透传给 libpulse，让 WirePlumber 不保存/恢复本应用流的 volume 与 mute。
+/// 语法来自 PulseAudio 属性命名：`PULSE_PROP_<property>` → `state.restore-props`。
+const PULSE_RESTORE_PROPS_ENV: &str = "PULSE_PROP_state.restore-props";
 
 fn main() {
     // 每帧 3.7–8.3 MiB 的临时帧缓冲会把 glibc 动态 mmap 阈值推高，free 后
@@ -92,6 +95,23 @@ fn main() {
     unsafe {
         libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
     }
+
+    // 水杉语音输入会通过 pactl 临时静音其它应用的 sink-input，且只恢复自己
+    // 记录过身份（index, object.serial）的流；播放中换歌会重建流，新流不在
+    // 名单里，于是被永久静音。WirePlumber 又会按 application.name 把 mute
+    // 持久化到 stream-properties，并在每个同 key 新节点上重新套用，让一次
+    // 临时静音变成之后所有流都静音。
+    //
+    // 在流属性上声明 `state.restore-props = false`，WirePlumber 就不再为本
+    // 应用保存/恢复 volume 与 mute；水杉的实时静音仍然生效（它走
+    // pactl set-sink-input-mute），语音输入结束后新流是干净的未静音状态。
+    // 本应用音量由 playbin 软件音量（PlayerCommand::SetVolume）控制，不依赖
+    // 流属性恢复。代价是系统音量面板里对本应用的静音不会跨应用重启保留。
+    //
+    // 必须在 `match args.first()` 分流之前、任何线程与 GStreamer/Pulse 初始化
+    // 之前设置：`--mv-helper` / `--ui` / service 三种角色都要生效，且子进程
+    // 会继承该环境变量。无条件覆盖，保持行为确定。
+    std::env::set_var(PULSE_RESTORE_PROPS_ENV, "false");
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
