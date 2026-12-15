@@ -76,8 +76,14 @@ impl AppHost {
         let host = Self::build(service, shared, progress, instance, show_requests, ui, cx);
         // OSD 只属于 service 进程；必须在 `service::start` 读取首帧
         // 快照前恢复，UI 子进程才能拿到 osd_enabled=true。
-        if super::settings_store::desktop_lyrics_on_start() {
+        if super::settings_store::desktop_lyrics_should_start() {
             host.set_desktop_lyrics(cx, true);
+        }
+        // 本次启动后的实际状态写为最近状态；开启失败时同样记录 false。
+        if host.ipc.is_none() {
+            super::settings_store::save_desktop_lyrics_last_enabled(
+                host.shared.read(cx).osd_enabled(),
+            );
         }
         spawn_bus_watchdog(host.clone(), cx);
         host
@@ -353,6 +359,10 @@ impl AppHost {
         // 单一真源在 `SharedState`：所有入口（托盘 / 播放条 / OSD 关闭）
         // 都经这里写入，并统一回写托盘勾选态。
         self.tray_set_osd_enabled(enabled);
+        // 最近状态只由 service 写入；UI 子进程不得覆盖 service 的记录。
+        if self.ipc.is_none() {
+            super::settings_store::save_desktop_lyrics_last_enabled(enabled);
+        }
         self.osd_epoch.fetch_add(1, Ordering::AcqRel);
         self.osd_wakeup.notify_one();
     }

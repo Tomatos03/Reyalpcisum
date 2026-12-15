@@ -62,7 +62,7 @@ use crate::load::{
 use crate::navigation::Router;
 use close_action::CloseAction;
 use host::AppHost;
-use settings_store::{theme_index, StoredSettings};
+use settings_store::{theme_index, DesktopLyricsStartup, StoredSettings};
 use state::{
     favorite_for, AlbumDetailState, ArtistDetailState, ArtistRef, ArtistTab, AuthSession,
     AuthState, CatalogState, CollectionKind, CollectionRef, DiscoverState, FollowTarget,
@@ -233,6 +233,23 @@ fn playback_failure_reason(kind: PlaybackFailureKind) -> String {
         PlaybackFailureKind::Other => t!("player.failure_other"),
     }
     .to_string()
+}
+
+fn desktop_lyrics_startup_items() -> Vec<i18n::ChoiceItem<DesktopLyricsStartup>> {
+    vec![
+        i18n::ChoiceItem::key(
+            DesktopLyricsStartup::Off,
+            "settings.desktop_lyrics_on_start.off",
+        ),
+        i18n::ChoiceItem::key(
+            DesktopLyricsStartup::On,
+            "settings.desktop_lyrics_on_start.on",
+        ),
+        i18n::ChoiceItem::key(
+            DesktopLyricsStartup::Remember,
+            "settings.desktop_lyrics_on_start.remember",
+        ),
+    ]
 }
 
 fn close_action_items() -> Vec<i18n::ChoiceItem<CloseAction>> {
@@ -689,6 +706,7 @@ impl AppShell {
                 cx,
             )
         });
+        let desktop_lyrics_startup = stored.desktop_lyrics_startup;
         let theme_choice = stored.theme;
         let tray_theme_choice = stored.tray_theme;
         let load_more_on_scroll = stored.load_more_on_scroll;
@@ -719,6 +737,12 @@ impl AppShell {
         );
         let close_action_select =
             select_choices(close_action_items(), close_preference.index(), window, cx);
+        let desktop_lyrics_startup_select = select_choices(
+            desktop_lyrics_startup_items(),
+            desktop_lyrics_startup.index(),
+            window,
+            cx,
+        );
         let load_more_select = select_choices(
             load_more_items(),
             if load_more_on_scroll { 0 } else { 1 },
@@ -791,6 +815,20 @@ impl AppShell {
                     let action = *value;
                     this.settings_ui.close_preference = action;
                     action.save();
+                    cx.notify();
+                }
+            },
+        );
+
+        let desktop_lyrics_startup_subscription = cx.subscribe(
+            &desktop_lyrics_startup_select,
+            |this,
+             _,
+             event: &SelectEvent<SearchableVec<i18n::ChoiceItem<DesktopLyricsStartup>>>,
+             cx| {
+                if let SelectEvent::Confirm(Some(value)) = event {
+                    this.settings_ui.desktop_lyrics_startup = *value;
+                    this.save_settings();
                     cx.notify();
                 }
             },
@@ -1161,6 +1199,7 @@ impl AppShell {
             router: Router::new(),
             settings_ui: SettingsUiState {
                 settings: saved_booleans,
+                desktop_lyrics_startup,
                 theme_choice,
                 locale_choice,
                 tray_theme_choice,
@@ -1170,6 +1209,7 @@ impl AppShell {
                 tray_theme_select,
                 lyrics_theme_select,
                 close_action_select,
+                desktop_lyrics_startup_select,
                 output_device_select,
                 locale_select,
                 load_more_select,
@@ -1221,6 +1261,7 @@ impl AppShell {
                 tray_theme_subscription,
                 lyrics_theme_subscription,
                 close_action_subscription,
+                desktop_lyrics_startup_subscription,
                 output_device_subscription,
                 transparency_subscription,
                 base_color_subscription,
@@ -4296,6 +4337,7 @@ impl AppShell {
     pub(crate) fn save_settings(&self) {
         StoredSettings {
             booleans: self.settings_ui.settings.clone(),
+            desktop_lyrics_startup: self.settings_ui.desktop_lyrics_startup,
             theme: self.settings_ui.theme_choice,
             locale: self.settings_ui.locale_choice,
             tray_theme: self.settings_ui.tray_theme_choice,

@@ -21,7 +21,7 @@ use gpui::{
 // 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::super::i18n;
 use super::super::metrics as m;
-use super::super::settings_store::{AUTOPLAY_QUEUE_KEY, DESKTOP_LYRICS_ON_START_KEY};
+use super::super::settings_store::AUTOPLAY_QUEUE_KEY;
 use super::super::update;
 use super::super::AppShell;
 use gpui::px;
@@ -135,14 +135,6 @@ impl AppShell {
             self.setting_enabled(AUTOPLAY_QUEUE_KEY),
         )
         .into_any_element();
-        let desktop_lyrics_on_start = toggle(
-            cx,
-            window,
-            DESKTOP_LYRICS_ON_START_KEY,
-            &t!("settings.desktop_lyrics_on_start"),
-            self.setting_enabled(DESKTOP_LYRICS_ON_START_KEY),
-        )
-        .into_any_element();
 
         let theme_select = Select::new(&self.settings_ui.theme_select)
             .id("settings-theme-select")
@@ -156,6 +148,11 @@ impl AppShell {
             .id("settings-close-action-select")
             .w(px(170.0))
             .into_any_element();
+        let desktop_lyrics_on_start_select =
+            Select::new(&self.settings_ui.desktop_lyrics_startup_select)
+                .id("settings-desktop-lyrics-on-start-select")
+                .w(px(170.0))
+                .into_any_element();
         let language_select = Select::new(&self.settings_ui.locale_select)
             .id("settings-language-select")
             .w(px(170.0))
@@ -404,7 +401,7 @@ impl AppShell {
             cx,
             &t!("settings.desktop_lyrics_on_start"),
             &t!("settings.desktop_lyrics_on_start.hint"),
-            desktop_lyrics_on_start,
+            desktop_lyrics_on_start_select,
         )];
         desktop_lyrics_rows.extend(appearance_rows(
             cx,

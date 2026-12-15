@@ -33,6 +33,7 @@ use rust_i18n::t;
 
 use super::close_action::CloseAction;
 use super::i18n;
+use super::settings_store::DesktopLyricsStartup;
 use super::views::search::SearchSong;
 
 /// 高频播放进度：播放中每秒变化约 20 次。
@@ -809,6 +810,7 @@ pub(super) struct UpdateNotice {
 /// 的持久化读写处，这里只保存内存中的当前值。
 pub(super) struct SettingsUiState {
     pub(super) settings: HashMap<&'static str, bool>,
+    pub(super) desktop_lyrics_startup: DesktopLyricsStartup,
     pub(super) theme_choice: ThemeChoice,
     pub(super) locale_choice: i18n::LocaleChoice,
     pub(super) tray_theme_choice: ThemeChoice,
@@ -821,6 +823,8 @@ pub(super) struct SettingsUiState {
         Entity<SelectState<SearchableVec<i18n::ChoiceItem<ThemeChoice>>>>,
     pub(super) close_action_select:
         Entity<SelectState<SearchableVec<i18n::ChoiceItem<CloseAction>>>>,
+    pub(super) desktop_lyrics_startup_select:
+        Entity<SelectState<SearchableVec<i18n::ChoiceItem<DesktopLyricsStartup>>>>,
     pub(super) output_device_select: Entity<SelectState<SearchableVec<i18n::ChoiceItem<String>>>>,
     pub(super) locale_select:
         Entity<SelectState<SearchableVec<i18n::ChoiceItem<i18n::LocaleChoice>>>>,

@@ -1,12 +1,13 @@
 //! 应用偏好持久化：用 XDG 配置目录下的纯文本键值文件，避免引入序列化依赖。
 //!
-//! 关闭行为由 `CloseAction` 单独保存；桌面歌词由 lyrics crate 自己保存。
-//! 这里只负责主窗口设置页里的开关、主题和加载方式。
+//! 关闭行为由 `CloseAction` 单独保存；桌面歌词外观由 lyrics crate 自己保存，
+//! 最近开关状态单独写入独立文件以免与 settings 整文件重写互相覆盖。
+//! 这里负责主窗口设置页里的开关、主题和加载方式。
 
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::i18n::LocaleChoice;
 use super::state::ThemeChoice;
@@ -16,18 +17,52 @@ use reyalpcisum_core::service::dto::AudioQuality;
 // normalize/crossfade/history/clear-history/remember-close 此前既无 UI 也无读取方，
 // 已从持久化中移除；关窗行为仍由 close-action 文件负责。
 pub(super) const AUTOPLAY_QUEUE_KEY: &str = "settings-autoplay-queue";
-pub(super) const DESKTOP_LYRICS_ON_START_KEY: &str = "settings-desktop-lyrics-on-start";
 
-pub(super) const DEFAULT_BOOLEANS: [(&'static str, bool); 5] = [
+pub(super) const DEFAULT_BOOLEANS: [(&'static str, bool); 4] = [
     (AUTOPLAY_QUEUE_KEY, false),
-    (DESKTOP_LYRICS_ON_START_KEY, false),
     ("settings-compact", false),
     ("settings-sidebar-collapsed", false),
     ("settings-smooth-scroll", true),
 ];
 
+/// 启动时桌面歌词的行为：关闭 / 开启 / 跟随上次退出时的状态。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum DesktopLyricsStartup {
+    #[default]
+    Off,
+    On,
+    Remember,
+}
+
+impl DesktopLyricsStartup {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+            Self::Remember => "remember",
+        }
+    }
+
+    pub(super) fn from_str(value: &str) -> Self {
+        match value {
+            "on" => Self::On,
+            "remember" => Self::Remember,
+            _ => Self::Off,
+        }
+    }
+
+    pub(super) fn index(self) -> usize {
+        match self {
+            Self::Off => 0,
+            Self::On => 1,
+            Self::Remember => 2,
+        }
+    }
+}
+
 pub(super) struct StoredSettings {
     pub(super) booleans: HashMap<&'static str, bool>,
+    pub(super) desktop_lyrics_startup: DesktopLyricsStartup,
     pub(super) theme: ThemeChoice,
     pub(super) tray_theme: ThemeChoice,
     pub(super) load_more_on_scroll: bool,
@@ -46,6 +81,7 @@ impl StoredSettings {
     fn default() -> Self {
         Self {
             booleans: DEFAULT_BOOLEANS.iter().copied().collect(),
+            desktop_lyrics_startup: DesktopLyricsStartup::Off,
             theme: ThemeChoice::System,
             tray_theme: ThemeChoice::System,
             load_more_on_scroll: true,
@@ -70,6 +106,10 @@ impl StoredSettings {
                 settings.booleans.insert(*known, value == "1");
             } else {
                 match key {
+                    "desktop-lyrics-on-start" => {
+                        settings.desktop_lyrics_startup =
+                            DesktopLyricsStartup::from_str(value);
+                    }
                     "theme" => settings.theme = theme_from_str(value),
                     "tray-theme" => settings.tray_theme = theme_from_str(value),
                     "load-more" => settings.load_more_on_scroll = value != "button",
@@ -98,6 +138,10 @@ impl StoredSettings {
             .iter()
             .map(|(key, value)| format!("{key}={}", if *value { 1 } else { 0 }))
             .collect();
+        lines.push(format!(
+            "desktop-lyrics-on-start={}",
+            self.desktop_lyrics_startup.as_str()
+        ));
         lines.push(format!("theme={}", theme_str(self.theme)));
         lines.push(format!("tray-theme={}", theme_str(self.tray_theme)));
         lines.push(format!(
@@ -125,13 +169,52 @@ pub(super) fn autoplay_queue_on_start() -> bool {
         .unwrap_or(false)
 }
 
-/// 启动时是否自动开启桌面歌词；默认关闭。
-pub(super) fn desktop_lyrics_on_start() -> bool {
-    StoredSettings::load()
-        .booleans
-        .get(DESKTOP_LYRICS_ON_START_KEY)
-        .copied()
+/// 启动时桌面歌词的模式；默认关闭。
+pub(super) fn desktop_lyrics_startup() -> DesktopLyricsStartup {
+    StoredSettings::load().desktop_lyrics_startup
+}
+
+/// 按启动模式与上次退出状态解析启动时是否开启桌面歌词。
+pub(super) fn resolve_desktop_lyrics_on_start(
+    mode: DesktopLyricsStartup,
+    last_enabled: bool,
+) -> bool {
+    match mode {
+        DesktopLyricsStartup::Off => false,
+        DesktopLyricsStartup::On => true,
+        DesktopLyricsStartup::Remember => last_enabled,
+    }
+}
+
+/// 启动时是否应该开启桌面歌词；读取持久化设置与最近状态。
+pub(super) fn desktop_lyrics_should_start() -> bool {
+    resolve_desktop_lyrics_on_start(desktop_lyrics_startup(), desktop_lyrics_last_enabled())
+}
+
+/// 桌面歌词最近一次开关状态；独立于 settings 文件，避免 UI 整文件重写时覆盖。
+pub(super) fn desktop_lyrics_last_enabled() -> bool {
+    desktop_lyrics_state_file()
+        .map(|path| read_desktop_lyrics_last_enabled(&path))
         .unwrap_or(false)
+}
+
+pub(super) fn save_desktop_lyrics_last_enabled(enabled: bool) {
+    if let Some(path) = desktop_lyrics_state_file() {
+        write_desktop_lyrics_last_enabled(&path, enabled);
+    }
+}
+
+fn read_desktop_lyrics_last_enabled(path: &Path) -> bool {
+    fs::read_to_string(path)
+        .ok()
+        .is_some_and(|text| text.trim() == "1")
+}
+
+fn write_desktop_lyrics_last_enabled(path: &Path, enabled: bool) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(path, if enabled { "1" } else { "0" });
 }
 
 pub(super) fn theme_index(choice: ThemeChoice) -> usize {
@@ -158,11 +241,19 @@ fn theme_from_str(value: &str) -> ThemeChoice {
     }
 }
 
-fn config_file() -> Option<PathBuf> {
+fn config_dir() -> Option<PathBuf> {
     env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .map(|base| base.join("reyalpcisum").join("settings"))
+        .map(|base| base.join("reyalpcisum"))
+}
+
+fn config_file() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join("settings"))
+}
+
+fn desktop_lyrics_state_file() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join("desktop-lyrics-enabled"))
 }
 
 #[cfg(test)]
@@ -178,6 +269,68 @@ mod tests {
     }
 
     #[test]
+    fn desktop_lyrics_startup_values_round_trip() {
+        for mode in [
+            DesktopLyricsStartup::Off,
+            DesktopLyricsStartup::On,
+            DesktopLyricsStartup::Remember,
+        ] {
+            assert_eq!(DesktopLyricsStartup::from_str(mode.as_str()), mode);
+        }
+        assert_eq!(DesktopLyricsStartup::from_str("invalid"), DesktopLyricsStartup::Off);
+        assert_eq!(DesktopLyricsStartup::from_str(""), DesktopLyricsStartup::Off);
+    }
+
+    #[test]
+    fn desktop_lyrics_startup_defaults_to_off() {
+        assert_eq!(DesktopLyricsStartup::default(), DesktopLyricsStartup::Off);
+        assert_eq!(
+            StoredSettings::default().desktop_lyrics_startup,
+            DesktopLyricsStartup::Off
+        );
+    }
+
+    #[test]
+    fn desktop_lyrics_startup_resolution() {
+        for last in [false, true] {
+            assert!(!resolve_desktop_lyrics_on_start(
+                DesktopLyricsStartup::Off,
+                last
+            ));
+            assert!(resolve_desktop_lyrics_on_start(
+                DesktopLyricsStartup::On,
+                last
+            ));
+            assert_eq!(
+                resolve_desktop_lyrics_on_start(DesktopLyricsStartup::Remember, last),
+                last
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_lyrics_last_enabled_round_trips() {
+        let path = std::env::temp_dir().join(format!(
+            "reyalpcisum-lyrics-state-test-{}-{}.txt",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let _ = fs::remove_file(&path);
+        assert!(!read_desktop_lyrics_last_enabled(&path));
+
+        write_desktop_lyrics_last_enabled(&path, true);
+        assert!(read_desktop_lyrics_last_enabled(&path));
+        write_desktop_lyrics_last_enabled(&path, false);
+        assert!(!read_desktop_lyrics_last_enabled(&path));
+
+        fs::write(&path, "garbage").unwrap();
+        assert!(!read_desktop_lyrics_last_enabled(&path));
+        fs::write(&path, "").unwrap();
+        assert!(!read_desktop_lyrics_last_enabled(&path));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn settings_round_trip() {
         let path = std::env::temp_dir().join(format!(
             "reyalpcisum-settings-test-{}.txt",
@@ -185,6 +338,7 @@ mod tests {
         ));
         let original = StoredSettings {
             booleans: DEFAULT_BOOLEANS.iter().copied().collect(),
+            desktop_lyrics_startup: DesktopLyricsStartup::Remember,
             theme: ThemeChoice::Dark,
             tray_theme: ThemeChoice::Light,
             load_more_on_scroll: false,
@@ -196,6 +350,10 @@ mod tests {
         let loaded = StoredSettings::load_from(&path);
         let _ = fs::remove_file(&path);
         assert_eq!(loaded.booleans, original.booleans);
+        assert_eq!(
+            loaded.desktop_lyrics_startup,
+            DesktopLyricsStartup::Remember
+        );
         assert_eq!(loaded.theme, ThemeChoice::Dark);
         assert_eq!(loaded.tray_theme, ThemeChoice::Light);
         assert!(!loaded.load_more_on_scroll);
@@ -219,11 +377,14 @@ mod tests {
     }
 
     #[test]
-    fn desktop_lyrics_on_start_is_disabled_by_default() {
-        let settings = StoredSettings::default();
-        assert_eq!(
-            settings.booleans.get(DESKTOP_LYRICS_ON_START_KEY),
-            Some(&false)
-        );
+    fn invalid_desktop_lyrics_startup_falls_back_to_off() {
+        let path = std::env::temp_dir().join(format!(
+            "reyalpcisum-settings-invalid-test-{}.txt",
+            std::process::id()
+        ));
+        fs::write(&path, "desktop-lyrics-on-start=bogus\n").unwrap();
+        let loaded = StoredSettings::load_from(&path);
+        let _ = fs::remove_file(&path);
+        assert_eq!(loaded.desktop_lyrics_startup, DesktopLyricsStartup::Off);
     }
 }

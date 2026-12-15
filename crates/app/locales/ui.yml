@@ -80,8 +80,17 @@ settings.desktop_lyrics_on_start:
   en: Open on launch
   zh-CN: 启动时自动开启
 settings.desktop_lyrics_on_start.hint:
-  en: Automatically show desktop lyrics when the app starts. Takes effect on the next launch.
-  zh-CN: 应用启动时自动显示桌面歌词；下次启动生效。
+  en: Whether to show desktop lyrics on launch. "Remember last state" restores the state from when the app last exited. Changes take effect on the next launch.
+  zh-CN: 启动时是否显示桌面歌词；「跟随上次退出状态」会在下次启动时恢复上次退出程序时的开关状态。改动下次启动生效。
+settings.desktop_lyrics_on_start.off:
+  en: Off
+  zh-CN: 关闭
+settings.desktop_lyrics_on_start.on:
+  en: On
+  zh-CN: 开启
+settings.desktop_lyrics_on_start.remember:
+  en: Remember last state
+  zh-CN: 跟随上次退出状态
 settings.about:
   en: About
   zh-CN: 关于
