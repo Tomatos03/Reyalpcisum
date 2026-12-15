@@ -19,9 +19,8 @@ use crate::load::{
     end_notice_for_result, offload_request, should_auto_load, visible_after_append,
     LOAD_MORE_THROTTLE,
 };
-use crate::state::{
-    HomeLoadState, NavPage, LIKED_DETAIL_LIMIT, LIKED_DETAIL_PAGE, LIST_PAGE_STEP,
-};
+use crate::state::{HomeLoadState, NavPage, LIKED_DETAIL_LIMIT, LIKED_DETAIL_PAGE, LIST_PAGE_STEP};
+use gpui::px;
 use reyalpcisum_core::library::model::Song;
 use reyalpcisum_core::service::catalog::{
     ordered_liked_song_ids_from, UserPlaylistRequest, UserRequest,
@@ -29,7 +28,6 @@ use reyalpcisum_core::service::catalog::{
 use reyalpcisum_core::service::dto::PlaylistDetailRequest;
 use reyalpcisum_core::service::music::ServiceError;
 use std::time::{Duration, Instant};
-use gpui::px;
 
 use crate::component::*;
 
@@ -204,8 +202,6 @@ impl AppShell {
             .child(list)
     }
 }
-
-
 
 impl AppShell {
     /// 喜欢成员集合：只取 `likelist` 的 ID，心形、托盘与收藏计数只依赖它。

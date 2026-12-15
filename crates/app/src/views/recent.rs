@@ -16,12 +16,12 @@ use super::super::metrics as m;
 use super::super::state::ArtistRef;
 use super::super::{AppShell, SongListSource};
 use crate::load::offload_request;
-use reyalpcisum_core::library::model::Song;
 use crate::state::{
     AuthState, HomeLoadState, HOME_RECENT_LIMIT, LIBRARY_SONG_LIMIT, LIST_PAGE_STEP,
 };
-use reyalpcisum_core::service::music::ServiceError;
 use gpui::px;
+use reyalpcisum_core::library::model::Song;
+use reyalpcisum_core::service::music::ServiceError;
 
 use crate::component::*;
 
@@ -310,8 +310,6 @@ impl AppShell {
             .into_any_element()
     }
 }
-
-
 
 impl AppShell {
     /// 曲目页数据：最近播放来自真实接口，未登录时保持空状态。

@@ -542,8 +542,6 @@ impl AppShell {
     }
 }
 
-
-
 impl AppShell {
     /// 首页用户资料在 tokio 运行时请求；最近播放与收藏专辑复用列表页的
     /// 200 条结果（首页只截取前几条），避免同一接口在启动时请求两遍。
@@ -663,8 +661,8 @@ impl AppShell {
                         this.maybe_load_liked_details(cx);
                         // 冷启动时详情可能先于歌单列表加载，此时要用刚解析出的红心 ID 重拉，
                         // 否则该入口会停留在未重排的 trackIds 之外的顺序。
-                        let showing_favorite =
-                            favorite_id.is_some() && this.router.current().playlist_id() == favorite_id;
+                        let showing_favorite = favorite_id.is_some()
+                            && this.router.current().playlist_id() == favorite_id;
                         if this.router.page() == NavPage::Playlist
                             && ((favorite_changed && showing_favorite)
                                 || matches!(this.playlist_detail.detail_state, HomeLoadState::Idle))

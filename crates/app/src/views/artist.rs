@@ -688,8 +688,9 @@ impl AppShell {
                             detail.name = this.router.current().artist_name().to_string();
                         }
                         if detail.avatar_url.as_deref().unwrap_or_default().is_empty() {
-                            detail.avatar_url = Some(this.router.current().artist_avatar().to_string())
-                                .filter(|url| !url.is_empty());
+                            detail.avatar_url =
+                                Some(this.router.current().artist_avatar().to_string())
+                                    .filter(|url| !url.is_empty());
                         }
                         this.artist.meta = detail;
                         this.artist.meta_state = HomeLoadState::Ready;

@@ -32,8 +32,7 @@ use super::volume::{ratio_from_y, VolumeDragSource, VolumeState};
 use super::{
     metrics,
     state::{
-        favorite_for, format_duration, ArtistRef, HeartbeatState, ProgressState, SharedState,
-        View,
+        favorite_for, format_duration, ArtistRef, HeartbeatState, ProgressState, SharedState, View,
     },
     window_rounding,
 };

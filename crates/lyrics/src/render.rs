@@ -583,24 +583,19 @@ impl PaintKey {
         {
             return false;
         }
-        let active = match self.active_slot {
-            OsdSlot::First => 0,
-            OsdSlot::Second => 1,
-        };
-        for (index, (current, previous)) in self.lines.iter().zip(previous.lines.iter()).enumerate()
-        {
+        for (current, previous) in self.lines.iter().zip(previous.lines.iter()) {
             match (current, previous) {
                 (None, None) => {}
                 (Some(current), Some(previous)) => {
-                    // 文本 / 字号 / 字重 / 截断状态必须一致；活跃行允许进度不同。
+                    // 文本 / 字号 / 字重 / 截断状态必须一致。进度字段（current_len /
+                    // cut_px / fill_cover / partial_full）只影响活跃行的分色与字内
+                    // 填充；非活跃行当前与待唱同用基础色，进度变化不改变像素。
+                    // 因此任意槽位的进度推进都允许只更新活跃行条带。
                     if current.text != previous.text
                         || current.font_bits != previous.font_bits
                         || current.weight != previous.weight
                         || current.ellipsis != previous.ellipsis
                     {
-                        return false;
-                    }
-                    if index != active && current != previous {
                         return false;
                     }
                 }
@@ -5946,11 +5941,19 @@ mod tests {
         let current = renderer.paint_key(&frame, false);
         assert!(current.only_active_line_changed(&previous));
 
-        // 非活跃行变化 → 必须整卡。
+        // 非活跃行文本变化 → 必须整卡。
         let mut changed_next = frame.clone();
         changed_next.second.as_mut().unwrap().pending = "另一行".to_string();
         let next_key = renderer.paint_key(&changed_next, false);
         assert!(!next_key.only_active_line_changed(&current));
+
+        // 非活跃行只有进度推进（文本不变）→ 像素不变，仍只更新活跃行。
+        let mut progressed_next = frame.clone();
+        progressed_next.second.as_mut().unwrap().current = "下".to_string();
+        progressed_next.second.as_mut().unwrap().pending = "一行".to_string();
+        progressed_next.second.as_mut().unwrap().partial = 0.3;
+        let progressed_key = renderer.paint_key(&progressed_next, false);
+        assert!(progressed_key.only_active_line_changed(&current));
 
         // 活跃行整行文本变化 → 必须整卡。
         let mut changed_active = frame.clone();

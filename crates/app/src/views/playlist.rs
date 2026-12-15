@@ -840,7 +840,6 @@ impl AppShell {
         });
     }
 
-
     /// 还有未展开的曲目且没有并发请求时才允许推进游标。
     pub(crate) fn playlist_can_advance(&self) -> bool {
         self.router.page() == NavPage::Playlist

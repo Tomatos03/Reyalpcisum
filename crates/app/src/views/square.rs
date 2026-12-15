@@ -12,9 +12,9 @@ use gpui::{div, Context, ElementId, IntoElement, ParentElement as _, Styled as _
 use super::super::metrics as m;
 use gpui::px;
 
-use super::discover::discover_request;
 use super::super::state::SquareTab;
 use super::super::AppShell;
+use super::discover::discover_request;
 use crate::load::offload_request;
 use crate::runtime;
 use crate::state::HomeLoadState;

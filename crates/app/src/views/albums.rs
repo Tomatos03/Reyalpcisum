@@ -26,11 +26,9 @@ use super::super::metrics as m;
 use super::super::state::{ArtistRef, LazySection};
 use super::super::AppShell;
 use crate::load::offload_request;
-use crate::state::{
-    AuthState, HomeLoadState, HOME_ALBUM_LIMIT, LIBRARY_ALBUM_LIMIT,
-};
-use reyalpcisum_core::service::music::ServiceError;
+use crate::state::{AuthState, HomeLoadState, HOME_ALBUM_LIMIT, LIBRARY_ALBUM_LIMIT};
 use gpui::px;
+use reyalpcisum_core::service::music::ServiceError;
 
 use crate::component::*;
 
@@ -762,8 +760,6 @@ impl AppShell {
         related
     }
 }
-
-
 
 impl AppShell {
     /// 专辑页数据：已收藏专辑的完整列表。

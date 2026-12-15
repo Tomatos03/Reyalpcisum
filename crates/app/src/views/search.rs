@@ -28,9 +28,9 @@ use reyalpcisum_core::service::dto::{
 use reyalpcisum_core::service::dto::{SearchRequest, SearchType};
 use reyalpcisum_core::service::music::ServiceError;
 
+use crate::image_cache::BoundedImageCache;
 use crate::load::{end_notice_for_result, should_auto_load, LOAD_MORE_THROTTLE};
 use crate::runtime;
-use crate::image_cache::BoundedImageCache;
 
 // 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::super::metrics as m;
@@ -39,12 +39,12 @@ use super::super::state::{
     format_duration, ArtistRef, CollectionKind, FollowTarget, SearchFilter, UserRef,
 };
 use super::super::AppShell;
-use gpui::Task;
 use crate::state::{
     NavPage, SearchStatus, SEARCH_PAGE_ALBUMS, SEARCH_PAGE_ARTISTS, SEARCH_PAGE_PLAYLISTS,
     SEARCH_PAGE_SONGS, SEARCH_PAGE_USERS,
 };
 use gpui::px;
+use gpui::Task;
 
 use crate::component::*;
 use crate::component::{FollowState, ProfileCard};

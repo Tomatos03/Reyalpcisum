@@ -267,9 +267,7 @@ fn run_ui(launch: process::ui::Launch) {
 
             if launch.open_settings {
                 let _ = handle.update(cx, |_root, _window, cx| {
-                    view.update(cx, |view, cx| {
-                        view.push_view(state::View::Profile, cx)
-                    })
+                    view.update(cx, |view, cx| view.push_view(state::View::Profile, cx))
                 });
             }
         });

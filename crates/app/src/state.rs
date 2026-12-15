@@ -32,8 +32,8 @@ use reyalpcisum_desktop_lyrics::{project, OsdFrame, OsdMode};
 use rust_i18n::t;
 
 use super::close_action::CloseAction;
-use super::views::search::SearchSong;
 use super::i18n;
+use super::views::search::SearchSong;
 
 /// 高频播放进度：播放中每秒变化约 20 次。
 ///
@@ -349,7 +349,8 @@ impl View {
     }
 
     pub(super) fn playlist_name(&self) -> &str {
-        self.playlist().map_or("", |collection| collection.name.as_str())
+        self.playlist()
+            .map_or("", |collection| collection.name.as_str())
     }
 
     pub(super) fn artist(&self) -> Option<&ArtistRef> {

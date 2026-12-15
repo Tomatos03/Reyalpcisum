@@ -132,12 +132,7 @@ impl AppShell {
     /// revision 仍有效时写入二维码状态；状态未变化时不触发重绘。
     ///
     /// 返回 `false` 表示这次异步结果已被新的登录流程取代。
-    fn set_qr_status(
-        &mut self,
-        revision: u64,
-        status: QrStatus,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    fn set_qr_status(&mut self, revision: u64, status: QrStatus, cx: &mut Context<Self>) -> bool {
         if self.auth.login_revision != revision {
             return false;
         }

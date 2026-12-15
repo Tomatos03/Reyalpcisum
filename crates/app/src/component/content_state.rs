@@ -12,12 +12,12 @@ use gpui::{
 
 use super::super::metrics as m;
 use super::super::AppShell;
-use crate::state::HomeLoadState;
 use super::button::link_button;
 use super::cover_card::CoverTextLayout;
 use super::media::symbol_square;
 use super::song_table::{song_cover_size, song_row_height};
 use super::text::{note_text, section_heading};
+use crate::state::HomeLoadState;
 use gpui::px;
 
 pub(crate) enum ContentSkeleton {

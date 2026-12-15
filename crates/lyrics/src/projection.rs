@@ -85,13 +85,13 @@ fn project_with_mode(
     mode: u8,
     two_line_style: u8,
 ) -> Projection {
-    let Some(active) = lines.iter().rposition(|line| line.time <= position) else {
+    let Some(fallback_active) = lines.iter().rposition(|line| line.time <= position) else {
         return Projection::default();
     };
 
     if mode == 1 {
         return Projection {
-            first: project_line(lines, position, active),
+            first: project_line(lines, position, fallback_active),
             second: None,
             active_slot: OsdSlot::First,
             scroll_two_line: None,
@@ -99,12 +99,12 @@ fn project_with_mode(
     }
 
     if mode == 0 && two_line_style == crate::config::TWO_LINE_STYLE_SCROLL {
-        let active_line = project_line(lines, position, active);
+        let active_line = project_line(lines, position, fallback_active);
         let view = ScrollTwoLineView {
             active: active_line.clone(),
-            next: lines.get(active + 1).map(|line| line.text.clone()),
-            active_index: active,
-            active_time: lines[active].time,
+            next: lines.get(fallback_active + 1).map(|line| line.text.clone()),
+            active_index: fallback_active,
+            active_time: lines[fallback_active].time,
         };
         return Projection {
             first: active_line,
@@ -113,6 +113,10 @@ fn project_with_mode(
             scroll_two_line: Some(view),
         };
     }
+
+    // 交错双行：当前行必须完成填充后才让下一行接管活跃状态，
+    // 即使下一行开始时间与当前行最后一个字符的时间段重叠。
+    let active = alternate_active_index(lines, position).unwrap_or(fallback_active);
 
     if active % 2 == 0 {
         Projection {
@@ -134,6 +138,50 @@ fn project_with_mode(
             scroll_two_line: None,
         }
     }
+}
+
+/// 交错双行的活跃行下标：按时间顺序逐行推进，但当前行在自己的填充完成之前
+/// 不得被下一行替换。
+///
+/// 普通行（没有逐字时间）在下一行开始时间恰好填满；带逐字时间的行以最后一个
+/// 字符时间段结束时刻为准。切换时刻取 `max(下一行开始时间, 当前行完成时间)`，
+/// 因此提前开始的下一行会等待当前行填充完成，而间隔中的当前行保持活跃。
+fn alternate_active_index(lines: &[TimelineLine], position: Duration) -> Option<usize> {
+    let mut active = None;
+    for (index, line) in lines.iter().enumerate() {
+        if line.time > position {
+            break;
+        }
+        active = Some(index);
+        let Some(next) = lines.get(index + 1) else {
+            break;
+        };
+        let switch_at = next.time.max(line_complete_at(lines, index));
+        if position < switch_at {
+            break;
+        }
+    }
+    active
+}
+
+/// 一行歌词完成填充的时刻。
+///
+/// 有逐字时间时取所有字符时间段的最晚结束时间；没有逐字时间时沿用行级线性
+/// 推进规则，在下一行开始时间填满（末行没有下一行，不再发生切换）。
+fn line_complete_at(lines: &[TimelineLine], index: usize) -> Duration {
+    let line = &lines[index];
+    if let Some(end) = line
+        .chars
+        .iter()
+        .map(|ch| ch.start.saturating_add(ch.duration))
+        .max()
+    {
+        return end;
+    }
+    lines
+        .get(index + 1)
+        .map(|next| next.time)
+        .unwrap_or_else(|| line.time.saturating_add(Duration::from_secs(2)))
 }
 
 /// 按真实字符时间计算填充进度，语义与核心库的 `LyricLine::progress_at` 一致。
@@ -641,6 +689,284 @@ mod tests {
         assert_eq!(
             char_progress(&[], lines[0].text.len(), Duration::ZERO),
             (0, 0.0)
+        );
+    }
+
+    /// 按「每字一个时间段」构造带逐字时间的歌词行。
+    fn yrc_line(time_ms: u64, text: &str, timings: &[(u64, u64)]) -> TimelineLine {
+        let chars: Vec<TimelineChar> = text
+            .chars()
+            .zip(timings.iter())
+            .map(|(ch, (start_ms, duration_ms))| TimelineChar {
+                start: Duration::from_millis(*start_ms),
+                duration: Duration::from_millis(*duration_ms),
+                len: ch.len_utf8(),
+            })
+            .collect();
+        assert_eq!(chars.len(), text.chars().count());
+        TimelineLine {
+            time: Duration::from_millis(time_ms),
+            text: text.to_string(),
+            chars,
+        }
+    }
+
+    #[test]
+    fn alternate_holds_current_line_until_last_char_finishes_overlapping_next() {
+        // 第 0 行：0-2000ms 唱完；第 1 行在 500ms 就提前开始；第 2 行在 3000ms。
+        let lines = vec![
+            yrc_line(0, "甲乙", &[(0, 1_000), (1_000, 1_000)]),
+            yrc_line(500, "丙丁", &[(500, 500), (1_000, 500)]),
+            yrc_line(3_000, "戊己", &[(3_000, 500), (3_500, 500)]),
+        ];
+
+        for ms in [0, 500, 1_000, 1_500, 1_999] {
+            let projection = project_with_mode(&lines, Duration::from_millis(ms), 0, 0);
+            assert_eq!(projection.active_slot, OsdSlot::First, "{ms}ms");
+            assert_eq!(text_of(projection.active_line()), "甲乙", "{ms}ms");
+            assert_eq!(
+                projection.second.as_ref().map(text_of).as_deref(),
+                Some("丙丁"),
+                "{ms}ms"
+            );
+        }
+
+        // 第 0 行在 2000ms 完整填充后，才切换为第 1 行右下活跃、第 2 行左上待唱。
+        let switched = project_with_mode(&lines, Duration::from_millis(2_000), 0, 0);
+        assert_eq!(switched.active_slot, OsdSlot::Second);
+        assert_eq!(text_of(switched.active_line()), "丙丁");
+        assert_eq!(text_of(&switched.first), "戊己");
+        // 第 1 行在 500-1500ms 已经唱完，切换时保持完成态。
+        assert!(switched.second.as_ref().unwrap().pending.is_empty());
+
+        // 第 2 行在 3000ms 成为左上活跃行；第 1 行不被提前提升到左上。
+        let third = project_with_mode(&lines, Duration::from_millis(3_000), 0, 0);
+        assert_eq!(third.active_slot, OsdSlot::First);
+        assert_eq!(text_of(&third.first), "戊己");
+        assert!(third.second.is_none());
+    }
+
+    #[test]
+    fn alternate_slots_strictly_alternate_across_six_lines() {
+        let lines: Vec<TimelineLine> = (0..6)
+            .map(|index| TimelineLine {
+                time: Duration::from_secs(index),
+                text: format!("第{index}行"),
+                chars: Vec::new(),
+            })
+            .collect();
+
+        let mut slots = Vec::new();
+        for index in 0..6usize {
+            let projection = project_with_mode(
+                &lines,
+                Duration::from_millis(index as u64 * 1_000 + 500),
+                0,
+                0,
+            );
+            let expected_slot = if index % 2 == 0 {
+                OsdSlot::First
+            } else {
+                OsdSlot::Second
+            };
+            assert_eq!(projection.active_slot, expected_slot, "line {index}");
+            assert_eq!(text_of(projection.active_line()), format!("第{index}行"));
+            if lines.get(index + 1).is_some() {
+                let next_text = format!("第{}行", index + 1);
+                match expected_slot {
+                    OsdSlot::First => {
+                        assert_eq!(
+                            projection.second.as_ref().map(text_of).as_deref(),
+                            Some(next_text.as_str())
+                        );
+                    }
+                    OsdSlot::Second => {
+                        assert_eq!(text_of(&projection.first), next_text);
+                    }
+                }
+            }
+            slots.push(projection.active_slot);
+        }
+        assert_eq!(
+            slots,
+            [
+                OsdSlot::First,
+                OsdSlot::Second,
+                OsdSlot::First,
+                OsdSlot::Second,
+                OsdSlot::First,
+                OsdSlot::Second,
+            ]
+        );
+    }
+
+    #[test]
+    fn alternate_seek_reprojects_line_progress_and_slot() {
+        let lines = vec![
+            yrc_line(0, "甲乙", &[(0, 1_000), (1_000, 500)]),
+            yrc_line(100, "丙", &[(100, 500)]),
+            yrc_line(2_000, "丁戊", &[(2_000, 1_000), (3_000, 1_000)]),
+        ];
+
+        // 向后 seek 到第 0 行内部：仍停在第 0 行左上，进度随位置变化。
+        let back = project_with_mode(&lines, Duration::from_millis(500), 0, 0);
+        assert_eq!(back.active_slot, OsdSlot::First);
+        assert_eq!(text_of(back.active_line()), "甲乙");
+        assert_eq!(back.active_line().current, "");
+        assert!((back.active_line().partial - 0.5).abs() < 1e-3);
+
+        // 向前 seek 到第 0 行完成、第 1 行也已完成且第 2 行尚未开始：
+        // 保持第 1 行为活跃，不提前切到第 2 行。
+        let held = project_with_mode(&lines, Duration::from_millis(1_800), 0, 0);
+        assert_eq!(held.active_slot, OsdSlot::Second);
+        assert_eq!(text_of(held.active_line()), "丙");
+        assert_eq!(text_of(&held.first), "丁戊");
+
+        // 再向前 seek 到第 2 行开始后：立即定位到第 2 行左上。
+        let forward = project_with_mode(&lines, Duration::from_millis(2_500), 0, 0);
+        assert_eq!(forward.active_slot, OsdSlot::First);
+        assert_eq!(text_of(&forward.first), "丁戊");
+        assert!(forward.first.current.is_empty());
+        assert!(forward.second.is_none());
+    }
+
+    #[test]
+    fn alternate_handles_same_time_lines_without_double_active() {
+        // 两行同时开始且都带逐字时间：按顺序逐行激活，任一时刻只有一个活跃槽位。
+        let lines = vec![
+            yrc_line(1_000, "第一", &[(1_000, 500), (1_500, 500)]),
+            yrc_line(1_000, "第二", &[(1_000, 500), (1_500, 500)]),
+        ];
+        let first = project_with_mode(&lines, Duration::from_millis(1_200), 0, 0);
+        assert_eq!(first.active_slot, OsdSlot::First);
+        assert_eq!(text_of(first.active_line()), "第一");
+        assert_eq!(first.second.as_ref().map(text_of).as_deref(), Some("第二"));
+
+        let second = project_with_mode(&lines, Duration::from_millis(2_000), 0, 0);
+        assert_eq!(second.active_slot, OsdSlot::Second);
+        assert_eq!(text_of(second.active_line()), "第二");
+        assert!(second.first.current.is_empty() && second.first.pending.is_empty());
+    }
+
+    #[test]
+    fn alternate_single_line_and_last_line_do_not_panic() {
+        let single = vec![TimelineLine {
+            time: Duration::ZERO,
+            text: "只有一行".to_string(),
+            chars: Vec::new(),
+        }];
+        let projection = project_with_mode(&single, Duration::from_secs(10), 0, 0);
+        assert_eq!(projection.active_slot, OsdSlot::First);
+        assert_eq!(text_of(&projection.first), "只有一行");
+        assert!(projection.second.is_none());
+
+        // 奇数行作为末行：右下活跃，左上留空。
+        let odd_last = timeline(&["第一行", "第二行"]);
+        let projection = project_with_mode(&odd_last, Duration::from_millis(1_500), 0, 0);
+        assert_eq!(projection.active_slot, OsdSlot::Second);
+        assert_eq!(text_of(projection.active_line()), "第二行");
+        assert!(projection.first.current.is_empty() && projection.first.pending.is_empty());
+    }
+
+    #[test]
+    fn alternate_without_yrc_keeps_linear_progress_until_next_line_time() {
+        let lines = four_chars();
+        let before = project_with_mode(&lines, Duration::from_millis(3_999), 0, 0);
+        assert_eq!(before.active_slot, OsdSlot::First);
+        assert_eq!(text_of(&before.first), "国国国国");
+        assert_eq!(before.first.current, "国国国");
+        assert_eq!(before.first.pending, "国");
+        assert!((before.first.partial - 0.999).abs() < 1e-3);
+
+        let after = project_with_mode(&lines, Duration::from_millis(4_000), 0, 0);
+        assert_eq!(after.active_slot, OsdSlot::Second);
+        assert_eq!(text_of(after.active_line()), "下一行");
+        assert!(after.first.current.is_empty() && after.first.pending.is_empty());
+    }
+
+    #[test]
+    fn single_and_scroll_modes_keep_their_existing_active_selection() {
+        // 单行 / 滚动模式仍按「不晚于当前位置的最后一行」选择活跃行，
+        // 不被交错模式的完成保持规则改变。
+        let lines = vec![
+            yrc_line(0, "甲乙", &[(0, 1_000), (1_000, 1_000)]),
+            yrc_line(500, "丙丁", &[(500, 500), (1_000, 500)]),
+        ];
+
+        let single = project_with_mode(&lines, Duration::from_millis(600), 1, 0);
+        assert_eq!(text_of(&single.first), "丙丁");
+
+        let scroll = project_with_mode(&lines, Duration::from_millis(600), 0, 1);
+        let view = scroll.scroll_two_line.expect("滚动视图");
+        assert_eq!(text_of(&view.active), "丙丁");
+        assert_eq!(view.active_index, 1);
+    }
+
+    #[test]
+    fn alternate_continuous_frames_never_switch_before_completion() {
+        let lines = vec![
+            yrc_line(0, "甲乙", &[(0, 800), (800, 1_200)]),
+            yrc_line(300, "丙丁", &[(300, 1_000), (1_300, 1_000)]),
+            yrc_line(2_000, "戊己", &[(2_000, 700), (2_700, 700)]),
+            yrc_line(3_200, "庚辛", &[(3_200, 500), (3_700, 500)]),
+        ];
+
+        let mut last_active: Option<usize> = None;
+        let mut transitions = Vec::new();
+        for ms in (0..4_200).step_by(10) {
+            let projection = project_with_mode(&lines, Duration::from_millis(ms), 0, 0);
+            let active = text_of(projection.active_line());
+            let slot = projection.active_slot;
+            let active_index = lines
+                .iter()
+                .position(|line| line.text == active)
+                .expect("活跃行来自时间轴");
+            // 槽位与行下标奇偶严格一致。
+            assert_eq!(
+                slot,
+                if active_index % 2 == 0 {
+                    OsdSlot::First
+                } else {
+                    OsdSlot::Second
+                },
+                "{ms}ms active={active}"
+            );
+            if last_active != Some(active_index) {
+                if let Some(previous) = last_active {
+                    assert_eq!(active_index, previous + 1, "{ms}ms 不得跨行跳转");
+                }
+                transitions.push((ms, active_index, slot));
+                last_active = Some(active_index);
+            }
+            // 当前行尚未结束前，不能提前提升到下一行。
+            if let Some(index) = lines.iter().position(|line| line.text == active) {
+                let complete = lines[index]
+                    .chars
+                    .iter()
+                    .map(|ch| ch.start + ch.duration)
+                    .max()
+                    .unwrap();
+                let next_time = lines.get(index + 1).map(|line| line.time);
+                if let Some(next_time) = next_time {
+                    let switch_at = next_time.max(complete);
+                    if Duration::from_millis(ms) < switch_at {
+                        let next_active = lines.get(index + 1).map(|line| line.text.as_str());
+                        assert_ne!(Some(active.as_str()), next_active, "{ms}ms 提前切换");
+                    }
+                }
+            }
+        }
+
+        let sequence: Vec<(u64, usize, OsdSlot)> = transitions;
+        assert_eq!(
+            sequence,
+            vec![
+                (0, 0, OsdSlot::First),
+                (2_000, 1, OsdSlot::Second),
+                (2_300, 2, OsdSlot::First),
+                (3_400, 3, OsdSlot::Second),
+            ],
+            "应恰好按 0→1→2→3 依次切换且槽位交替"
         );
     }
 }

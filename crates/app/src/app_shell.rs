@@ -10,8 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::{
     close_action, component, dialog, format, host, i18n, image_cache, immersive, metrics, mv, perf,
-    player, presentation, settings_store, smooth_scroll, state, theme, update,
-    window_rounding,
+    player, presentation, settings_store, smooth_scroll, state, theme, update, window_rounding,
 };
 
 use gpui::base::{
@@ -57,20 +56,19 @@ use self::image_cache::BoundedImageCache;
 use self::presentation::SongRowCache;
 use gpui::px;
 
-use close_action::CloseAction;
-use host::AppHost;
 use crate::load::{
     near_bottom, offload_request, should_auto_load, LOAD_MORE_THRESHOLD, LOAD_MORE_THROTTLE,
 };
 use crate::navigation::Router;
+use close_action::CloseAction;
+use host::AppHost;
 use settings_store::{theme_index, StoredSettings};
 use state::{
     favorite_for, AlbumDetailState, ArtistDetailState, ArtistRef, ArtistTab, AuthSession,
-    AuthState, CatalogState, CollectionKind, CollectionRef, DiscoverState,
-    FollowTarget, HeartbeatSession, HeartbeatState, HomeLoadState, HomeState, LazySection,
-    LibraryState, LikedState, LoginTab, NavPage, PlaylistDetailState, ProgressState, QrStatus,
-    ScrollHandles, SearchFilter, SearchState, SearchStatus, SettingsUiState, SharedState,
-    SquareState, Tasks,
+    AuthState, CatalogState, CollectionKind, CollectionRef, DiscoverState, FollowTarget,
+    HeartbeatSession, HeartbeatState, HomeLoadState, HomeState, LazySection, LibraryState,
+    LikedState, LoginTab, NavPage, PlaylistDetailState, ProgressState, QrStatus, ScrollHandles,
+    SearchFilter, SearchState, SearchStatus, SettingsUiState, SharedState, SquareState, Tasks,
     ThemeChoice, ToastState, UpdateNotice, UserDetailState, UserRef, UserTab, View,
     LIBRARY_SONG_LIMIT, LIST_PAGE_STEP,
 };
@@ -2291,7 +2289,8 @@ impl AppShell {
                         }
                         if this.catalog.favorite_playlist_id.is_some()
                             && this.router.page() == NavPage::Playlist
-                            && this.router.current().playlist_id() == this.catalog.favorite_playlist_id
+                            && this.router.current().playlist_id()
+                                == this.catalog.favorite_playlist_id
                         {
                             this.load_playlist(cx);
                         }
@@ -2606,9 +2605,7 @@ impl AppShell {
             View::PlaylistSquare if matches!(self.square.state, HomeLoadState::Idle) => {
                 self.load_square(cx);
             }
-            View::RecentlyPlayed
-                if matches!(self.library.songs_state, HomeLoadState::Idle) =>
-            {
+            View::RecentlyPlayed if matches!(self.library.songs_state, HomeLoadState::Idle) => {
                 self.load_library(cx);
             }
             _ => {}
@@ -2945,7 +2942,9 @@ impl AppShell {
         let Some(id) = self.router.current().playlist_id() else {
             return;
         };
-        if self.router.current().playlist_kind() != CollectionKind::Playlist || !self.is_own_playlist(id) {
+        if self.router.current().playlist_kind() != CollectionKind::Playlist
+            || !self.is_own_playlist(id)
+        {
             return;
         }
         let name = self.router.current().playlist_name().to_string();
@@ -3659,7 +3658,9 @@ impl AppShell {
         self.description_dialog = match self.router.page() {
             NavPage::Artist => DescriptionDialog::Artist,
             NavPage::User => DescriptionDialog::User,
-            _ if self.router.current().playlist_kind() == CollectionKind::Album => DescriptionDialog::Album,
+            _ if self.router.current().playlist_kind() == CollectionKind::Album => {
+                DescriptionDialog::Album
+            }
             _ => DescriptionDialog::Playlist,
         };
         cx.notify();
@@ -4888,7 +4889,6 @@ mod playlist_dialog_tests {
         );
         assert!(playlist_tag_list("").is_empty());
     }
-
 }
 
 pub(crate) fn restored_service() -> MusicService {

@@ -2,6 +2,7 @@
 //!
 //! 网络错误与 API 业务错误都转成 `ServiceError`，由 UI 决定如何显示。
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -438,24 +439,20 @@ impl MusicService {
         Ok(())
     }
 
-    /// 获取歌词并解析为领域 `Lyric`。优先使用逐字 `yrc`，没有可用字符级
-    /// 行时回退到行级 `lrc`；两者都没有时返回空的 `Lyric`。
+    /// 获取歌词并解析为领域 `Lyric`。逐字 `yrc` 作为主时间轴，`lrc` 只补齐
+    /// YRC 缺少的时间点；没有可用字符级 YRC 时整体回退到行级 LRC。
     pub async fn lyric(&self, request: &LyricRequest) -> Result<Lyric, ServiceError> {
         let response = Self::request(self.api().lyric_new(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
 
         let payload: LyricResponse = decode(response.body)?;
+        let lrc_lines = parse_lrc(&payload.lrc.lyric);
         let yrc_lines = payload
             .yrc
             .as_ref()
             .map(|yrc| parse_yrc(&yrc.lyric))
             .unwrap_or_default();
-        let lines = if yrc_lines.iter().any(|line| !line.chars().is_empty()) {
-            yrc_lines
-        } else {
-            parse_lrc(&payload.lrc.lyric)
-        };
-        Ok(Lyric::new(lines))
+        Ok(Lyric::new(merge_lyrics(yrc_lines, lrc_lines)))
     }
 
     /// 获取歌单详情，按 `trackIds` 映射为领域 `Playlist`，并保留头部元数据。
@@ -780,6 +777,114 @@ fn parse_lrc(source: &str) -> Vec<LyricLine> {
     lines
 }
 
+/// 以 YRC 为主时间轴，用 LRC 补齐缺失时间点。
+///
+/// YRC 与 LRC 常来自不同时间戳精度，同一行歌词的起始时间可能相差数百毫秒到
+/// 数秒，不能用时间点精确相等判断重复。这里先按「同一时间点」与「去掉空白后
+/// 的文本」一对一匹配重复行，再用已匹配行的中位时间差作为整体偏移，丢弃偏移
+/// 对齐后仍与 YRC 行高度重合的 LRC 行（容忍个别歌词文本的转录差异）；只有确实
+/// 找不到对应 YRC 的 LRC 行才会补进时间轴。YRC 没有任何字符级行时整体回退到
+/// LRC。结果由 `Lyric::new` 统一排序。
+fn merge_lyrics(yrc: Vec<LyricLine>, lrc: Vec<LyricLine>) -> Vec<LyricLine> {
+    if yrc.is_empty() || yrc.iter().all(|line| line.chars().is_empty()) {
+        return lrc;
+    }
+
+    /// 偏移对齐后的同一行歌词允许的最大时间误差：覆盖 LRC 与 YRC 的细小抖动，
+    /// 同时避免误吞相邻的独立歌词行。
+    const ALIGN_TOLERANCE: Duration = Duration::from_millis(500);
+
+    let yrc_times: HashSet<Duration> = yrc.iter().map(LyricLine::time).collect();
+    let mut yrc_by_text: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, line) in yrc.iter().enumerate() {
+        yrc_by_text
+            .entry(normalize_lyric_text(line.text()))
+            .or_default()
+            .push(index);
+    }
+    let candidates: Vec<(LyricLine, String)> = lrc
+        .into_iter()
+        .filter(|line| !yrc_times.contains(&line.time()))
+        .map(|line| {
+            let normalized = normalize_lyric_text(line.text());
+            (line, normalized)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return yrc;
+    }
+
+    // 相同文本的候选对按时间差从近到远匹配，保证重复副歌不会被靠前的 LRC 行
+    // 抢走本应属于后面那一次出现的位置。
+    let mut pairs = Vec::new();
+    for (lrc_index, (line, normalized)) in candidates.iter().enumerate() {
+        let Some(indices) = yrc_by_text.get(normalized) else {
+            continue;
+        };
+        for &yrc_index in indices {
+            pairs.push((
+                line.time().abs_diff(yrc[yrc_index].time()),
+                yrc_index,
+                lrc_index,
+            ));
+        }
+    }
+    pairs.sort_unstable_by_key(|&(distance, _, _)| distance);
+
+    let mut consumed = vec![false; yrc.len()];
+    let mut matched_lrc = vec![false; candidates.len()];
+    let mut offset_samples = Vec::new();
+    for (_, yrc_index, lrc_index) in pairs {
+        if consumed[yrc_index] || matched_lrc[lrc_index] {
+            continue;
+        }
+        consumed[yrc_index] = true;
+        matched_lrc[lrc_index] = true;
+        let offset = yrc[yrc_index].time().as_nanos() as i128
+            - candidates[lrc_index].0.time().as_nanos() as i128;
+        offset_samples.push(offset);
+    }
+    offset_samples.sort_unstable();
+    let offset_ns = offset_samples
+        .get(offset_samples.len() / 2)
+        .copied()
+        .unwrap_or(0);
+
+    let tolerance_ns = ALIGN_TOLERANCE.as_nanos();
+    let mut extra = Vec::new();
+    for (lrc_index, (line, _)) in candidates.into_iter().enumerate() {
+        if matched_lrc[lrc_index] {
+            continue;
+        }
+        let matched = yrc
+            .iter()
+            .enumerate()
+            .filter(|(yrc_index, _)| !consumed[*yrc_index])
+            .map(|(yrc_index, candidate)| {
+                let aligned_diff = (candidate.time().as_nanos() as i128)
+                    - (line.time().as_nanos() as i128 + offset_ns);
+                (aligned_diff.unsigned_abs(), yrc_index)
+            })
+            .filter(|(distance, _)| *distance <= tolerance_ns)
+            .min_by_key(|(distance, _)| *distance)
+            .map(|(_, yrc_index)| yrc_index);
+        if let Some(yrc_index) = matched {
+            consumed[yrc_index] = true;
+            continue;
+        }
+        extra.push(line);
+    }
+
+    let mut merged = yrc;
+    merged.extend(extra);
+    merged
+}
+
+/// 忽略空白差异后的歌词文本，兼容 LRC 与 YRC 的空格排版差异。
+fn normalize_lyric_text(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_whitespace()).collect()
+}
+
 /// 解析 `[mm:ss.xx]` 形式的时间戳，返回从歌曲开头算起的时长。
 fn parse_stamp(tag: &str) -> Option<Duration> {
     let (minutes_text, seconds_text) = tag.split_once(':')?;
@@ -936,6 +1041,19 @@ fn parse_yrc_body(body: &str) -> (String, Vec<LyricChar>) {
 mod tests {
     use super::*;
     use crate::service::cookie::CookieStore;
+
+    fn line_at_millis(millis: u64, text: &str) -> LyricLine {
+        LyricLine::new(Duration::from_millis(millis), text)
+    }
+
+    fn char_line_at_millis(millis: u64, text: &str) -> LyricLine {
+        let time = Duration::from_millis(millis);
+        LyricLine::with_chars(
+            time,
+            text,
+            vec![LyricChar::new(time, Duration::from_millis(100), text.len())],
+        )
+    }
 
     #[tokio::test]
     async fn request_times_out_into_service_error() {
@@ -1344,6 +1462,279 @@ mod tests {
                 message: "系统错误".into(),
             })
         );
+    }
+
+    #[test]
+    fn merge_lyrics_fills_missing_yrc_time_points_from_lrc() {
+        let yrc = vec![
+            char_line_at_millis(2_000, "逐字二"),
+            char_line_at_millis(4_000, "逐字四"),
+        ];
+        let lrc = vec![
+            line_at_millis(0, "开头"),
+            line_at_millis(2_000, "LRC 二"),
+            line_at_millis(3_000, "补齐三"),
+            line_at_millis(4_000, "LRC 四"),
+            line_at_millis(5_000, "结尾"),
+        ];
+
+        let lyric = Lyric::new(merge_lyrics(yrc, lrc));
+        let lines = lyric.lines();
+
+        assert_eq!(
+            lines.iter().map(LyricLine::time).collect::<Vec<_>>(),
+            [
+                Duration::from_millis(0),
+                Duration::from_millis(2_000),
+                Duration::from_millis(3_000),
+                Duration::from_millis(4_000),
+                Duration::from_millis(5_000),
+            ]
+        );
+        assert_eq!(
+            lines.iter().map(LyricLine::text).collect::<Vec<_>>(),
+            ["开头", "逐字二", "补齐三", "逐字四", "结尾"]
+        );
+        assert_eq!(lines[1].chars().len(), 1);
+        assert_eq!(lines[3].chars().len(), 1);
+    }
+
+    #[test]
+    fn merge_lyrics_drops_duplicates_with_offset_timestamps() {
+        let yrc = vec![
+            char_line_at_millis(22_190, "Baby不要再哭泣"),
+            char_line_at_millis(26_020, "这一幕多么熟悉"),
+        ];
+        let lrc = vec![
+            line_at_millis(20_460, "Baby不要再哭泣"),
+            line_at_millis(24_120, "这一幕多么熟悉"),
+        ];
+
+        let merged = Lyric::new(merge_lyrics(yrc.clone(), lrc));
+        assert_eq!(merged.lines(), Lyric::new(yrc).lines());
+    }
+
+    #[test]
+    fn merge_lyrics_matches_whitespace_variance_and_keeps_missing_lines() {
+        let yrc = vec![
+            char_line_at_millis(22_190, "Baby不要再哭泣"),
+            char_line_at_millis(26_020, "这一幕多么熟悉"),
+        ];
+        let lrc = vec![
+            line_at_millis(20_460, "Baby 不要再哭泣"),
+            line_at_millis(24_120, "补齐的过渡句"),
+            line_at_millis(25_000, "这一幕多么熟悉"),
+            line_at_millis(30_000, "结尾补句"),
+        ];
+
+        let lyric = Lyric::new(merge_lyrics(yrc, lrc));
+        assert_eq!(
+            lyric
+                .lines()
+                .iter()
+                .map(|line| (line.time(), line.text()))
+                .collect::<Vec<_>>(),
+            [
+                (Duration::from_millis(22_190), "Baby不要再哭泣"),
+                (Duration::from_millis(24_120), "补齐的过渡句"),
+                (Duration::from_millis(26_020), "这一幕多么熟悉"),
+                (Duration::from_millis(30_000), "结尾补句"),
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_lyrics_matches_repeated_lines_without_stealing_later_occurrences() {
+        let yrc = vec![
+            char_line_at_millis(10_000, "副歌"),
+            char_line_at_millis(50_000, "副歌"),
+        ];
+        let lrc = vec![
+            line_at_millis(8_000, "副歌"),
+            line_at_millis(30_000, "副歌"),
+            line_at_millis(48_000, "副歌"),
+        ];
+
+        let lyric = Lyric::new(merge_lyrics(yrc, lrc));
+        assert_eq!(
+            lyric
+                .lines()
+                .iter()
+                .map(|line| (line.time(), line.text()))
+                .collect::<Vec<_>>(),
+            [
+                (Duration::from_millis(10_000), "副歌"),
+                (Duration::from_millis(30_000), "副歌"),
+                (Duration::from_millis(50_000), "副歌"),
+            ],
+            "重复文本应按最近时间配对，只有真正多出的 LRC 行保留"
+        );
+    }
+
+    #[test]
+    fn merge_lyrics_aligned_offset_drops_transcription_variants_but_keeps_missing_line() {
+        let yrc = vec![
+            char_line_at_millis(22_190, "甲乙丙丁"),
+            char_line_at_millis(26_020, "戊己庚辛"),
+        ];
+        let lrc = vec![
+            line_at_millis(20_460, "甲乙丙丁"),
+            line_at_millis(23_000, "补齐的过渡句"),
+            line_at_millis(24_300, "戊己庚壬"),
+        ];
+
+        let lyric = Lyric::new(merge_lyrics(yrc, lrc));
+        assert_eq!(
+            lyric
+                .lines()
+                .iter()
+                .map(|line| (line.time(), line.text()))
+                .collect::<Vec<_>>(),
+            [
+                (Duration::from_millis(22_190), "甲乙丙丁"),
+                (Duration::from_millis(23_000), "补齐的过渡句"),
+                (Duration::from_millis(26_020), "戊己庚辛"),
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_lyrics_keeps_yrc_and_drops_all_lrc_lines_on_same_time_point() {
+        let yrc = vec![char_line_at_millis(1_000, "逐字")];
+        let lrc = vec![
+            line_at_millis(1_000, "LRC 一"),
+            line_at_millis(1_000, "LRC 二"),
+            line_at_millis(2_000, "补齐"),
+        ];
+
+        let lyric = Lyric::new(merge_lyrics(yrc, lrc));
+        let lines = lyric.lines();
+
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].time(), Duration::from_millis(1_000));
+        assert_eq!(lines[0].text(), "逐字");
+        assert_eq!(lines[0].chars()[0].start(), Duration::from_millis(1_000));
+        assert_eq!(lines[1].text(), "补齐");
+    }
+
+    #[test]
+    fn merge_lyrics_falls_back_to_lrc_when_yrc_has_no_char_times() {
+        let lrc = vec![line_at_millis(1_000, "普通歌词")];
+        let line_level_yrc = vec![
+            line_at_millis(1_000, "YRC 行级一"),
+            line_at_millis(2_000, "YRC 行级二"),
+        ];
+
+        assert_eq!(merge_lyrics(Vec::new(), lrc.clone()), lrc);
+        assert_eq!(
+            merge_lyrics(line_level_yrc, lrc.clone()),
+            lrc,
+            "YRC 全部行级无 chars 时必须整体回退 LRC"
+        );
+    }
+
+    #[test]
+    fn merge_lyrics_does_not_duplicate_complete_yrc() {
+        let yrc = vec![
+            char_line_at_millis(1_000, "逐字一"),
+            char_line_at_millis(2_000, "逐字二"),
+        ];
+        let lrc = vec![
+            line_at_millis(1_000, "LRC 一"),
+            line_at_millis(2_000, "LRC 二"),
+        ];
+
+        let merged = Lyric::new(merge_lyrics(yrc.clone(), lrc));
+
+        assert_eq!(merged.lines().len(), yrc.len());
+        assert_eq!(
+            merged.lines(),
+            Lyric::new(yrc).lines(),
+            "完整 YRC 应保留全部逐字行且不追加同位 LRC"
+        );
+    }
+
+    #[test]
+    fn merge_lyrics_appends_disjoint_lrc_and_domain_sorts_by_time() {
+        let yrc = vec![char_line_at_millis(4_000, "逐字四")];
+        let lrc = vec![line_at_millis(3_000, "补三"), line_at_millis(1_000, "补一")];
+
+        let lyric = Lyric::new(merge_lyrics(yrc, lrc));
+
+        assert_eq!(
+            lyric
+                .lines()
+                .iter()
+                .map(|line| (line.time(), line.text()))
+                .collect::<Vec<_>>(),
+            [
+                (Duration::from_millis(1_000), "补一"),
+                (Duration::from_millis(3_000), "补三"),
+                (Duration::from_millis(4_000), "逐字四"),
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_lyrics_handles_empty_lrc_and_null_or_empty_yrc() {
+        let yrc = vec![char_line_at_millis(1_000, "逐字")];
+        assert_eq!(merge_lyrics(yrc.clone(), Vec::new()), yrc);
+        assert!(merge_lyrics(Vec::new(), Vec::new()).is_empty());
+
+        let payload: LyricResponse = decode(serde_json::json!({
+            "code": 200,
+            "lrc": {"lyric": ""},
+            "yrc": null
+        }))
+        .unwrap();
+        assert!(payload.yrc.is_none());
+    }
+
+    #[test]
+    fn real_lyric_new_fixture_parses_and_merges_yrc() {
+        // 歌曲 185809（周杰伦《彩虹》）的公开 /api/song/lyric/v1 响应，
+        // fixture 原样保留 `code`、`lrc`、`yrc` 字段。
+        // 于 2026-12-14 抓取：
+        // https://music.163.com/api/song/lyric/v1?id=185809&cp=false&lv=0&kv=0&tv=0&rv=0&yv=0&ytv=0&yrv=0
+        const FIXTURE: &str = include_str!("fixtures/lyric_new_sample.json");
+
+        let body: Value = serde_json::from_str(FIXTURE).unwrap();
+        let payload: LyricResponse = decode(body).unwrap();
+        let lrc = parse_lrc(&payload.lrc.lyric);
+        let yrc = parse_yrc(
+            &payload
+                .yrc
+                .as_ref()
+                .expect("fixture must contain yrc")
+                .lyric,
+        );
+
+        assert_eq!(lrc.len(), 43);
+        assert_eq!(lrc[0].time(), Duration::from_millis(13_393));
+        assert_eq!(yrc.len(), 43);
+        assert!(yrc.iter().all(|line| !line.chars().is_empty()));
+        assert_eq!(yrc[0].time(), Duration::from_millis(13_240));
+
+        let lyric = Lyric::new(merge_lyrics(yrc, lrc));
+        assert_eq!(
+            lyric.lines().len(),
+            43,
+            "YRC 与 LRC 行数相同且时间戳有偏移时，不得把 LRC 重复行并入时间轴"
+        );
+        let first = &lyric.lines()[0];
+        assert_eq!(first.time(), Duration::from_millis(13_240));
+        assert_eq!(first.text(), "哪里有彩虹告诉我");
+        assert_eq!(first.chars()[0].start(), Duration::from_millis(13_240));
+        assert_eq!(first.chars()[0].duration(), Duration::from_millis(770));
+        assert_eq!(first.chars()[0].byte_len(), "哪".len());
+
+        let key_line = lyric
+            .lines()
+            .iter()
+            .find(|line| line.time() == Duration::from_millis(18_960))
+            .expect("fixture must keep YRC key time");
+        assert_eq!(key_line.text(), "能不能把我的愿望还给我");
+        assert_eq!(key_line.chars().len(), 11);
     }
 
     #[test]

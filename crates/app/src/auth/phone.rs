@@ -89,7 +89,9 @@ impl AppShell {
                 )),
             };
             let sent = this
-                .update(cx, |view, cx| view.apply_captcha_result(revision, result, cx))
+                .update(cx, |view, cx| {
+                    view.apply_captcha_result(revision, result, cx)
+                })
                 .unwrap_or(false);
             if !sent {
                 return;
