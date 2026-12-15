@@ -522,6 +522,7 @@ sequenceDiagram
 - 两个轮询频率：GStreamer bus worker 每 100ms 取底层消息；应用/UI 侧每 50ms 调 `PlayerController::poll_events` 收敛事件并查询进度。
 - bus worker 只看 pipeline 自身的 `StateChanged`，过滤相邻重复状态；不是每 100ms 都上报一次。
 - `Stop` 期间抑制中间状态，避免 `Paused` / `Loading` 覆盖最终 `Idle`。
+- 播放地址、引擎或同步 `Load` 失败时仍发出 `Failed` 事件，并按本轮失败链自动加载 `play_order` 下一首未尝试歌曲；一轮全部失败后停在 `Failed`，不无限重试。
 - `position()` 与 `duration()` 是查询接口；事件由控制器轮询后发出。
 
 ## MPRIS 媒体控制流程

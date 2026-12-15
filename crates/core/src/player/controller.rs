@@ -2,7 +2,7 @@
 //!
 //! 播放链路上 UI 只发送 `PlayerControllerCommand` 并消费 `PlayerControllerEvent`，不直接调用播放器或 GStreamer。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -244,6 +244,8 @@ pub struct PlayerController<E: PlayerEngine = GstreamerPlayer> {
     url_ready: bool,
     /// 启动恢复的播放进度；只对 `song_id` 生效，并首次加载后消耗。
     resume: Option<ResumePoint>,
+    /// 当前连续失败链中已经失败过的歌曲 ID；成功进入播放或显式操作后清空。
+    failed_songs: HashSet<u64>,
 }
 
 impl PlayerController<GstreamerPlayer> {
@@ -287,6 +289,7 @@ impl<E: PlayerEngine> PlayerController<E> {
                 load_tasks: Vec::new(),
                 url_ready: false,
                 resume: None,
+                failed_songs: HashSet::new(),
             },
             receiver,
         )
@@ -363,6 +366,7 @@ impl<E: PlayerEngine> PlayerController<E> {
         self.queue = PlaybackQueue::restore(snapshot);
         self.load_generation = self.load_generation.wrapping_add(1);
         self.abort_load_tasks();
+        self.failed_songs.clear();
         self.url_ready = false;
         self.current_track = None;
         self.current_trial = false;
@@ -452,6 +456,8 @@ impl<E: PlayerEngine> PlayerController<E> {
                 | PlayerControllerCommand::Stop
         ) {
             self.resume = None;
+            // 显式播放 / 切歌 / 停止都代表新的一轮尝试，允许重新播放失败过的歌曲。
+            self.failed_songs.clear();
         }
         match command {
             PlayerControllerCommand::PlayQueue { song_ids } => {
@@ -630,13 +636,10 @@ impl<E: PlayerEngine> PlayerController<E> {
                     }
                 }
                 PlayerEvent::Failed { message } => {
-                    // 播放引擎失败后不应继续显示「试听中」。
-                    self.set_trial(false)?;
-                    self.emit(PlayerControllerEvent::Failed {
-                        message: message.clone(),
-                        kind: PlaybackFailureKind::Player,
-                    })?;
-                    self.force_state(PlaybackState::Failed(message))?;
+                    self.fail_current_song(message, PlaybackFailureKind::Player, false)?;
+                    // 本批剩余事件都来自已经失败的旧管线；自动开始加载下一首后，
+                    // 旧状态 / 进度事件不能再覆盖新的 Loading 状态。
+                    break;
                 }
                 PlayerEvent::EndOfStream => {
                     // 试听片段播完后不再处于「试听中」；下一首若仍是试听，
@@ -768,8 +771,14 @@ impl<E: PlayerEngine> PlayerController<E> {
 
         if let Some(source) = start_source {
             self.set_trial(source.trial)?;
-            self.player
-                .handle(&PlayerCommand::Load { url: source.url })?;
+            if let Err(error) = self.player.handle(&PlayerCommand::Load { url: source.url }) {
+                // 同步 Load 失败也走统一失败链：不能把错误抛给 app 后停在 Loading。
+                return self.fail_current_song(
+                    error.to_string(),
+                    PlaybackFailureKind::Player,
+                    true,
+                );
+            }
             self.url_ready = true;
             // 此时管线可能仍是 READY，seek 会失败；等 bus 报告可播放状态后再应用。
         } else {
@@ -806,6 +815,79 @@ impl<E: PlayerEngine> PlayerController<E> {
         Ok(())
     }
 
+    /// 当前歌曲播放失败后的唯一收敛路径：报告一次失败，然后尝试下一首未失败歌曲。
+    ///
+    /// `clear_lyric` 用于保留 URL / 同步 Load 失败时清空歌词的原有行为；
+    /// 引擎失败原本不清歌词，这里也不额外改动。
+    fn fail_current_song(
+        &mut self,
+        message: String,
+        kind: PlaybackFailureKind,
+        clear_lyric: bool,
+    ) -> Result<(), ControllerError> {
+        self.url_ready = false;
+        self.resume = None;
+        self.set_trial(false)?;
+        if clear_lyric {
+            self.emit(PlayerControllerEvent::LyricChanged {
+                state: LyricState::Empty,
+            })?;
+        }
+        self.emit(PlayerControllerEvent::Failed {
+            message: message.clone(),
+            kind,
+        })?;
+
+        if let Some(song_id) = self.queue.current() {
+            self.failed_songs.insert(song_id);
+        }
+        if let Some(next_song_id) = self.next_song_after_failure() {
+            self.queue.start_at(next_song_id);
+            self.begin_load(None, None)
+        } else {
+            // 本轮所有歌曲都失败：保持失败态，不再发起新的加载；同时作废并
+            // 取消仍在途的详情 / 歌词任务，避免失败后继续回写旧歌曲信息。
+            self.load_generation = self.load_generation.wrapping_add(1);
+            self.abort_load_tasks();
+            self.force_state(PlaybackState::Failed(message))
+        }
+    }
+
+    /// 按当前播放顺序寻找下一首不在本次失败链中的歌曲。
+    ///
+    /// `RepeatMode::None` 只向前走到队列末尾；`All` 与 `One` 都会回绕，
+    /// 但已失败歌曲不会再次入选，因此单曲队列在 `One` 下也会直接停止。
+    fn next_song_after_failure(&self) -> Option<u64> {
+        let order = self.queue.play_order();
+        let len = order.len();
+        if len == 0 {
+            return None;
+        }
+        let wrap = !matches!(self.queue.repeat(), RepeatMode::None);
+        match self.queue.cursor() {
+            Some(cursor) => {
+                for index in (cursor + 1)..len {
+                    let song_id = order[index];
+                    if !self.failed_songs.contains(&song_id) {
+                        return Some(song_id);
+                    }
+                }
+                if wrap {
+                    for song_id in &order[..cursor] {
+                        if !self.failed_songs.contains(song_id) {
+                            return Some(*song_id);
+                        }
+                    }
+                }
+                None
+            }
+            None => order
+                .iter()
+                .find(|song_id| !self.failed_songs.contains(song_id))
+                .copied(),
+        }
+    }
+
     /// 应用后台加载结果；只接受与当前代际一致的结果。
     pub fn poll_load(&mut self) -> Result<(), ControllerError> {
         while let Ok(progress) = self.load_rx.try_recv() {
@@ -817,24 +899,23 @@ impl<E: PlayerEngine> PlayerController<E> {
                     match result {
                         Ok(source) => {
                             self.set_trial(source.trial)?;
-                            self.player
-                                .handle(&PlayerCommand::Load { url: source.url })?;
-                            self.url_ready = true;
-                            // 等 bus 进入可播放状态后再 seek，见 `poll_events`。
+                            if let Err(error) =
+                                self.player.handle(&PlayerCommand::Load { url: source.url })
+                            {
+                                self.fail_current_song(
+                                    error.to_string(),
+                                    PlaybackFailureKind::Player,
+                                    true,
+                                )?;
+                            } else {
+                                self.url_ready = true;
+                                // 等 bus 进入可播放状态后再 seek，见 `poll_events`。
+                            }
                         }
                         Err(error) => {
-                            self.url_ready = false;
-                            self.set_trial(false)?;
                             let kind = playback_failure_kind(&error);
                             let message = error.to_string();
-                            self.emit(PlayerControllerEvent::LyricChanged {
-                                state: LyricState::Empty,
-                            })?;
-                            self.emit(PlayerControllerEvent::Failed {
-                                message: message.clone(),
-                                kind,
-                            })?;
-                            self.force_state(PlaybackState::Failed(message))?;
+                            self.fail_current_song(message, kind, true)?;
                         }
                     }
                 }
@@ -916,6 +997,10 @@ impl<E: PlayerEngine> PlayerController<E> {
 
     /// 写入并广播状态；命令路径要求“相同状态也要发”，因此这里不去重。
     fn broadcast_state(&mut self, state: PlaybackState) -> Result<(), ControllerError> {
+        if matches!(state, PlaybackState::Playing) {
+            // 歌曲真正开始播放后，本轮失败链结束；之后再失败从新的一轮开始。
+            self.failed_songs.clear();
+        }
         self.state = state.clone();
         if trace_enabled() {
             eprintln!("[player-trace] controller emit_state={state:?}");
@@ -932,9 +1017,13 @@ impl<E: PlayerEngine> PlayerController<E> {
             }
             if target == PlaybackState::Loading {
                 // 加载期间总线会短暂报出 Idle / Paused（旧管线停止、新管线尚未就绪），
-                // 它们是中间态，不能覆盖 Loading；真正的结果状态则接受并清掉 pending。
+                // 旧管线的 Failed / Ended 也可能晚到；它们是中间态或陈旧事件，
+                // 不能覆盖 Loading。真正的结果状态则接受并清掉 pending。
                 match state {
-                    PlaybackState::Idle | PlaybackState::Paused => {
+                    PlaybackState::Idle
+                    | PlaybackState::Paused
+                    | PlaybackState::Failed(_)
+                    | PlaybackState::Ended => {
                         if trace_enabled() {
                             eprintln!(
                                 "[player-trace] controller ignore loading intermediate bus state={state:?}"
@@ -1137,11 +1226,15 @@ mod tests {
     #[derive(Default)]
     struct MockEngine {
         commands: RefCell<Vec<PlayerCommand>>,
+        fail_load: bool,
     }
 
     impl PlayerEngine for MockEngine {
         fn handle(&self, command: &PlayerCommand) -> Result<(), PlayerError> {
             self.commands.borrow_mut().push(command.clone());
+            if self.fail_load && matches!(command, PlayerCommand::Load { .. }) {
+                return Err(PlayerError::State("load failed".to_string()));
+            }
             Ok(())
         }
 
@@ -1154,20 +1247,41 @@ mod tests {
         }
     }
 
-    fn test_controller_with_player_events() -> (
+    fn controller_with_engine_and_queue(
+        engine: MockEngine,
+        songs: Vec<u64>,
+        repeat: RepeatMode,
+    ) -> (
         PlayerController<MockEngine>,
         Receiver<PlayerControllerEvent>,
         Sender<PlayerEvent>,
     ) {
         let (player_events_tx, player_events) = mpsc::channel();
-        let (mut controller, events) = PlayerController::with_engine(
-            MusicService::new(None),
-            MockEngine::default(),
-            player_events,
-        );
-        controller.queue = PlaybackQueue::new(vec![7]);
+        let (mut controller, events) =
+            PlayerController::with_engine(MusicService::new(None), engine, player_events);
+        controller.queue = PlaybackQueue::new(songs);
+        controller.queue.set_repeat(repeat);
         controller.queue.start();
         (controller, events, player_events_tx)
+    }
+
+    fn controller_with_queue(
+        songs: Vec<u64>,
+        repeat: RepeatMode,
+    ) -> (
+        PlayerController<MockEngine>,
+        Receiver<PlayerControllerEvent>,
+        Sender<PlayerEvent>,
+    ) {
+        controller_with_engine_and_queue(MockEngine::default(), songs, repeat)
+    }
+
+    fn test_controller_with_player_events() -> (
+        PlayerController<MockEngine>,
+        Receiver<PlayerControllerEvent>,
+        Sender<PlayerEvent>,
+    ) {
+        controller_with_queue(vec![7], RepeatMode::All)
     }
 
     fn test_controller() -> (
@@ -2385,5 +2499,606 @@ mod tests {
             .unwrap();
         assert_eq!(commands(&controller), vec![PlayerCommand::Play]);
         assert_eq!(controller.state(), &PlaybackState::Playing);
+    }
+    fn drain_events(events: &Receiver<PlayerControllerEvent>) -> Vec<PlayerControllerEvent> {
+        events.try_iter().collect()
+    }
+
+    fn failed_messages(events: &[PlayerControllerEvent]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                PlayerControllerEvent::Failed { message, .. } => Some(message.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn current_song_changes(events: &[PlayerControllerEvent]) -> Vec<Option<u64>> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                PlayerControllerEvent::CurrentSongChanged { song_id } => Some(*song_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn url_failure_auto_switches_and_drops_stale_results() {
+        let (mut controller, events, player_events_tx) =
+            controller_with_queue(vec![1, 2], RepeatMode::All);
+        controller.state = PlaybackState::Loading;
+        controller.load_generation = 1;
+        let old_generation = controller.load_generation;
+
+        controller
+            .load_tx
+            .send(LoadProgress::Url {
+                generation: old_generation,
+                result: Err(ServiceError::Api {
+                    code: 404,
+                    message: "no url".to_string(),
+                }),
+            })
+            .unwrap();
+        controller.poll_load().unwrap();
+
+        assert_eq!(controller.current_song(), Some(2));
+        assert_eq!(controller.state(), &PlaybackState::Loading);
+        let emitted = drain_events(&events);
+        let failure_at = emitted
+            .iter()
+            .position(|event| matches!(event, PlayerControllerEvent::Failed { .. }))
+            .expect("failure event");
+        let next_song_at = emitted
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    PlayerControllerEvent::CurrentSongChanged { song_id: Some(2) }
+                )
+            })
+            .expect("next song event");
+        assert!(failure_at < next_song_at, "{emitted:?}");
+        assert_eq!(failed_messages(&emitted).len(), 1);
+
+        let next_generation = controller.load_generation;
+        assert_ne!(next_generation, old_generation);
+
+        // 自动跳转后，旧歌曲的 URL / 详情 / 歌词结果都必须因代际不符被丢弃。
+        let stale_song: SearchSong = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "name": "旧歌曲",
+            "ar": [{"id": 1, "name": "旧歌手"}],
+            "dt": 1000
+        }))
+        .unwrap();
+        controller
+            .load_tx
+            .send(LoadProgress::Url {
+                generation: old_generation,
+                result: Ok(source("https://example.invalid/1.mp3", false)),
+            })
+            .unwrap();
+        controller
+            .load_tx
+            .send(LoadProgress::Detail {
+                generation: old_generation,
+                result: Ok(Some(stale_song)),
+            })
+            .unwrap();
+        controller
+            .load_tx
+            .send(LoadProgress::Lyric {
+                generation: old_generation,
+                result: Ok(lyric_with_lines(&["旧歌词"])),
+            })
+            .unwrap();
+        controller.poll_load().unwrap();
+
+        assert_eq!(controller.current_song(), Some(2));
+        assert!(controller.current_track().is_none());
+        assert!(
+            events.try_recv().is_err(),
+            "stale results must not emit events"
+        );
+        assert!(commands(&controller).iter().all(|command| !matches!(
+            command,
+            PlayerCommand::Load { url } if url.contains("/1.mp3")
+        )));
+
+        controller
+            .load_tx
+            .send(LoadProgress::Url {
+                generation: next_generation,
+                result: Ok(source("https://example.invalid/2.mp3", false)),
+            })
+            .unwrap();
+        controller.poll_load().unwrap();
+        assert!(commands(&controller).iter().any(|command| matches!(
+            command,
+            PlayerCommand::Load { url } if url == "https://example.invalid/2.mp3"
+        )));
+
+        player_events_tx
+            .send(PlayerEvent::StateChanged {
+                state: PlaybackState::Playing,
+            })
+            .unwrap();
+        controller.poll_events().await.unwrap();
+        assert_eq!(controller.state(), &PlaybackState::Playing);
+    }
+
+    #[tokio::test]
+    async fn engine_failure_auto_switches_and_drops_rest_of_batch() {
+        let (mut controller, events, player_events_tx) =
+            controller_with_queue(vec![1, 2, 3], RepeatMode::All);
+        controller.state = PlaybackState::Playing;
+
+        player_events_tx
+            .send(PlayerEvent::Failed {
+                message: "boom".to_string(),
+            })
+            .unwrap();
+        // 同一批里旧管线随后上报的 Failed 状态不能覆盖下一首的 Loading。
+        player_events_tx
+            .send(PlayerEvent::StateChanged {
+                state: PlaybackState::Failed("boom".to_string()),
+            })
+            .unwrap();
+        controller.poll_events().await.unwrap();
+
+        assert_eq!(controller.current_song(), Some(2));
+        assert_eq!(controller.state(), &PlaybackState::Loading);
+        let emitted = drain_events(&events);
+        assert_eq!(failed_messages(&emitted), vec!["boom"]);
+        let failure_at = emitted
+            .iter()
+            .position(|event| matches!(event, PlayerControllerEvent::Failed { .. }))
+            .unwrap();
+        let next_song_at = emitted
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    PlayerControllerEvent::CurrentSongChanged { song_id: Some(2) }
+                )
+            })
+            .unwrap();
+        assert!(failure_at < next_song_at, "{emitted:?}");
+        assert!(!emitted.iter().any(|event| matches!(
+            event,
+            PlayerControllerEvent::StateChanged {
+                state: PlaybackState::Failed(_)
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn repeat_all_failure_chain_tries_each_song_once_and_stops() {
+        let (mut controller, events, player_events_tx) =
+            controller_with_queue(vec![1, 2, 3], RepeatMode::All);
+
+        for (index, message) in ["first", "second", "third"].into_iter().enumerate() {
+            player_events_tx
+                .send(PlayerEvent::Failed {
+                    message: message.to_string(),
+                })
+                .unwrap();
+            controller.poll_events().await.unwrap();
+
+            if index < 2 {
+                assert_eq!(controller.current_song(), Some(index as u64 + 2));
+                assert_eq!(controller.state(), &PlaybackState::Loading);
+            } else {
+                assert_eq!(controller.current_song(), Some(3));
+                assert_eq!(
+                    controller.state(),
+                    &PlaybackState::Failed("third".to_string())
+                );
+            }
+        }
+
+        // 整轮失败后再次轮询也不能重新开始切歌。
+        controller.poll_events().await.unwrap();
+        assert_eq!(
+            controller.state(),
+            &PlaybackState::Failed("third".to_string())
+        );
+
+        let emitted = drain_events(&events);
+        assert_eq!(failed_messages(&emitted), vec!["first", "second", "third"]);
+        assert_eq!(
+            current_song_changes(&emitted),
+            vec![Some(2), Some(3)],
+            "{emitted:?}"
+        );
+        assert!(!commands(&controller)
+            .iter()
+            .any(|command| matches!(command, PlayerCommand::Load { .. })));
+        assert_eq!(
+            commands(&controller)
+                .iter()
+                .filter(|command| matches!(command, PlayerCommand::Stop))
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn repeat_none_failure_chain_stops_at_last_song() {
+        let (mut controller, events, player_events_tx) =
+            controller_with_queue(vec![1, 2, 3], RepeatMode::None);
+        controller.queue.start_at(2);
+
+        player_events_tx
+            .send(PlayerEvent::Failed {
+                message: "two".to_string(),
+            })
+            .unwrap();
+        controller.poll_events().await.unwrap();
+        assert_eq!(controller.current_song(), Some(3));
+        assert_eq!(controller.state(), &PlaybackState::Loading);
+
+        player_events_tx
+            .send(PlayerEvent::Failed {
+                message: "three".to_string(),
+            })
+            .unwrap();
+        controller.poll_events().await.unwrap();
+        assert_eq!(controller.current_song(), Some(3));
+        assert_eq!(
+            controller.state(),
+            &PlaybackState::Failed("three".to_string())
+        );
+
+        let emitted = drain_events(&events);
+        assert_eq!(failed_messages(&emitted), vec!["two", "three"]);
+        assert_eq!(current_song_changes(&emitted), vec![Some(3)]);
+    }
+
+    #[tokio::test]
+    async fn repeat_one_failure_chain_moves_on_instead_of_retrying() {
+        let (mut controller, events, player_events_tx) =
+            controller_with_queue(vec![1, 2], RepeatMode::One);
+
+        player_events_tx
+            .send(PlayerEvent::Failed {
+                message: "one".to_string(),
+            })
+            .unwrap();
+        controller.poll_events().await.unwrap();
+        assert_eq!(controller.current_song(), Some(2));
+        assert_eq!(controller.state(), &PlaybackState::Loading);
+
+        player_events_tx
+            .send(PlayerEvent::Failed {
+                message: "two".to_string(),
+            })
+            .unwrap();
+        controller.poll_events().await.unwrap();
+        assert_eq!(controller.current_song(), Some(2));
+        assert_eq!(
+            controller.state(),
+            &PlaybackState::Failed("two".to_string())
+        );
+
+        let emitted = drain_events(&events);
+        assert_eq!(failed_messages(&emitted), vec!["one", "two"]);
+        assert_eq!(current_song_changes(&emitted), vec![Some(2)]);
+    }
+
+    #[tokio::test]
+    async fn single_song_failure_stops_under_every_repeat_mode() {
+        for repeat in [RepeatMode::None, RepeatMode::All, RepeatMode::One] {
+            let (mut controller, events, player_events_tx) = controller_with_queue(vec![7], repeat);
+
+            player_events_tx
+                .send(PlayerEvent::Failed {
+                    message: "boom".to_string(),
+                })
+                .unwrap();
+            controller.poll_events().await.unwrap();
+
+            assert_eq!(controller.current_song(), Some(7));
+            assert_eq!(
+                controller.state(),
+                &PlaybackState::Failed("boom".to_string())
+            );
+            let emitted = drain_events(&events);
+            assert_eq!(failed_messages(&emitted), vec!["boom"]);
+            assert!(current_song_changes(&emitted).is_empty());
+            assert!(commands(&controller).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_playback_commands_clear_failure_chain() {
+        let commands_to_try = vec![
+            PlayerControllerCommand::Next,
+            PlayerControllerCommand::Previous,
+            PlayerControllerCommand::PlaySong { song_id: 2 },
+            PlayerControllerCommand::PlayQueue {
+                song_ids: vec![1, 2],
+            },
+            PlayerControllerCommand::JumpTo {
+                song_id: 2,
+                start_source: None,
+                start_track: None,
+            },
+            PlayerControllerCommand::Stop,
+        ];
+
+        for command in commands_to_try {
+            let (mut controller, _events, player_events_tx) =
+                controller_with_queue(vec![1, 2], RepeatMode::All);
+            player_events_tx
+                .send(PlayerEvent::Failed {
+                    message: "boom".to_string(),
+                })
+                .unwrap();
+            controller.poll_events().await.unwrap();
+            assert_eq!(controller.failed_songs.len(), 1);
+
+            controller.handle(command).await.unwrap();
+            assert!(
+                controller.failed_songs.is_empty(),
+                "explicit playback command must clear the failure chain"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn playing_clears_failure_chain_for_the_next_round() {
+        let (mut controller, _events, player_events_tx) =
+            controller_with_queue(vec![1, 2], RepeatMode::All);
+
+        player_events_tx
+            .send(PlayerEvent::Failed {
+                message: "first".to_string(),
+            })
+            .unwrap();
+        controller.poll_events().await.unwrap();
+        assert_eq!(controller.current_song(), Some(2));
+        assert!(controller.failed_songs.contains(&1));
+
+        player_events_tx
+            .send(PlayerEvent::StateChanged {
+                state: PlaybackState::Playing,
+            })
+            .unwrap();
+        controller.poll_events().await.unwrap();
+        assert_eq!(controller.state(), &PlaybackState::Playing);
+        assert!(controller.failed_songs.is_empty());
+
+        // 下一首再次失败时属于新的一轮，之前失败过的歌曲可以重新尝试。
+        player_events_tx
+            .send(PlayerEvent::Failed {
+                message: "second".to_string(),
+            })
+            .unwrap();
+        controller.poll_events().await.unwrap();
+        assert_eq!(controller.current_song(), Some(1));
+        assert_eq!(controller.state(), &PlaybackState::Loading);
+        assert!(controller.failed_songs.contains(&2));
+        assert!(!controller.failed_songs.contains(&1));
+    }
+
+    #[tokio::test]
+    async fn detail_and_lyric_failures_do_not_switch_songs() {
+        let (mut controller, events, _player_events_tx) =
+            controller_with_queue(vec![1, 2], RepeatMode::All);
+        controller.state = PlaybackState::Loading;
+        controller.load_generation = 5;
+
+        controller
+            .load_tx
+            .send(LoadProgress::Detail {
+                generation: 5,
+                result: Err(ServiceError::Request("detail down".to_string())),
+            })
+            .unwrap();
+        controller
+            .load_tx
+            .send(LoadProgress::Lyric {
+                generation: 5,
+                result: Err(ServiceError::Request("lyric down".to_string())),
+            })
+            .unwrap();
+        controller.poll_load().unwrap();
+
+        assert_eq!(controller.current_song(), Some(1));
+        assert_eq!(controller.state(), &PlaybackState::Loading);
+        assert!(controller.failed_songs.is_empty());
+        let emitted = drain_events(&events);
+        assert!(failed_messages(&emitted).is_empty());
+        assert!(current_song_changes(&emitted).is_empty());
+        assert!(commands(&controller).is_empty());
+    }
+
+    #[tokio::test]
+    async fn synchronous_start_source_failure_auto_switches_once() {
+        let engine = MockEngine {
+            fail_load: true,
+            ..MockEngine::default()
+        };
+        let (mut controller, events, _player_events_tx) =
+            controller_with_engine_and_queue(engine, vec![1, 2], RepeatMode::All);
+
+        controller
+            .handle(PlayerControllerCommand::PlayQueueAt {
+                song_ids: vec![1, 2],
+                start_song_id: 1,
+                start_source: Some(source("https://example.invalid/1.mp3", false)),
+                start_track: None,
+                shuffle: false,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(controller.current_song(), Some(2));
+        assert_eq!(controller.state(), &PlaybackState::Loading);
+        let emitted = drain_events(&events);
+        let failures: Vec<_> = emitted
+            .iter()
+            .filter_map(|event| match event {
+                PlayerControllerEvent::Failed { kind, .. } => Some(*kind),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failures, vec![PlaybackFailureKind::Player]);
+        let failure_at = emitted
+            .iter()
+            .position(|event| matches!(event, PlayerControllerEvent::Failed { .. }))
+            .unwrap();
+        let next_song_at = emitted
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    PlayerControllerEvent::CurrentSongChanged { song_id: Some(2) }
+                )
+            })
+            .unwrap();
+        assert!(failure_at < next_song_at, "{emitted:?}");
+
+        let recorded = commands(&controller);
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|command| matches!(command, PlayerCommand::Stop))
+                .count(),
+            2
+        );
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|command| matches!(command, PlayerCommand::Load { .. }))
+                .count(),
+            1
+        );
+        // 失败歌曲的详情 / 歌词任务不应启动；新歌仍有 URL、详情、歌词三个任务。
+        assert_eq!(controller.load_tasks.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn resolved_url_load_failure_auto_switches_once_and_drops_stale_results() {
+        let engine = MockEngine {
+            fail_load: true,
+            ..MockEngine::default()
+        };
+        let (mut controller, events, _player_events_tx) =
+            controller_with_engine_and_queue(engine, vec![1, 2], RepeatMode::All);
+        controller.state = PlaybackState::Loading;
+        controller.load_generation = 4;
+
+        controller
+            .load_tx
+            .send(LoadProgress::Url {
+                generation: 4,
+                result: Ok(source("https://example.invalid/1.mp3", false)),
+            })
+            .unwrap();
+        controller.poll_load().unwrap();
+
+        assert_eq!(controller.current_song(), Some(2));
+        assert_eq!(controller.state(), &PlaybackState::Loading);
+        assert_ne!(controller.load_generation, 4);
+        let emitted = drain_events(&events);
+        assert_eq!(
+            failed_messages(&emitted).len(),
+            1,
+            "synchronous Load failure must report exactly once"
+        );
+        assert!(emitted.iter().any(|event| matches!(
+            event,
+            PlayerControllerEvent::Failed {
+                kind: PlaybackFailureKind::Player,
+                ..
+            }
+        )));
+
+        controller
+            .load_tx
+            .send(LoadProgress::Url {
+                generation: 4,
+                result: Ok(source("https://example.invalid/old.mp3", false)),
+            })
+            .unwrap();
+        controller
+            .load_tx
+            .send(LoadProgress::Detail {
+                generation: 4,
+                result: Ok(None),
+            })
+            .unwrap();
+        controller
+            .load_tx
+            .send(LoadProgress::Lyric {
+                generation: 4,
+                result: Ok(lyric_with_lines(&["旧歌词"])),
+            })
+            .unwrap();
+        controller.poll_load().unwrap();
+
+        assert_eq!(controller.current_song(), Some(2));
+        assert!(events.try_recv().is_err());
+        assert!(commands(&controller).iter().all(|command| !matches!(
+            command,
+            PlayerCommand::Load { url } if url.ends_with("/old.mp3")
+        )));
+    }
+
+    #[tokio::test]
+    async fn terminal_failure_discards_late_detail_and_lyric_results() {
+        let (mut controller, events, _player_events_tx) =
+            controller_with_queue(vec![7], RepeatMode::All);
+        controller.state = PlaybackState::Loading;
+        controller.load_generation = 3;
+
+        controller
+            .load_tx
+            .send(LoadProgress::Url {
+                generation: 3,
+                result: Err(ServiceError::Request("offline".to_string())),
+            })
+            .unwrap();
+        controller.poll_load().unwrap();
+
+        assert_eq!(
+            controller.state(),
+            &PlaybackState::Failed("网络请求失败：offline".to_string())
+        );
+        assert_ne!(controller.load_generation, 3);
+        let _ = drain_events(&events);
+
+        // 停止在 Failed 后，失败歌曲仍在途的详情 / 歌词结果必须被代际过滤掉。
+        controller
+            .load_tx
+            .send(LoadProgress::Detail {
+                generation: 3,
+                result: Ok(Some(
+                    serde_json::from_value(serde_json::json!({
+                        "id": 7,
+                        "name": "失败歌曲",
+                        "ar": [{"id": 1, "name": "歌手"}],
+                        "dt": 1000
+                    }))
+                    .unwrap(),
+                )),
+            })
+            .unwrap();
+        controller
+            .load_tx
+            .send(LoadProgress::Lyric {
+                generation: 3,
+                result: Ok(lyric_with_lines(&["旧歌词"])),
+            })
+            .unwrap();
+        controller.poll_load().unwrap();
+
+        assert!(drain_events(&events).is_empty());
+        assert!(controller.current_track().is_none());
     }
 }
