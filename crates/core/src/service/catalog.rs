@@ -3,6 +3,8 @@
 //! 沿用 `MusicService` 的客户端与 cookie；设计与 `music.rs` 一样只返回领域类型，
 //! SDK 的 JSON 形状由这里按需解析，不向 UI 泄漏。
 
+use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ncm_api_rs::Query;
@@ -583,13 +585,15 @@ impl From<&SimiSongRequest> for Query {
 
 /// 单次歌曲详情请求的 ID 上限。
 const SONG_DETAILS_BATCH: usize = 50;
+/// 歌曲详情分块并发上限；同时在途数仍受 `MusicService` 共享请求闸门约束。
+const SONG_DETAILS_CONCURRENCY: usize = 3;
 /// 心动模式一次生成的推荐数量；`ncm-api-rs` 的缺省值是 1。
 const HEARTBEAT_RECOMMENDATION_COUNT: u32 = 20;
 
 impl MusicService {
     /// 当前登录用户；未登录返回 `None`。
     pub async fn login_status(&self) -> Result<Option<UserProfile>, ServiceError> {
-        let response = Self::request(self.api().login_status(&Query::new())).await?;
+        let response = self.request(self.api().login_status(&Query::new())).await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         Ok(login_status_profile(&body))
@@ -600,7 +604,7 @@ impl MusicService {
         &self,
         request: &UserRequest,
     ) -> Result<Option<UserProfile>, ServiceError> {
-        let response = Self::request(self.api().user_detail(&query_from(request))).await?;
+        let response = self.request(self.api().user_detail(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         Ok(profile_from(&body, &["profile"]))
@@ -608,7 +612,7 @@ impl MusicService {
 
     /// 退出登录：先通知服务端，再清除本地 cookie。
     pub async fn logout(&mut self) -> Result<(), ServiceError> {
-        let response = Self::request(self.api().logout(&Query::new())).await?;
+        let response = self.request(self.api().logout(&Query::new())).await?;
         check_response(&response.status, &response.body)?;
         self.clear_cookie()
             .map_err(|error| ServiceError::Request(format!("清除 cookie 失败：{error}")))?;
@@ -620,14 +624,14 @@ impl MusicService {
         &self,
         request: &UserPlaylistRequest,
     ) -> Result<Vec<CatalogPlaylist>, ServiceError> {
-        let response = Self::request(self.api().user_playlist(&query_from(request))).await?;
+        let response = self.request(self.api().user_playlist(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
         Ok(playlists_from(&decode(response.body)?, &["playlist"]))
     }
 
     /// 普通用户公开资料；缺少 `profile` 或 uid 为 0 时视为响应异常。
     pub async fn user_profile(&self, request: &UserRequest) -> Result<UserDetail, ServiceError> {
-        let response = Self::request(self.api().user_detail(&query_from(request))).await?;
+        let response = self.request(self.api().user_detail(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         user_detail_from(&body)
@@ -639,7 +643,7 @@ impl MusicService {
         &self,
         request: &UserPlaylistRequest,
     ) -> Result<CatalogPage<CatalogPlaylist>, ServiceError> {
-        let response = Self::request(self.api().user_playlist(&query_from(request))).await?;
+        let response = self.request(self.api().user_playlist(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         Ok(user_playlists_page_from(
@@ -654,7 +658,7 @@ impl MusicService {
         &self,
         request: &UserFollowRequest,
     ) -> Result<CatalogPage<UserSummary>, ServiceError> {
-        let response = Self::request(self.api().user_follows(&query_from(request))).await?;
+        let response = self.request(self.api().user_follows(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         let items = users_from(&body, &["follow"]);
@@ -671,7 +675,7 @@ impl MusicService {
         &self,
         request: &UserFollowRequest,
     ) -> Result<CatalogPage<UserSummary>, ServiceError> {
-        let response = Self::request(self.api().user_followeds(&query_from(request))).await?;
+        let response = self.request(self.api().user_followeds(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         let items = users_from(&body, &["followeds", "follow"]);
@@ -689,14 +693,14 @@ impl MusicService {
         &self,
         request: &UserPlaylistRequest,
     ) -> Result<Option<u64>, ServiceError> {
-        let response = Self::request(self.api().user_playlist(&query_from(request))).await?;
+        let response = self.request(self.api().user_playlist(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
         Ok(favorite_playlist_id_from(&decode(response.body)?))
     }
 
     /// “我喜欢的音乐”歌曲 ID 列表。
     pub async fn liked_song_ids(&self, request: &UserRequest) -> Result<Vec<u64>, ServiceError> {
-        let response = Self::request(self.api().likelist(&query_from(request))).await?;
+        let response = self.request(self.api().likelist(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         Ok(body
@@ -767,7 +771,7 @@ impl MusicService {
     ) -> Result<Vec<Song>, ServiceError> {
         let request = HeartbeatRequest::new(seed_song_id, favorite_playlist_id);
         let response =
-            Self::request(self.api().playmode_intelligence_list(&query_from(&request))).await?;
+            self.request(self.api().playmode_intelligence_list(&query_from(&request))).await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         let ids = heartbeat_song_ids_from(&body);
@@ -780,17 +784,27 @@ impl MusicService {
     }
 
     /// 按 ID 批量取歌曲详情；收藏列表与歌单只返回 ID，需要先转成可展示的歌曲。
-    /// 接口按请求顺序响应，这里仍按传入 ID 排序，缺失的 ID 直接跳过。
+    /// 分块有界并发，结果仍按传入 ID 排序，缺失的 ID 直接跳过；任一分块失败即返回错误。
     pub async fn songs_by_ids(&self, ids: &[u64]) -> Result<Vec<Song>, ServiceError> {
-        let mut songs = Vec::with_capacity(ids.len());
-        for chunk in ids.chunks(SONG_DETAILS_BATCH) {
-            let request = SongDetailsRequest::new(chunk.to_vec());
-            let details = self.song_details(&request).await?;
-            songs.extend(details.into_iter().map(song_from_search));
-        }
-        let mut by_id: std::collections::HashMap<u64, Song> =
-            songs.into_iter().map(|song| (song.id(), song)).collect();
-        Ok(ids.iter().filter_map(|id| by_id.remove(id)).collect())
+        let chunks: Vec<Vec<u64>> = ids
+            .chunks(SONG_DETAILS_BATCH)
+            .map(|chunk| chunk.to_vec())
+            .collect();
+        let service = self.clone();
+        let batches = fetch_chunks_bounded(chunks, SONG_DETAILS_CONCURRENCY, move |chunk| {
+            let service = service.clone();
+            async move {
+                let request = SongDetailsRequest::new(chunk);
+                service.song_details(&request).await
+            }
+        })
+        .await?;
+        let songs = batches
+            .into_iter()
+            .flatten()
+            .map(song_from_search)
+            .collect();
+        Ok(order_songs_by_ids(ids, songs))
     }
 
     /// 相似歌曲：返回 `Song` 列表并保持服务端推荐顺序。
@@ -798,7 +812,7 @@ impl MusicService {
         &self,
         request: &SimiSongRequest,
     ) -> Result<Vec<Song>, ServiceError> {
-        let response = Self::request(self.api().simi_song(&query_from(request))).await?;
+        let response = self.request(self.api().simi_song(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
         Ok(similar_songs_from(&decode(response.body)?))
     }
@@ -806,7 +820,7 @@ impl MusicService {
     /// 最近播放的歌曲，来自 `record_recent_song`；首页只取前几条。
     pub async fn recently_played_songs(&self, limit: u32) -> Result<Vec<Song>, ServiceError> {
         let query = Query::new().param("limit", &limit.to_string());
-        let response = Self::request(self.api().record_recent_song(&query)).await?;
+        let response = self.request(self.api().record_recent_song(&query)).await?;
         check_response(&response.status, &response.body)?;
         Ok(recent_songs_from(&decode(response.body)?))
     }
@@ -818,7 +832,7 @@ impl MusicService {
     ) -> Result<Vec<SearchSong>, ServiceError> {
         let mut query = query_from(request);
         query = query.param("type", "1");
-        let response = Self::request(self.api().user_record(&query)).await?;
+        let response = self.request(self.api().user_record(&query)).await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         let weekly = body
@@ -834,7 +848,7 @@ impl MusicService {
         &self,
         request: &PageRequest,
     ) -> Result<Vec<CatalogAlbum>, ServiceError> {
-        let response = Self::request(self.api().album_sublist(&query_from(request))).await?;
+        let response = self.request(self.api().album_sublist(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
         Ok(albums_from(&decode(response.body)?, &["data"]))
     }
@@ -844,14 +858,14 @@ impl MusicService {
         &self,
         request: &PageRequest,
     ) -> Result<Vec<CatalogPlaylist>, ServiceError> {
-        let response = Self::request(self.api().personalized(&query_from(request))).await?;
+        let response = self.request(self.api().personalized(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
         Ok(playlists_from(&decode(response.body)?, &["result"]))
     }
 
     /// 每日推荐歌曲，用于 Discover 页的 Hero。
     pub async fn recommended_songs(&self) -> Result<Vec<Song>, ServiceError> {
-        let response = Self::request(self.api().recommend_songs(&Query::new())).await?;
+        let response = self.request(self.api().recommend_songs(&Query::new())).await?;
         check_response(&response.status, &response.body)?;
         Ok(daily_songs_from(&decode(response.body)?))
     }
@@ -859,7 +873,7 @@ impl MusicService {
     /// 推荐新音乐；游客态的 Discover Hero 使用它，不需要登录。
     pub async fn recommended_new_songs(&self, limit: u32) -> Result<Vec<Song>, ServiceError> {
         let query = Query::new().param("limit", &limit.to_string());
-        let response = Self::request(self.api().personalized_newsong(&query)).await?;
+        let response = self.request(self.api().personalized_newsong(&query)).await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         let items = body
@@ -875,7 +889,7 @@ impl MusicService {
 
     /// 曲风列表；返回 `(tagId, tagName)`，供场景 chip 与磁贴使用。
     pub async fn style_tags(&self) -> Result<Vec<(u64, String)>, ServiceError> {
-        let response = Self::request(self.api().style_list(&Query::new())).await?;
+        let response = self.request(self.api().style_list(&Query::new())).await?;
         check_response(&response.status, &response.body)?;
         let payload: StyleListResponse = serde_json::from_value(decode(response.body)?)
             .map_err(|error| ServiceError::MalformedResponse(error.to_string()))?;
@@ -904,7 +918,7 @@ impl MusicService {
             .param("tagId", &tag_id.to_string())
             .param("size", &size.to_string())
             .param("cursor", &cursor.to_string());
-        let response = Self::request(self.api().style_song(&query)).await?;
+        let response = self.request(self.api().style_song(&query)).await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         let items = style_songs_from(&body);
@@ -927,7 +941,7 @@ impl MusicService {
             .param("tagId", &tag_id.to_string())
             .param("size", &size.to_string())
             .param("cursor", &cursor.to_string());
-        let response = Self::request(self.api().style_playlist(&query)).await?;
+        let response = self.request(self.api().style_playlist(&query)).await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         let mut items = playlists_from(&body, &["data", "playlist"]);
@@ -944,7 +958,7 @@ impl MusicService {
 
     /// 歌单分类树；顺序沿用接口 `sub` 数组，保证一级/二级 chip 稳定。
     pub async fn playlist_categories(&self) -> Result<Vec<PlaylistCategory>, ServiceError> {
-        let response = Self::request(self.api().playlist_catlist(&Query::new())).await?;
+        let response = self.request(self.api().playlist_catlist(&Query::new())).await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         Ok(playlist_categories_from(&body))
@@ -963,7 +977,7 @@ impl MusicService {
             .param("order", order)
             .param("limit", &limit.to_string())
             .param("offset", &offset.to_string());
-        let response = Self::request(self.api().top_playlist(&query)).await?;
+        let response = self.request(self.api().top_playlist(&query)).await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         let mut items = playlists_from(&body, &["playlists"]);
@@ -989,7 +1003,7 @@ impl MusicService {
             .param("cat", cat)
             .param("before", &before.to_string())
             .param("limit", &limit.to_string());
-        let response = Self::request(self.api().top_playlist_highquality(&query)).await?;
+        let response = self.request(self.api().top_playlist_highquality(&query)).await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         let mut items = playlists_from(&body, &["playlists"]);
@@ -1018,7 +1032,7 @@ impl MusicService {
     /// 上游文档只给出方法名，没有 JSON 结构；这里按「主路径 + 多路径兜底」解析，
     /// 空结果保持为空 Vec，不当作请求失败。
     pub async fn chart_overview(&self) -> Result<Vec<CatalogPlaylist>, ServiceError> {
-        let response = Self::request(self.api().toplist(&Query::new())).await?;
+        let response = self.request(self.api().toplist(&Query::new())).await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         Ok(chart_playlists_from(&body))
@@ -1035,7 +1049,7 @@ impl MusicService {
             .param("area", area)
             .param("limit", &limit.to_string())
             .param("offset", &offset.to_string());
-        let response = Self::request(self.api().album_new(&query)).await?;
+        let response = self.request(self.api().album_new(&query)).await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         let mut albums = albums_from(&body, &["albums"]);
@@ -1047,7 +1061,7 @@ impl MusicService {
 
     /// 专辑详情：接口给出标题、艺人与曲目 ID。
     pub async fn album_detail(&self, request: &AlbumRequest) -> Result<AlbumDetail, ServiceError> {
-        let response = Self::request(self.api().album(&query_from(request))).await?;
+        let response = self.request(self.api().album(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         Ok(album_detail_from(&body))
@@ -1058,7 +1072,7 @@ impl MusicService {
         &self,
         request: &AlbumRequest,
     ) -> Result<AlbumDynamic, ServiceError> {
-        let response = Self::request(self.api().album_detail_dynamic(&query_from(request))).await?;
+        let response = self.request(self.api().album_detail_dynamic(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         Ok(album_dynamic_from(&body))
@@ -1069,7 +1083,7 @@ impl MusicService {
         &self,
         request: &ArtistAlbumRequest,
     ) -> Result<Vec<CatalogAlbum>, ServiceError> {
-        let response = Self::request(self.api().artist_album(&query_from(request))).await?;
+        let response = self.request(self.api().artist_album(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         let mut albums = albums_from(&body, &["hotAlbums"]);
@@ -1090,24 +1104,46 @@ impl MusicService {
         Ok(albums)
     }
 
-    /// 艺人详情：完整介绍是附加请求，失败时仍返回基础资料并回退 `briefDesc`。
+    /// 艺人详情：完整介绍与基础资料并行请求；详情失败仍返回错误，
+    /// 介绍失败或为空时继续回退 `briefDesc`。
     pub async fn artist_detail(
         &self,
         request: &ArtistRequest,
     ) -> Result<ArtistDetail, ServiceError> {
-        let response = Self::request(self.api().artist_detail(&query_from(request))).await?;
-        check_response(&response.status, &response.body)?;
-        let body: Value = decode(response.body)?;
-        let mut detail = artist_detail_from(&body);
-        if detail.id == 0 {
-            return Err(ServiceError::MalformedResponse(
-                "艺人详情响应缺少 artist".to_string(),
-            ));
-        }
-        if let Ok(description) = self.artist_description(request).await {
-            if !description.is_empty() {
-                detail.description = description;
+        let detail_load = async {
+            let response = self
+                .request(self.api().artist_detail(&query_from(request)))
+                .await?;
+            check_response(&response.status, &response.body)?;
+            let body: Value = decode(response.body)?;
+            let detail = artist_detail_from(&body);
+            if detail.id == 0 {
+                return Err(ServiceError::MalformedResponse(
+                    "艺人详情响应缺少 artist".to_string(),
+                ));
             }
+            Ok::<_, ServiceError>(detail)
+        };
+        let description_load = async {
+            match self.artist_description(request).await {
+                Ok(description) if !description.is_empty() => Some(description),
+                _ => None,
+            }
+        };
+        tokio::pin!(detail_load);
+        tokio::pin!(description_load);
+        let (mut detail, description) = tokio::select! {
+            detail = &mut detail_load => {
+                let detail = detail?;
+                (detail, description_load.await)
+            }
+            description = &mut description_load => {
+                let detail = detail_load.await?;
+                (detail, description)
+            }
+        };
+        if let Some(description) = description {
+            detail.description = description;
         }
         Ok(detail)
     }
@@ -1117,7 +1153,7 @@ impl MusicService {
         &self,
         request: &ArtistRequest,
     ) -> Result<String, ServiceError> {
-        let response = Self::request(self.api().artist_desc(&query_from(request))).await?;
+        let response = self.request(self.api().artist_desc(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         Ok(artist_description_from(&body))
@@ -1128,7 +1164,7 @@ impl MusicService {
         &self,
         request: &ArtistSongRequest,
     ) -> Result<CatalogPage<Song>, ServiceError> {
-        let response = Self::request(self.api().artist_songs(&query_from(request))).await?;
+        let response = self.request(self.api().artist_songs(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         Ok(artist_songs_page_from(&body, request.limit, request.offset))
@@ -1139,7 +1175,7 @@ impl MusicService {
         &self,
         request: &ArtistMvRequest,
     ) -> Result<CatalogPage<ArtistMv>, ServiceError> {
-        let response = Self::request(self.api().artist_mv(&query_from(request))).await?;
+        let response = self.request(self.api().artist_mv(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         Ok(artist_mvs_page_from(&body, request.limit, request.offset))
@@ -1150,14 +1186,14 @@ impl MusicService {
         &self,
         request: &SimiMvRequest,
     ) -> Result<Vec<ArtistMv>, ServiceError> {
-        let response = Self::request(self.api().simi_mv(&query_from(request))).await?;
+        let response = self.request(self.api().simi_mv(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
         Ok(similar_mvs_from(&decode(response.body)?))
     }
 
     /// MV 详情；`data` 对象或顶层 payload 都兼容。
     pub async fn mv_detail(&self, request: &MvDetailRequest) -> Result<MvDetail, ServiceError> {
-        let response = Self::request(self.api().mv_detail(&query_from(request))).await?;
+        let response = self.request(self.api().mv_detail(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         Ok(mv_detail_from(&body))
@@ -1165,7 +1201,7 @@ impl MusicService {
 
     /// MV 播放地址。空 URL 表示无版权或会员限制。
     pub async fn mv_url(&self, request: &MvUrlRequest) -> Result<MvStream, ServiceError> {
-        let response = Self::request(self.api().mv_url(&query_from(request))).await?;
+        let response = self.request(self.api().mv_url(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         mv_stream_from(&body)
@@ -1173,7 +1209,7 @@ impl MusicService {
 
     /// 新碟上架，用于 Discover 页。
     pub async fn newest_albums(&self) -> Result<Vec<CatalogAlbum>, ServiceError> {
-        let response = Self::request(self.api().album_newest(&Query::new())).await?;
+        let response = self.request(self.api().album_newest(&Query::new())).await?;
         check_response(&response.status, &response.body)?;
         Ok(albums_from(&decode(response.body)?, &["albums"]))
     }
@@ -1181,7 +1217,7 @@ impl MusicService {
     /// 新建歌单，返回新歌单 ID。
     pub async fn create_playlist(&self, name: impl AsRef<str>) -> Result<u64, ServiceError> {
         let query = Query::new().param("name", name.as_ref());
-        let response = Self::request(self.api().playlist_create(&query)).await?;
+        let response = self.request(self.api().playlist_create(&query)).await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         body.get("id")
@@ -1192,7 +1228,7 @@ impl MusicService {
     /// 删除歌单。
     pub async fn delete_playlist(&self, id: u64) -> Result<(), ServiceError> {
         let query = Query::new().param("id", &id.to_string());
-        let response = Self::request(self.api().playlist_delete(&query)).await?;
+        let response = self.request(self.api().playlist_delete(&query)).await?;
         check_response(&response.status, &response.body)?;
         Ok(())
     }
@@ -1255,7 +1291,7 @@ impl MusicService {
         let query = Query::new()
             .param("id", &id.to_string())
             .param("name", name);
-        let response = Self::request(self.api().playlist_name_update(&query)).await?;
+        let response = self.request(self.api().playlist_name_update(&query)).await?;
         check_response(&response.status, &response.body)
     }
 
@@ -1267,7 +1303,7 @@ impl MusicService {
         let query = Query::new()
             .param("id", &id.to_string())
             .param("desc", description);
-        let response = Self::request(self.api().playlist_desc_update(&query)).await?;
+        let response = self.request(self.api().playlist_desc_update(&query)).await?;
         check_response(&response.status, &response.body)
     }
 
@@ -1275,7 +1311,7 @@ impl MusicService {
         let query = Query::new()
             .param("id", &id.to_string())
             .param("tags", tags);
-        let response = Self::request(self.api().playlist_tags_update(&query)).await?;
+        let response = self.request(self.api().playlist_tags_update(&query)).await?;
         check_response(&response.status, &response.body)
     }
 
@@ -1284,7 +1320,7 @@ impl MusicService {
         let query = Query::new()
             .param("id", &id.to_string())
             .param("t", if subscribe { "1" } else { "2" });
-        let response = Self::request(self.api().playlist_subscribe(&query)).await?;
+        let response = self.request(self.api().playlist_subscribe(&query)).await?;
         check_response(&response.status, &response.body)?;
         Ok(())
     }
@@ -1294,7 +1330,7 @@ impl MusicService {
         let query = Query::new()
             .param("id", &id.to_string())
             .param("t", if subscribe { "1" } else { "2" });
-        let response = Self::request(self.api().album_sub(&query)).await?;
+        let response = self.request(self.api().album_sub(&query)).await?;
         check_response(&response.status, &response.body)?;
         Ok(())
     }
@@ -1304,7 +1340,7 @@ impl MusicService {
         let query = Query::new()
             .param("id", &uid.to_string())
             .param("t", if follow { "1" } else { "0" });
-        let response = Self::request(self.api().follow(&query)).await?;
+        let response = self.request(self.api().follow(&query)).await?;
         check_response(&response.status, &response.body)?;
         Ok(())
     }
@@ -1314,10 +1350,62 @@ impl MusicService {
         let query = Query::new()
             .param("id", &id.to_string())
             .param("t", if subscribe { "1" } else { "0" });
-        let response = Self::request(self.api().artist_sub(&query)).await?;
+        let response = self.request(self.api().artist_sub(&query)).await?;
         check_response(&response.status, &response.body)?;
         Ok(())
     }
+}
+
+/// 按分块顺序重组结果：并发只改变完成时间，返回顺序仍与输入分块一致。
+fn order_songs_by_ids(ids: &[u64], songs: Vec<Song>) -> Vec<Song> {
+    let mut by_id: std::collections::HashMap<u64, Song> =
+        songs.into_iter().map(|song| (song.id(), song)).collect();
+    ids.iter().filter_map(|id| by_id.remove(id)).collect()
+}
+
+/// 有界并发的分块拉取：先填满并发窗口，任一任务失败即取消其余任务并返回错误。
+async fn fetch_chunks_bounded<T, F, Fut>(
+    chunks: Vec<Vec<u64>>,
+    concurrency: usize,
+    fetch: F,
+) -> Result<Vec<Vec<T>>, ServiceError>
+where
+    T: Send + 'static,
+    F: Fn(Vec<u64>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Vec<T>, ServiceError>> + Send + 'static,
+{
+    let concurrency = concurrency.max(1);
+    let mut results: Vec<Option<Vec<T>>> = (0..chunks.len()).map(|_| None).collect();
+    let mut pending = chunks.into_iter().enumerate();
+    let fetch = Arc::new(fetch);
+    let mut tasks = tokio::task::JoinSet::new();
+    loop {
+        while tasks.len() < concurrency {
+            let Some((index, ids)) = pending.next() else {
+                break;
+            };
+            let fetch = Arc::clone(&fetch);
+            tasks.spawn(async move { (index, fetch(ids).await) });
+        }
+        let Some(joined) = tasks.join_next().await else {
+            break;
+        };
+        match joined {
+            Ok((index, Ok(items))) => results[index] = Some(items),
+            Ok((_, Err(error))) => {
+                tasks.abort_all();
+                return Err(error);
+            }
+            Err(error) => {
+                tasks.abort_all();
+                return Err(ServiceError::Request(format!("并发请求异常终止：{error}")));
+            }
+        }
+    }
+    Ok(results
+        .into_iter()
+        .map(|items| items.unwrap_or_default())
+        .collect())
 }
 
 /// 每日推荐：真实响应把 `dailySongs` 放在 `data` 下，兼容旧版顶层字段。
@@ -3420,5 +3508,70 @@ mod tests {
         let page = user_playlists_page_from(&serde_json::json!({}), 30, 0);
         assert!(page.items.is_empty());
         assert!(!page.has_more);
+    }
+
+    #[test]
+    fn song_batches_follow_requested_id_order_and_skip_missing() {
+        let songs = vec![
+            Song::new(2, "two", "artist", Duration::ZERO),
+            Song::new(1, "one", "artist", Duration::ZERO),
+            Song::new(3, "three", "artist", Duration::ZERO),
+        ];
+        let ordered = order_songs_by_ids(&[3, 1, 99, 3, 2], songs);
+        assert_eq!(
+            ordered.iter().map(Song::id).collect::<Vec<_>>(),
+            vec![3, 1, 2]
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_chunks_limit_concurrency_and_preserve_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let chunks = vec![vec![1], vec![2], vec![3], vec![4], vec![5]];
+        let worker_active = Arc::clone(&active);
+        let worker_peak = Arc::clone(&peak);
+        let batches = fetch_chunks_bounded(chunks, 3, move |ids| {
+            let active = Arc::clone(&worker_active);
+            let peak = Arc::clone(&worker_peak);
+            async move {
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(current, Ordering::SeqCst);
+                // 靠后的分块更早返回，验证结果仍按原分块顺序重组。
+                let delay = (6 - ids[0]) * 50;
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(ids)
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(peak.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            batches,
+            vec![vec![1], vec![2], vec![3], vec![4], vec![5]]
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_chunks_return_error_when_any_chunk_fails() {
+        let chunks = vec![vec![1], vec![2], vec![3]];
+        let result = fetch_chunks_bounded(chunks, 2, |ids| async move {
+            if ids == vec![2] {
+                Err(ServiceError::Api {
+                    code: 500,
+                    message: "failed".into(),
+                })
+            } else {
+                Ok(ids)
+            }
+        })
+        .await;
+        assert!(matches!(
+            result,
+            Err(ServiceError::Api { code: 500, .. })
+        ));
     }
 }

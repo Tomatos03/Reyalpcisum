@@ -107,15 +107,24 @@ pub struct MusicService {
     search_gate: Arc<tokio::sync::Mutex<Instant>>,
     /// 播放音质：所有克隆共享，设置页修改后立即作用于后续播放请求。
     audio_quality: Arc<StdMutex<AudioQuality>>,
+    /// 全服务在途请求上限：所有克隆共享，避免并行页面额外突发。
+    request_gate: Arc<tokio::sync::Semaphore>,
 }
 
 impl MusicService {
+    /// 单个 `MusicService` 组允许同时在途的 API 请求数。
+    ///
+    /// 首页冷启动会同时发起资料、最近播放、收藏专辑与 Discover 五个区块，
+    /// 原有最大并发为 8；闸门取 8 不压缩既有并行度，只限制新增的并发路径。
+    const MAX_IN_FLIGHT_REQUESTS: usize = 8;
+
     pub fn new(cookie: Option<String>) -> Self {
         Self {
             client: Arc::new(StdMutex::new(create_client(cookie))),
             cookie_store: None,
             search_gate: Arc::new(tokio::sync::Mutex::new(Instant::now())),
             audio_quality: Arc::new(StdMutex::new(AudioQuality::default())),
+            request_gate: Arc::new(tokio::sync::Semaphore::new(Self::MAX_IN_FLIGHT_REQUESTS)),
         }
     }
 
@@ -127,6 +136,7 @@ impl MusicService {
             cookie_store: Some(store),
             search_gate: Arc::new(tokio::sync::Mutex::new(Instant::now())),
             audio_quality: Arc::new(StdMutex::new(AudioQuality::default())),
+            request_gate: Arc::new(tokio::sync::Semaphore::new(Self::MAX_IN_FLIGHT_REQUESTS)),
         })
     }
 
@@ -163,11 +173,16 @@ impl MusicService {
         }
     }
 
-    /// 给所有 API 调用套上统一超时，挂起时转成可显示的服务错误。
-    pub(super) async fn request<F, T>(future: F) -> Result<T, ServiceError>
+    /// 给所有 API 调用套上并发上限与统一超时；挂起时转成可显示的服务错误。
+    pub(super) async fn request<F, T>(&self, future: F) -> Result<T, ServiceError>
     where
         F: Future<Output = Result<T, NcmError>>,
     {
+        let _permit = self
+            .request_gate
+            .acquire()
+            .await
+            .map_err(|_| ServiceError::Request("请求并发闸门已关闭".to_string()))?;
         Self::request_with_timeout(future, Self::REQUEST_TIMEOUT).await
     }
 
@@ -241,7 +256,7 @@ impl MusicService {
     /// 邮箱登录。返回可直接交给 `apply_cookie` 持久化的 cookie。
     pub async fn login_email(&self, email: &str, password: &str) -> Result<String, ServiceError> {
         let request = EmailLoginRequest::new(email, password);
-        let response = Self::request(self.api().login(&query_from(&request))).await?;
+        let response = self.request(self.api().login(&query_from(&request))).await?;
         check_response(&response.status, &response.body)?;
         require_login_cookie(&response)
     }
@@ -249,7 +264,7 @@ impl MusicService {
     /// 手机号 + 密码登录。
     pub async fn login_phone(&self, phone: &str, password: &str) -> Result<String, ServiceError> {
         let request = PhoneLoginRequest::with_password(phone, password);
-        let response = Self::request(self.api().login_cellphone(&query_from(&request))).await?;
+        let response = self.request(self.api().login_cellphone(&query_from(&request))).await?;
         check_response(&response.status, &response.body)?;
         require_login_cookie(&response)
     }
@@ -261,7 +276,7 @@ impl MusicService {
         captcha: &str,
     ) -> Result<String, ServiceError> {
         let request = PhoneLoginRequest::with_captcha(phone, captcha);
-        let response = Self::request(self.api().login_cellphone(&query_from(&request))).await?;
+        let response = self.request(self.api().login_cellphone(&query_from(&request))).await?;
         check_response(&response.status, &response.body)?;
         require_login_cookie(&response)
     }
@@ -270,7 +285,7 @@ impl MusicService {
     /// 返回新 cookie，由调用方决定是否应用与持久化。
     pub async fn refresh_login(&self) -> Result<String, ServiceError> {
         let request = RefreshLoginRequest;
-        let response = Self::request(self.api().login_refresh(&query_from(&request))).await?;
+        let response = self.request(self.api().login_refresh(&query_from(&request))).await?;
         check_response(&response.status, &response.body)?;
         require_login_cookie(&response)
     }
@@ -278,7 +293,7 @@ impl MusicService {
     /// 向手机号发送登录验证码。
     pub async fn send_login_captcha(&self, phone: &str) -> Result<(), ServiceError> {
         let request = CaptchaSentRequest::new(phone);
-        let response = Self::request(self.api().captcha_sent(&query_from(&request))).await?;
+        let response = self.request(self.api().captcha_sent(&query_from(&request))).await?;
         check_response(&response.status, &response.body)
     }
 
@@ -286,7 +301,7 @@ impl MusicService {
     pub async fn search(&self, request: &SearchRequest) -> Result<SearchResult, ServiceError> {
         self.reserve_search_slot().await;
         let query = search_query(request);
-        let response = Self::request(self.api().search(&query)).await?;
+        let response = self.request(self.api().search(&query)).await?;
         check_response(&response.status, &response.body)?;
         reject_soft_limited_search(&response.body)?;
 
@@ -390,7 +405,7 @@ impl MusicService {
         &self,
         request: &SongDetailsRequest,
     ) -> Result<Vec<crate::service::dto::SearchSong>, ServiceError> {
-        let response = Self::request(self.api().song_detail(&query_from(request))).await?;
+        let response = self.request(self.api().song_detail(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
         Ok(decode::<SongDetailResponse>(response.body)?.songs)
     }
@@ -410,7 +425,7 @@ impl MusicService {
         // song/url/v1 会校验双方一致性，不一致时固定返回 `Invalid parameter`。
         // 这里显式使用与 header 匹配的桌面端 UA。
         query.ua = Some(ncm_api_rs::util::config::choose_user_agent("eapi", "pc").to_string());
-        let response = Self::request(self.api().song_url_v1(&query)).await?;
+        let response = self.request(self.api().song_url_v1(&query)).await?;
         check_response(&response.status, &response.body)?;
 
         let payload: SongUrlResponse = decode(response.body)?;
@@ -426,7 +441,7 @@ impl MusicService {
         &self,
         request: &SongDetailRequest,
     ) -> Result<Option<crate::service::dto::SearchSong>, ServiceError> {
-        let response = Self::request(self.api().song_detail(&query_from(request))).await?;
+        let response = self.request(self.api().song_detail(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
         let payload: SongDetailResponse = decode(response.body)?;
         Ok(payload.songs.into_iter().next())
@@ -434,7 +449,7 @@ impl MusicService {
 
     /// 把歌曲加入或移出“我喜欢的音乐”。
     pub async fn like_song(&self, request: &LikeRequest) -> Result<(), ServiceError> {
-        let response = Self::request(self.api().song_like(&query_from(request))).await?;
+        let response = self.request(self.api().song_like(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
         Ok(())
     }
@@ -442,7 +457,7 @@ impl MusicService {
     /// 获取歌词并解析为领域 `Lyric`。逐字 `yrc` 作为主时间轴，`lrc` 只补齐
     /// YRC 缺少的时间点；没有可用字符级 YRC 时整体回退到行级 LRC。
     pub async fn lyric(&self, request: &LyricRequest) -> Result<Lyric, ServiceError> {
-        let response = Self::request(self.api().lyric_new(&query_from(request))).await?;
+        let response = self.request(self.api().lyric_new(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
 
         let payload: LyricResponse = decode(response.body)?;
@@ -460,7 +475,7 @@ impl MusicService {
         &self,
         request: &PlaylistDetailRequest,
     ) -> Result<Playlist, ServiceError> {
-        let response = Self::request(self.api().playlist_detail(&query_from(request))).await?;
+        let response = self.request(self.api().playlist_detail(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
 
         let payload: PlaylistDetailResponse = decode(response.body)?;
@@ -469,7 +484,7 @@ impl MusicService {
 
     /// 生成二维码登录用的 key。
     pub async fn qr_key(&self, request: &QrKeyRequest) -> Result<String, ServiceError> {
-        let response = Self::request(self.api().login_qr_key(&query_from(request))).await?;
+        let response = self.request(self.api().login_qr_key(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
         let payload: QrKeyResponse = decode(response.body)?;
         Ok(payload.unikey)
@@ -477,7 +492,7 @@ impl MusicService {
 
     /// 按 key 生成二维码内容；`qrimg` 返回纯 base64（不带 data URL 前缀）。
     pub async fn qr_create(&self, request: &QrCreateRequest) -> Result<QrCreateData, ServiceError> {
-        let response = Self::request(self.api().login_qr_create(&query_from(request))).await?;
+        let response = self.request(self.api().login_qr_create(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
         let payload: QrCreateResponse = decode(response.body)?;
         let mut data = payload.data;
@@ -487,7 +502,7 @@ impl MusicService {
 
     /// 轮询扫码状态；800-803 是流程状态，不按接口错误处理。
     pub async fn qr_check(&self, request: &QrCheckRequest) -> Result<QrLoginStatus, ServiceError> {
-        let response = Self::request(self.api().login_qr_check(&query_from(request))).await?;
+        let response = self.request(self.api().login_qr_check(&query_from(request))).await?;
         if response.status != 200 {
             return Err(ServiceError::Request(format!(
                 "HTTP 状态 {}",

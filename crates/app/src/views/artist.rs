@@ -655,7 +655,7 @@ const ARTIST_ALBUM_PAGE: u32 = 30;
 const ARTIST_MV_PAGE: u32 = 30;
 
 impl AppShell {
-    /// 加载当前艺人资料。三个区块互不依赖：资料成功后只加载当前 tab。
+    /// 加载当前艺人资料。三个区块互不依赖：当前 tab 数据与资料详情并行加载。
     pub(crate) fn load_artist(&mut self, cx: &mut Context<Self>) {
         self.song_row_cache.clear();
         let Some(id) = self.router.current().artist_id() else {
@@ -669,6 +669,9 @@ impl AppShell {
         }
         let revision = self.artist.revision;
         self.artist.meta_state = HomeLoadState::Loading;
+        let prefetched_tab = self.artist.tab;
+        // 当前 tab 数据只需要路由里的 id，与资料详情并行发起；详情失败时丢弃预取结果。
+        self.ensure_artist_tab(cx);
         let service = self.service.clone();
         let view = cx.entity().downgrade();
         self.tasks.artist_detail_task = cx.spawn(async move |_, cx| {
@@ -699,11 +702,42 @@ impl AppShell {
                     Err(error) => {
                         eprintln!("Artist detail failed: {error}");
                         this.artist.meta_state = HomeLoadState::Failed(error.to_string());
+                        this.discard_artist_tab_prefetch(prefetched_tab);
                     }
                 }
                 cx.notify();
             });
         });
+    }
+
+    /// 资料详情失败时取消并行预取并恢复该区块为未加载，避免与失败态矛盾。
+    fn discard_artist_tab_prefetch(&mut self, tab: ArtistTab) {
+        match tab {
+            ArtistTab::Songs => {
+                self.tasks.artist_songs_task = gpui::Task::ready(());
+                self.artist.songs.clear();
+                self.artist.songs_state = HomeLoadState::Idle;
+                self.artist.song_offset = 0;
+                self.artist.song_has_more = false;
+                self.artist.songs_more_loading = false;
+            }
+            ArtistTab::Albums => {
+                self.tasks.artist_albums_task = gpui::Task::ready(());
+                self.artist.albums.clear();
+                self.artist.albums_state = HomeLoadState::Idle;
+                self.artist.album_offset = 0;
+                self.artist.album_has_more = false;
+                self.artist.albums_more_loading = false;
+            }
+            ArtistTab::Mvs => {
+                self.tasks.artist_mvs_task = gpui::Task::ready(());
+                self.artist.mvs.clear();
+                self.artist.mvs_state = HomeLoadState::Idle;
+                self.artist.mv_offset = 0;
+                self.artist.mv_has_more = false;
+                self.artist.mvs_more_loading = false;
+            }
+        }
     }
 
     /// 切到某个 tab；仅首次进入时请求数据，不进入全局导航历史。

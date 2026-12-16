@@ -631,7 +631,7 @@ mod tests {
 const USER_PAGE: u32 = 30;
 
 impl AppShell {
-    /// 加载当前用户公开资料；成功后只加载当前 tab。
+    /// 加载当前用户公开资料；当前 tab 数据与资料详情并行加载。
     pub(crate) fn load_user(&mut self, cx: &mut Context<Self>) {
         let Some(uid) = self.router.current().user_id() else {
             return;
@@ -644,6 +644,9 @@ impl AppShell {
         }
         let revision = self.user.revision;
         self.user.meta_state = HomeLoadState::Loading;
+        let prefetched_tab = self.user.tab;
+        // 当前 tab 数据只需要路由里的 uid，与资料详情并行发起；详情失败时丢弃预取结果。
+        self.ensure_user_tab(cx);
         let service = self.service.clone();
         let view = cx.entity().downgrade();
         self.tasks.user_detail_task = cx.spawn(async move |_, cx| {
@@ -667,15 +670,52 @@ impl AppShell {
                         this.user.meta_state = HomeLoadState::Ready;
                         this.ensure_user_tab(cx);
                     }
-                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(ServiceError::AuthRequired(_)) => {
+                        this.discard_user_tab_prefetch(prefetched_tab);
+                        this.invalidate_session();
+                    }
                     Err(error) => {
                         eprintln!("User profile failed: {error}");
                         this.user.meta_state = HomeLoadState::Failed(error.to_string());
+                        this.discard_user_tab_prefetch(prefetched_tab);
                     }
                 }
                 cx.notify();
             });
         });
+    }
+
+    /// 资料详情失败时取消并行预取并恢复该区块为未加载，避免与失败态矛盾。
+    fn discard_user_tab_prefetch(&mut self, tab: UserTab) {
+        self.user.meta = Default::default();
+        match tab {
+            UserTab::Playlists => {
+                self.tasks.user_playlists_task = gpui::Task::ready(());
+                self.user.playlists.clear();
+                self.user.playlists_state = HomeLoadState::Idle;
+                self.user.playlist_offset = 0;
+                self.user.playlist_has_more = false;
+                self.user.playlists_more_loading = false;
+            }
+            UserTab::Following => {
+                self.tasks.user_following_task = gpui::Task::ready(());
+                self.user.following.clear();
+                self.user.following_state = HomeLoadState::Idle;
+                self.user.following_private = false;
+                self.user.following_offset = 0;
+                self.user.following_has_more = false;
+                self.user.following_more_loading = false;
+            }
+            UserTab::Followers => {
+                self.tasks.user_followers_task = gpui::Task::ready(());
+                self.user.followers.clear();
+                self.user.followers_state = HomeLoadState::Idle;
+                self.user.followers_private = false;
+                self.user.followers_offset = 0;
+                self.user.followers_has_more = false;
+                self.user.followers_more_loading = false;
+            }
+        }
     }
 
     /// 切到某个 tab；仅首次进入时请求数据，不进入全局导航历史。

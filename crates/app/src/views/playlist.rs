@@ -746,49 +746,66 @@ impl AppShell {
         let view = cx.entity().downgrade();
         self.tasks.playlist_task = cx.spawn(async move |_, cx| {
             let result: Result<CollectionDetailLoad, ServiceError> = offload_request(async move {
-                let (detail, playlist_meta) = match kind {
-                    CollectionKind::Album => {
-                        (service.album_detail(&AlbumRequest::new(id)).await?, None)
-                    }
-                    CollectionKind::Playlist => {
-                        let playlist = service
-                            .playlist_detail(&PlaylistDetailRequest::new(id))
-                            .await?;
-                        // 详情请求仍保留歌单标题与头部元数据；曲目顺序由唯一来源覆盖。
-                        let song_ids = match favorite_order_uid {
-                            Some(uid) => {
-                                let liked = service.liked_song_ids(&UserRequest::new(uid)).await?;
-                                ordered_liked_song_ids_from(&liked, &playlist)
-                            }
-                            None => playlist.song_ids().to_vec(),
-                        };
-                        (
-                            AlbumDetail {
-                                name: playlist.name().to_string(),
-                                song_ids,
-                                ..Default::default()
-                            },
-                            Some(playlist.meta().clone()),
-                        )
+                let dynamic_request = (kind == CollectionKind::Album).then(|| AlbumRequest::new(id));
+                let detail_load = async {
+                    let (detail, playlist_meta) = match kind {
+                        CollectionKind::Album => (
+                            service.album_detail(&AlbumRequest::new(id)).await?,
+                            None,
+                        ),
+                        CollectionKind::Playlist => {
+                            let playlist = service
+                                .playlist_detail(&PlaylistDetailRequest::new(id))
+                                .await?;
+                            // 详情请求仍保留歌单标题与头部元数据；曲目顺序由唯一来源覆盖。
+                            let song_ids = match favorite_order_uid {
+                                Some(uid) => {
+                                    let liked = service.liked_song_ids(&UserRequest::new(uid)).await?;
+                                    ordered_liked_song_ids_from(&liked, &playlist)
+                                }
+                                None => playlist.song_ids().to_vec(),
+                            };
+                            (
+                                AlbumDetail {
+                                    name: playlist.name().to_string(),
+                                    song_ids,
+                                    ..Default::default()
+                                },
+                                Some(playlist.meta().clone()),
+                            )
+                        }
+                    };
+                    let first_ids: Vec<u64> = detail
+                        .song_ids
+                        .iter()
+                        .take(PLAYLIST_PAGE_SONGS)
+                        .copied()
+                        .collect();
+                    let songs = if first_ids.is_empty() {
+                        Vec::new()
+                    } else {
+                        service.songs_by_ids(&first_ids).await?
+                    };
+                    Ok::<_, ServiceError>((detail, playlist_meta, songs))
+                };
+                // 动态信息与详情/曲目并行；失败只丢弃动态字段，不影响主流程。
+                let dynamic_load = async {
+                    match dynamic_request {
+                        Some(request) => service.album_dynamic(&request).await.ok(),
+                        None => None,
                     }
                 };
-                let first_ids: Vec<u64> = detail
-                    .song_ids
-                    .iter()
-                    .take(PLAYLIST_PAGE_SONGS)
-                    .copied()
-                    .collect();
-                let songs = if first_ids.is_empty() {
-                    Vec::new()
-                } else {
-                    service.songs_by_ids(&first_ids).await?
-                };
-                // 动态信息是附加字段，失败不应让曲目详情一起失败。
-                let dynamic = if kind == CollectionKind::Album {
-                    let request = AlbumRequest::new(id);
-                    service.album_dynamic(&request).await.ok()
-                } else {
-                    None
+                tokio::pin!(detail_load);
+                tokio::pin!(dynamic_load);
+                let ((detail, playlist_meta, songs), dynamic) = tokio::select! {
+                    load = &mut detail_load => {
+                        let load = load?;
+                        (load, dynamic_load.await)
+                    }
+                    dynamic = &mut dynamic_load => {
+                        let load = detail_load.await?;
+                        (load, dynamic)
+                    }
                 };
                 Ok(CollectionDetailLoad {
                     detail,
