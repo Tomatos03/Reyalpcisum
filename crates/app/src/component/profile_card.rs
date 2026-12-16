@@ -152,7 +152,7 @@ impl RenderOnce for ProfileCard {
             Some(url) => {
                 let loading_initial = initial.clone();
                 let error_initial = initial.clone();
-                img(crate::image_url::avatar(url))
+                img(crate::image_url::avatar_large(url))
                     .image_cache(&images)
                     .id(ElementId::NamedInteger(prefix.into(), id))
                     .w(px(inner))

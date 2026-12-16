@@ -236,7 +236,7 @@ impl AppShell {
             .filter(|url| !url.is_empty())
             .map(str::to_string)
         {
-            Some(url) => img(crate::image_url::card(&url))
+            Some(url) => img(crate::image_url::cover_medium(&url))
                 .image_cache(&self.images)
                 .id(("recent-hero-cover", first_id.unwrap_or(0)))
                 .w(px(cover_size))

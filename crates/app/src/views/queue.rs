@@ -102,7 +102,7 @@ fn current_cover_thumb(
         cover_mark(title, '♪').into(),
         cover_url
             .filter(|url| !url.is_empty())
-            .map(crate::image_url::row)
+            .map(crate::image_url::cover_medium)
             .map(SharedString::from),
         size,
     )

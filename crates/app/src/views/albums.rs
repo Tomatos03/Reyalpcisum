@@ -240,7 +240,7 @@ impl AppShell {
                     BoxShadow::new(px(0.0), px(4.0), m::alpha(0x00000012)).blur_radius(px(14.0))
                 ])
                 .child(
-                    img(crate::image_url::hero(cover_url))
+                    img(crate::image_url::detail_cover(cover_url))
                         .image_cache(&self.images)
                         .id(("album-detail-cover", id))
                         .w_full()

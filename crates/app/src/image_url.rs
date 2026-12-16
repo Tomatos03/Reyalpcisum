@@ -1,21 +1,41 @@
 //! 按显示尺寸向网易云 CDN 请求封面/头像缩略图。
 //!
-//! 接口返回的封面常见为 1500×1500，而 UI 最大只显示约 240–400px；直接按源图
-//! 解码会占 8.5 MiB/张，并很快撑爆有界图片缓存的字节预算。`?param=WxH`
-//! 让服务端返回刚好够显示的版本，兼顾 2× 像素密度与解码内存。
+//! 接口返回的封面常见为 1500×1500，而 UI 实际显示尺寸从 22px 的头像到
+//! 400px 的沉浸页大图不等；直接按源图解码会占 8.5 MiB/张，并很快撑爆有界
+//! 图片缓存的字节预算。`?param=WxH` 让服务端返回刚好够显示的版本，按 2×
+//! 像素密度覆盖并留少量余量，控制解码内存与网络流量。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 
 use gpui::SharedString;
 
-const AVATAR_PX: u32 = 240;
+/// 标题栏头像 29px、歌单创建者 22px；2× 上限 58px。
+const AVATAR_TINY_PX: u32 = 64;
+/// 设置页头像 46px；2× 上限 92px。
+const AVATAR_SMALL_PX: u32 = 96;
+/// 首页欢迎区头像 66px；2× 上限 132px。
+const AVATAR_MEDIUM_PX: u32 = 144;
+/// 搜索资料卡头像 100px，悬停放大 8% 后 108px；2× 上限 216px。
+const AVATAR_LARGE_PX: u32 = 224;
+/// 个人详情页头像 160px；2× 上限 320px，留少量余量。
+const AVATAR_DETAIL_PX: u32 = 336;
+/// 歌曲行、播放条、队列行封面：32–49px；2× 上限 98px。
 const ROW_PX: u32 = 120;
+/// 最近播放概览与队列当前曲目封面：62–76px；2× 上限 152px。
+const COVER_MEDIUM_PX: u32 = 160;
+/// 封面网格卡片：最大约 270px；320px 控制解码内存，避免网格页常驻大量 2× 大图。
 const CARD_PX: u32 = 320;
+/// 专辑/歌单/艺人详情封面：最大 248px；2× 上限 496px。
+const DETAIL_COVER_PX: u32 = 512;
+/// 沉浸式播放页大图：最大 400px；640px 在清晰度与单张大图内存间取平衡。
 const HERO_PX: u32 = 640;
+/// 整卡背景/横幅底图：铺满最宽约 2080px 的网格页；1200px 控制解码内存。
 const BACKDROP_PX: u32 = 1200;
+/// MV 卡片封面：16:9，最大约 330px；600×338 兼顾清晰度与解码内存。
 const MV_COVER_WIDTH: u32 = 600;
 const MV_COVER_HEIGHT: u32 = 338;
+/// MV 播放层加载前的大封面：1280×720，作为视频帧出现前的过渡底图控制内存。
 const MV_HERO_WIDTH: u32 = 1280;
 const MV_HERO_HEIGHT: u32 = 720;
 
@@ -42,22 +62,52 @@ pub(crate) fn card_shared(url: &str) -> SharedString {
     })
 }
 
-/// 头像（标题栏 29px、设置页 46px、首页 66px；2× 下最高约 240px）。
-pub(crate) fn avatar(url: impl AsRef<str>) -> String {
-    thumbnail(url, AVATAR_PX)
+/// 标题栏与歌单创建者小头像（22–29px）。
+pub(crate) fn avatar_tiny(url: impl AsRef<str>) -> String {
+    thumbnail(url, AVATAR_TINY_PX)
 }
 
-/// 歌曲行与播放条封面（约 42–56px）。
+/// 设置页头像（46px）。
+pub(crate) fn avatar_small(url: impl AsRef<str>) -> String {
+    thumbnail(url, AVATAR_SMALL_PX)
+}
+
+/// 首页欢迎区头像（66px）。
+pub(crate) fn avatar_medium(url: impl AsRef<str>) -> String {
+    thumbnail(url, AVATAR_MEDIUM_PX)
+}
+
+/// 搜索资料卡头像（100px，悬停放大后 108px）。
+pub(crate) fn avatar_large(url: impl AsRef<str>) -> String {
+    thumbnail(url, AVATAR_LARGE_PX)
+}
+
+/// 个人详情页头像（160px）。
+pub(crate) fn avatar_detail(url: impl AsRef<str>) -> String {
+    thumbnail(url, AVATAR_DETAIL_PX)
+}
+
+/// 歌曲行、播放条与队列行封面（32–49px）。
 pub(crate) fn row(url: impl AsRef<str>) -> String {
     thumbnail(url, ROW_PX)
 }
 
-/// 专辑/歌单卡片封面（最多约 240px，2× 约 480px）。
+/// 最近播放概览与队列当前曲目封面（62–76px）。
+pub(crate) fn cover_medium(url: impl AsRef<str>) -> String {
+    thumbnail(url, COVER_MEDIUM_PX)
+}
+
+/// 专辑/歌单网格卡片封面（最大约 299px）。
 pub(crate) fn card(url: impl AsRef<str>) -> String {
     thumbnail(url, CARD_PX)
 }
 
-/// 专辑/歌单详情与沉浸式播放页的大图（最大约 400px，2× 约 800px）。
+/// 专辑/歌单/艺人详情封面（最大约 248px）。
+pub(crate) fn detail_cover(url: impl AsRef<str>) -> String {
+    thumbnail(url, DETAIL_COVER_PX)
+}
+
+/// 沉浸式播放页大图（最大约 400px）。
 pub(crate) fn hero(url: impl AsRef<str>) -> String {
     thumbnail(url, HERO_PX)
 }
@@ -163,25 +213,40 @@ mod tests {
     }
 
     #[test]
-    fn tier_helpers_use_display_sizes() {
+    fn avatar_tiers_use_display_sizes() {
+        assert_eq!(avatar_tiny(COVER), format!("{COVER}?param=64y64"));
+        assert_eq!(avatar_small(COVER), format!("{COVER}?param=96y96"));
+        assert_eq!(avatar_medium(COVER), format!("{COVER}?param=144y144"));
+        assert_eq!(avatar_large(COVER), format!("{COVER}?param=224y224"));
+        assert_eq!(avatar_detail(COVER), format!("{COVER}?param=336y336"));
+    }
+
+    #[test]
+    fn cover_tiers_use_display_sizes() {
+        assert_eq!(row(COVER), format!("{COVER}?param=120y120"));
+        assert_eq!(cover_medium(COVER), format!("{COVER}?param=160y160"));
+        assert_eq!(card(COVER), format!("{COVER}?param=320y320"));
+        assert_eq!(detail_cover(COVER), format!("{COVER}?param=512y512"));
+        assert_eq!(hero(COVER), format!("{COVER}?param=640y640"));
+        assert_eq!(backdrop(COVER), format!("{COVER}?param=1200y1200"));
+        assert_eq!(mv_cover(COVER), format!("{COVER}?param=600y338"));
+        assert_eq!(mv_hero(COVER), format!("{COVER}?param=1280y720"));
+    }
+
+    #[test]
+    fn tier_helpers_keep_foreign_and_empty_urls() {
+        assert_eq!(avatar_tiny(""), "");
         assert_eq!(
-            avatar(COVER),
-            format!("{COVER}?param={AVATAR_PX}y{AVATAR_PX}")
+            avatar_tiny("https://example.com/a.jpg"),
+            "https://example.com/a.jpg"
         );
-        assert_eq!(row(COVER), format!("{COVER}?param={ROW_PX}y{ROW_PX}"));
-        assert_eq!(card(COVER), format!("{COVER}?param={CARD_PX}y{CARD_PX}"));
-        assert_eq!(hero(COVER), format!("{COVER}?param={HERO_PX}y{HERO_PX}"));
         assert_eq!(
-            backdrop(COVER),
-            format!("{COVER}?param={BACKDROP_PX}y{BACKDROP_PX}")
+            cover_medium("https://example.com/a.jpg"),
+            "https://example.com/a.jpg"
         );
         assert_eq!(
-            mv_cover(COVER),
-            format!("{COVER}?param={MV_COVER_WIDTH}y{MV_COVER_HEIGHT}")
-        );
-        assert_eq!(
-            mv_hero(COVER),
-            format!("{COVER}?param={MV_HERO_WIDTH}y{MV_HERO_HEIGHT}")
+            detail_cover("https://example.com/a.jpg"),
+            "https://example.com/a.jpg"
         );
     }
 
@@ -191,6 +256,13 @@ mod tests {
         let second = card_shared(COVER);
         assert_eq!(first, second);
         assert_eq!(first.as_ref(), card(COVER));
+    }
+
+    #[test]
+    fn card_shared_keeps_foreign_url_untouched() {
+        let url = "https://example.com/cover.jpg?param=80y80";
+        assert_eq!(card_shared(url).as_ref(), url);
+        assert_eq!(card_shared(url), card_shared(url));
     }
 
     #[test]

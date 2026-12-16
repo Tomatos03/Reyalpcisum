@@ -161,7 +161,7 @@ impl AppShell {
         let avatar: AnyElement = match meta.avatar_url.as_str() {
             url if !url.is_empty() => {
                 let fallback = glyph.clone();
-                img(crate::image_url::hero(url))
+                img(crate::image_url::avatar_detail(url))
                     .image_cache(&self.images)
                     .id(("user-avatar", meta.uid))
                     .w(px(avatar_size))

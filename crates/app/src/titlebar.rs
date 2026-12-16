@@ -193,7 +193,7 @@ impl AppShell {
                 .as_ref()
                 .filter(|profile| !profile.avatar_url.is_empty())
             {
-                Some(profile) => img(crate::image_url::avatar(&profile.avatar_url))
+                Some(profile) => img(crate::image_url::avatar_tiny(&profile.avatar_url))
                     .image_cache(&self.images)
                     .id(("titlebar-avatar", profile.uid))
                     .w(px(29.0))

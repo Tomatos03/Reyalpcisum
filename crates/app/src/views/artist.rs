@@ -166,7 +166,7 @@ impl AppShell {
                     .overflow_hidden()
                     .rounded(px(cover_radius))
                     .child(
-                        img(crate::image_url::hero(url))
+                        img(crate::image_url::detail_cover(url))
                             .image_cache(&self.images)
                             .id(("artist-avatar", meta.id))
                             .w_full()

@@ -123,7 +123,7 @@ fn avatar_circle(
     let Some(url) = user.avatar_url().filter(|url| !url.is_empty()) else {
         return avatar_fallback(initial, size);
     };
-    img(crate::image_url::avatar(url))
+    img(crate::image_url::avatar_tiny(url))
         .image_cache(images)
         .id(id)
         .w(px(size))
@@ -210,7 +210,7 @@ impl AppShell {
                     BoxShadow::new(px(0.0), px(4.0), m::alpha(0x00000012)).blur_radius(px(14.0))
                 ])
                 .child(
-                    img(crate::image_url::hero(cover_url))
+                    img(crate::image_url::detail_cover(cover_url))
                         .image_cache(&self.images)
                         .id(("playlist-cover", cover_id))
                         .w_full()

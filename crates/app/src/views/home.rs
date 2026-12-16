@@ -319,7 +319,7 @@ impl AppShell {
         let avatar: AnyElement = match &self.home.user {
             Some(profile) if !profile.avatar_url.is_empty() => {
                 let mark = cover_mark(&profile.nickname, '♪');
-                img(crate::image_url::avatar(&profile.avatar_url))
+                img(crate::image_url::avatar_medium(&profile.avatar_url))
                     .image_cache(&self.images)
                     .id(("home-avatar", profile.uid))
                     .w(px(66.0))
