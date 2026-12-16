@@ -85,13 +85,13 @@ impl AppShell {
             }),
         );
         let selected_id = self.settings_ui.output_device.clone();
-        self.settings_ui
-            .output_device_select
-            .update(cx, |state, cx| {
+        if let Some(controls) = self.settings_ui.controls.as_ref() {
+            controls.output_device_select.update(cx, |state, cx| {
                 state.set_items(SearchableVec::new(items), window, cx);
                 state.set_selected_value(&selected_id, window, cx);
             });
-        self.settings_ui.audio_devices_pending_apply = false;
+            self.settings_ui.audio_devices_pending_apply = false;
+        }
     }
 
     pub(super) fn render_profile_page(
@@ -99,8 +99,12 @@ impl AppShell {
         layout: &m::Layout,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
+        self.ensure_settings_controls(window, cx);
         self.ensure_audio_devices(window, cx);
+        let Some(controls) = self.settings_ui.controls.as_ref() else {
+            return div().into_any_element();
+        };
         let compact = toggle(
             cx,
             window,
@@ -136,24 +140,23 @@ impl AppShell {
         )
         .into_any_element();
 
-        let theme_select = Select::new(&self.settings_ui.theme_select)
+        let theme_select = Select::new(&controls.theme_select)
             .id("settings-theme-select")
             .w(px(150.0))
             .into_any_element();
-        let tray_theme_select = Select::new(&self.settings_ui.tray_theme_select)
+        let tray_theme_select = Select::new(&controls.tray_theme_select)
             .id("settings-tray-theme-select")
             .w(px(150.0))
             .into_any_element();
-        let close_action_select = Select::new(&self.settings_ui.close_action_select)
+        let close_action_select = Select::new(&controls.close_action_select)
             .id("settings-close-action-select")
             .w(px(170.0))
             .into_any_element();
-        let desktop_lyrics_on_start_select =
-            Select::new(&self.settings_ui.desktop_lyrics_startup_select)
-                .id("settings-desktop-lyrics-on-start-select")
-                .w(px(170.0))
-                .into_any_element();
-        let language_select = Select::new(&self.settings_ui.locale_select)
+        let desktop_lyrics_on_start_select = Select::new(&controls.desktop_lyrics_startup_select)
+            .id("settings-desktop-lyrics-on-start-select")
+            .w(px(170.0))
+            .into_any_element();
+        let language_select = Select::new(&controls.locale_select)
             .id("settings-language-select")
             .w(px(170.0))
             .into_any_element();
@@ -170,7 +173,7 @@ impl AppShell {
             .id("settings-output-device-select-tooltip")
             .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
             .child(
-                Select::new(&self.settings_ui.output_device_select)
+                Select::new(&controls.output_device_select)
                     .id("settings-output-device-select")
                     .w(px(240.0))
                     .menu_width(px(320.0))
@@ -178,12 +181,12 @@ impl AppShell {
             )
             .into_any_element();
 
-        let load_more = Select::new(&self.settings_ui.load_more_select)
+        let load_more = Select::new(&controls.load_more_select)
             .id("settings-load-more-select")
             .w(px(150.0))
             .into_any_element();
 
-        let audio_quality_select = Select::new(&self.settings_ui.audio_quality_select)
+        let audio_quality_select = Select::new(&controls.audio_quality_select)
             .id("settings-audio-quality-select")
             .w(px(150.0))
             .into_any_element();
@@ -406,10 +409,10 @@ impl AppShell {
         desktop_lyrics_rows.extend(appearance_rows(
             cx,
             window,
-            &self.settings_ui.transparency_slider,
-            &self.settings_ui.lyrics_theme_select,
-            &self.settings_ui.base_color_picker,
-            &self.settings_ui.active_color_picker,
+            &controls.transparency_slider,
+            &controls.lyrics_theme_select,
+            &controls.base_color_picker,
+            &controls.active_color_picker,
         ));
 
         div()
@@ -461,6 +464,7 @@ impl AppShell {
             ))
             .child(settings_group(&t!("settings.about"), about_rows))
             .child(github_footer(cx))
+            .into_any_element()
     }
 }
 

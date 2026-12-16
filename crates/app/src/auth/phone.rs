@@ -20,9 +20,12 @@ impl AppShell {
         if self.auth.login_busy || self.auth.captcha_sending {
             return;
         }
-        let account = self.auth.login_account.read(cx).value().trim().to_string();
-        let password = self.auth.login_password.read(cx).value().to_string();
-        let code = self.auth.login_code.read(cx).value().trim().to_string();
+        let Some(inputs) = self.auth.login_inputs.as_ref() else {
+            return;
+        };
+        let account = inputs.account.read(cx).value().trim().to_string();
+        let password = inputs.password.read(cx).value().to_string();
+        let code = inputs.code.read(cx).value().trim().to_string();
         let use_code = self.auth.phone_code_mode;
 
         let invalid = if use_code {
@@ -65,7 +68,10 @@ impl AppShell {
         {
             return;
         }
-        let phone = self.auth.login_account.read(cx).value().trim().to_string();
+        let Some(inputs) = self.auth.login_inputs.as_ref() else {
+            return;
+        };
+        let phone = inputs.account.read(cx).value().trim().to_string();
         if phone.is_empty() {
             self.auth.login_error = Some(t!("auth.enter_phone_first").to_string());
             cx.notify();

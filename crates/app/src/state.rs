@@ -13,7 +13,7 @@ use gpui::component::color_picker::ColorPickerState;
 use gpui::component::input::InputState;
 use gpui::component::select::{SearchableVec, SelectState};
 use gpui::component::slider::SliderState;
-use gpui::Entity;
+use gpui::{Entity, Subscription};
 use reyalpcisum_core::library::model::{Lyric, PlaylistMeta, Song};
 use reyalpcisum_core::library::queue::RepeatMode;
 use reyalpcisum_core::player::controller::PlayerControllerEvent;
@@ -805,19 +805,12 @@ pub(super) struct UpdateNotice {
     pub(super) url: String,
 }
 
-/// 设置页跨帧持有的全部交互状态与已应用的偏好。
+/// 首次打开设置页时才创建的控件与订阅。
 ///
-/// 只影响“外观与加载偏好”，不参与账号失效；`settings_store.rs` 仍是唯一
-/// 的持久化读写处，这里只保存内存中的当前值。
-pub(super) struct SettingsUiState {
-    pub(super) settings: HashMap<&'static str, bool>,
-    pub(super) desktop_lyrics_startup: DesktopLyricsStartup,
-    pub(super) theme_choice: ThemeChoice,
-    pub(super) locale_choice: i18n::LocaleChoice,
-    pub(super) tray_theme_choice: ThemeChoice,
-    pub(super) applied_dark: Option<bool>,
-    /// 已推送给桌面歌词的系统明暗（auto 主题的来源）。
-    pub(super) applied_system_dark: Option<bool>,
+/// 这些控件只在 Profile 页使用，却需要在启动时创建大量 `SelectState` /
+/// `SliderState` / 颜色选择器；延迟到首次进入设置页可减少首帧耗时与常驻内存。
+/// 订阅随控件一起保存，保证首次创建后的交互与常驻控件完全一致。
+pub(super) struct SettingsPageControls {
     pub(super) theme_select: Entity<SelectState<SearchableVec<i18n::ChoiceItem<ThemeChoice>>>>,
     pub(super) tray_theme_select: Entity<SelectState<SearchableVec<i18n::ChoiceItem<ThemeChoice>>>>,
     pub(super) lyrics_theme_select:
@@ -835,6 +828,24 @@ pub(super) struct SettingsUiState {
     pub(super) transparency_slider: Entity<SliderState>,
     pub(super) base_color_picker: Entity<ColorPickerState>,
     pub(super) active_color_picker: Entity<ColorPickerState>,
+    pub(super) _subscriptions: Vec<Subscription>,
+}
+
+/// 设置页跨帧持有的全部交互状态与已应用的偏好。
+///
+/// 只影响“外观与加载偏好”，不参与账号失效；`settings_store.rs` 仍是唯一
+/// 的持久化读写处，这里只保存内存中的当前值。
+pub(super) struct SettingsUiState {
+    pub(super) settings: HashMap<&'static str, bool>,
+    pub(super) desktop_lyrics_startup: DesktopLyricsStartup,
+    pub(super) theme_choice: ThemeChoice,
+    pub(super) locale_choice: i18n::LocaleChoice,
+    pub(super) tray_theme_choice: ThemeChoice,
+    pub(super) applied_dark: Option<bool>,
+    /// 已推送给桌面歌词的系统明暗（auto 主题的来源）。
+    pub(super) applied_system_dark: Option<bool>,
+    /// 设置页控件；`None` 表示用户尚未打开过设置页。
+    pub(super) controls: Option<SettingsPageControls>,
     pub(super) audio_devices: Vec<AudioDevice>,
     /// 设备枚举推迟到首次打开设置页，并在后台线程执行，避免阻塞首帧渲染。
     pub(super) audio_devices_loaded: bool,
@@ -853,6 +864,18 @@ pub(super) struct SettingsUiState {
     pub(super) update_checking: bool,
     /// 已知可用更新；None 表示当前没有可提示的新版本。
     pub(super) update_latest: Option<UpdateNotice>,
+}
+
+/// 首次打开登录页时才创建的输入控件与回车订阅。
+///
+/// 登录页默认展示二维码，邮箱/手机号输入框多数用户不会立即使用；延迟创建
+/// 可避免主窗口启动时初始化这些 `InputState`。创建时使用当前语言占位符，
+/// 后续语言切换由 `sync_locale_placeholders` 同步已存在的控件。
+pub(super) struct LoginInputs {
+    pub(super) account: Entity<InputState>,
+    pub(super) password: Entity<InputState>,
+    pub(super) code: Entity<InputState>,
+    pub(super) _subscriptions: Vec<Subscription>,
 }
 
 /// 登录会话与登录页表单的全部状态。
@@ -876,9 +899,8 @@ pub(super) struct AuthSession {
     pub(super) login_error: Option<String>,
     pub(super) login_revision: u64,
     pub(super) captcha_revision: u64,
-    pub(super) login_account: Entity<InputState>,
-    pub(super) login_password: Entity<InputState>,
-    pub(super) login_code: Entity<InputState>,
+    /// 登录页输入框；`None` 表示用户尚未进入过登录页。
+    pub(super) login_inputs: Option<LoginInputs>,
     /// 标题栏用户区的下拉菜单。
     pub(super) user_menu_open: bool,
     /// 退出登录的二次确认弹窗。

@@ -20,11 +20,12 @@ use gpui::px;
 
 impl AppShell {
     pub(super) fn render_login_page(
-        &self,
+        &mut self,
         layout: &m::Layout,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
+        self.ensure_login_inputs(window, cx);
         let tab = self.auth.login_tab;
         let error: AnyElement = match self.auth.login_error.as_deref() {
             Some(message) => div()
@@ -103,6 +104,7 @@ impl AppShell {
                             .child(error),
                     ),
             )
+            .into_any_element()
     }
 
     fn render_qr_sign_in(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -236,7 +238,10 @@ impl AppShell {
         tab: LoginTab,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
+        let Some(inputs) = self.auth.login_inputs.as_ref() else {
+            return div().into_any_element();
+        };
         let account_label = match tab {
             LoginTab::Email => t!("login.email_address").to_string(),
             _ => t!("login.phone_number").to_string(),
@@ -281,7 +286,7 @@ impl AppShell {
             })
             .child(field_label(&account_label, cx.theme().muted_foreground))
             .child(text_field(
-                &self.auth.login_account,
+                &inputs.account,
                 "login-account",
                 &account_label,
                 false,
@@ -300,7 +305,7 @@ impl AppShell {
                     .border_color(m::border_black())
                     .bg(m::surface_raised())
                     .child(
-                        Input::new(&self.auth.login_code)
+                        Input::new(&inputs.code)
                             .id("login-code")
                             .aria_label(t!("login.verification_code"))
                             .appearance(false)
@@ -341,7 +346,7 @@ impl AppShell {
                     .into_any_element()
             } else {
                 text_field(
-                    &self.auth.login_password,
+                    &inputs.password,
                     "login-password",
                     &t!("login.password"),
                     true,
@@ -359,6 +364,7 @@ impl AppShell {
                     .disabled(self.auth.login_busy || self.auth.captcha_sending)
                     .on_click(cx.listener(|this, _, _, cx| this.submit_login(cx))),
             )
+            .into_any_element()
     }
 
     fn login_tab_link(

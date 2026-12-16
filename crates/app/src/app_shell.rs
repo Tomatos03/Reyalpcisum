@@ -67,10 +67,10 @@ use state::{
     favorite_for, AlbumDetailState, ArtistDetailState, ArtistRef, ArtistTab, AuthSession,
     AuthState, CatalogState, CollectionKind, CollectionRef, DiscoverState, FollowTarget,
     HeartbeatSession, HeartbeatState, HomeLoadState, HomeState, LazySection, LibraryState,
-    LikedState, LoginTab, NavPage, PlaylistDetailState, ProgressState, QrStatus, ScrollHandles,
-    SearchFilter, SearchState, SearchStatus, SettingsUiState, SharedState, SquareState, Tasks,
-    ThemeChoice, ToastState, UpdateNotice, UserDetailState, UserRef, UserTab, View,
-    LIBRARY_SONG_LIMIT, LIST_PAGE_STEP,
+    LikedState, LoginInputs, LoginTab, NavPage, PlaylistDetailState, ProgressState, QrStatus,
+    ScrollHandles, SearchFilter, SearchState, SearchStatus, SettingsPageControls, SettingsUiState,
+    SharedState, SquareState, Tasks, ThemeChoice, ToastState, UpdateNotice, UserDetailState,
+    UserRef, UserTab, View, LIBRARY_SONG_LIMIT, LIST_PAGE_STEP,
 };
 use update::UpdateStatus;
 
@@ -153,6 +153,37 @@ mod color_conversion_tests {
             (0x1D, 0x1D, 0x1F, 0x00),
         ] {
             assert_eq!(hsla_to_rgba(rgba_to_hsla(color)), color);
+        }
+    }
+}
+
+#[cfg(test)]
+mod lazy_controls_tests {
+    use super::*;
+
+    #[test]
+    fn lazy_control_initial_indexes_follow_saved_values() {
+        // 设置页控件延迟创建时，下拉选中项必须与启动时保存的纯数据字段一致。
+        assert_eq!(theme_index(ThemeChoice::Light), 0);
+        assert_eq!(theme_index(ThemeChoice::Dark), 1);
+        assert_eq!(theme_index(ThemeChoice::System), 2);
+        assert_eq!(load_more_index(true), 0);
+        assert_eq!(load_more_index(false), 1);
+        assert_eq!(CloseAction::Ask.index(), 0);
+        assert_eq!(CloseAction::Quit.index(), 1);
+        assert_eq!(CloseAction::Minimize.index(), 2);
+        assert_eq!(DesktopLyricsStartup::Off.index(), 0);
+        assert_eq!(DesktopLyricsStartup::On.index(), 1);
+        assert_eq!(DesktopLyricsStartup::Remember.index(), 2);
+        assert_eq!(i18n::LocaleChoice::En.index(), 0);
+        assert_eq!(i18n::LocaleChoice::ZhCn.index(), 1);
+        for (value, choice) in [
+            (0u8, ThemeChoice::System),
+            (1, ThemeChoice::Light),
+            (2, ThemeChoice::Dark),
+        ] {
+            assert_eq!(lyrics_theme_choice(value), choice);
+            assert_eq!(lyrics_theme_value(choice), value);
         }
     }
 }
@@ -265,6 +296,15 @@ fn load_more_items() -> Vec<i18n::ChoiceItem<bool>> {
         i18n::ChoiceItem::key(true, "load_more.scroll"),
         i18n::ChoiceItem::key(false, "load_more.button"),
     ]
+}
+
+/// 加载方式对应的下拉选项下标：滚动加载在前，按钮加载在后。
+fn load_more_index(load_more_on_scroll: bool) -> usize {
+    if load_more_on_scroll {
+        0
+    } else {
+        1
+    }
 }
 
 fn audio_quality_items() -> Vec<i18n::ChoiceItem<AudioQuality>> {
@@ -684,28 +724,7 @@ impl AppShell {
         let playlist_edit_description = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder(t!("playlist.description_placeholder"))
         });
-        let login_account =
-            cx.new(|cx| InputState::new(window, cx).placeholder(t!("login.account_placeholder")));
-        let login_password = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(t!("login.password"))
-                .masked(true)
-        });
-        let login_code =
-            cx.new(|cx| InputState::new(window, cx).placeholder(t!("login.verification_code")));
         let locale_choice = stored.locale;
-        // 语言选项是稳定值 + 运行时文案，切换语言后无需重建下拉框。
-        let locale_select = cx.new(|cx| {
-            SelectState::new(
-                SearchableVec::new(vec![
-                    i18n::ChoiceItem::key(i18n::LocaleChoice::En, "language.en"),
-                    i18n::ChoiceItem::key(i18n::LocaleChoice::ZhCn, "language.zh_cn"),
-                ]),
-                Some(IndexPath::new(locale_choice.index())),
-                window,
-                cx,
-            )
-        });
         let desktop_lyrics_startup = stored.desktop_lyrics_startup;
         let theme_choice = stored.theme;
         let tray_theme_choice = stored.tray_theme;
@@ -713,247 +732,12 @@ impl AppShell {
         let audio_quality = stored.audio_quality;
         let saved_booleans = stored.booleans;
         let output_device = stored.output_device;
-        // 设备列表在首次打开设置页时才枚举，避免启动时加载 GStreamer 设备监视器。
-        let output_device_select = cx.new(|cx| {
-            SelectState::new(
-                SearchableVec::new(vec![i18n::ChoiceItem::key(
-                    String::new(),
-                    "device.system_default",
-                )]),
-                Some(IndexPath::new(0)),
-                window,
-                cx,
-            )
-        });
         let close_preference = CloseAction::load();
-        let theme_select = select_choices(theme_items(), theme_index(theme_choice), window, cx);
-        let tray_theme_select =
-            select_choices(theme_items(), theme_index(tray_theme_choice), window, cx);
-        let lyrics_theme_select = select_choices(
-            theme_items(),
-            theme_index(lyrics_theme_choice(reyalpcisum_desktop_lyrics::theme())),
-            window,
-            cx,
-        );
-        let close_action_select =
-            select_choices(close_action_items(), close_preference.index(), window, cx);
-        let desktop_lyrics_startup_select = select_choices(
-            desktop_lyrics_startup_items(),
-            desktop_lyrics_startup.index(),
-            window,
-            cx,
-        );
-        let load_more_select = select_choices(
-            load_more_items(),
-            if load_more_on_scroll { 0 } else { 1 },
-            window,
-            cx,
-        );
-        let audio_quality_select =
-            select_choices(audio_quality_items(), audio_quality.index(), window, cx);
-        let theme_subscription = cx.subscribe(
-            &theme_select,
-            |this, _, event: &SelectEvent<SearchableVec<i18n::ChoiceItem<ThemeChoice>>>, cx| {
-                if let SelectEvent::Confirm(Some(value)) = event {
-                    this.settings_ui.theme_choice = *value;
-                    this.save_settings();
-                    cx.notify();
-                }
-            },
-        );
-
-        let locale_subscription = cx.subscribe_in(
-            &locale_select,
-            window,
-            |this,
-             _,
-             event: &SelectEvent<SearchableVec<i18n::ChoiceItem<i18n::LocaleChoice>>>,
-             window,
-             cx| {
-                if let SelectEvent::Confirm(Some(value)) = event {
-                    let choice = *value;
-                    this.settings_ui.locale_choice = choice;
-                    this.save_settings();
-                    // fallback 文案与搜索文本均已缓存，切换语言必须一起失效。
-                    this.song_row_cache.clear();
-                    this.search.song_views = RefCell::new(None);
-                    this.search.album_views = RefCell::new(None);
-                    this.search.playlist_views = RefCell::new(None);
-                    i18n::switch(choice, cx);
-                    this.sync_locale_placeholders(window, cx);
-                    this.host.tray_refresh_labels();
-                }
-            },
-        );
-
-        let tray_theme_subscription = cx.subscribe(
-            &tray_theme_select,
-            |this, _, event: &SelectEvent<SearchableVec<i18n::ChoiceItem<ThemeChoice>>>, cx| {
-                if let SelectEvent::Confirm(Some(value)) = event {
-                    let choice = *value;
-                    this.settings_ui.tray_theme_choice = choice;
-                    this.save_settings();
-                    this.host.tray_set_theme(choice);
-                    cx.notify();
-                }
-            },
-        );
-
-        let lyrics_theme_subscription = cx.subscribe(
-            &lyrics_theme_select,
-            |this, _, event: &SelectEvent<SearchableVec<i18n::ChoiceItem<ThemeChoice>>>, cx| {
-                if let SelectEvent::Confirm(Some(value)) = event {
-                    reyalpcisum_desktop_lyrics::set_theme(lyrics_theme_value(*value));
-                    this.host.sync_lyrics_config();
-                    cx.notify();
-                }
-            },
-        );
-
-        let close_action_subscription = cx.subscribe(
-            &close_action_select,
-            |this, _, event: &SelectEvent<SearchableVec<i18n::ChoiceItem<CloseAction>>>, cx| {
-                if let SelectEvent::Confirm(Some(value)) = event {
-                    let action = *value;
-                    this.settings_ui.close_preference = action;
-                    action.save();
-                    cx.notify();
-                }
-            },
-        );
-
-        let desktop_lyrics_startup_subscription = cx.subscribe(
-            &desktop_lyrics_startup_select,
-            |this,
-             _,
-             event: &SelectEvent<SearchableVec<i18n::ChoiceItem<DesktopLyricsStartup>>>,
-             cx| {
-                if let SelectEvent::Confirm(Some(value)) = event {
-                    this.settings_ui.desktop_lyrics_startup = *value;
-                    this.save_settings();
-                    cx.notify();
-                }
-            },
-        );
-
-        let transparency_slider = cx.new(|_| {
-            SliderState::new()
-                .min(0.0)
-                .max(100.0)
-                .step(1.0)
-                .default_value(100.0 - reyalpcisum_desktop_lyrics::opacity() as f32)
-        });
-        let transparency_subscription =
-            cx.subscribe(&transparency_slider, |this, _, event: &SliderEvent, cx| {
-                let transparency = match event {
-                    SliderEvent::Change(value) | SliderEvent::Release(value) => {
-                        value.end().round().clamp(0.0, 100.0) as u8
-                    }
-                };
-                reyalpcisum_desktop_lyrics::set_opacity(100u8.saturating_sub(transparency));
-                this.host.sync_lyrics_config();
-                cx.notify();
-            });
-
-        let base_color_picker = cx.new(|cx| {
-            ColorPickerState::new(window, cx)
-                .default_value(rgba_to_hsla(reyalpcisum_desktop_lyrics::base_color()))
-        });
-        let active_color_picker = cx.new(|cx| {
-            ColorPickerState::new(window, cx)
-                .default_value(rgba_to_hsla(reyalpcisum_desktop_lyrics::active_color()))
-        });
-        // Change(None) 表示清空，忽略即可：两个颜色始终有值，不做自动回退。
-        let base_color_subscription = cx.subscribe(
-            &base_color_picker,
-            |this, _, event: &ColorPickerEvent, cx| {
-                if let ColorPickerEvent::Change(Some(color)) = event {
-                    reyalpcisum_desktop_lyrics::set_base_color(hsla_to_rgba(*color));
-                    this.host.sync_lyrics_config();
-                    cx.notify();
-                }
-            },
-        );
-        let active_color_subscription = cx.subscribe(
-            &active_color_picker,
-            |this, _, event: &ColorPickerEvent, cx| {
-                if let ColorPickerEvent::Change(Some(color)) = event {
-                    reyalpcisum_desktop_lyrics::set_active_color(hsla_to_rgba(*color));
-                    this.host.sync_lyrics_config();
-                    cx.notify();
-                }
-            },
-        );
-
-        let output_device_subscription = cx.subscribe(
-            &output_device_select,
-            |this, _, event: &SelectEvent<SearchableVec<i18n::ChoiceItem<String>>>, cx| {
-                if let SelectEvent::Confirm(Some(value)) = event {
-                    let device = if value.is_empty() {
-                        None
-                    } else {
-                        Some(value.clone())
-                    };
-                    this.settings_ui.output_device = device.clone().unwrap_or_default();
-                    this.save_settings();
-                    this.mv_player
-                        .update(cx, |view, _| view.set_output_device(device.clone()));
-                    let _ = this
-                        .host
-                        .commands
-                        .send(PlayerControllerCommand::SetOutputDevice { device });
-                    cx.notify();
-                }
-            },
-        );
-
-        let load_more_subscription = cx.subscribe(
-            &load_more_select,
-            |this, _, event: &SelectEvent<SearchableVec<i18n::ChoiceItem<bool>>>, cx| {
-                if let SelectEvent::Confirm(Some(value)) = event {
-                    this.settings_ui.load_more_on_scroll = *value;
-                    // 运行中切换模式不能让旧模式的“已到底”提示残留。
-                    this.reset_load_more_notices();
-                    this.library.last_list_scroll_load = None;
-                    this.playlist_detail.last_scroll_load = None;
-                    this.search.last_scroll_load = None;
-                    this.liked.last_load = None;
-                    this.save_settings();
-                    cx.notify();
-                }
-            },
-        );
-
-        let audio_quality_subscription = cx.subscribe(
-            &audio_quality_select,
-            |this, _, event: &SelectEvent<SearchableVec<i18n::ChoiceItem<AudioQuality>>>, cx| {
-                if let SelectEvent::Confirm(Some(value)) = event {
-                    this.settings_ui.audio_quality = *value;
-                    // 新音质对后续播放地址请求生效，正在播放的曲目不受影响。
-                    this.host.set_audio_quality(*value);
-                    this.save_settings();
-                    cx.notify();
-                }
-            },
-        );
 
         let create_playlist_subscription =
             cx.subscribe_in(&new_playlist_input, window, |this, _, event, _, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.submit_new_playlist(cx);
-                }
-            });
-
-        let login_subscription =
-            cx.subscribe_in(&login_password, window, |this, _, event, _, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.submit_login(cx);
-                }
-            });
-        let login_code_subscription =
-            cx.subscribe_in(&login_code, window, |this, _, event, _, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) && this.auth.phone_code_mode {
-                    this.submit_login(cx);
                 }
             });
 
@@ -1069,9 +853,7 @@ impl AppShell {
                 login_error: None,
                 login_revision: 0,
                 captcha_revision: 0,
-                login_account,
-                login_password,
-                login_code,
+                login_inputs: None,
                 user_menu_open: false,
                 logout_confirm_open: false,
                 qr_task: Task::ready(()),
@@ -1207,18 +989,7 @@ impl AppShell {
                 tray_theme_choice,
                 applied_dark: None,
                 applied_system_dark: None,
-                theme_select,
-                tray_theme_select,
-                lyrics_theme_select,
-                close_action_select,
-                desktop_lyrics_startup_select,
-                output_device_select,
-                locale_select,
-                load_more_select,
-                audio_quality_select,
-                transparency_slider,
-                base_color_picker,
-                active_color_picker,
+                controls: None,
                 audio_devices: Vec::new(),
                 audio_devices_loaded: false,
                 audio_devices_loading: false,
@@ -1256,20 +1027,6 @@ impl AppShell {
             _subscriptions: vec![
                 subscription,
                 create_playlist_subscription,
-                login_subscription,
-                login_code_subscription,
-                theme_subscription,
-                locale_subscription,
-                tray_theme_subscription,
-                lyrics_theme_subscription,
-                close_action_subscription,
-                desktop_lyrics_startup_subscription,
-                output_device_subscription,
-                transparency_subscription,
-                base_color_subscription,
-                active_color_subscription,
-                load_more_subscription,
-                audio_quality_subscription,
                 activation_subscription,
                 bounds_subscription,
                 mv_subscription,
@@ -1285,6 +1042,326 @@ impl AppShell {
             view.load_discover(cx);
         }
         view
+    }
+
+    /// 首次进入设置页时创建设置控件与订阅；之后只在 `Option` 上做一次检查。
+    ///
+    /// 所有初始选中值都从 `SettingsUiState` 的纯数据字段派生（这些字段启动时
+    /// 仍从 `StoredSettings` 加载并负责持久化），因此延迟创建不会丢失已保存偏好。
+    pub(super) fn ensure_settings_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_ui.controls.is_some() {
+            return;
+        }
+        let theme_choice = self.settings_ui.theme_choice;
+        let tray_theme_choice = self.settings_ui.tray_theme_choice;
+        let locale_choice = self.settings_ui.locale_choice;
+        let desktop_lyrics_startup = self.settings_ui.desktop_lyrics_startup;
+        let load_more_on_scroll = self.settings_ui.load_more_on_scroll;
+        let audio_quality = self.settings_ui.audio_quality;
+        let close_preference = self.settings_ui.close_preference;
+
+        let theme_select = select_choices(theme_items(), theme_index(theme_choice), window, cx);
+        let tray_theme_select =
+            select_choices(theme_items(), theme_index(tray_theme_choice), window, cx);
+        let lyrics_theme_select = select_choices(
+            theme_items(),
+            theme_index(lyrics_theme_choice(reyalpcisum_desktop_lyrics::theme())),
+            window,
+            cx,
+        );
+        let close_action_select =
+            select_choices(close_action_items(), close_preference.index(), window, cx);
+        let desktop_lyrics_startup_select = select_choices(
+            desktop_lyrics_startup_items(),
+            desktop_lyrics_startup.index(),
+            window,
+            cx,
+        );
+        // 设备列表在首次打开设置页时才枚举，避免启动时加载 GStreamer 设备监视器。
+        let output_device_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(vec![i18n::ChoiceItem::key(
+                    String::new(),
+                    "device.system_default",
+                )]),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+        });
+        // 语言选项是稳定值 + 运行时文案，切换语言后无需重建下拉框。
+        let locale_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(vec![
+                    i18n::ChoiceItem::key(i18n::LocaleChoice::En, "language.en"),
+                    i18n::ChoiceItem::key(i18n::LocaleChoice::ZhCn, "language.zh_cn"),
+                ]),
+                Some(IndexPath::new(locale_choice.index())),
+                window,
+                cx,
+            )
+        });
+        let load_more_select = select_choices(
+            load_more_items(),
+            load_more_index(load_more_on_scroll),
+            window,
+            cx,
+        );
+        let audio_quality_select =
+            select_choices(audio_quality_items(), audio_quality.index(), window, cx);
+        let transparency_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(100.0)
+                .step(1.0)
+                .default_value(100.0 - reyalpcisum_desktop_lyrics::opacity() as f32)
+        });
+        let base_color_picker = cx.new(|cx| {
+            ColorPickerState::new(window, cx)
+                .default_value(rgba_to_hsla(reyalpcisum_desktop_lyrics::base_color()))
+        });
+        let active_color_picker = cx.new(|cx| {
+            ColorPickerState::new(window, cx)
+                .default_value(rgba_to_hsla(reyalpcisum_desktop_lyrics::active_color()))
+        });
+
+        let theme_subscription = cx.subscribe(
+            &theme_select,
+            |this, _, event: &SelectEvent<SearchableVec<i18n::ChoiceItem<ThemeChoice>>>, cx| {
+                if let SelectEvent::Confirm(Some(value)) = event {
+                    this.settings_ui.theme_choice = *value;
+                    this.save_settings();
+                    cx.notify();
+                }
+            },
+        );
+        let tray_theme_subscription = cx.subscribe(
+            &tray_theme_select,
+            |this, _, event: &SelectEvent<SearchableVec<i18n::ChoiceItem<ThemeChoice>>>, cx| {
+                if let SelectEvent::Confirm(Some(value)) = event {
+                    let choice = *value;
+                    this.settings_ui.tray_theme_choice = choice;
+                    this.save_settings();
+                    this.host.tray_set_theme(choice);
+                    cx.notify();
+                }
+            },
+        );
+        let lyrics_theme_subscription = cx.subscribe(
+            &lyrics_theme_select,
+            |this, _, event: &SelectEvent<SearchableVec<i18n::ChoiceItem<ThemeChoice>>>, cx| {
+                if let SelectEvent::Confirm(Some(value)) = event {
+                    reyalpcisum_desktop_lyrics::set_theme(lyrics_theme_value(*value));
+                    this.host.sync_lyrics_config();
+                    cx.notify();
+                }
+            },
+        );
+        let close_action_subscription = cx.subscribe(
+            &close_action_select,
+            |this, _, event: &SelectEvent<SearchableVec<i18n::ChoiceItem<CloseAction>>>, cx| {
+                if let SelectEvent::Confirm(Some(value)) = event {
+                    let action = *value;
+                    this.settings_ui.close_preference = action;
+                    action.save();
+                    cx.notify();
+                }
+            },
+        );
+        let desktop_lyrics_startup_subscription = cx.subscribe(
+            &desktop_lyrics_startup_select,
+            |this,
+             _,
+             event: &SelectEvent<SearchableVec<i18n::ChoiceItem<DesktopLyricsStartup>>>,
+             cx| {
+                if let SelectEvent::Confirm(Some(value)) = event {
+                    this.settings_ui.desktop_lyrics_startup = *value;
+                    this.save_settings();
+                    cx.notify();
+                }
+            },
+        );
+        let locale_subscription = cx.subscribe_in(
+            &locale_select,
+            window,
+            |this,
+             _,
+             event: &SelectEvent<SearchableVec<i18n::ChoiceItem<i18n::LocaleChoice>>>,
+             window,
+             cx| {
+                if let SelectEvent::Confirm(Some(value)) = event {
+                    let choice = *value;
+                    this.settings_ui.locale_choice = choice;
+                    this.save_settings();
+                    // fallback 文案与搜索文本均已缓存，切换语言必须一起失效。
+                    this.song_row_cache.clear();
+                    this.search.song_views = RefCell::new(None);
+                    this.search.album_views = RefCell::new(None);
+                    this.search.playlist_views = RefCell::new(None);
+                    i18n::switch(choice, cx);
+                    this.sync_locale_placeholders(window, cx);
+                    this.host.tray_refresh_labels();
+                }
+            },
+        );
+        let transparency_subscription =
+            cx.subscribe(&transparency_slider, |this, _, event: &SliderEvent, cx| {
+                let transparency = match event {
+                    SliderEvent::Change(value) | SliderEvent::Release(value) => {
+                        value.end().round().clamp(0.0, 100.0) as u8
+                    }
+                };
+                reyalpcisum_desktop_lyrics::set_opacity(100u8.saturating_sub(transparency));
+                this.host.sync_lyrics_config();
+                cx.notify();
+            });
+        // Change(None) 表示清空，忽略即可：两个颜色始终有值，不做自动回退。
+        let base_color_subscription = cx.subscribe(
+            &base_color_picker,
+            |this, _, event: &ColorPickerEvent, cx| {
+                if let ColorPickerEvent::Change(Some(color)) = event {
+                    reyalpcisum_desktop_lyrics::set_base_color(hsla_to_rgba(*color));
+                    this.host.sync_lyrics_config();
+                    cx.notify();
+                }
+            },
+        );
+        let active_color_subscription = cx.subscribe(
+            &active_color_picker,
+            |this, _, event: &ColorPickerEvent, cx| {
+                if let ColorPickerEvent::Change(Some(color)) = event {
+                    reyalpcisum_desktop_lyrics::set_active_color(hsla_to_rgba(*color));
+                    this.host.sync_lyrics_config();
+                    cx.notify();
+                }
+            },
+        );
+        let output_device_subscription = cx.subscribe(
+            &output_device_select,
+            |this, _, event: &SelectEvent<SearchableVec<i18n::ChoiceItem<String>>>, cx| {
+                if let SelectEvent::Confirm(Some(value)) = event {
+                    let device = if value.is_empty() {
+                        None
+                    } else {
+                        Some(value.clone())
+                    };
+                    this.settings_ui.output_device = device.clone().unwrap_or_default();
+                    this.save_settings();
+                    this.mv_player
+                        .update(cx, |view, _| view.set_output_device(device.clone()));
+                    let _ = this
+                        .host
+                        .commands
+                        .send(PlayerControllerCommand::SetOutputDevice { device });
+                    cx.notify();
+                }
+            },
+        );
+        let load_more_subscription = cx.subscribe(
+            &load_more_select,
+            |this, _, event: &SelectEvent<SearchableVec<i18n::ChoiceItem<bool>>>, cx| {
+                if let SelectEvent::Confirm(Some(value)) = event {
+                    this.settings_ui.load_more_on_scroll = *value;
+                    // 运行中切换模式不能让旧模式的“已到底”提示残留。
+                    this.reset_load_more_notices();
+                    this.library.last_list_scroll_load = None;
+                    this.playlist_detail.last_scroll_load = None;
+                    this.search.last_scroll_load = None;
+                    this.liked.last_load = None;
+                    this.save_settings();
+                    cx.notify();
+                }
+            },
+        );
+        let audio_quality_subscription = cx.subscribe(
+            &audio_quality_select,
+            |this, _, event: &SelectEvent<SearchableVec<i18n::ChoiceItem<AudioQuality>>>, cx| {
+                if let SelectEvent::Confirm(Some(value)) = event {
+                    this.settings_ui.audio_quality = *value;
+                    // 新音质对后续播放地址请求生效，正在播放的曲目不受影响。
+                    this.host.set_audio_quality(*value);
+                    this.save_settings();
+                    cx.notify();
+                }
+            },
+        );
+
+        self.settings_ui.controls = Some(SettingsPageControls {
+            theme_select,
+            tray_theme_select,
+            lyrics_theme_select,
+            close_action_select,
+            desktop_lyrics_startup_select,
+            output_device_select,
+            locale_select,
+            load_more_select,
+            audio_quality_select,
+            transparency_slider,
+            base_color_picker,
+            active_color_picker,
+            _subscriptions: vec![
+                theme_subscription,
+                tray_theme_subscription,
+                lyrics_theme_subscription,
+                close_action_subscription,
+                desktop_lyrics_startup_subscription,
+                locale_subscription,
+                transparency_subscription,
+                base_color_subscription,
+                active_color_subscription,
+                output_device_subscription,
+                load_more_subscription,
+                audio_quality_subscription,
+            ],
+        });
+    }
+
+    /// 首次进入登录页时创建输入框与回车订阅；创建时使用当前语言占位符。
+    pub(super) fn ensure_login_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.auth.login_inputs.is_some() {
+            return;
+        }
+        let account =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t!("login.account_placeholder")));
+        let password = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t!("login.password"))
+                .masked(true)
+        });
+        let code =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t!("login.verification_code")));
+        let login_subscription = cx.subscribe_in(&password, window, |this, _, event, _, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.submit_login(cx);
+            }
+        });
+        let login_code_subscription = cx.subscribe_in(&code, window, |this, _, event, _, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) && this.auth.phone_code_mode {
+                this.submit_login(cx);
+            }
+        });
+        self.auth.login_inputs = Some(LoginInputs {
+            account,
+            password,
+            code,
+            _subscriptions: vec![login_subscription, login_code_subscription],
+        });
+    }
+
+    /// 关闭询问框返回的“记住选择”也写回设置页下拉框；控件未创建时只更新数据，
+    /// 首次进入设置页会按该数据设置初始选中项。
+    pub(crate) fn apply_close_preference(
+        &mut self,
+        preference: CloseAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_ui.close_preference = preference;
+        if let Some(controls) = self.settings_ui.controls.as_ref() {
+            controls.close_action_select.update(cx, |state, cx| {
+                state.set_selected_value(&preference, window, cx)
+            });
+        }
     }
 
     /// 从艺人页 MV 卡片进入应用内播放层。
@@ -4320,15 +4397,18 @@ impl AppShell {
         self.playlist_edit_description.update(cx, |state, cx| {
             state.set_placeholder(t!("playlist.description_placeholder"), window, cx);
         });
-        self.auth.login_account.update(cx, |state, cx| {
-            state.set_placeholder(t!("login.account_placeholder"), window, cx);
-        });
-        self.auth.login_password.update(cx, |state, cx| {
-            state.set_placeholder(t!("login.password"), window, cx);
-        });
-        self.auth.login_code.update(cx, |state, cx| {
-            state.set_placeholder(t!("login.verification_code"), window, cx);
-        });
+        // 登录页输入框可能尚未创建；未创建时首次进入登录页会按当前语言生成占位符。
+        if let Some(inputs) = self.auth.login_inputs.as_ref() {
+            inputs.account.update(cx, |state, cx| {
+                state.set_placeholder(t!("login.account_placeholder"), window, cx);
+            });
+            inputs.password.update(cx, |state, cx| {
+                state.set_placeholder(t!("login.password"), window, cx);
+            });
+            inputs.code.update(cx, |state, cx| {
+                state.set_placeholder(t!("login.verification_code"), window, cx);
+            });
+        }
     }
 
     pub(crate) fn setting_enabled(&self, key: &'static str) -> bool {

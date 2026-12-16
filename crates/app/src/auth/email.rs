@@ -13,8 +13,11 @@ impl AppShell {
         if self.auth.login_busy {
             return;
         }
-        let account = self.auth.login_account.read(cx).value().trim().to_string();
-        let password = self.auth.login_password.read(cx).value().to_string();
+        let Some(inputs) = self.auth.login_inputs.as_ref() else {
+            return;
+        };
+        let account = inputs.account.read(cx).value().trim().to_string();
+        let password = inputs.password.read(cx).value().to_string();
         if account.is_empty() || password.is_empty() {
             self.auth.login_error = Some(t!("auth.enter_account").to_string());
             cx.notify();
