@@ -2,7 +2,7 @@
 //!
 //! 页面只保留真实可执行的动作：播放整份歌单、收藏歌单、查看简介、播放单曲、登录。
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rust_i18n::t;
 
@@ -434,15 +434,48 @@ impl AppShell {
             .gap(px(9.0));
         let mut has_actions = false;
         if let Some(first_id) = first_id {
-            actions = actions.child(
-                detail_button(cx, window, "playlist-play", &t!("playlist.play"), true)
-                    .h(px(HERO_ACTION_HEIGHT))
-                    .icon(Icon::new(IconName::Play).w(px(11.0)).h(px(11.0)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.play_playlist_song(first_id, cx);
-                        cx.notify();
-                    })),
-            );
+            let shuffle = detail_button(
+                cx,
+                window,
+                "playlist-shuffle",
+                &t!("player.shuffle"),
+                false,
+            )
+            .h(px(HERO_ACTION_HEIGHT))
+            .icon(Icon::new(IconName::Shuffle).w(px(13.0)).h(px(13.0)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                // 分页歌单的 `songs` 可能只是已加载部分，优先用完整 song_ids。
+                let ids = if this.playlist_detail.song_ids.is_empty() {
+                    this.playlist_detail
+                        .songs
+                        .iter()
+                        .map(Song::id)
+                        .collect::<Vec<u64>>()
+                } else {
+                    this.playlist_detail.song_ids.clone()
+                };
+                if ids.is_empty() {
+                    return;
+                }
+                let elapsed = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                let song_id = ids[(elapsed % ids.len() as u128) as usize];
+                this.play_playlist_shuffled(song_id, cx);
+                cx.notify();
+            }));
+            actions = actions
+                .child(
+                    detail_button(cx, window, "playlist-play", &t!("playlist.play"), true)
+                        .h(px(HERO_ACTION_HEIGHT))
+                        .icon(Icon::new(IconName::Play).w(px(11.0)).h(px(11.0)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.play_playlist_song(first_id, cx);
+                            cx.notify();
+                        })),
+                )
+                .child(shuffle);
             has_actions = true;
         }
         if matches!(self.playlist_detail.detail_state, HomeLoadState::Ready) {

@@ -5,8 +5,9 @@
 
 use rust_i18n::t;
 
+use gpui::assets::IconName;
 use gpui::base::{h_flex, StyledExt as _};
-use gpui::component::ActiveTheme;
+use gpui::component::{ActiveTheme, Icon};
 use gpui::prelude::FluentBuilder as _;
 
 use gpui::{div, Context, FontWeight, IntoElement, ParentElement as _, Styled as _, Window};
@@ -62,6 +63,26 @@ impl AppShell {
                 }
             }),
         );
+        let shuffle = secondary_button(
+            cx,
+            window,
+            "favorites-shuffle",
+            &t!("player.shuffle"),
+        )
+        .icon(Icon::new(IconName::Shuffle).w(px(13.0)).h(px(13.0)))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if this.liked.song_ids.is_empty() && this.liked.songs.is_empty() {
+                this.show_preview_toast(t!("favorites.nothing_to_play").to_string(), cx);
+            } else {
+                this.play_liked_shuffled(cx);
+                cx.notify();
+            }
+        }));
+        let actions = h_flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(play)
+            .child(shuffle);
 
         let show_end = self.liked.end_notice && !self.liked.songs.is_empty();
 
@@ -188,7 +209,7 @@ impl AppShell {
                                     )),
                             ),
                     )
-                    .when(!small, |el| el.child(play)),
+                    .when(!small, |el| el.child(actions)),
             )
             .child(
                 div().mb(px(16.0)).v_flex().child(section_heading(

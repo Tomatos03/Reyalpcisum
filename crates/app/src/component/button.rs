@@ -262,25 +262,37 @@ pub(crate) fn load_more_end_row(text: &str) -> AnyElement {
         .into_any_element()
 }
 
-pub(crate) fn primary_button(
+fn page_button(
     cx: &mut Context<AppShell>,
     window: &mut Window,
     id: impl Into<ElementId>,
     label: &str,
+    primary: bool,
 ) -> Button {
     let id: ElementId = id.into();
     let key = id.to_string();
     let t = page_hover_t(&key, window, cx, 300);
-    let bg = m::mix(
-        m::button_accent_background(),
-        m::button_accent_background_hover(),
-        t,
-    );
+    let (base, hover, active, foreground) = if primary {
+        (
+            m::button_accent_background(),
+            m::button_accent_background_hover(),
+            m::button_accent_background_active(),
+            m::button_foreground(),
+        )
+    } else {
+        (
+            m::button_neutral(),
+            m::button_neutral_hover(),
+            m::button_neutral_active(),
+            m::button_neutral_foreground_hover(),
+        )
+    };
+    let bg = m::mix(base, hover, t);
     let variant = ButtonCustomVariant::new(cx)
         .color(bg)
-        .foreground(m::button_foreground())
+        .foreground(foreground)
         .hover(bg)
-        .active(m::button_accent_background_active())
+        .active(active)
         .shadow(false);
     Button::new(id)
         .custom(variant)
@@ -291,6 +303,25 @@ pub(crate) fn primary_button(
         .text_size(m::text_px(11.0))
         .font_weight(FontWeight(600.0))
         .on_hover(page_hover(&key))
+}
+
+pub(crate) fn primary_button(
+    cx: &mut Context<AppShell>,
+    window: &mut Window,
+    id: impl Into<ElementId>,
+    label: &str,
+) -> Button {
+    page_button(cx, window, id, label, true)
+}
+
+/// 与 `primary_button` 同尺寸、同圆角的中性色页面按钮。
+pub(crate) fn secondary_button(
+    cx: &mut Context<AppShell>,
+    window: &mut Window,
+    id: impl Into<ElementId>,
+    label: &str,
+) -> Button {
+    page_button(cx, window, id, label, false)
 }
 
 /// 详情页按钮：Apple 胶囊形，主按钮蓝色、次按钮中性灰，沿用项目 hover/active 过渡。

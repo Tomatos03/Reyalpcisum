@@ -2193,6 +2193,29 @@ impl AppShell {
         self.play_ids_from(ids, song_id, known, cx);
     }
 
+    /// 喜欢列表「随机播放」：从完整喜欢 ID 列表取起点，整份列表洗牌入队。
+    pub(crate) fn play_liked_shuffled(&mut self, cx: &mut Context<Self>) {
+        let ids = if self.liked.song_ids.is_empty() {
+            self.liked
+                .songs
+                .iter()
+                .map(Song::id)
+                .collect::<Vec<u64>>()
+        } else {
+            self.liked.song_ids.clone()
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let elapsed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let start = ids[(elapsed % ids.len() as u128) as usize];
+        let known = self.liked.songs.clone();
+        self.play_ids_from_with_shuffle(ids, start, known, true, cx);
+    }
+
     pub(crate) fn play_playlist_song(&mut self, song_id: u64, cx: &mut Context<Self>) {
         let ids = self.playlist_detail.song_ids.clone();
         let known = self.playlist_detail.songs.clone();
