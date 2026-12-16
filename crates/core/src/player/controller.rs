@@ -548,13 +548,8 @@ impl<E: PlayerEngine> PlayerController<E> {
                 }
             }
             PlayerControllerCommand::Previous => {
-                let played_long = self
-                    .player
-                    .position()
-                    .is_some_and(|position| position >= Duration::from_secs(3));
-                // 短按回到上一首；播放超过 3 秒则重播当前曲目。
-                // `||` 短路保证只有短按时才移动队列游标。
-                if played_long || self.queue.previous().is_some() {
+                // 无论播放进度或是否暂停，点击上一首都直接切到上一首。
+                if self.queue.previous().is_some() {
                     self.begin_load(None, None)?;
                 } else {
                     self.emit(PlayerControllerEvent::EndOfQueue)?;
@@ -1227,6 +1222,7 @@ mod tests {
     struct MockEngine {
         commands: RefCell<Vec<PlayerCommand>>,
         fail_load: bool,
+        position: Option<Duration>,
     }
 
     impl PlayerEngine for MockEngine {
@@ -1239,7 +1235,7 @@ mod tests {
         }
 
         fn position(&self) -> Option<Duration> {
-            None
+            self.position
         }
 
         fn duration(&self) -> Option<Duration> {
@@ -1798,6 +1794,52 @@ mod tests {
             command,
             PlayerCommand::Seek { position } if *position == Duration::from_secs(42)
         )));
+    }
+
+    #[tokio::test]
+    async fn previous_while_paused_loads_previous_song_instead_of_replaying() {
+        let engine = MockEngine {
+            position: Some(Duration::from_secs(5)),
+            ..MockEngine::default()
+        };
+        let (mut controller, events, _player_events_tx) =
+            controller_with_engine_and_queue(engine, vec![1, 2], RepeatMode::All);
+        controller.queue.start_at(2);
+        controller.state = PlaybackState::Paused;
+
+        controller
+            .handle(PlayerControllerCommand::Previous)
+            .await
+            .unwrap();
+
+        assert_eq!(controller.queue.cursor(), Some(0));
+        assert_eq!(controller.queue.current(), Some(1));
+        assert_eq!(controller.current_song(), Some(1));
+        assert_eq!(controller.state(), &PlaybackState::Loading);
+        assert_eq!(current_song_changes(&drain_events(&events)), vec![Some(1)]);
+    }
+
+    #[tokio::test]
+    async fn previous_while_playing_past_threshold_switches_to_previous_song() {
+        let engine = MockEngine {
+            position: Some(Duration::from_secs(5)),
+            ..MockEngine::default()
+        };
+        let (mut controller, events, _player_events_tx) =
+            controller_with_engine_and_queue(engine, vec![1, 2], RepeatMode::All);
+        controller.queue.start_at(2);
+        controller.state = PlaybackState::Playing;
+
+        controller
+            .handle(PlayerControllerCommand::Previous)
+            .await
+            .unwrap();
+
+        assert_eq!(controller.queue.cursor(), Some(0));
+        assert_eq!(controller.queue.current(), Some(1));
+        assert_eq!(controller.current_song(), Some(1));
+        assert_eq!(controller.state(), &PlaybackState::Loading);
+        assert_eq!(current_song_changes(&drain_events(&events)), vec![Some(1)]);
     }
 
     #[tokio::test]
