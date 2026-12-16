@@ -99,6 +99,11 @@ impl SongDetailsRequest {
     pub fn new(ids: Vec<u64>) -> Self {
         Self { ids }
     }
+
+    /// 供服务层缓存筛选缺失 ID；不改变请求参数构成。
+    pub(super) fn ids(&self) -> &[u64] {
+        &self.ids
+    }
 }
 
 impl From<&SongDetailsRequest> for Query {
@@ -256,6 +261,11 @@ pub struct LyricRequest {
 impl LyricRequest {
     pub fn new(id: u64) -> Self {
         Self { id }
+    }
+
+    /// 供服务层构造缓存键。
+    pub(super) fn id(&self) -> u64 {
+        self.id
     }
 }
 
@@ -572,6 +582,11 @@ pub struct SongDetailRequest {
 impl SongDetailRequest {
     pub fn new(id: u64) -> Self {
         Self { id }
+    }
+
+    /// 供服务层构造缓存键与批量请求。
+    pub(super) fn id(&self) -> u64 {
+        self.id
     }
 }
 

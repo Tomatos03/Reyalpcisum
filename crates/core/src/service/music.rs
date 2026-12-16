@@ -17,12 +17,13 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::library::model::{Lyric, LyricChar, LyricLine, Playlist, PlaylistMeta, PlaylistUser};
+use crate::service::cache::TtlLruCache;
 use crate::service::cookie::CookieStore;
 use crate::service::dto::{
     AudioQuality, CaptchaSentRequest, EmailLoginRequest, LikeRequest, LyricRequest, LyricResponse,
     PhoneLoginRequest, PlaylistDetailRequest, PlaylistDetailResponse, QrCheckRequest, QrCreateData,
     QrCreateRequest, QrCreateResponse, QrKeyRequest, QrKeyResponse, QrLoginStatus,
-    RefreshLoginRequest, ResolvedSongUrl, SearchRequest, SearchResponse, SearchResult,
+    RefreshLoginRequest, ResolvedSongUrl, SearchRequest, SearchResponse, SearchResult, SearchSong,
     SongDetailRequest, SongDetailResponse, SongDetailsRequest, SongUrlRequest, SongUrlResponse,
 };
 
@@ -99,6 +100,111 @@ impl From<NcmError> for ServiceError {
     }
 }
 
+/// 歌曲详情缓存最多保留的条数；单条约几百字节到 1 KiB 量级。
+const SONG_DETAIL_CACHE_CAP: usize = 256;
+/// 歌曲详情缓存 TTL：10 分钟。
+const SONG_DETAIL_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+/// 歌词缓存最多保留的首数。
+const LYRIC_CACHE_CAP: usize = 16;
+/// 歌词缓存总权重预算：512 KiB，避免超长逐字歌词常驻内存。
+const LYRIC_CACHE_BUDGET_BYTES: usize = 512 * 1024;
+/// 歌词缓存 TTL：10 分钟。
+const LYRIC_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// 服务层缓存键：歌曲身份 + 会话代际 + 音质代际。
+///
+/// 代际参与键后，cookie 变更或音质切换前的旧条目即使尚未被物理清除，
+/// 也无法被新代际命中；在途请求返回后写回旧代际键同样不会污染新代际。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct CacheKey {
+    song_id: u64,
+    session_generation: u64,
+    audio_quality_generation: u64,
+}
+
+impl CacheKey {
+    fn new(song_id: u64, session_generation: u64, audio_quality_generation: u64) -> Self {
+        Self {
+            song_id,
+            session_generation,
+            audio_quality_generation,
+        }
+    }
+}
+
+/// 所有 `MusicService` 克隆共享的歌曲详情与歌词小型缓存。
+///
+/// 只在锁内读写/克隆数据，绝不跨 `await` 持锁；不持久化、不跨进程。
+struct ServiceCaches {
+    details: StdMutex<TtlLruCache<CacheKey, crate::service::dto::SearchSong>>,
+    lyrics: StdMutex<TtlLruCache<CacheKey, Lyric>>,
+}
+
+impl ServiceCaches {
+    fn new() -> Self {
+        Self {
+            details: StdMutex::new(TtlLruCache::new(
+                SONG_DETAIL_CACHE_CAP,
+                None,
+                SONG_DETAIL_CACHE_TTL,
+            )),
+            lyrics: StdMutex::new(TtlLruCache::new(
+                LYRIC_CACHE_CAP,
+                Some(LYRIC_CACHE_BUDGET_BYTES),
+                LYRIC_CACHE_TTL,
+            )),
+        }
+    }
+
+    fn clear(&self) {
+        self.details
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+        self.lyrics
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+    }
+
+    fn cached_lyric(&self, key: CacheKey, now: Instant) -> Option<Lyric> {
+        let mut cache = self
+            .lyrics
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        cache.get(&key, now).cloned()
+    }
+
+    fn store_lyric(&self, key: CacheKey, lyric: &Lyric, now: Instant) {
+        let weight = lyric_weight(lyric);
+        if weight > LYRIC_CACHE_BUDGET_BYTES {
+            return;
+        }
+        let mut cache = self
+            .lyrics
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        cache.insert(key, lyric.clone(), weight, now);
+    }
+}
+
+/// 估算歌词条目的常驻内存字节：结构体 + 文本 + 逐字时间数组。
+///
+/// 用于歌词缓存总预算淘汰；不追求分配器级别精确，但覆盖主要可变堆数据。
+fn lyric_weight(lyric: &Lyric) -> usize {
+    let lines = lyric.lines();
+    let mut bytes =
+        std::mem::size_of::<Lyric>() + lines.len().saturating_mul(std::mem::size_of::<LyricLine>());
+    for line in lines {
+        bytes = bytes.saturating_add(line.text().len()).saturating_add(
+            line.chars()
+                .len()
+                .saturating_mul(std::mem::size_of::<LyricChar>()),
+        );
+    }
+    bytes
+}
+
 /// 网易云服务层。所有克隆共享同一个 API 客户端，登录态变化会同步给所有使用者。
 #[derive(Clone)]
 pub struct MusicService {
@@ -114,6 +220,8 @@ pub struct MusicService {
     session_generation: Arc<AtomicU64>,
     /// 全服务在途请求上限：所有克隆共享，避免并行页面额外突发。
     request_gate: Arc<tokio::sync::Semaphore>,
+    /// 歌曲详情与歌词的共享小型 LRU 缓存，按代际隔离并在账号切换时清空。
+    caches: Arc<ServiceCaches>,
 }
 
 impl MusicService {
@@ -132,6 +240,7 @@ impl MusicService {
             audio_quality_generation: Arc::new(AtomicU64::new(0)),
             session_generation: Arc::new(AtomicU64::new(0)),
             request_gate: Arc::new(tokio::sync::Semaphore::new(Self::MAX_IN_FLIGHT_REQUESTS)),
+            caches: Arc::new(ServiceCaches::new()),
         }
     }
 
@@ -146,6 +255,7 @@ impl MusicService {
             audio_quality_generation: Arc::new(AtomicU64::new(0)),
             session_generation: Arc::new(AtomicU64::new(0)),
             request_gate: Arc::new(tokio::sync::Semaphore::new(Self::MAX_IN_FLIGHT_REQUESTS)),
+            caches: Arc::new(ServiceCaches::new()),
         })
     }
 
@@ -169,14 +279,23 @@ impl MusicService {
     }
 
     pub fn set_audio_quality(&self, quality: AudioQuality) {
-        let mut current = self
-            .audio_quality
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if *current != quality {
-            *current = quality;
-            self.audio_quality_generation
-                .fetch_add(1, Ordering::Relaxed);
+        let changed = {
+            let mut current = self
+                .audio_quality
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if *current != quality {
+                *current = quality;
+                self.audio_quality_generation
+                    .fetch_add(1, Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            // 代际已递增；物理清空旧条目，避免切换后残留占位。
+            self.caches.clear();
         }
     }
 
@@ -256,6 +375,7 @@ impl MusicService {
             .unwrap_or_else(|error| error.into_inner())
             .set_cookie(cookie);
         self.session_generation.fetch_add(1, Ordering::Relaxed);
+        self.clear_caches();
         Ok(())
     }
 
@@ -269,7 +389,24 @@ impl MusicService {
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = create_client(None);
         self.session_generation.fetch_add(1, Ordering::Relaxed);
+        self.clear_caches();
         Ok(())
+    }
+
+    /// 清空共享的歌曲详情与歌词缓存。
+    ///
+    /// 账号切换、退出登录或播放器收到 `ClearAccountCaches` 时调用。
+    pub fn clear_caches(&self) {
+        self.caches.clear();
+    }
+
+    /// 当前代际下的单曲缓存键。
+    fn cache_key(&self, song_id: u64) -> CacheKey {
+        CacheKey::new(
+            song_id,
+            self.session_generation(),
+            self.audio_quality_generation(),
+        )
     }
 
     /// 是否存在有效的持久化登录 cookie。
@@ -439,13 +576,84 @@ impl MusicService {
     }
 
     /// 批量歌曲详情。返回顺序与请求一致（接口本身按 ids 顺序响应）。
+    ///
+    /// 先查共享 LRU 缓存，只对缺失 ID 发一次批量网络请求；命中/新取到的
+    /// 结果按原请求顺序重组，缺失的 ID 跳过。请求失败不写缓存并照常返回错误。
     pub async fn song_details(
         &self,
         request: &SongDetailsRequest,
-    ) -> Result<Vec<crate::service::dto::SearchSong>, ServiceError> {
-        let response = self.request(self.api().song_detail(&query_from(request))).await?;
-        check_response(&response.status, &response.body)?;
-        Ok(decode::<SongDetailResponse>(response.body)?.songs)
+    ) -> Result<Vec<SearchSong>, ServiceError> {
+        let ids = request.ids();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // 在 await 前固定代际；网络期间会话/音质变化时旧键也不会命中新代际。
+        let session_generation = self.session_generation();
+        let audio_quality_generation = self.audio_quality_generation();
+        let keys = |id: u64| CacheKey::new(id, session_generation, audio_quality_generation);
+        let now = Instant::now();
+
+        let mut unique_ids = Vec::with_capacity(ids.len());
+        let mut seen = HashSet::with_capacity(ids.len());
+        for &id in ids {
+            if seen.insert(id) {
+                unique_ids.push(id);
+            }
+        }
+
+        let mut resolved: HashMap<u64, SearchSong> = HashMap::new();
+        let mut missing = Vec::new();
+        {
+            let mut cache = self
+                .caches
+                .details
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            for &id in &unique_ids {
+                match cache.get(&keys(id), now).cloned() {
+                    Some(song) => {
+                        resolved.insert(id, song);
+                    }
+                    None => missing.push(id),
+                }
+            }
+        }
+
+        if !missing.is_empty() {
+            let request = SongDetailsRequest::new(missing.clone());
+            let response = self
+                .request(self.api().song_detail(&query_from(&request)))
+                .await?;
+            check_response(&response.status, &response.body)?;
+            let fetched = decode::<SongDetailResponse>(response.body)?.songs;
+            let missing_set: HashSet<u64> = missing.iter().copied().collect();
+            let still_current = self.session_generation() == session_generation
+                && self.audio_quality_generation() == audio_quality_generation;
+            let now = Instant::now();
+            let mut cache = self
+                .caches
+                .details
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            for song in fetched {
+                if !missing_set.contains(&song.id) {
+                    continue;
+                }
+                if still_current {
+                    cache.insert(keys(song.id), song.clone(), 1, now);
+                }
+                resolved.insert(song.id, song);
+            }
+        }
+
+        let mut songs = Vec::with_capacity(resolved.len());
+        for id in unique_ids {
+            if let Some(song) = resolved.remove(&id) {
+                songs.push(song);
+            }
+        }
+        Ok(songs)
     }
 
     /// 获取歌曲播放地址。空 URL（版权/会员限制）转成可显示错误。
@@ -474,15 +682,14 @@ impl MusicService {
             .ok_or_else(no_playable_url)
     }
 
-    /// 获取单首歌曲详情，供播放器展示元数据。
+    /// 获取单首歌曲详情，供播放器展示元数据；命中共享详情缓存时不发请求。
     pub async fn song_detail(
         &self,
         request: &SongDetailRequest,
-    ) -> Result<Option<crate::service::dto::SearchSong>, ServiceError> {
-        let response = self.request(self.api().song_detail(&query_from(request))).await?;
-        check_response(&response.status, &response.body)?;
-        let payload: SongDetailResponse = decode(response.body)?;
-        Ok(payload.songs.into_iter().next())
+    ) -> Result<Option<SearchSong>, ServiceError> {
+        // 单曲与批量共用同一份详情缓存和接口查询参数（`ids=<id>`）。
+        let batch = SongDetailsRequest::new(vec![request.id()]);
+        Ok(self.song_details(&batch).await?.into_iter().next())
     }
 
     /// 把歌曲加入或移出“我喜欢的音乐”。
@@ -494,7 +701,14 @@ impl MusicService {
 
     /// 获取歌词并解析为领域 `Lyric`。逐字 `yrc` 作为主时间轴，`lrc` 只补齐
     /// YRC 缺少的时间点；没有可用字符级 YRC 时整体回退到行级 LRC。
+    /// 命中共享歌词缓存时直接返回克隆；失败结果不写缓存。
     pub async fn lyric(&self, request: &LyricRequest) -> Result<Lyric, ServiceError> {
+        let key = self.cache_key(request.id());
+        let now = Instant::now();
+        if let Some(lyric) = self.caches.cached_lyric(key, now) {
+            return Ok(lyric);
+        }
+
         let response = self.request(self.api().lyric_new(&query_from(request))).await?;
         check_response(&response.status, &response.body)?;
 
@@ -505,7 +719,9 @@ impl MusicService {
             .as_ref()
             .map(|yrc| parse_yrc(&yrc.lyric))
             .unwrap_or_default();
-        Ok(Lyric::new(merge_lyrics(yrc_lines, lrc_lines)))
+        let lyric = Lyric::new(merge_lyrics(yrc_lines, lrc_lines));
+        self.caches.store_lyric(key, &lyric, Instant::now());
+        Ok(lyric)
     }
 
     /// 获取歌单详情，按 `trackIds` 映射为领域 `Playlist`，并保留头部元数据。
@@ -1266,6 +1482,184 @@ mod tests {
     }
 
     #[test]
+    fn prefetch_generations_track_real_quality_and_session_changes() {
+        let mut service = MusicService::new(None);
+        let observer = service.clone();
+        assert_eq!(service.audio_quality_generation(), 0);
+        assert_eq!(service.session_generation(), 0);
+
+        service.set_audio_quality(AudioQuality::Exhigh);
+        assert_eq!(service.audio_quality_generation(), 0);
+        service.set_audio_quality(AudioQuality::Lossless);
+        assert_eq!(service.audio_quality_generation(), 1);
+        assert_eq!(observer.audio_quality_generation(), 1);
+        assert_eq!(service.audio_quality_snapshot(), (AudioQuality::Lossless, 1));
+
+        service.apply_cookie("MUSIC_U=session".to_string()).unwrap();
+        assert_eq!(service.session_generation(), 1);
+        assert_eq!(observer.session_generation(), 1);
+        service.clear_cookie().unwrap();
+        assert_eq!(service.session_generation(), 2);
+    }
+
+    fn test_song(id: u64) -> SearchSong {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "name": "缓存歌曲",
+            "ar": [{"id": 42, "name": "歌手"}],
+            "dt": 3000
+        }))
+        .unwrap()
+    }
+
+    fn put_detail(caches: &ServiceCaches, key: CacheKey, song: &SearchSong, now: Instant) {
+        caches
+            .details
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(key, song.clone(), 1, now);
+    }
+
+    fn get_detail(caches: &ServiceCaches, key: CacheKey, now: Instant) -> Option<SearchSong> {
+        caches
+            .details
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&key, now)
+            .cloned()
+    }
+
+    #[test]
+    fn service_cache_keys_isolate_session_and_quality_generations() {
+        let caches = ServiceCaches::new();
+        let now = Instant::now();
+        let song = test_song(7);
+        let base = CacheKey::new(7, 0, 0);
+        put_detail(&caches, base, &song, now);
+        assert_eq!(get_detail(&caches, base, now).map(|s| s.id), Some(7));
+        assert!(get_detail(&caches, CacheKey::new(7, 1, 0), now).is_none());
+        assert!(get_detail(&caches, CacheKey::new(7, 0, 1), now).is_none());
+        assert!(get_detail(&caches, CacheKey::new(8, 0, 0), now).is_none());
+
+        caches.clear();
+        assert!(get_detail(&caches, base, now).is_none());
+    }
+
+    #[test]
+    fn lyric_cache_enforces_entry_and_budget_limits() {
+        let caches = ServiceCaches::new();
+        let now = Instant::now();
+        let lyric = |text: &str| Lyric::new(vec![LyricLine::new(Duration::ZERO, text)]);
+
+        // 条目数上限为 LYRIC_CACHE_CAP：插入第 17 首时淘汰最久未访问的第 1 首。
+        for id in 1..=LYRIC_CACHE_CAP as u64 {
+            caches.store_lyric(CacheKey::new(id, 0, 0), &lyric("短歌词"), now);
+        }
+        caches.store_lyric(
+            CacheKey::new(LYRIC_CACHE_CAP as u64 + 1, 0, 0),
+            &lyric("短歌词"),
+            now,
+        );
+        assert!(caches.cached_lyric(CacheKey::new(1, 0, 0), now).is_none());
+        assert!(
+            caches
+                .cached_lyric(CacheKey::new(LYRIC_CACHE_CAP as u64 + 1, 0, 0), now)
+                .is_some()
+        );
+
+        // 单条超过 512 KiB 预算的歌词直接跳过缓存。
+        let oversized = lyric(&"长".repeat(LYRIC_CACHE_BUDGET_BYTES / 3 + 16));
+        let oversized_key = CacheKey::new(100, 0, 0);
+        assert!(lyric_weight(&oversized) > LYRIC_CACHE_BUDGET_BYTES);
+        caches.store_lyric(oversized_key, &oversized, now);
+        assert!(caches.cached_lyric(oversized_key, now).is_none());
+
+        // 总预算：两首各约 300 KiB 的歌词不能同时常驻，后写入会淘汰最旧的。
+        caches.clear();
+        let big_a = lyric(&"a".repeat(300 * 1024));
+        let big_b = lyric(&"b".repeat(300 * 1024));
+        let key_a = CacheKey::new(201, 0, 0);
+        let key_b = CacheKey::new(202, 0, 0);
+        assert!(lyric_weight(&big_a) <= LYRIC_CACHE_BUDGET_BYTES);
+        caches.store_lyric(key_a, &big_a, now);
+        caches.store_lyric(key_b, &big_b, now);
+        assert!(caches.cached_lyric(key_a, now).is_none());
+        assert!(caches.cached_lyric(key_b, now).is_some());
+
+        // 逐字时间数组计入权重，避免只统计文本低估常驻内存。
+        let plain = lyric("歌词");
+        let with_chars = Lyric::new(vec![LyricLine::with_chars(
+            Duration::ZERO,
+            "歌词",
+            vec![
+                LyricChar::new(Duration::ZERO, Duration::from_millis(100), 3),
+                LyricChar::new(Duration::from_millis(100), Duration::from_millis(100), 3),
+            ],
+        )]);
+        assert!(lyric_weight(&with_chars) > lyric_weight(&plain));
+    }
+
+    #[test]
+    fn cookie_and_audio_quality_changes_clear_shared_service_caches() {
+        let mut service = MusicService::new(None);
+        let observer = service.clone();
+        let now = Instant::now();
+        let song = test_song(7);
+        let key = service.cache_key(7);
+        put_detail(&service.caches, key, &song, now);
+        assert!(get_detail(&observer.caches, key, now).is_some());
+
+        // 会话变化：共享缓存被清空，新代际键也与旧键不同。
+        service.apply_cookie("MUSIC_U=next".to_string()).unwrap();
+        assert!(get_detail(&observer.caches, key, now).is_none());
+        assert_ne!(observer.cache_key(7), key);
+
+        // 音质变化：同样清空并推进代际。
+        let quality_key = observer.cache_key(7);
+        put_detail(&observer.caches, quality_key, &song, now);
+        service.set_audio_quality(AudioQuality::Lossless);
+        assert!(get_detail(&observer.caches, quality_key, now).is_none());
+        assert_ne!(observer.cache_key(7), quality_key);
+
+        // clear_cookie 与显式 clear_caches 都会清空共享歌词/详情缓存。
+        let lyric_key = observer.cache_key(7);
+        let lyric = Lyric::new(vec![LyricLine::new(Duration::ZERO, "歌词")]);
+        observer.caches.store_lyric(lyric_key, &lyric, now);
+        put_detail(&observer.caches, lyric_key, &song, now);
+        service.clear_cookie().unwrap();
+        assert!(observer.caches.cached_lyric(lyric_key, now).is_none());
+        assert!(get_detail(&observer.caches, lyric_key, now).is_none());
+
+        let key_after = observer.cache_key(7);
+        put_detail(&observer.caches, key_after, &song, now);
+        observer.caches.store_lyric(key_after, &lyric, now);
+        observer.clear_caches();
+        assert!(get_detail(&service.caches, key_after, now).is_none());
+        assert!(service.caches.cached_lyric(key_after, now).is_none());
+    }
+
+    #[tokio::test]
+    async fn cached_song_detail_and_lyric_skip_network() {
+        let service = MusicService::new(None);
+        let now = Instant::now();
+        let key = service.cache_key(7);
+        let song = test_song(7);
+        put_detail(&service.caches, key, &song, now);
+        let cached = service
+            .song_detail(&SongDetailRequest::new(7))
+            .await
+            .unwrap()
+            .expect("详情缓存命中");
+        assert_eq!(cached.id, 7);
+        assert_eq!(cached.name, "缓存歌曲");
+
+        let lyric = Lyric::new(vec![LyricLine::new(Duration::from_millis(1000), "歌词")]);
+        service.caches.store_lyric(key, &lyric, now);
+        let cached_lyric = service.lyric(&LyricRequest::new(7)).await.unwrap();
+        assert_eq!(cached_lyric, lyric);
+    }
+
+    #[test]
     fn only_session_cookie_counts_as_saved_login() {
         let dir = std::env::temp_dir().join(format!(
             "reyalpcisum-service-session-test-{}-{}",
@@ -1872,26 +2266,4 @@ mod tests {
         assert!(line.chars().is_empty());
         assert_eq!(line.progress_at(Duration::ZERO), None);
     }
-
-    #[test]
-    fn prefetch_generations_track_real_quality_and_session_changes() {
-        let mut service = MusicService::new(None);
-        let observer = service.clone();
-        assert_eq!(service.audio_quality_generation(), 0);
-        assert_eq!(service.session_generation(), 0);
-
-        service.set_audio_quality(AudioQuality::Exhigh);
-        assert_eq!(service.audio_quality_generation(), 0);
-        service.set_audio_quality(AudioQuality::Lossless);
-        assert_eq!(service.audio_quality_generation(), 1);
-        assert_eq!(observer.audio_quality_generation(), 1);
-        assert_eq!(service.audio_quality_snapshot(), (AudioQuality::Lossless, 1));
-
-        service.apply_cookie("MUSIC_U=session".to_string()).unwrap();
-        assert_eq!(service.session_generation(), 1);
-        assert_eq!(observer.session_generation(), 1);
-        service.clear_cookie().unwrap();
-        assert_eq!(service.session_generation(), 2);
-    }
-
 }

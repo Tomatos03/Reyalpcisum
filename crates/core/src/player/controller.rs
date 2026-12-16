@@ -611,6 +611,7 @@ impl<E: PlayerEngine> PlayerController<E> {
             }
             PlayerControllerCommand::ClearAccountCaches => {
                 self.detail_cache.clear();
+                self.service.clear_caches();
                 self.reset_prefetch();
             }
             PlayerControllerCommand::Seek { position } => {
