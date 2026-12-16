@@ -1,10 +1,14 @@
 //! KSNI 系统托盘：菜单点击只发命令，播放状态由视图通过 handle 更新。
 //!
 //! D-Bus 初始化在普通线程完成；托盘服务由 ksni 自己的后台线程持有。
+//! 托盘主题由 service 自行解析：显式选择直接映射，System 查询 portal 并监听变化。
 
-use std::sync::{mpsc::sync_channel, LazyLock};
+mod theme;
+
+use std::sync::{mpsc::sync_channel, Arc, LazyLock, Mutex};
 use std::time::Duration;
 
+use futures::channel::oneshot;
 use image::{GenericImageView as _, ImageFormat};
 use ksni::blocking::{Handle as TrayHandle, TrayMethods as _};
 use ksni::menu::{CheckmarkItem, StandardItem};
@@ -12,6 +16,9 @@ use ksni::{Category, Icon, MenuItem, Status, ToolTip};
 use reyalpcisum_core::library::queue::RepeatMode;
 use rust_i18n::t;
 use tokio::sync::mpsc::UnboundedSender;
+
+use crate::settings_store;
+use crate::state::ThemeChoice;
 
 /// 托盘图标是独立简化波形，不从软件图标反色派生；命名按使用场景：
 /// light = 亮色面板上的深色图标，dark = 暗色面板上的浅色图标。
@@ -250,63 +257,20 @@ impl ksni::Tray for TrayState {
 
 pub struct AppTray {
     handle: Option<TrayHandle<TrayState>>,
-    dark_icon: bool,
+    /// 当前选择与解析后的图标状态；portal 监听线程也持有这份共享状态。
+    theme: SharedTrayTheme,
+    portal_shutdown: Mutex<Option<oneshot::Sender<()>>>,
     osd_enabled: bool,
 }
 
-impl AppTray {
-    /// 启动托盘；失败时记录到标准错误，不影响主界面。
-    pub fn start(commands: UnboundedSender<TrayCommand>) -> Self {
-        let (tx, rx) = sync_channel(1);
-        std::thread::spawn(move || {
-            let state = TrayState {
-                playing: false,
-                title: "Reyalpcisum".into(),
-                repeat: RepeatMode::All,
-                dark_icon: false,
-                favorited: false,
-                osd_enabled: false,
-                commands,
-            };
-            let result = state.spawn().map_err(|error| error.to_string());
-            let _ = tx.send(result);
-        });
+struct TrayThemeState {
+    choice: ThemeChoice,
+    dark_icon: bool,
+    handle: Option<TrayHandle<TrayState>>,
+}
 
-        match rx.recv_timeout(Duration::from_secs(2)) {
-            Ok(Ok(handle)) => Self {
-                handle: Some(handle),
-                dark_icon: false,
-                osd_enabled: false,
-            },
-            Ok(Err(error)) => {
-                eprintln!("Starting system tray failed: {error}");
-                Self {
-                    handle: None,
-                    dark_icon: false,
-                    osd_enabled: false,
-                }
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                eprintln!("Starting system tray timed out");
-                Self {
-                    handle: None,
-                    dark_icon: false,
-                    osd_enabled: false,
-                }
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                eprintln!("Starting system tray failed: worker disconnected");
-                Self {
-                    handle: None,
-                    dark_icon: false,
-                    osd_enabled: false,
-                }
-            }
-        }
-    }
-
-    /// 切换托盘图标明暗；只在值变化时更新，避免频繁 D-Bus 往返。
-    pub fn set_theme(&mut self, dark: bool) {
+impl TrayThemeState {
+    fn apply_dark(&mut self, dark: bool) {
         if self.dark_icon == dark {
             return;
         }
@@ -314,6 +278,80 @@ impl AppTray {
         if let Some(handle) = &self.handle {
             handle.update(|state| state.dark_icon = dark);
         }
+    }
+}
+
+type SharedTrayTheme = Arc<Mutex<TrayThemeState>>;
+
+impl AppTray {
+    /// 启动托盘；失败时记录到标准错误，不影响主界面。
+    pub fn start(commands: UnboundedSender<TrayCommand>, choice: ThemeChoice) -> Self {
+        let (tx, rx) = sync_channel(1);
+        std::thread::spawn(move || {
+            // 首帧图标必须已经是解析后的结果，不能让 SNI 先以错误图标创建再纠正。
+            let dark_icon = theme::resolve_initial_dark(choice);
+            let state = TrayState {
+                playing: false,
+                title: "Reyalpcisum".into(),
+                repeat: RepeatMode::All,
+                dark_icon,
+                favorited: false,
+                osd_enabled: false,
+                commands,
+            };
+            let result = state
+                .spawn()
+                .map(|handle| (handle, dark_icon))
+                .map_err(|error| error.to_string());
+            let _ = tx.send(result);
+        });
+
+        let started = match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Ok(started)) => Some(started),
+            Ok(Err(error)) => {
+                eprintln!("Starting system tray failed: {error}");
+                None
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                eprintln!("Starting system tray timed out");
+                None
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                eprintln!("Starting system tray failed: worker disconnected");
+                None
+            }
+        };
+
+        let (handle, dark_icon) = match started {
+            Some((handle, dark_icon)) => (Some(handle), dark_icon),
+            None => (None, false),
+        };
+        let theme = Arc::new(Mutex::new(TrayThemeState {
+            choice,
+            dark_icon,
+            handle: handle.clone(),
+        }));
+        let portal_shutdown = handle
+            .as_ref()
+            .and_then(|_| theme::spawn_portal_listener(Arc::clone(&theme)));
+        Self {
+            handle,
+            theme,
+            portal_shutdown: Mutex::new(portal_shutdown),
+            osd_enabled: false,
+        }
+    }
+
+    /// 按新的主题选择解析并更新托盘图标；只在用户切换选择时调用。
+    pub fn set_theme(&mut self, choice: ThemeChoice) {
+        let dark = theme::resolve_choice_dark(choice);
+        let mut state = self
+            .theme
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.choice = choice;
+        state.apply_dark(dark);
+        settings_store::save_tray_icon_dark(dark);
     }
 
     /// 只有播放状态或曲目变化时才更新，避免频繁 D-Bus 往返。
@@ -355,6 +393,11 @@ impl AppTray {
     }
 
     pub fn shutdown(&self) {
+        if let Ok(mut shutdown) = self.portal_shutdown.lock() {
+            if let Some(sender) = shutdown.take() {
+                let _ = sender.send(());
+            }
+        }
         if let Some(handle) = &self.handle {
             handle.shutdown().wait();
         }

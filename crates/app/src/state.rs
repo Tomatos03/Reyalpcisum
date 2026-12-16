@@ -30,6 +30,7 @@ use reyalpcisum_core::service::dto::{
 use reyalpcisum_core::service::profile::ProfileStore;
 use reyalpcisum_desktop_lyrics::{project, OsdFrame, OsdMode};
 use rust_i18n::t;
+use serde::{Deserialize, Serialize};
 
 use super::close_action::CloseAction;
 use super::i18n;
@@ -94,7 +95,7 @@ impl ProgressState {
 }
 
 /// 设置页的的主题偏好。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemeChoice {
     Light,
     Dark,

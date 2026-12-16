@@ -790,8 +790,10 @@ impl AppShell {
             &tray_theme_select,
             |this, _, event: &SelectEvent<SearchableVec<i18n::ChoiceItem<ThemeChoice>>>, cx| {
                 if let SelectEvent::Confirm(Some(value)) = event {
-                    this.settings_ui.tray_theme_choice = *value;
+                    let choice = *value;
+                    this.settings_ui.tray_theme_choice = choice;
                     this.save_settings();
+                    this.host.tray_set_theme(choice);
                     cx.notify();
                 }
             },
@@ -4616,17 +4618,9 @@ impl Render for AppShell {
             ThemeChoice::System => window.appearance() == WindowAppearance::Dark,
         };
         metrics::set_dark(dark);
-        // 托盘主题独立选择；"跟随系统" 与窗口外观保持一致。
-        let tray_dark = match self.settings_ui.tray_theme_choice {
-            ThemeChoice::Light => false,
-            ThemeChoice::Dark => true,
-            ThemeChoice::System => window.appearance() == WindowAppearance::Dark,
-        };
-        self.host.tray_set_theme(tray_dark);
         if self.settings_ui.applied_dark != Some(dark) {
             self.settings_ui.applied_dark = Some(dark);
             theme::apply_mode(dark, cx);
-            self.host.tray_set_theme(dark);
         }
         // 桌面歌词 auto 主题只跟随操作系统外观，不随应用/托盘主题变化。
         let system_dark = window.appearance() == WindowAppearance::Dark;

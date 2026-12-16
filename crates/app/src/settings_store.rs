@@ -191,6 +191,38 @@ pub(super) fn desktop_lyrics_should_start() -> bool {
     resolve_desktop_lyrics_on_start(desktop_lyrics_startup(), desktop_lyrics_last_enabled())
 }
 
+/// 启动时托盘主题选择；service 在创建托盘前读取。
+pub(super) fn tray_theme() -> ThemeChoice {
+    StoredSettings::load().tray_theme
+}
+
+/// 托盘图标的最近实际明暗；System 模式 portal 不可用时兜底。
+pub(super) fn tray_icon_dark_cached() -> Option<bool> {
+    tray_icon_dark_file().and_then(|path| read_tray_icon_dark(&path))
+}
+
+/// 写入托盘图标实际明暗缓存；目录创建或写入失败时静默忽略。
+pub(super) fn save_tray_icon_dark(dark: bool) {
+    if let Some(path) = tray_icon_dark_file() {
+        write_tray_icon_dark(&path, dark);
+    }
+}
+
+fn read_tray_icon_dark(path: &Path) -> Option<bool> {
+    match fs::read_to_string(path).ok()?.trim() {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn write_tray_icon_dark(path: &Path, dark: bool) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(path, if dark { "1" } else { "0" });
+}
+
 /// 桌面歌词最近一次开关状态；独立于 settings 文件，避免 UI 整文件重写时覆盖。
 pub(super) fn desktop_lyrics_last_enabled() -> bool {
     desktop_lyrics_state_file()
@@ -254,6 +286,10 @@ fn config_file() -> Option<PathBuf> {
 
 fn desktop_lyrics_state_file() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join("desktop-lyrics-enabled"))
+}
+
+fn tray_icon_dark_file() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join("tray-icon-dark"))
 }
 
 #[cfg(test)]
@@ -327,6 +363,27 @@ mod tests {
         assert!(!read_desktop_lyrics_last_enabled(&path));
         fs::write(&path, "").unwrap();
         assert!(!read_desktop_lyrics_last_enabled(&path));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn tray_icon_dark_cache_round_trips_and_ignores_invalid() {
+        let path = std::env::temp_dir().join(format!(
+            "reyalpcisum-tray-icon-cache-test-{}.txt",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        assert_eq!(read_tray_icon_dark(&path), None);
+
+        write_tray_icon_dark(&path, true);
+        assert_eq!(read_tray_icon_dark(&path), Some(true));
+        write_tray_icon_dark(&path, false);
+        assert_eq!(read_tray_icon_dark(&path), Some(false));
+
+        for bad in ["", "garbage", "2", "true", "-1"] {
+            fs::write(&path, bad).unwrap();
+            assert_eq!(read_tray_icon_dark(&path), None, "content: {bad:?}");
+        }
         let _ = fs::remove_file(&path);
     }
 

@@ -245,7 +245,7 @@ fn spawn_control_task(
                     reyalpcisum_desktop_lyrics::set_liked(liked);
                     host.tray_set_favorite(liked);
                 }
-                UiCommand::SetTrayTheme(dark) => host.tray_set_theme(dark),
+                UiCommand::SetTrayTheme(choice) => host.tray_set_theme(choice),
                 UiCommand::SetLocale(code) => {
                     let choice = crate::i18n::LocaleChoice::from_code(&code);
                     let _ = cx.update(|cx| {

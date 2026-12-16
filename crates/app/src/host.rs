@@ -3,7 +3,7 @@
 //! Wayland 上从托盘恢复窗口需要 activation token：已有窗口时注入 token 后激活，
 //! 窗口已关闭到托盘时重建；播放和托盘任务必须留在窗口之外。
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ use reyalpcisum_core::player::controller::{PlayerControllerCommand, PlayerContro
 
 use super::close_action::CloseAction;
 use super::close_dialog::{self, CloseDialogRequest};
-use super::state::{osd_frame, NavPage, ProgressState, SharedState};
+use super::state::{osd_frame, NavPage, ProgressState, SharedState, ThemeChoice};
 use super::volume::VolumeState;
 use super::{playback, runtime, tray, AppShell};
 use crate::instance::{self, ShowRequest};
@@ -54,8 +54,6 @@ pub struct AppHost {
     ipc: Option<Arc<HostIpc>>,
     /// IPC 快照版本；重复 revision 直接丢弃。
     pub(crate) player_revision: Arc<AtomicU64>,
-    /// 托盘主题只在真正变化时跨进程发送；-1 表示尚未发送。
-    tray_theme_sent: Arc<AtomicI32>,
     /// OSD 开关或拖动预览变化时唤醒播放循环；`Notify` 自动合并连续唤醒。
     osd_wakeup: Arc<Notify>,
     /// 每次 OSD 开关自增；播放循环据此判断需要完整重推时间轴。
@@ -105,7 +103,10 @@ impl AppHost {
         let (close_dialog_commands, _close_dialog_rx) = mpsc::unbounded_channel();
         let osd_wakeup = Arc::new(Notify::new());
         let osd_epoch = Arc::new(AtomicU64::new(0));
-        let tray = Arc::new(Mutex::new(tray::AppTray::start(tray_commands.clone())));
+        let tray = Arc::new(Mutex::new(tray::AppTray::start(
+            tray_commands.clone(),
+            super::settings_store::tray_theme(),
+        )));
         let host = Self {
             active_view: active_view.clone(),
             commands,
@@ -122,7 +123,6 @@ impl AppHost {
             ui: Some(ui),
             ipc: None,
             player_revision: Arc::new(AtomicU64::new(0)),
-            tray_theme_sent: Arc::new(AtomicI32::new(-1)),
             osd_wakeup: Arc::clone(&osd_wakeup),
             osd_epoch: Arc::clone(&osd_epoch),
         };
@@ -181,7 +181,6 @@ impl AppHost {
             ui: None,
             ipc: Some(Arc::clone(&ipc)),
             player_revision: Arc::new(AtomicU64::new(initial.player.revision)),
-            tray_theme_sent: Arc::new(AtomicI32::new(-1)),
             osd_wakeup: Arc::new(Notify::new()),
             osd_epoch: Arc::new(AtomicU64::new(0)),
         };
@@ -223,19 +222,16 @@ impl AppHost {
         }
     }
 
-    pub fn tray_set_theme(&self, dark: bool) {
+    /// 托盘主题选择：service 自行解析并更新托盘，UI 只把选择转给 service。
+    pub fn tray_set_theme(&self, choice: ThemeChoice) {
         if let Some(tray) = &self.tray {
             if let Ok(mut tray) = tray.lock() {
-                tray.set_theme(dark);
+                tray.set_theme(choice);
             }
             return;
         }
         if let Some(ipc) = &self.ipc {
-            // 渲染路径每帧都会调用；只在真正变化时跨进程发送。
-            let value = i32::from(dark);
-            if self.tray_theme_sent.swap(value, Ordering::AcqRel) != value {
-                ipc.send(UiCommand::SetTrayTheme(dark));
-            }
+            ipc.send(UiCommand::SetTrayTheme(choice));
         }
     }
 

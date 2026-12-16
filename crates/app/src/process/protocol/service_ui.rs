@@ -6,6 +6,7 @@ use reyalpcisum_core::player::controller::{PlayerControllerCommand, PlayerContro
 use reyalpcisum_core::service::dto::AudioQuality;
 use serde::{Deserialize, Serialize};
 
+use crate::state::ThemeChoice;
 use crate::update::UpdateStatus;
 
 /// UI 子进程发给 service 的命令。播放命令直接复用领域类型，避免两套协议漂移。
@@ -29,7 +30,7 @@ pub(crate) enum UiCommand {
     SetOsdEnabled(bool),
     SetSystemDark(bool),
     SetLiked(bool),
-    SetTrayTheme(bool),
+    SetTrayTheme(ThemeChoice),
     SetLocale(String),
     SetAudioQuality(AudioQuality),
     /// MV 覆盖层开关：service 的播放循环据此拒绝启动音乐，避免叠音。
@@ -114,6 +115,17 @@ mod tests {
         match decoded {
             UiCommand::SetLyricsConfig(decoded) => assert_eq!(decoded, config),
             other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tray_theme_command_round_trips() {
+        for choice in [ThemeChoice::Light, ThemeChoice::Dark, ThemeChoice::System] {
+            let bytes = serde_json::to_vec(&UiCommand::SetTrayTheme(choice)).unwrap();
+            match serde_json::from_slice::<UiCommand>(&bytes).unwrap() {
+                UiCommand::SetTrayTheme(decoded) => assert_eq!(decoded, choice),
+                other => panic!("unexpected command: {other:?}"),
+            }
         }
     }
 
