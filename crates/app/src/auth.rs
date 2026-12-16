@@ -137,8 +137,12 @@ impl AppShell {
             }
         }
         self.home.user = None;
-        // 新会话不能沿用上一账号的歌曲行展示缓存。
+        // 新会话不能沿用上一账号的歌曲行展示缓存与详情返回缓存。
         self.song_row_cache.clear();
+        self.detail_cache.clear();
+        self.active_detail = None;
+        self.scroll_restore_token = self.scroll_restore_token.wrapping_add(1);
+        self.pending_scroll_restore = None;
         // 红心歌单与心动队列属于上一账号/上一会话。
         self.heartbeat.reset();
         self.home.user_state = crate::state::HomeLoadState::Loading;

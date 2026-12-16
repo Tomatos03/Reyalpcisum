@@ -13,6 +13,7 @@ mod app_shell;
 mod auth;
 mod close_action;
 mod close_dialog;
+mod detail_cache;
 mod component;
 mod dialog;
 mod format;

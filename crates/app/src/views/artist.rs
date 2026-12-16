@@ -21,6 +21,7 @@ use reyalpcisum_core::library::model::Song;
 use reyalpcisum_core::service::catalog::{
     ArtistAlbumRequest, ArtistMvRequest, ArtistRequest, ArtistSongRequest, CatalogAlbum,
 };
+use reyalpcisum_core::service::music::ServiceError;
 
 // 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::super::format::format_count;
@@ -703,6 +704,249 @@ impl AppShell {
                         eprintln!("Artist detail failed: {error}");
                         this.artist.meta_state = HomeLoadState::Failed(error.to_string());
                         this.discard_artist_tab_prefetch(prefetched_tab);
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// 命中返回缓存后的后台刷新：资料与当前 tab 并行刷新，失败保留缓存视图。
+    pub(crate) fn refresh_artist_cached(&mut self, cx: &mut Context<Self>) {
+        self.song_row_cache.clear();
+        let Some(id) = self.router.current().artist_id() else {
+            return;
+        };
+        self.artist.revision = self.artist.revision.wrapping_add(1);
+        let revision = self.artist.revision;
+        let cache_generation = self.detail_cache.generation();
+        let tab = self.artist.tab;
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.tasks.artist_detail_task = cx.spawn(async move |_, cx| {
+            let result = offload_request(async move {
+                service.artist_detail(&ArtistRequest::new(id)).await
+            })
+            .await;
+            let _ = view.update(cx, |this, cx| {
+                if this.artist.revision != revision
+                    || this.detail_cache.generation() != cache_generation
+                {
+                    return;
+                }
+                match result {
+                    Ok(mut detail) => {
+                        if detail.name.is_empty() {
+                            detail.name = this.artist.meta.name.clone();
+                        }
+                        if detail.avatar_url.as_deref().unwrap_or_default().is_empty() {
+                            detail.avatar_url = this.artist.meta.avatar_url.clone();
+                        }
+                        this.artist.meta = detail;
+                        this.artist.meta_state = HomeLoadState::Ready;
+                    }
+                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(error) => {
+                        eprintln!("Artist detail refresh failed: {error}");
+                        this.show_preview_toast(t!("artist.load_failed").to_string(), cx);
+                    }
+                }
+                cx.notify();
+            });
+        });
+        match tab {
+            ArtistTab::Songs => self.refresh_artist_songs_cached(cx),
+            ArtistTab::Albums => self.refresh_artist_albums_cached(cx),
+            ArtistTab::Mvs => self.refresh_artist_mvs_cached(cx),
+        }
+    }
+
+    /// 当前 tab 为单曲时的非破坏刷新：刷新首页并按 ID 合并已加载尾部。
+    fn refresh_artist_songs_cached(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.router.current().artist_id() else {
+            return;
+        };
+        let revision = self.artist.revision;
+        let cache_generation = self.detail_cache.generation();
+        let had_ready = matches!(self.artist.songs_state, HomeLoadState::Ready);
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.tasks.artist_songs_task = cx.spawn(async move |_, cx| {
+            let request = ArtistSongRequest::new(id).with_page(ARTIST_SONG_PAGE, 0);
+            let result = offload_request(async move { service.artist_songs(&request).await }).await;
+            let _ = view.update(cx, |this, cx| {
+                if this.artist.revision != revision
+                    || this.detail_cache.generation() != cache_generation
+                {
+                    return;
+                }
+                match result {
+                    Ok(page) => {
+                        let next_cursor = page.next_cursor.min(u32::MAX as u64) as u32;
+                        let old_offset = this.artist.song_offset;
+                        let old_has_more = this.artist.song_has_more;
+                        let old_songs = std::mem::take(&mut this.artist.songs);
+                        let mut seen = HashSet::new();
+                        let mut merged = Vec::with_capacity(page.items.len());
+                        for song in page.items {
+                            if seen.insert(song.id()) {
+                                merged.push(song);
+                            }
+                        }
+                        let keep_tail = page.has_more && old_offset > next_cursor;
+                        if keep_tail {
+                            for song in old_songs {
+                                if seen.insert(song.id()) {
+                                    merged.push(song);
+                                }
+                            }
+                            this.artist.song_offset = old_offset;
+                            this.artist.song_has_more = old_has_more;
+                        } else {
+                            this.artist.song_offset = next_cursor;
+                            this.artist.song_has_more = page.has_more;
+                        }
+                        this.artist.songs = merged;
+                        this.artist.songs_more_loading = false;
+                        this.artist.songs_state = HomeLoadState::Ready;
+                    }
+                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(error) => {
+                        eprintln!("Artist songs refresh failed: {error}");
+                        if had_ready {
+                            this.show_preview_toast(t!("artist.load_failed").to_string(), cx);
+                        } else {
+                            this.artist.songs_state = HomeLoadState::Failed(error.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// 当前 tab 为专辑时的非破坏刷新。
+    fn refresh_artist_albums_cached(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.router.current().artist_id() else {
+            return;
+        };
+        let revision = self.artist.revision;
+        let cache_generation = self.detail_cache.generation();
+        let had_ready = matches!(self.artist.albums_state, HomeLoadState::Ready);
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.tasks.artist_albums_task = cx.spawn(async move |_, cx| {
+            let request = ArtistAlbumRequest::new(id).with_page(ARTIST_ALBUM_PAGE, 0);
+            let result =
+                offload_request(async move { service.artist_albums(&request).await }).await;
+            let _ = view.update(cx, |this, cx| {
+                if this.artist.revision != revision
+                    || this.detail_cache.generation() != cache_generation
+                {
+                    return;
+                }
+                match result {
+                    Ok(albums) => {
+                        let returned = albums.len() as u32;
+                        let old_offset = this.artist.album_offset;
+                        let old_has_more = this.artist.album_has_more;
+                        let old_albums = std::mem::take(&mut this.artist.albums);
+                        let mut seen = HashSet::new();
+                        let mut merged = Vec::with_capacity(albums.len());
+                        for album in albums {
+                            if seen.insert(album.id) {
+                                merged.push(album);
+                            }
+                        }
+                        let full_page = returned > 0 && returned >= ARTIST_ALBUM_PAGE;
+                        if full_page && old_offset > returned {
+                            for album in old_albums {
+                                if seen.insert(album.id) {
+                                    merged.push(album);
+                                }
+                            }
+                            this.artist.album_offset = old_offset;
+                            this.artist.album_has_more = old_has_more;
+                        } else {
+                            this.artist.album_offset = returned;
+                            this.artist.album_has_more = full_page;
+                        }
+                        this.artist.albums = merged;
+                        this.artist.albums_more_loading = false;
+                        this.artist.albums_state = HomeLoadState::Ready;
+                    }
+                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(error) => {
+                        eprintln!("Artist albums refresh failed: {error}");
+                        if had_ready {
+                            this.show_preview_toast(t!("artist.load_failed").to_string(), cx);
+                        } else {
+                            this.artist.albums_state = HomeLoadState::Failed(error.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// 当前 tab 为 MV 时的非破坏刷新。
+    fn refresh_artist_mvs_cached(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.router.current().artist_id() else {
+            return;
+        };
+        let revision = self.artist.revision;
+        let cache_generation = self.detail_cache.generation();
+        let had_ready = matches!(self.artist.mvs_state, HomeLoadState::Ready);
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.tasks.artist_mvs_task = cx.spawn(async move |_, cx| {
+            let request = ArtistMvRequest::new(id).with_page(ARTIST_MV_PAGE, 0);
+            let result = offload_request(async move { service.artist_mvs(&request).await }).await;
+            let _ = view.update(cx, |this, cx| {
+                if this.artist.revision != revision
+                    || this.detail_cache.generation() != cache_generation
+                {
+                    return;
+                }
+                match result {
+                    Ok(page) => {
+                        let next_cursor = page.next_cursor.min(u32::MAX as u64) as u32;
+                        let old_offset = this.artist.mv_offset;
+                        let old_has_more = this.artist.mv_has_more;
+                        let old_mvs = std::mem::take(&mut this.artist.mvs);
+                        let mut seen = HashSet::new();
+                        let mut merged = Vec::with_capacity(page.items.len());
+                        for mv in page.items {
+                            if seen.insert(mv.id) {
+                                merged.push(mv);
+                            }
+                        }
+                        let keep_tail = page.has_more && old_offset > next_cursor;
+                        if keep_tail {
+                            for mv in old_mvs {
+                                if seen.insert(mv.id) {
+                                    merged.push(mv);
+                                }
+                            }
+                            this.artist.mv_offset = old_offset;
+                            this.artist.mv_has_more = old_has_more;
+                        } else {
+                            this.artist.mv_offset = next_cursor;
+                            this.artist.mv_has_more = page.has_more;
+                        }
+                        this.artist.mvs = merged;
+                        this.artist.mvs_more_loading = false;
+                        this.artist.mvs_state = HomeLoadState::Ready;
+                    }
+                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(error) => {
+                        eprintln!("Artist MVs refresh failed: {error}");
+                        if had_ready {
+                            this.show_preview_toast(t!("artist.load_failed").to_string(), cx);
+                        } else {
+                            this.artist.mvs_state = HomeLoadState::Failed(error.to_string());
+                        }
                     }
                 }
                 cx.notify();

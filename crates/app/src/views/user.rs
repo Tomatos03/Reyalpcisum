@@ -685,6 +685,273 @@ impl AppShell {
         });
     }
 
+    /// 命中返回缓存后的后台刷新：资料与当前 tab 并行刷新，失败保留缓存视图。
+    pub(crate) fn refresh_user_cached(&mut self, cx: &mut Context<Self>) {
+        let Some(uid) = self.router.current().user_id() else {
+            return;
+        };
+        self.user.revision = self.user.revision.wrapping_add(1);
+        let revision = self.user.revision;
+        let cache_generation = self.detail_cache.generation();
+        let tab = self.user.tab;
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.tasks.user_detail_task = cx.spawn(async move |_, cx| {
+            let result =
+                offload_request(async move { service.user_profile(&UserRequest::new(uid)).await })
+                    .await;
+            let _ = view.update(cx, |this, cx| {
+                if this.user.revision != revision
+                    || this.detail_cache.generation() != cache_generation
+                {
+                    return;
+                }
+                match result {
+                    Ok(mut detail) => {
+                        if detail.nickname.is_empty() {
+                            detail.nickname = this.user.meta.nickname.clone();
+                        }
+                        if detail.avatar_url.is_empty() {
+                            detail.avatar_url = this.user.meta.avatar_url.clone();
+                        }
+                        this.user.meta = detail;
+                        this.user.meta_state = HomeLoadState::Ready;
+                    }
+                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(error) => {
+                        eprintln!("User profile refresh failed: {error}");
+                        this.show_preview_toast(t!("user.load_failed").to_string(), cx);
+                    }
+                }
+                cx.notify();
+            });
+        });
+        match tab {
+            UserTab::Playlists => self.refresh_user_playlists_cached(cx),
+            UserTab::Following => self.refresh_user_following_cached(cx),
+            UserTab::Followers => self.refresh_user_followers_cached(cx),
+        }
+    }
+
+    fn refresh_user_playlists_cached(&mut self, cx: &mut Context<Self>) {
+        let Some(uid) = self.router.current().user_id() else {
+            return;
+        };
+        let revision = self.user.revision;
+        let cache_generation = self.detail_cache.generation();
+        let had_ready = matches!(self.user.playlists_state, HomeLoadState::Ready);
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.tasks.user_playlists_task = cx.spawn(async move |_, cx| {
+            let request = UserPlaylistRequest::new(uid).with_page(USER_PAGE, 0);
+            let result =
+                offload_request(async move { service.user_playlists_page(&request).await }).await;
+            let _ = view.update(cx, |this, cx| {
+                if this.user.revision != revision
+                    || this.detail_cache.generation() != cache_generation
+                {
+                    return;
+                }
+                match result {
+                    Ok(page) => {
+                        let next_cursor = page.next_cursor.min(u32::MAX as u64) as u32;
+                        let old_offset = this.user.playlist_offset;
+                        let old_has_more = this.user.playlist_has_more;
+                        let old_playlists = std::mem::take(&mut this.user.playlists);
+                        let mut seen = HashSet::new();
+                        let mut merged = Vec::with_capacity(page.items.len());
+                        for playlist in page.items {
+                            if seen.insert(playlist.id) {
+                                merged.push(playlist);
+                            }
+                        }
+                        let keep_tail = page.has_more && old_offset > next_cursor;
+                        if keep_tail {
+                            for playlist in old_playlists {
+                                if seen.insert(playlist.id) {
+                                    merged.push(playlist);
+                                }
+                            }
+                            this.user.playlist_offset = old_offset;
+                            this.user.playlist_has_more = old_has_more;
+                        } else {
+                            this.user.playlist_offset = next_cursor;
+                            this.user.playlist_has_more = page.has_more;
+                        }
+                        if !page.has_more && !merged.is_empty() {
+                            this.user.meta.playlist_count = merged.len() as u64;
+                        }
+                        this.user.playlists = merged;
+                        this.user.playlists_more_loading = false;
+                        this.user.playlists_state = HomeLoadState::Ready;
+                    }
+                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(error) => {
+                        eprintln!("User playlists refresh failed: {error}");
+                        if had_ready {
+                            this.show_preview_toast(t!("user.load_failed").to_string(), cx);
+                        } else {
+                            this.user.playlists_state = HomeLoadState::Failed(error.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    fn refresh_user_following_cached(&mut self, cx: &mut Context<Self>) {
+        let Some(uid) = self.router.current().user_id() else {
+            return;
+        };
+        let revision = self.user.revision;
+        let cache_generation = self.detail_cache.generation();
+        let had_ready = matches!(self.user.following_state, HomeLoadState::Ready);
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.tasks.user_following_task = cx.spawn(async move |_, cx| {
+            let request = UserFollowRequest::new(uid).with_page(USER_PAGE, 0);
+            let result =
+                offload_request(async move { service.user_following(&request).await }).await;
+            let _ = view.update(cx, |this, cx| {
+                if this.user.revision != revision
+                    || this.detail_cache.generation() != cache_generation
+                {
+                    return;
+                }
+                match result {
+                    Ok(page) => {
+                        let next_cursor = page.next_cursor.min(u32::MAX as u64) as u32;
+                        let old_offset = this.user.following_offset;
+                        let old_has_more = this.user.following_has_more;
+                        let old_following = std::mem::take(&mut this.user.following);
+                        let mut seen = HashSet::new();
+                        let mut merged = Vec::with_capacity(page.items.len());
+                        for user in page.items {
+                            if seen.insert(user.uid) {
+                                merged.push(user);
+                            }
+                        }
+                        let keep_tail = page.has_more && old_offset > next_cursor;
+                        if keep_tail {
+                            for user in old_following {
+                                if seen.insert(user.uid) {
+                                    merged.push(user);
+                                }
+                            }
+                            this.user.following_offset = old_offset;
+                            this.user.following_has_more = old_has_more;
+                        } else {
+                            this.user.following_offset = next_cursor;
+                            this.user.following_has_more = page.has_more;
+                        }
+                        this.user.following_private = false;
+                        if !page.has_more && !merged.is_empty() {
+                            this.user.meta.follows = merged.len() as u64;
+                        }
+                        this.user.following = merged;
+                        this.user.following_more_loading = false;
+                        this.user.following_state = HomeLoadState::Ready;
+                    }
+                    Err(ServiceError::PrivateContent(_)) => {
+                        this.user.following.clear();
+                        this.user.following_offset = 0;
+                        this.user.following_has_more = false;
+                        this.user.following_more_loading = false;
+                        this.user.following_private = true;
+                        this.user.following_state = HomeLoadState::Ready;
+                    }
+                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(error) => {
+                        eprintln!("User following refresh failed: {error}");
+                        if had_ready {
+                            this.show_preview_toast(t!("user.load_failed").to_string(), cx);
+                        } else {
+                            this.user.following_state = HomeLoadState::Failed(error.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    fn refresh_user_followers_cached(&mut self, cx: &mut Context<Self>) {
+        let Some(uid) = self.router.current().user_id() else {
+            return;
+        };
+        let revision = self.user.revision;
+        let cache_generation = self.detail_cache.generation();
+        let had_ready = matches!(self.user.followers_state, HomeLoadState::Ready);
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.tasks.user_followers_task = cx.spawn(async move |_, cx| {
+            let request = UserFollowRequest::new(uid).with_page(USER_PAGE, 0);
+            let result =
+                offload_request(async move { service.user_followers(&request).await }).await;
+            let _ = view.update(cx, |this, cx| {
+                if this.user.revision != revision
+                    || this.detail_cache.generation() != cache_generation
+                {
+                    return;
+                }
+                match result {
+                    Ok(page) => {
+                        let next_cursor = page.next_cursor.min(u32::MAX as u64) as u32;
+                        let old_offset = this.user.followers_offset;
+                        let old_has_more = this.user.followers_has_more;
+                        let old_followers = std::mem::take(&mut this.user.followers);
+                        let mut seen = HashSet::new();
+                        let mut merged = Vec::with_capacity(page.items.len());
+                        for user in page.items {
+                            if seen.insert(user.uid) {
+                                merged.push(user);
+                            }
+                        }
+                        let keep_tail = page.has_more && old_offset > next_cursor;
+                        if keep_tail {
+                            for user in old_followers {
+                                if seen.insert(user.uid) {
+                                    merged.push(user);
+                                }
+                            }
+                            this.user.followers_offset = old_offset;
+                            this.user.followers_has_more = old_has_more;
+                        } else {
+                            this.user.followers_offset = next_cursor;
+                            this.user.followers_has_more = page.has_more;
+                        }
+                        this.user.followers_private = false;
+                        if !page.has_more && !merged.is_empty() {
+                            this.user.meta.followeds = merged.len() as u64;
+                        }
+                        this.user.followers = merged;
+                        this.user.followers_more_loading = false;
+                        this.user.followers_state = HomeLoadState::Ready;
+                    }
+                    Err(ServiceError::PrivateContent(_)) => {
+                        this.user.followers.clear();
+                        this.user.followers_offset = 0;
+                        this.user.followers_has_more = false;
+                        this.user.followers_more_loading = false;
+                        this.user.followers_private = true;
+                        this.user.followers_state = HomeLoadState::Ready;
+                    }
+                    Err(ServiceError::AuthRequired(_)) => this.invalidate_session(),
+                    Err(error) => {
+                        eprintln!("User followers refresh failed: {error}");
+                        if had_ready {
+                            this.show_preview_toast(t!("user.load_failed").to_string(), cx);
+                        } else {
+                            this.user.followers_state = HomeLoadState::Failed(error.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
     /// 资料详情失败时取消并行预取并恢复该区块为未加载，避免与失败态矛盾。
     fn discard_user_tab_prefetch(&mut self, tab: UserTab) {
         self.user.meta = Default::default();

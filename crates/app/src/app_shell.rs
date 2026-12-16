@@ -26,7 +26,7 @@ use gpui::component::slider::{SliderEvent, SliderState};
 use gpui::component::{ActiveTheme, Icon, IndexPath};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, ease_out_quint, size, Animation, AnimationExt as _, AnyElement, App, AppContext as _,
+    div, ease_out_quint, point, size, Animation, AnimationExt as _, AnyElement, App, AppContext as _,
     Bounds, Context, CursorStyle, Decorations, ElementId, Entity, FocusHandle, Focusable as _,
     FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
     Render, ResizeEdge, Rgba, ScrollHandle, SharedString, StatefulInteractiveElement as _,
@@ -59,6 +59,7 @@ use gpui::px;
 use crate::load::{
     near_bottom, offload_request, should_auto_load, LOAD_MORE_THRESHOLD, LOAD_MORE_THROTTLE,
 };
+use crate::detail_cache;
 use crate::navigation::Router;
 use close_action::CloseAction;
 use host::AppHost;
@@ -361,6 +362,19 @@ fn same_song_set(left: &[u64], right: &[u64]) -> bool {
     left.iter().all(|id| right.contains(id))
 }
 
+/// 详情页 View 的身份键；非详情页返回 None。
+fn detail_key_for_view(view: &View) -> Option<detail_cache::DetailKey> {
+    match view {
+        View::Playlist(collection) => Some(match collection.kind {
+            CollectionKind::Playlist => detail_cache::DetailKey::Playlist(collection.id),
+            CollectionKind::Album => detail_cache::DetailKey::Album(collection.id),
+        }),
+        View::Artist(artist) => Some(detail_cache::DetailKey::Artist(artist.id)),
+        View::User(user) => Some(detail_cache::DetailKey::User(user.uid)),
+        _ => None,
+    }
+}
+
 /// 弹窗标题：与既有简介弹窗保持同一字号与字重。
 fn description_title(title: String) -> AnyElement {
     div()
@@ -497,6 +511,12 @@ pub struct AppShell {
     pub(crate) selected_song_id: Option<u64>,
     /// 浏览历史与当前页面；页面负载本身就是详情页身份。
     pub(crate) router: Router,
+    /// 详情页返回缓存（有界 LRU）与当前正在展示的详情页身份。
+    pub(crate) detail_cache: detail_cache::DetailCache,
+    pub(crate) active_detail: Option<detail_cache::DetailKey>,
+    /// 返回详情页后下一帧校正滚动位置；token 防止过期回调作用到新页面。
+    pub(crate) pending_scroll_restore: Option<PendingScrollRestore>,
+    pub(crate) scroll_restore_token: u64,
     /// 设置页与外观偏好，含各跨帧控件状态。
     pub(crate) settings_ui: SettingsUiState,
     /// 侧栏动画结束后的稳定宽度；动画期间页面布局使用更窄的内容宽度。
@@ -540,6 +560,13 @@ pub struct AppShell {
     /// 长寿命宿主保存播放/托盘命令；窗口重建不中断播放。
     pub(crate) host: AppHost,
     pub(crate) _subscriptions: Vec<Subscription>,
+}
+
+/// 待下一帧执行的详情页滚动恢复。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingScrollRestore {
+    pub(crate) y: f32,
+    pub(crate) token: u64,
 }
 
 /// 简介阅读弹窗的数据源。
@@ -981,6 +1008,10 @@ impl AppShell {
             cover_tint_urls: RefCell::new(None),
             selected_song_id: None,
             router: Router::new(),
+            detail_cache: detail_cache::DetailCache::new(),
+            active_detail: None,
+            pending_scroll_restore: None,
+            scroll_restore_token: 0,
             settings_ui: SettingsUiState {
                 settings: saved_booleans,
                 desktop_lyrics_startup,
@@ -1582,6 +1613,7 @@ impl AppShell {
                 }
                 match result {
                     Ok(()) => {
+                        this.invalidate_detail_cache(detail_cache::DetailKey::Album(id));
                         if subscribe {
                             let album = CatalogAlbum {
                                 id,
@@ -1663,6 +1695,10 @@ impl AppShell {
                 }
                 match result {
                     Ok(()) => {
+                        this.invalidate_detail_cache(detail_cache::DetailKey::Playlist(id));
+                        if let Some(uid) = this.home.user.as_ref().map(|user| user.uid) {
+                            this.invalidate_detail_cache(detail_cache::DetailKey::User(uid));
+                        }
                         this.playlist_detail.meta.subscribed = subscribe;
                         if subscribe {
                             this.playlist_detail.meta.subscribed_count =
@@ -1793,6 +1829,23 @@ impl AppShell {
                 match result {
                     Ok(()) => {
                         this.apply_followed(target, desired);
+                        match target {
+                            FollowTarget::Artist(id) => {
+                                this.invalidate_detail_cache(detail_cache::DetailKey::Artist(id));
+                            }
+                            FollowTarget::User(uid) => {
+                                this.detail_cache.invalidate_user_relationship(uid);
+                                if let Some(viewer) =
+                                    this.home.user.as_ref().map(|user| user.uid)
+                                {
+                                    if viewer != uid {
+                                        this.invalidate_detail_cache(detail_cache::DetailKey::User(
+                                            viewer,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
                         this.show_preview_toast(
                             if desired {
                                 t!("search.follow_success").to_string()
@@ -2381,6 +2434,15 @@ impl AppShell {
                 }
                 match result {
                     Ok(()) => {
+                        if let Some(favorite_id) = this.catalog.favorite_playlist_id {
+                            this.invalidate_detail_cache(detail_cache::DetailKey::Playlist(
+                                favorite_id,
+                            ));
+                            this.detail_cache.invalidate_user_playlist_refs(favorite_id);
+                            if let Some(uid) = this.home.user.as_ref().map(|user| user.uid) {
+                                this.invalidate_detail_cache(detail_cache::DetailKey::User(uid));
+                            }
+                        }
                         this.liked.mutation_seq = this.liked.mutation_seq.wrapping_add(1);
                         let members_ready =
                             matches!(this.liked.members_state, HomeLoadState::Ready);
@@ -2654,6 +2716,10 @@ impl AppShell {
         self.library_albums.clear();
         self.library_albums_state = HomeLoadState::Idle;
         self.router.reset(View::Home);
+        // 账号切换/退出：清掉详情返回缓存与滚动恢复，避免带回旧账号页面。
+        self.detail_cache.clear();
+        self.active_detail = None;
+        self.clear_scroll_restore();
         self.playlist_detail.reset();
         self.album_detail.reset();
         self.playlist_edit = None;
@@ -2677,6 +2743,11 @@ impl AppShell {
         self.song_row_cache.clear();
         self.send_command(PlayerControllerCommand::ClearAccountCaches);
     }
+    /// 账号相关 mutation 成功后让受影响详情缓存失效；推进代数可取消在飞刷新。
+    fn invalidate_detail_cache(&mut self, key: detail_cache::DetailKey) {
+        self.detail_cache.invalidate(key);
+    }
+
     /// cookie 失效或用户退出：清掉内存状态、cookie 与资料缓存。
     pub(crate) fn invalidate_session(&mut self) {
         self.auth.reset();
@@ -2713,12 +2784,39 @@ impl AppShell {
     }
 
     /// 应用路由并触发该页面的首屏加载；普通跳转与历史前进/后退共用。
+    ///
+    /// 离开详情页前先写入有界返回缓存；再次进入命中时立即恢复快照并后台刷新。
     fn enter_view(&mut self, view: &View, cx: &mut Context<Self>) {
         self.reset_load_more_notices();
+        self.clear_scroll_restore();
+        let next_key = detail_key_for_view(view);
+        if let Some(active) = self.active_detail {
+            if Some(active) != next_key {
+                self.save_detail_snapshot(active);
+                self.active_detail = None;
+            }
+        }
         match view {
-            View::Playlist(_) => self.load_playlist(cx),
-            View::Artist(_) => self.load_artist(cx),
-            View::User(_) => self.load_user(cx),
+            View::Playlist(_) | View::Artist(_) | View::User(_) => {
+                let key = next_key.expect("detail view always has a detail key");
+                self.active_detail = Some(key);
+                if let Some(snapshot) = self.detail_cache.take(key) {
+                    self.restore_detail_snapshot(key, snapshot, cx);
+                    match key {
+                        detail_cache::DetailKey::Playlist(_)
+                        | detail_cache::DetailKey::Album(_) => self.refresh_playlist_cached(cx),
+                        detail_cache::DetailKey::Artist(_) => self.refresh_artist_cached(cx),
+                        detail_cache::DetailKey::User(_) => self.refresh_user_cached(cx),
+                    }
+                } else {
+                    match key {
+                        detail_cache::DetailKey::Playlist(_)
+                        | detail_cache::DetailKey::Album(_) => self.load_playlist(cx),
+                        detail_cache::DetailKey::Artist(_) => self.load_artist(cx),
+                        detail_cache::DetailKey::User(_) => self.load_user(cx),
+                    }
+                }
+            }
             View::Discover if matches!(self.discover.hero_state, HomeLoadState::Idle) => {
                 self.load_discover(cx);
             }
@@ -2731,6 +2829,324 @@ impl AppShell {
             _ => {}
         }
         cx.notify();
+    }
+
+    /// 取消尚未执行的滚动恢复（切页或账号清理时避免旧回调作用到新页面）。
+    fn clear_scroll_restore(&mut self) {
+        self.scroll_restore_token = self.scroll_restore_token.wrapping_add(1);
+        self.pending_scroll_restore = None;
+    }
+
+    /// 命中缓存后立即恢复到底部布局，再在下一帧按真实最大偏移夹取并同步锚点。
+    fn request_detail_scroll_restore(&mut self, y: f32, cx: &mut Context<Self>) {
+        let y = if y.is_finite() { y } else { 0.0 };
+        self.scroll_restore_token = self.scroll_restore_token.wrapping_add(1);
+        let token = self.scroll_restore_token;
+        self.pending_scroll_restore = Some(PendingScrollRestore { y, token });
+        self.scroll
+            .content_scroll
+            .set_offset(point(px(0.0), px(y)));
+        self.smooth_scroll.update(cx, |smooth, _| {
+            smooth.cancel_animation("app-content");
+            smooth.anchor_page_scroll(px(y));
+        });
+    }
+
+    fn settled_state(state: HomeLoadState) -> HomeLoadState {
+        match state {
+            HomeLoadState::Loading => HomeLoadState::Idle,
+            other => other,
+        }
+    }
+
+    /// 离开详情页时把就绪状态移入快照（不额外克隆），并释放原状态内存。
+    /// 未就绪或超过单页上限时不缓存，下次仍按普通加载处理。
+    fn save_detail_snapshot(&mut self, key: detail_cache::DetailKey) {
+        let scroll_y = self.scroll.content_scroll.offset().y.as_f32();
+        match key {
+            detail_cache::DetailKey::Playlist(_) | detail_cache::DetailKey::Album(_) => {
+                if !matches!(self.playlist_detail.detail_state, HomeLoadState::Ready) {
+                    return;
+                }
+                let weight = detail_cache::collection_weight(
+                    self.playlist_detail.songs.len(),
+                    self.playlist_detail.similar_songs.len(),
+                    self.album_detail.similar.len(),
+                    self.playlist_detail.song_ids.len(),
+                    self.album_detail.meta.song_ids.len(),
+                );
+                if weight > detail_cache::MAX_DETAIL_SNAPSHOT_ITEMS {
+                    // 超大详情页跳过完整快照，并清掉隐藏状态避免常驻内存。
+                    self.tasks.playlist_task = Task::ready(());
+                    self.tasks.playlist_similar_task = Task::ready(());
+                    self.tasks.album_related_task = Task::ready(());
+                    self.playlist_detail.reset();
+                    self.album_detail.reset();
+                    return;
+                }
+                let similar_state =
+                    Self::settled_state(std::mem::replace(
+                        &mut self.playlist_detail.similar_state,
+                        HomeLoadState::Idle,
+                    ));
+                let album_similar_state =
+                    Self::settled_state(std::mem::replace(
+                        &mut self.album_detail.similar_state,
+                        HomeLoadState::Idle,
+                    ));
+                let snapshot = detail_cache::CollectionSnapshot {
+                    meta: std::mem::take(&mut self.playlist_detail.meta),
+                    album_meta: std::mem::take(&mut self.album_detail.meta),
+                    album_dynamic: self.album_detail.dynamic.take(),
+                    songs: std::mem::take(&mut self.playlist_detail.songs),
+                    song_ids: std::mem::take(&mut self.playlist_detail.song_ids),
+                    similar_songs: std::mem::take(&mut self.playlist_detail.similar_songs),
+                    similar_state,
+                    album_similar: std::mem::take(&mut self.album_detail.similar),
+                    album_similar_state,
+                    song_cursor: self.playlist_detail.song_cursor,
+                    more_error: self.playlist_detail.more_error.take(),
+                    end_notice: self.playlist_detail.end_notice,
+                    visible: self.playlist_detail.visible,
+                    scroll_y,
+                };
+                self.tasks.playlist_task = Task::ready(());
+                self.tasks.playlist_similar_task = Task::ready(());
+                self.tasks.album_related_task = Task::ready(());
+                self.playlist_detail.reset();
+                self.album_detail.reset();
+                self.detail_cache
+                    .insert(key, detail_cache::DetailSnapshot::Collection(snapshot));
+            }
+            detail_cache::DetailKey::Artist(_) => {
+                if !matches!(self.artist.meta_state, HomeLoadState::Ready) {
+                    return;
+                }
+                // 保留轻量公开资料与 tab，维持现有“返回同一艺人保留 tab”与账号清理语义。
+                let retained_meta = self.artist.meta.clone();
+                let retained_tab = self.artist.tab;
+                let weight = detail_cache::artist_weight(
+                    self.artist.songs.len(),
+                    self.artist.albums.len(),
+                    self.artist.mvs.len(),
+                );
+                if weight > detail_cache::MAX_DETAIL_SNAPSHOT_ITEMS {
+                    self.tasks.artist_detail_task = Task::ready(());
+                    self.tasks.artist_songs_task = Task::ready(());
+                    self.tasks.artist_albums_task = Task::ready(());
+                    self.tasks.artist_mvs_task = Task::ready(());
+                    self.artist.reset();
+                    self.artist.meta = retained_meta;
+                    self.artist.tab = retained_tab;
+                    return;
+                }
+                let songs_state = Self::settled_state(std::mem::replace(
+                    &mut self.artist.songs_state,
+                    HomeLoadState::Idle,
+                ));
+                let albums_state = Self::settled_state(std::mem::replace(
+                    &mut self.artist.albums_state,
+                    HomeLoadState::Idle,
+                ));
+                let mvs_state = Self::settled_state(std::mem::replace(
+                    &mut self.artist.mvs_state,
+                    HomeLoadState::Idle,
+                ));
+                let snapshot = detail_cache::ArtistSnapshot {
+                    meta: retained_meta.clone(),
+                    songs: std::mem::take(&mut self.artist.songs),
+                    songs_state,
+                    song_offset: self.artist.song_offset,
+                    song_has_more: self.artist.song_has_more,
+                    albums: std::mem::take(&mut self.artist.albums),
+                    albums_state,
+                    album_offset: self.artist.album_offset,
+                    album_has_more: self.artist.album_has_more,
+                    mvs: std::mem::take(&mut self.artist.mvs),
+                    mvs_state,
+                    mv_offset: self.artist.mv_offset,
+                    mv_has_more: self.artist.mv_has_more,
+                    tab: retained_tab,
+                    scroll_y,
+                };
+                self.tasks.artist_detail_task = Task::ready(());
+                self.tasks.artist_songs_task = Task::ready(());
+                self.tasks.artist_albums_task = Task::ready(());
+                self.tasks.artist_mvs_task = Task::ready(());
+                self.artist.reset();
+                self.artist.meta = retained_meta;
+                self.artist.tab = retained_tab;
+                self.detail_cache
+                    .insert(key, detail_cache::DetailSnapshot::Artist(snapshot));
+            }
+            detail_cache::DetailKey::User(_) => {
+                if !matches!(self.user.meta_state, HomeLoadState::Ready) {
+                    return;
+                }
+                // 保留轻量公开资料与 tab；列表数据移入快照释放内存。
+                let retained_meta = self.user.meta.clone();
+                let retained_tab = self.user.tab;
+                let weight = detail_cache::user_weight(
+                    self.user.playlists.len(),
+                    self.user.following.len(),
+                    self.user.followers.len(),
+                );
+                if weight > detail_cache::MAX_DETAIL_SNAPSHOT_ITEMS {
+                    self.tasks.user_detail_task = Task::ready(());
+                    self.tasks.user_playlists_task = Task::ready(());
+                    self.tasks.user_following_task = Task::ready(());
+                    self.tasks.user_followers_task = Task::ready(());
+                    self.user.reset();
+                    self.user.meta = retained_meta;
+                    self.user.tab = retained_tab;
+                    return;
+                }
+                let playlists_state = Self::settled_state(std::mem::replace(
+                    &mut self.user.playlists_state,
+                    HomeLoadState::Idle,
+                ));
+                let following_state = Self::settled_state(std::mem::replace(
+                    &mut self.user.following_state,
+                    HomeLoadState::Idle,
+                ));
+                let followers_state = Self::settled_state(std::mem::replace(
+                    &mut self.user.followers_state,
+                    HomeLoadState::Idle,
+                ));
+                let snapshot = detail_cache::UserSnapshot {
+                    meta: retained_meta.clone(),
+                    playlists: std::mem::take(&mut self.user.playlists),
+                    playlists_state,
+                    playlist_offset: self.user.playlist_offset,
+                    playlist_has_more: self.user.playlist_has_more,
+                    following: std::mem::take(&mut self.user.following),
+                    following_state,
+                    following_private: self.user.following_private,
+                    following_offset: self.user.following_offset,
+                    following_has_more: self.user.following_has_more,
+                    followers: std::mem::take(&mut self.user.followers),
+                    followers_state,
+                    followers_private: self.user.followers_private,
+                    followers_offset: self.user.followers_offset,
+                    followers_has_more: self.user.followers_has_more,
+                    tab: retained_tab,
+                    scroll_y,
+                };
+                self.tasks.user_detail_task = Task::ready(());
+                self.tasks.user_playlists_task = Task::ready(());
+                self.tasks.user_following_task = Task::ready(());
+                self.tasks.user_followers_task = Task::ready(());
+                self.user.reset();
+                self.user.meta = retained_meta;
+                self.user.tab = retained_tab;
+                self.detail_cache
+                    .insert(key, detail_cache::DetailSnapshot::User(snapshot));
+            }
+        }
+    }
+
+    /// 命中缓存：直接填充视图状态并恢复滚动；不触发 loading 态。
+    fn restore_detail_snapshot(
+        &mut self,
+        key: detail_cache::DetailKey,
+        snapshot: detail_cache::DetailSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        match snapshot {
+            detail_cache::DetailSnapshot::Collection(data) => {
+                self.tasks.playlist_task = Task::ready(());
+                self.tasks.playlist_similar_task = Task::ready(());
+                self.tasks.album_related_task = Task::ready(());
+                self.song_row_cache.clear();
+                let revision = self.playlist_detail.revision.wrapping_add(1);
+                self.playlist_detail = PlaylistDetailState {
+                    songs: data.songs,
+                    song_ids: data.song_ids,
+                    similar_songs: data.similar_songs,
+                    similar_state: data.similar_state,
+                    meta: data.meta,
+                    song_cursor: data.song_cursor,
+                    more_loading: false,
+                    more_error: data.more_error,
+                    end_notice: data.end_notice,
+                    last_scroll_load: None,
+                    visible: data.visible,
+                    detail_state: HomeLoadState::Ready,
+                    revision,
+                };
+                self.album_detail = AlbumDetailState {
+                    meta: data.album_meta,
+                    dynamic: data.album_dynamic,
+                    similar: data.album_similar,
+                    similar_state: data.album_similar_state,
+                };
+                self.request_detail_scroll_restore(data.scroll_y, cx);
+            }
+            detail_cache::DetailSnapshot::Artist(data) => {
+                self.tasks.artist_detail_task = Task::ready(());
+                self.tasks.artist_songs_task = Task::ready(());
+                self.tasks.artist_albums_task = Task::ready(());
+                self.tasks.artist_mvs_task = Task::ready(());
+                self.song_row_cache.clear();
+                let revision = self.artist.revision.wrapping_add(1);
+                self.artist = ArtistDetailState {
+                    meta: data.meta,
+                    meta_state: HomeLoadState::Ready,
+                    songs: data.songs,
+                    songs_state: data.songs_state,
+                    song_offset: data.song_offset,
+                    song_has_more: data.song_has_more,
+                    songs_more_loading: false,
+                    albums: data.albums,
+                    albums_state: data.albums_state,
+                    album_offset: data.album_offset,
+                    album_has_more: data.album_has_more,
+                    albums_more_loading: false,
+                    mvs: data.mvs,
+                    mvs_state: data.mvs_state,
+                    mv_offset: data.mv_offset,
+                    mv_has_more: data.mv_has_more,
+                    mvs_more_loading: false,
+                    tab: data.tab,
+                    revision,
+                };
+                self.request_detail_scroll_restore(data.scroll_y, cx);
+            }
+            detail_cache::DetailSnapshot::User(data) => {
+                self.tasks.user_detail_task = Task::ready(());
+                self.tasks.user_playlists_task = Task::ready(());
+                self.tasks.user_following_task = Task::ready(());
+                self.tasks.user_followers_task = Task::ready(());
+                self.song_row_cache.clear();
+                let revision = self.user.revision.wrapping_add(1);
+                self.user = UserDetailState {
+                    meta: data.meta,
+                    meta_state: HomeLoadState::Ready,
+                    playlists: data.playlists,
+                    playlists_state: data.playlists_state,
+                    playlist_offset: data.playlist_offset,
+                    playlist_has_more: data.playlist_has_more,
+                    playlists_more_loading: false,
+                    following: data.following,
+                    following_state: data.following_state,
+                    following_private: data.following_private,
+                    following_offset: data.following_offset,
+                    following_has_more: data.following_has_more,
+                    following_more_loading: false,
+                    followers: data.followers,
+                    followers_state: data.followers_state,
+                    followers_private: data.followers_private,
+                    followers_offset: data.followers_offset,
+                    followers_has_more: data.followers_has_more,
+                    followers_more_loading: false,
+                    tab: data.tab,
+                    revision,
+                };
+                self.request_detail_scroll_restore(data.scroll_y, cx);
+            }
+        }
+        // 以 key 的类型为准恢复对应状态；快照类型与 key 始终同源。
+        let _ = key;
     }
 
     pub(super) fn step_history(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -2775,6 +3191,9 @@ impl AppShell {
             let _ = view.update(cx, |this, cx| {
                 match result {
                     Ok(id) => {
+                        if let Some(uid) = this.home.user.as_ref().map(|user| user.uid) {
+                            this.invalidate_detail_cache(detail_cache::DetailKey::User(uid));
+                        }
                         if !this.catalog.playlists.iter().any(|item| item.id == id) {
                             let creator_id = this.home.user.as_ref().map(|u| u.uid).unwrap_or(0);
                             this.catalog.playlists.push(CatalogPlaylist {
@@ -3033,11 +3452,14 @@ impl AppShell {
 
     /// 单字段保存成功后只同步该字段，不覆盖用户尚未保存的其他编辑。
     fn apply_playlist_field_saved(&mut self, field: PlaylistEditField, id: u64, value: &str) {
+        self.invalidate_detail_cache(detail_cache::DetailKey::Playlist(id));
         match field {
             PlaylistEditField::Name => {
                 if let Some(item) = self.catalog.playlists.iter_mut().find(|item| item.id == id) {
                     item.name = value.to_string();
                 }
+                // 其他用户页快照里也可能缓存了旧歌单名。
+                self.detail_cache.invalidate_user_playlist_refs(id);
                 // 历史栈里的标题也要更新，回退时不会先闪一下旧名字。
                 self.router.rename_playlist(id, value);
             }
@@ -3122,12 +3544,15 @@ impl AppShell {
                 match result {
                     Ok(()) => {
                         this.catalog.playlists.retain(|item| item.id != id);
+                        this.invalidate_detail_cache(detail_cache::DetailKey::Playlist(id));
+                        this.detail_cache.invalidate_user_playlist_refs(id);
                         let is_current = this.router.page() == NavPage::Playlist
                             && this.router.current().playlist_kind() == CollectionKind::Playlist
                             && this.router.current().playlist_id() == Some(id);
                         this.playlist_delete = None;
                         if is_current {
                             // revision 递增让仍在飞行的详情请求失效，同时清空曲目与 meta。
+                            this.active_detail = None;
                             this.playlist_detail.reset();
                         }
                         // 无论删除的是否当前歌单，都从历史栈移除该歌单的所有条目，
@@ -4686,6 +5111,29 @@ impl AppShell {
 impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let perf_frame = perf::begin_frame();
+        if let Some(pending) = self.pending_scroll_restore.take() {
+            let view = cx.entity().downgrade();
+            window.on_next_frame(move |_, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    if this.scroll_restore_token != pending.token {
+                        return;
+                    }
+                    let max = this.scroll.content_scroll.max_offset().y.as_f32().max(0.0);
+                    let y = pending.y.clamp(-max, 0.0);
+                    if !y.is_finite() {
+                        return;
+                    }
+                    this.scroll
+                        .content_scroll
+                        .set_offset(point(px(0.0), px(y)));
+                    this.smooth_scroll.update(cx, |smooth, _| {
+                        smooth.cancel_animation("app-content");
+                        smooth.anchor_page_scroll(px(y));
+                    });
+                    cx.notify();
+                });
+            });
+        }
         self.sync_smooth_scroll(cx);
         self.register_scroll_areas(cx);
         let page_scroll_y = self.scroll.content_scroll.offset().y;
