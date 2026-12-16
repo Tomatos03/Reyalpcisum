@@ -1,3 +1,4 @@
+use crate::beyond_window::ExtendBeyondWindow as _;
 use crate::{
     InteractiveElementExt as _, Selectable, Sizable,
     actions::{Cancel, SelectLeft, SelectRight},
@@ -186,8 +187,10 @@ impl AppMenu {
         let popup_menu = match self.popup_menu.as_ref() {
             None => {
                 let items = self.menu.items.clone();
+                let name = self.name.clone();
                 let popup_menu = PopupMenu::build(window, cx, |menu, window, cx| {
-                    menu.with_menu_items(items, window, cx)
+                    menu.accessibility_label(name)
+                        .with_menu_items(items, window, cx)
                 });
                 popup_menu.update(cx, |menu, cx| {
                     menu.set_action_context(action_context.clone(), cx);
@@ -293,18 +296,21 @@ impl Render for AppMenu {
             )
             .on_hover(cx.listener(Self::handle_hover))
             .when(is_open, |this| {
-                this.child(deferred(
-                    anchored()
-                        .anchor(gpui::Anchor::TopLeft)
-                        .snap_to_window_with_margin(px(8.))
-                        .child(
-                            div()
-                                .size_full()
-                                .occlude()
-                                .top_1()
-                                .child(self.build_popup_menu(window, cx)),
-                        ),
-                ))
+                this.child(
+                    deferred(
+                        anchored()
+                            .anchor(gpui::Anchor::TopLeft)
+                            .snap_to_window_with_margin(px(8.))
+                            .child(
+                                div()
+                                    .size_full()
+                                    .occlude()
+                                    .top_1()
+                                    .child(self.build_popup_menu(window, cx)),
+                            ),
+                    )
+                    .extend_beyond_window(cx),
+                )
             })
     }
 }

@@ -12,7 +12,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0"
 futures = "0.3"
-gpui = { package = "gpui-kit", version = "0.8" }
+gpui = { package = "gpui-kit", version = "1.0" }
 image = { version = "0.25", default-features = false, features = ["png"] }
 libc = "0.2"
 memmap2 = "0.9"

@@ -301,19 +301,28 @@ impl AppHost {
         {
             return;
         }
-        let result = close_dialog::open(
+        let host = self.clone();
+        let open = close_dialog::open(
             cx,
             self.close_dialog_commands.clone(),
             self.close_dialog_open.clone(),
         );
-        match result {
+        let task = cx.spawn(async move |cx| match open.await {
             Ok(handle) => {
-                if let Ok(mut dialog) = self.dialog_window.lock() {
-                    *dialog = Some(handle.window_id());
+                if host.close_dialog_open.load(Ordering::Acquire) {
+                    if let Ok(mut dialog) = host.dialog_window.lock() {
+                        *dialog = Some(handle.window_id());
+                    }
+                } else {
+                    // 窗口打开期间主窗口/进程已收尾：丢弃迟到的确认窗口。
+                    let _ = cx.update(|cx| {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    });
                 }
             }
-            Err(_) => self.close_dialog_open.store(false, Ordering::Relaxed),
-        }
+            Err(_) => host.close_dialog_open.store(false, Ordering::Relaxed),
+        });
+        task.detach();
     }
 
     /// 从播放条切换 X11/XWayland 桌面歌词 OSD。

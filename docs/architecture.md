@@ -28,8 +28,8 @@ flowchart TB
 | `crates/core` | `reyalpcisum-core` | 领域模型、队列、网易云服务、GStreamer 播放内核、MPRIS |
 | `crates/app` | `reyalpcisum-app` | GPUI 视图、主题与尺寸 token、托盘、进程管理、IPC、MV 覆盖层；二进制名 `reyalpcisum` |
 | `crates/lyrics` | `reyalpcisum-desktop-lyrics` | X11 / XWayland 桌面歌词 OSD |
-| `vendor/gpui-component` | — | 本地 patch 的 gpui-component 0.8.1，开放窗口外框尺寸/圆角 setter |
-| `vendor/gpui-pre*` | — | 本地 patch 的 GPUI 平台与 wgpu 后端，用于激活 token、窗口圆角与后端回退 |
+| `vendor/gpui-component` | — | 本地 patch 的 gpui-component 1.0.0，开放窗口外框宽度 setter 与 Custom 按钮背景修复（圆角使用上游 Theme::window_radius） |
+| `vendor/gpui`、`vendor/gpui_platform_linux`、`vendor/gpui_renderer_wgpu` | — | 本地 patch 的 GPUI 0.3.0 核心、Linux 平台与 wgpu 后端，用于激活 token、线程/字体策略与后端回退 |
 
 `app` 依赖 `core`，`core` 不依赖 `app`。
 

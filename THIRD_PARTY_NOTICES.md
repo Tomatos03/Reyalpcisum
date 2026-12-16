@@ -8,10 +8,10 @@ Reyalpcisum 本身基于 MIT License 发布。本文汇总随仓库分发或运�
 
 | 路径 | 许可证 | 说明 |
 | --- | --- | --- |
-| `vendor/gpui-component` | Apache-2.0 | 本地 patch 的 gpui-component 0.8.1；修改窗口外框尺寸/圆角与按钮背景混合行为。见 `LICENSE-APACHE`。 |
-| `vendor/gpui-pre` | Apache-2.0 | 本地 patch 的 GPUI 平台快照，用于窗口圆角与激活 token。见 `LICENSE-APACHE`。 |
-| `vendor/gpui-pre-linux` | Apache-2.0 | 本地 patch 的 Linux 平台后端，用于 service/UI 的字体系统与窗口行为。见 `LICENSE-APACHE`。 |
-| `vendor/gpui-pre-wgpu` | Apache-2.0 | 本地 patch 的 wgpu 后端，用于 Vulkan/GL 后端回退与追踪。见 `LICENSE-APACHE`。 |
+| `vendor/gpui-component` | Apache-2.0 | 本地 patch 的 gpui-component 1.0.0；修改窗口外框宽度与按钮背景混合行为。见 `LICENSE-APACHE`。 |
+| `vendor/gpui` | Apache-2.0 | 本地 patch 的 GPUI 0.3.0，用于激活 token 与 atlas 增长观测。见 `LICENSE-APACHE`。 |
+| `vendor/gpui_platform_linux` | Apache-2.0 | 本地 patch 的 GPUI Linux 平台后端 0.3.0，用于 service/UI 的字体系统、worker 数与窗口行为。见 `LICENSE-APACHE`。 |
+| `vendor/gpui_renderer_wgpu` | Apache-2.0 | 本地 patch 的 GPUI wgpu 渲染后端 0.3.0，用于 Vulkan/GL 后端回退与追踪。见 `LICENSE-APACHE`。 |
 
 ## 系统依赖
 

@@ -4873,7 +4873,7 @@ pub(crate) fn open_main_window(
     cx: &mut App,
     host: AppHost,
     token: Option<String>,
-) -> anyhow::Result<(gpui::WindowHandle<gpui::base::Root>, gpui::Entity<AppShell>)> {
+) -> Task<anyhow::Result<(gpui::WindowHandle<gpui::base::Root>, gpui::Entity<AppShell>)>> {
     let shared = host.shared.clone();
     let service = host.service.clone();
     let bounds = Bounds::centered(None, size(gpui::px(1480.0), gpui::px(940.0)), cx);
@@ -4889,23 +4889,29 @@ pub(crate) fn open_main_window(
     let host_for_view = host.clone();
     // gpui-component 的 tooltip / dialog / notification 图层挂在 gpui-base::Root 上；
     // 直接 cx.open_window 会让 AppShell 成为窗口根视图，这些图层不存在。
-    let (handle, view) = gpui::open_window(options, cx, move |window, cx| {
-        if let Some(token) = token.clone() {
+    let open = gpui::open_window(options, cx, move |window, cx| {
+        if let Some(token) = token {
             window.set_activation_token(token);
         }
         cx.new(|cx| AppShell::new(window, cx, shared, host_for_view.clone(), service))
-    })?;
-    let main_id = handle.window_id();
+    });
     let host_for_close = host;
-    std::mem::forget(cx.on_window_closed(move |cx, id| {
-        if id == main_id {
-            host_for_close.close_dialog_window(cx);
-        }
-    }));
-    let handle = handle
-        .downcast::<gpui::base::Root>()
-        .expect("gpui::open_window must create a Base Root window");
-    Ok((handle, view))
+    cx.spawn(async move |cx| {
+        let (handle, view) = open.await?;
+        let main_id = handle.window_id();
+        let subscription = cx.update(|cx| {
+            cx.on_window_closed(move |cx, id| {
+                if id == main_id {
+                    host_for_close.close_dialog_window(cx);
+                }
+            })
+        });
+        std::mem::forget(subscription);
+        let handle = handle
+            .downcast::<gpui::base::Root>()
+            .expect("gpui::open_window must create a Base Root window");
+        Ok((handle, view))
+    })
 }
 
 #[cfg(test)]

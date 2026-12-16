@@ -501,7 +501,7 @@ fn cover_meta_text(meta: SharedString) -> AnyElement {
 ///
 /// 三角顶端与底端各留一点余量，并按视觉重心整体向右偏移，
 /// 避免在圆里显得偏左。`bounds` 已是实际像素，这里直接用 `gpui::px`。
-fn play_glyph_path(bounds: Bounds<Pixels>) -> Path<Pixels> {
+fn play_glyph_path(bounds: Bounds<Pixels>) -> Path {
     let px = gpui::px;
     let left = bounds.left().as_f32();
     let top = bounds.top().as_f32();
@@ -522,7 +522,7 @@ fn play_glyph_path(bounds: Bounds<Pixels>) -> Path<Pixels> {
 }
 
 /// 右下角按钮里的暂停图标：两条等宽圆角竖条，与播放三角共用 13×13 画布。
-fn pause_glyph_path(bounds: Bounds<Pixels>) -> Path<Pixels> {
+fn pause_glyph_path(bounds: Bounds<Pixels>) -> Path {
     let left = bounds.left().as_f32();
     let top = bounds.top().as_f32();
     let width = bounds.size.width.as_f32();

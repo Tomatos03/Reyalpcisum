@@ -2,18 +2,21 @@
 members = ["crates/core", "crates/lyrics", "crates/app"]
 resolver = "2"
 
-# gpui-component 0.8.1 upstream hard-codes a square 1px client window border,
+# gpui-component 1.0.0 upstream keeps a hard-coded 1px client window border,
 # which shows a white outline around rounded content. Local vendor patch
-# exposes the border size and radius (same patch approach as mditor).
+# exposes the border size (same patch approach as mditor); window corner radius
+# uses upstream's Theme::window_radius directly.
 # The patch also drops the custom-variant background blend with transparent,
 # which washed every Custom button down to 20% opacity.
 [patch.crates-io]
 gpui-component = { path = "vendor/gpui-component" }
 # 运行时注入 XDG activation token：Wayland 托盘恢复窗口需要 SNI 持有的 token。
-gpui-pre = { path = "vendor/gpui-pre" }
-gpui-pre-linux = { path = "vendor/gpui-pre-linux" }
+# 同时保留 REYALPCISUM_TRACE_ATLAS 的 atlas 增长观测。
+gpui = { path = "vendor/gpui" }
+# service 使用 NoopTextSystem 与固定 worker 数；Wayland 窗口支持外部激活 token。
+gpui_platform_linux = { path = "vendor/gpui_platform_linux" }
 # 交互窗口默认只初始化 Vulkan，失败再回退 GL，避免无谓映射 Mesa gallium/EGL。
-gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
+gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu" }
 
 [workspace.package]
 version = "0.1.0"

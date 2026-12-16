@@ -7,7 +7,7 @@
 - `crates/core`（`reyalpcisum-core`）：领域模型、队列、网易云服务、GStreamer 播放内核、MPRIS。不依赖 `app`。
 - `crates/app`（`reyalpcisum-app`）：GPUI 视图、主题与尺寸 token、托盘、进程管理、IPC、MV 覆盖层；二进制名 `reyalpcisum`。
 - `crates/lyrics`（`reyalpcisum-desktop-lyrics`）：X11 / XWayland 桌面歌词 OSD。
-- `vendor/gpui-component`、`vendor/gpui-pre*`：本地 patch 的 GPUI 依赖，通过根 `Cargo.toml` 的 `[patch.crates-io]` 生效。
+- `vendor/gpui-component`、`vendor/gpui`、`vendor/gpui_platform_linux`、`vendor/gpui_renderer_wgpu`：本地 patch 的 GPUI 依赖，通过根 `Cargo.toml` 的 `[patch.crates-io]` 生效。
 
 ## 进程模型
 

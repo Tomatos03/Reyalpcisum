@@ -263,7 +263,7 @@ pub(crate) fn open(
     cx: &mut App,
     commands: UnboundedSender<CloseDialogRequest>,
     guard: std::sync::Arc<AtomicBool>,
-) -> Result<WindowHandle<CloseDialogView>> {
+) -> gpui::Task<Result<WindowHandle<CloseDialogView>>> {
     let bounds = Bounds::centered(None, size(px(380.0), px(260.0)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -272,17 +272,21 @@ pub(crate) fn open(
         app_id: Some("reyalpcisum".to_string()),
         ..Default::default()
     };
-    let result = cx.open_window(options, move |_, cx| {
+    let open = cx.open_window(options, move |_, cx| {
         cx.new(|_| CloseDialogView {
             action: CloseAction::Minimize,
             remember: false,
             commands: commands.clone(),
         })
     });
-    if result.is_ok() {
-        std::mem::forget(cx.on_window_closed(move |_, _| {
-            guard.store(false, Ordering::Relaxed);
-        }));
-    }
-    result
+    cx.spawn(async move |cx| {
+        let handle = open.await?;
+        let subscription = cx.update(|cx| {
+            cx.on_window_closed(move |_, _| {
+                guard.store(false, Ordering::Relaxed);
+            })
+        });
+        std::mem::forget(subscription);
+        Ok(handle)
+    })
 }

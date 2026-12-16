@@ -5,11 +5,11 @@ use gpui::{
     StyleRefinement, Styled, Window, rems,
 };
 
-use crate::IndexPath;
 use crate::command::{
     item::{CommandEntry, CommandGroup, CommandItem},
     state::{CommandModel, CommandState, OnCancel, OnIndex, OnQuery},
 };
+use crate::{IndexPath, Sizable, Size};
 
 pub(crate) type CommandSlot = dyn Fn(&CommandState, &mut Window, &mut App) -> AnyElement;
 
@@ -18,10 +18,12 @@ pub(crate) type CommandSlot = dyn Fn(&CommandState, &mut Window, &mut App) -> An
 pub(crate) struct CommandOptions {
     pub(crate) style: StyleRefinement,
     pub(crate) placeholder: Option<SharedString>,
+    pub(crate) aria_label: Option<SharedString>,
     pub(crate) empty: Option<Rc<CommandSlot>>,
     pub(crate) max_h: DefiniteLength,
     pub(crate) scroll_bounce: Option<bool>,
     pub(crate) bordered: bool,
+    pub(crate) size: Size,
     pub(crate) header: Option<Rc<CommandSlot>>,
     pub(crate) footer: Option<Rc<CommandSlot>>,
 }
@@ -31,10 +33,12 @@ impl Default for CommandOptions {
         Self {
             style: StyleRefinement::default(),
             placeholder: None,
+            aria_label: None,
             empty: None,
             max_h: rems(18.75).into(),
             scroll_bounce: None,
             bordered: true,
+            size: Size::default(),
             header: None,
             footer: None,
         }
@@ -62,6 +66,7 @@ pub struct Command {
     entries: Vec<CommandEntry>,
     searchable: bool,
     filterable: bool,
+    highlight_matches: bool,
     on_query: Option<Rc<OnQuery>>,
     on_select: Option<Rc<OnIndex>>,
     on_confirm: Option<Rc<OnIndex>>,
@@ -77,6 +82,7 @@ impl Command {
             entries: Vec::new(),
             searchable: true,
             filterable: true,
+            highlight_matches: false,
             on_query: None,
             on_select: None,
             on_confirm: None,
@@ -124,6 +130,14 @@ impl Command {
     /// highlight back to the first item instead of a local textual match.
     pub fn filterable(mut self, filterable: bool) -> Self {
         self.filterable = filterable;
+        self
+    }
+
+    /// Highlight the part of each item's label that matches the query, default
+    /// is `false`. Has no effect with `filterable(false)` or on rows built with
+    /// `child`.
+    pub fn highlight_matches(mut self, highlight: bool) -> Self {
+        self.highlight_matches = highlight;
         self
     }
 
@@ -178,6 +192,15 @@ impl Command {
     /// Set the placeholder of the search field.
     pub fn placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
         self.options.placeholder = Some(placeholder.into());
+        self
+    }
+
+    /// Set the accessible name of the search field independently of its placeholder.
+    ///
+    /// When unset, the search field uses its placeholder as its accessible name.
+    /// Has no effect when [`Self::searchable`] is `false`.
+    pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.options.aria_label = Some(label.into());
         self
     }
 
@@ -240,6 +263,18 @@ impl Command {
     }
 }
 
+/// Sizes the search field: its height, text and icon follow [`crate::input::Input`]'s
+/// sizes, default: `Size::Medium`.
+///
+/// A palette opened on its own, such as in a [`crate::Dialog`], is usually
+/// `large`; one inline in a form or a popover keeps the default or `small`.
+impl Sizable for Command {
+    fn with_size(mut self, size: impl Into<Size>) -> Self {
+        self.options.size = size.into();
+        self
+    }
+}
+
 impl Styled for Command {
     fn style(&mut self) -> &mut StyleRefinement {
         &mut self.options.style
@@ -253,6 +288,7 @@ impl RenderOnce for Command {
             entries: self.entries,
             searchable: self.searchable,
             filterable: self.filterable,
+            highlight_matches: self.highlight_matches,
             on_query: self.on_query,
             on_select: self.on_select,
             on_confirm: self.on_confirm,

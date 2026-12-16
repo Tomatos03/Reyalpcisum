@@ -251,25 +251,36 @@ fn run_ui(launch: process::ui::Launch) {
                 cx,
             );
 
-            let (handle, view) =
-                app_shell::open_main_window(cx, host.clone(), launch.token.clone())
-                    .expect("打开主窗口失败");
-            let _ = view.update(cx, |view, cx| {
-                for event in &initial_events {
-                    view.apply_playback_event(event, cx);
-                }
-                cx.notify();
-            });
+            let open = app_shell::open_main_window(cx, host.clone(), launch.token.clone());
+            let task = cx.spawn(async move |cx| {
+                let (handle, view) = match open.await {
+                    Ok(opened) => opened,
+                    Err(error) => {
+                        eprintln!("打开主窗口失败: {error:#}");
+                        let _ = cx.update(|cx| cx.quit());
+                        return;
+                    }
+                };
+                let _ = cx.update(|cx| {
+                    let _ = view.update(cx, |view, cx| {
+                        for event in &initial_events {
+                            view.apply_playback_event(event, cx);
+                        }
+                        cx.notify();
+                    });
 
-            // 事件循环在窗口创建后才开始消费积压的 service 事件。
-            process::ui::spawn_reader(cx, host.clone(), connection.events);
-            connection.ipc.ready();
+                    // 事件循环在窗口创建后才开始消费积压的 service 事件。
+                    process::ui::spawn_reader(cx, host.clone(), connection.events);
+                    connection.ipc.ready();
 
-            if launch.open_settings {
-                let _ = handle.update(cx, |_root, _window, cx| {
-                    view.update(cx, |view, cx| view.push_view(state::View::Profile, cx))
+                    if launch.open_settings {
+                        let _ = handle.update(cx, |_root, _window, cx| {
+                            view.update(cx, |view, cx| view.push_view(state::View::Profile, cx))
+                        });
+                    }
                 });
-            }
+            });
+            task.detach();
         });
 
     // GPUI 已返回；UI 不持有需要落盘的状态。跳过 tokio Runtime 的析构等待
@@ -291,7 +302,6 @@ fn configure_ui(cx: &mut gpui::App) {
         cx,
         window_rounding::transparent_root_surface,
     );
-    window_rounding::sync_border_radius();
     // 方形 1px 外框会在圆角外露出白边；vendored patch 允许关掉它。
     gpui::component::set_window_border_size(px(0.0));
 }

@@ -19,7 +19,7 @@ use gpui::{
     canvas, div, img, point, relative, Animation, AnimationExt as _, AnyElement, Bounds, BoxShadow,
     Context, DispatchPhase, Entity, FontFeatures, FontWeight, Hitbox, HitboxBehavior, Hsla,
     InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseExitEvent,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _, Path, PathBuilder, Pixels,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _, Path, PathBuilder, Pixels, Point,
     StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledImage as _, Subscription,
     WeakEntity, Window,
 };
@@ -944,7 +944,7 @@ impl super::AppShell {
             .bg(metrics::player_surface())
             // 沉浸页完全展开时整体透明：避免覆盖层圆角的抗锯齿叠在浅色播放条上。
             .when(immersive, |el| el.opacity(0.0))
-            // gpui-pre 在子元素之后绘制父级边框，音量杯放大后会被顶边横线穿过；
+            // GPUI 在子元素之后绘制父级边框，音量杯放大后会被顶边横线穿过；
             // 保留 1px 边框占位，但改为透明，再用首个子元素画这条细线。
             .border_t_1()
             .border_color(metrics::alpha(0x00000000))
@@ -1509,10 +1509,56 @@ impl super::AppShell {
     }
 }
 
+/// 路径绘制接收端：生产环境写入 GPUI 的 `PathBuilder`，测试用记录器采样几何。
+trait CupPathSink {
+    fn move_to(&mut self, to: Point<Pixels>);
+    fn line_to(&mut self, to: Point<Pixels>);
+    fn arc_to(
+        &mut self,
+        radii: Point<Pixels>,
+        x_rotation: Pixels,
+        large_arc: bool,
+        sweep: bool,
+        to: Point<Pixels>,
+    );
+    fn close(&mut self);
+}
+
+impl CupPathSink for PathBuilder {
+    fn move_to(&mut self, to: Point<Pixels>) {
+        PathBuilder::move_to(self, to);
+    }
+
+    fn line_to(&mut self, to: Point<Pixels>) {
+        PathBuilder::line_to(self, to);
+    }
+
+    fn arc_to(
+        &mut self,
+        radii: Point<Pixels>,
+        x_rotation: Pixels,
+        large_arc: bool,
+        sweep: bool,
+        to: Point<Pixels>,
+    ) {
+        PathBuilder::arc_to(self, radii, x_rotation, large_arc, sweep, to);
+    }
+
+    fn close(&mut self) {
+        PathBuilder::close(self);
+    }
+}
+
 /// 圆角矩形填充路径，用于杯壁与满杯时的水面。
 ///
 /// `bounds` 与 `radius` 都是逻辑像素，所以这里直接用 gpui 的原始 `px`。
-fn rounded_rect_path(bounds: Bounds<Pixels>, radius: f32) -> Path<Pixels> {
+fn rounded_rect_path(bounds: Bounds<Pixels>, radius: f32) -> Path {
+    let mut path = PathBuilder::fill();
+    fill_rounded_rect_path(&mut path, bounds, radius);
+    path.build().expect("volume cup path is valid")
+}
+
+fn fill_rounded_rect_path<S: CupPathSink>(path: &mut S, bounds: Bounds<Pixels>, radius: f32) {
     let px = gpui::px;
     let left = bounds.left().as_f32();
     let top = bounds.top().as_f32();
@@ -1520,7 +1566,6 @@ fn rounded_rect_path(bounds: Bounds<Pixels>, radius: f32) -> Path<Pixels> {
     let bottom = bounds.bottom().as_f32();
     let corner = point(px(radius), px(radius));
 
-    let mut path = PathBuilder::fill();
     path.move_to(point(px(left + radius), px(top)));
     path.line_to(point(px(right - radius), px(top)));
     path.arc_to(
@@ -1555,7 +1600,6 @@ fn rounded_rect_path(bounds: Bounds<Pixels>, radius: f32) -> Path<Pixels> {
         point(px(left + radius), px(top)),
     );
     path.close();
-    path.build().expect("volume cup path is valid")
 }
 
 /// 水线处的水平内缩量，以及水线是否落在上方 / 下方圆角区内。
@@ -1570,7 +1614,18 @@ fn cup_water_edges(top: f32, bottom: f32, water_top: f32, radius: f32) -> (f32, 
 
 /// 水位以下的部分：顶边平直，底角沿用杯子圆角。
 /// 水线落在上方或下方圆弧区时，顶边的两端按圆弧交点内缩。
-fn cup_water_path(bounds: Bounds<Pixels>, water_top: Pixels, radius: f32) -> Option<Path<Pixels>> {
+fn cup_water_path(bounds: Bounds<Pixels>, water_top: Pixels, radius: f32) -> Option<Path> {
+    let mut path = PathBuilder::fill();
+    fill_cup_water_path(&mut path, bounds, water_top, radius)?;
+    Some(path.build().expect("volume water path is valid"))
+}
+
+fn fill_cup_water_path<S: CupPathSink>(
+    path: &mut S,
+    bounds: Bounds<Pixels>,
+    water_top: Pixels,
+    radius: f32,
+) -> Option<()> {
     let px = gpui::px;
     let left = bounds.left().as_f32();
     let top = bounds.top().as_f32();
@@ -1579,7 +1634,8 @@ fn cup_water_path(bounds: Bounds<Pixels>, water_top: Pixels, radius: f32) -> Opt
     let water_top = water_top.as_f32().clamp(top, bottom);
 
     if water_top <= top {
-        return Some(rounded_rect_path(bounds, radius));
+        fill_rounded_rect_path(path, bounds, radius);
+        return Some(());
     }
     if water_top >= bottom {
         return None;
@@ -1590,7 +1646,6 @@ fn cup_water_path(bounds: Bounds<Pixels>, water_top: Pixels, radius: f32) -> Opt
     let x_right = right - radius + dx;
     let corner = point(px(radius), px(radius));
 
-    let mut path = PathBuilder::fill();
     path.move_to(point(px(x_left), px(water_top)));
     path.line_to(point(px(x_right), px(water_top)));
     if top_arcs {
@@ -1631,8 +1686,8 @@ fn cup_water_path(bounds: Bounds<Pixels>, water_top: Pixels, radius: f32) -> Opt
             true,
             point(px(left), px(bottom - radius)),
         );
-        path.line_to(point(px(left), px(top + radius)));
         if top_arcs {
+            path.line_to(point(px(left), px(top + radius)));
             path.arc_to(
                 corner,
                 px(0.0),
@@ -1640,14 +1695,27 @@ fn cup_water_path(bounds: Bounds<Pixels>, water_top: Pixels, radius: f32) -> Opt
                 true,
                 point(px(x_left), px(water_top)),
             );
+        } else {
+            path.line_to(point(px(left), px(water_top)));
         }
     }
     path.close();
-    Some(path.build().expect("volume water path is valid"))
+    Some(())
 }
 
 /// 水位以上的部分：底边就是水线，顶角沿用杯子圆角。
-fn cup_air_path(bounds: Bounds<Pixels>, water_top: Pixels, radius: f32) -> Option<Path<Pixels>> {
+fn cup_air_path(bounds: Bounds<Pixels>, water_top: Pixels, radius: f32) -> Option<Path> {
+    let mut path = PathBuilder::fill();
+    fill_cup_air_path(&mut path, bounds, water_top, radius)?;
+    Some(path.build().expect("volume air path is valid"))
+}
+
+fn fill_cup_air_path<S: CupPathSink>(
+    path: &mut S,
+    bounds: Bounds<Pixels>,
+    water_top: Pixels,
+    radius: f32,
+) -> Option<()> {
     let px = gpui::px;
     let left = bounds.left().as_f32();
     let top = bounds.top().as_f32();
@@ -1659,7 +1727,8 @@ fn cup_air_path(bounds: Bounds<Pixels>, water_top: Pixels, radius: f32) -> Optio
         return None;
     }
     if water_top >= bottom {
-        return Some(rounded_rect_path(bounds, radius));
+        fill_rounded_rect_path(path, bounds, radius);
+        return Some(());
     }
 
     let (dx, top_arcs, bottom_arcs) = cup_water_edges(top, bottom, water_top, radius);
@@ -1667,7 +1736,6 @@ fn cup_air_path(bounds: Bounds<Pixels>, water_top: Pixels, radius: f32) -> Optio
     let x_right = right - radius + dx;
     let corner = point(px(radius), px(radius));
 
-    let mut path = PathBuilder::fill();
     path.move_to(point(px(left + radius), px(top)));
     path.line_to(point(px(right - radius), px(top)));
     if top_arcs {
@@ -1729,7 +1797,7 @@ fn cup_air_path(bounds: Bounds<Pixels>, water_top: Pixels, radius: f32) -> Optio
         );
     }
     path.close();
-    Some(path.build().expect("volume air path is valid"))
+    Some(())
 }
 
 /// 先画水面再画杯壁：两段各自的圆角边只被抗锯齿裁剪一次，
@@ -1749,11 +1817,7 @@ fn paint_volume_cup(window: &mut Window, bounds: Bounds<Pixels>, fill_ratio: f32
 /// 右端沿用容器的两个圆角，左端是垂直切边；切边落在左/右侧圆角区内时，
 /// 顶/底两端按对应圆弧的交点内缩。这样即使剩余宽度小于两倍圆角，
 /// 形状也只是圆角矩形里的一条切片，不会在切边或右上角顶出方形缺口。
-fn progress_remaining_path(
-    bounds: Bounds<Pixels>,
-    x_cut: Pixels,
-    radius: f32,
-) -> Option<Path<Pixels>> {
+fn progress_remaining_path(bounds: Bounds<Pixels>, x_cut: Pixels, radius: f32) -> Option<Path> {
     let px = gpui::px;
     let left = bounds.left().as_f32();
     let top = bounds.top().as_f32();
@@ -2058,11 +2122,14 @@ fn register_volume_control_pointer(
 #[cfg(test)]
 mod tests {
     use gpui::assets::IconName;
-    use gpui::{point, px, size, Bounds};
+    use gpui::{point, px, size, Bounds, Pixels, Point};
 
     use reyalpcisum_core::library::queue::RepeatMode;
 
-    use super::{cup_air_path, cup_water_edges, cup_water_path, volume_icon, PlaybackMode};
+    use super::{
+        cup_water_edges, fill_cup_air_path, fill_cup_water_path, volume_icon, CupPathSink,
+        PlaybackMode,
+    };
     use crate::volume::ratio_from_y;
 
     #[test]
@@ -2160,6 +2227,69 @@ mod tests {
         assert_eq!(cup_water_edges(0.0, 180.0, 180.0, 16.0), (0.0, false, true));
     }
 
+    #[derive(Default)]
+    struct RecordingPath {
+        points: Vec<(f32, f32)>,
+        current: Option<(f32, f32)>,
+    }
+
+    impl RecordingPath {
+        fn push(&mut self, x: f32, y: f32) {
+            self.points.push((x, y));
+            self.current = Some((x, y));
+        }
+    }
+
+    impl CupPathSink for RecordingPath {
+        fn move_to(&mut self, to: Point<Pixels>) {
+            self.push(to.x.as_f32(), to.y.as_f32());
+        }
+
+        fn line_to(&mut self, to: Point<Pixels>) {
+            self.push(to.x.as_f32(), to.y.as_f32());
+        }
+
+        fn arc_to(
+            &mut self,
+            radii: Point<Pixels>,
+            _x_rotation: Pixels,
+            _large_arc: bool,
+            _sweep: bool,
+            to: Point<Pixels>,
+        ) {
+            // 杯中所有圆弧都是等半径、无旋转的圆弧；采样弧上点以覆盖曲边。
+            let (x1, y1) = self.current.expect("arc requires a current point");
+            let x2 = to.x.as_f32();
+            let y2 = to.y.as_f32();
+            let radius = radii.x.as_f32();
+            let mx = (x1 + x2) * 0.5;
+            let my = (y1 + y2) * 0.5;
+            let dx = (x1 - x2) * 0.5;
+            let dy = (y1 - y2) * 0.5;
+            let d2 = dx * dx + dy * dy;
+            if d2 > 1e-9 && radius > 0.0 {
+                let factor = ((radius * radius - d2).max(0.0) / d2).sqrt();
+                let cx = mx + dy * factor;
+                let cy = my - dx * factor;
+                let start = (y1 - cy).atan2(x1 - cx);
+                let mut end = (y2 - cy).atan2(x2 - cx);
+                while end <= start {
+                    end += std::f32::consts::TAU;
+                }
+                let steps = 8;
+                for step in 1..=steps {
+                    let t = step as f32 / steps as f32;
+                    let angle = start + (end - start) * t;
+                    self.points
+                        .push((cx + radius * angle.cos(), cy + radius * angle.sin()));
+                }
+            }
+            self.push(x2, y2);
+        }
+
+        fn close(&mut self) {}
+    }
+
     #[test]
     fn cup_paths_stay_inside_the_cup_for_every_level() {
         let bounds = Bounds {
@@ -2168,19 +2298,16 @@ mod tests {
         };
         for step in 0..=100 {
             let water_top = 180.0 * (1.0 - step as f32 / 100.0);
-            let paths = [
-                (cup_water_path(bounds, px(water_top), 16.0), true),
-                (cup_air_path(bounds, px(water_top), 16.0), false),
-            ];
+            let mut water = RecordingPath::default();
+            let water =
+                fill_cup_water_path(&mut water, bounds, px(water_top), 16.0).map(|()| water);
+            let mut air = RecordingPath::default();
+            let air = fill_cup_air_path(&mut air, bounds, px(water_top), 16.0).map(|()| air);
+            let paths = [(water, true), (air, false)];
             for (path, is_water) in paths {
                 let Some(path) = path else { continue };
-                assert!(
-                    !path.vertices.is_empty(),
-                    "level {step} produced no geometry"
-                );
-                for vertex in &path.vertices {
-                    let x = vertex.xy_position.x.as_f32();
-                    let y = vertex.xy_position.y.as_f32();
+                assert!(!path.points.is_empty(), "level {step} produced no geometry");
+                for (x, y) in &path.points {
                     // 圆角矩形包含判定：把点夹到内矩形，到内矩形距离不得越过半径。
                     let nearest_x = x.clamp(16.0, 42.0);
                     let nearest_y = y.clamp(16.0, 164.0);
@@ -2193,12 +2320,12 @@ mod tests {
                     // 这条不变量能拓出水位落在上下圆角区时的几何错误。
                     if is_water {
                         assert!(
-                            y >= water_top - 0.01,
+                            *y >= water_top - 0.01,
                             "level {step}: water vertex y {y} above the water line {water_top}"
                         );
                     } else {
                         assert!(
-                            y <= water_top + 0.01,
+                            *y <= water_top + 0.01,
                             "level {step}: air vertex y {y} below the water line {water_top}"
                         );
                     }

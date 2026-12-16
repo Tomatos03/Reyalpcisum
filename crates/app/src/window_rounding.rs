@@ -4,9 +4,9 @@
 //! `ContentMask` 只支持矩形，因此圆角必须应用在根视图上；窗口背景设为
 //! Transparent、装饰设为 Client，圆角外才能透出桌面。
 //!
-//! 注：mditor 通过 vendor patch 提供了 `set_window_border_radius` /
-//! `set_window_border_size`，当前依赖的 gpui-kit 0.8 没有这两个扩展点，
-//! 所以这里只做内容层圆角，不使用外框同步。
+//! 外框圆角直接由 `Theme::window_radius` 驱动（Theme 已在 `theme::apply_mode`
+//! 写入）；仅 1px 外边框宽度上游仍不可配置，由本地 vendor patch 提供
+//! `set_window_border_size` 关闭。
 
 use gpui::base::RootPlugin;
 use gpui::prelude::FluentBuilder as _;
@@ -18,11 +18,6 @@ use gpui::{
 /// 与参考 HTML 的 `.desktop { border-radius: 16px }` 一致。
 pub(crate) fn radius() -> Pixels {
     px(16.0)
-}
-
-/// 把当前圆角同步给窗口外框（vendored gpui-component 提供的扩展点）。
-pub(crate) fn sync_border_radius() {
-    gpui::component::set_window_border_radius(radius());
 }
 
 /// 只圆没有贴住屏幕边 / 没有被最大化或全屏占用的角。

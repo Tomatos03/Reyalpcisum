@@ -27,7 +27,7 @@
 
 ## Vendor patch
 
-- `vendor/gpui-component`、`vendor/gpui-pre`、`vendor/gpui-pre-linux`、`vendor/gpui-pre-wgpu` 是本地 patch，通过根 `Cargo.toml` 的 `[patch.crates-io]` 接入。
+- `vendor/gpui-component`、`vendor/gpui`、`vendor/gpui_platform_linux`、`vendor/gpui_renderer_wgpu` 是本地 patch，通过根 `Cargo.toml` 的 `[patch.crates-io]` 接入。
 - 修改上游行为优先改 vendor patch，不要在业务层叠加 workaround；升级依赖时检查这些 patch 是否仍能应用。
 - `.zed/settings.json` 让 rust-analyzer 排除 `vendor/**`，vendor 内改动不参与常规索引。
 

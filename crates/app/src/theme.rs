@@ -72,6 +72,7 @@ pub fn apply_mode(dark: bool, cx: &mut App) {
         theme.font_size = px(15.0);
         theme.radius = m::radius_sm();
         theme.radius_lg = m::radius_md();
+        theme.window_radius = super::window_rounding::radius();
         theme.shadow = true;
     });
 }
