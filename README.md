@@ -27,6 +27,35 @@
 - 🦀 GPUI 自绘，不使用 Electron / WebView / Node.js
 - 🧠 service + UI 双进程，关闭到托盘后回收 GUI 内存
 
+## 🖼️ 截图
+
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/images/home.png" alt="首页" width="100%" />
+      <br />
+      <sub>首页</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/images/immersive.png" alt="沉浸播放页" width="100%" />
+      <br />
+      <sub>沉浸播放</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/images/artist.png" alt="艺人详情页" width="100%" />
+      <br />
+      <sub>艺人详情</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/images/mv.png" alt="MV 播放页" width="100%" />
+      <br />
+      <sub>MV 播放</sub>
+    </td>
+  </tr>
+</table>
+
 ## 📦 安装
 
 ### GitHub Releases（推荐）
@@ -125,35 +154,6 @@ assets/         图标、托盘图标、桌面项与 D-Bus service
 ```
 
 详细设计见 [docs/architecture.md](docs/architecture.md)。
-
-## 🖼️ 截图
-
-<table>
-  <tr>
-    <td width="50%" align="center" valign="top">
-      <img src="docs/images/home.png" alt="首页" width="100%" />
-      <br />
-      <sub>首页</sub>
-    </td>
-    <td width="50%" align="center" valign="top">
-      <img src="docs/images/immersive.png" alt="沉浸播放页" width="100%" />
-      <br />
-      <sub>沉浸播放</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center" valign="top">
-      <img src="docs/images/artist.png" alt="艺人详情页" width="100%" />
-      <br />
-      <sub>艺人详情</sub>
-    </td>
-    <td width="50%" align="center" valign="top">
-      <img src="docs/images/mv.png" alt="MV 播放页" width="100%" />
-      <br />
-      <sub>MV 播放</sub>
-    </td>
-  </tr>
-</table>
 
 ## ⚠️ 已知限制
 
