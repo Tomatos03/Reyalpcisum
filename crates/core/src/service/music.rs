@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -107,6 +108,10 @@ pub struct MusicService {
     search_gate: Arc<tokio::sync::Mutex<Instant>>,
     /// 播放音质：所有克隆共享，设置页修改后立即作用于后续播放请求。
     audio_quality: Arc<StdMutex<AudioQuality>>,
+    /// 音质变化代际：预取结果按它判断是否已过期（音质改回原值也算变化）。
+    audio_quality_generation: Arc<AtomicU64>,
+    /// 会话变化代际：应用/清除 cookie 后递增，让旧账号的预取结果失效。
+    session_generation: Arc<AtomicU64>,
     /// 全服务在途请求上限：所有克隆共享，避免并行页面额外突发。
     request_gate: Arc<tokio::sync::Semaphore>,
 }
@@ -124,6 +129,8 @@ impl MusicService {
             cookie_store: None,
             search_gate: Arc::new(tokio::sync::Mutex::new(Instant::now())),
             audio_quality: Arc::new(StdMutex::new(AudioQuality::default())),
+            audio_quality_generation: Arc::new(AtomicU64::new(0)),
+            session_generation: Arc::new(AtomicU64::new(0)),
             request_gate: Arc::new(tokio::sync::Semaphore::new(Self::MAX_IN_FLIGHT_REQUESTS)),
         }
     }
@@ -136,6 +143,8 @@ impl MusicService {
             cookie_store: Some(store),
             search_gate: Arc::new(tokio::sync::Mutex::new(Instant::now())),
             audio_quality: Arc::new(StdMutex::new(AudioQuality::default())),
+            audio_quality_generation: Arc::new(AtomicU64::new(0)),
+            session_generation: Arc::new(AtomicU64::new(0)),
             request_gate: Arc::new(tokio::sync::Semaphore::new(Self::MAX_IN_FLIGHT_REQUESTS)),
         })
     }
@@ -147,11 +156,38 @@ impl MusicService {
             .unwrap_or_else(|error| error.into_inner())
     }
 
-    pub fn set_audio_quality(&self, quality: AudioQuality) {
-        *self
+    /// 同一锁内读取音质与代际，避免调用方看到跨一次修改的撕裂值。
+    pub fn audio_quality_snapshot(&self) -> (AudioQuality, u64) {
+        let quality = self
             .audio_quality
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = quality;
+            .unwrap_or_else(|error| error.into_inner());
+        (
+            *quality,
+            self.audio_quality_generation.load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn set_audio_quality(&self, quality: AudioQuality) {
+        let mut current = self
+            .audio_quality
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if *current != quality {
+            *current = quality;
+            self.audio_quality_generation
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// 音质变化代际；仅用于让预取/短时缓存失效。
+    pub fn audio_quality_generation(&self) -> u64 {
+        self.audio_quality_generation.load(Ordering::Relaxed)
+    }
+
+    /// 会话变化代际；仅用于让预取/短时缓存失效。
+    pub fn session_generation(&self) -> u64 {
+        self.session_generation.load(Ordering::Relaxed)
     }
 
     /// 单次 API 请求的上限；reqwest 默认无总超时，网络挂起时会一直卡住界面。
@@ -219,6 +255,7 @@ impl MusicService {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .set_cookie(cookie);
+        self.session_generation.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -231,6 +268,7 @@ impl MusicService {
             .client
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = create_client(None);
+        self.session_generation.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1834,4 +1872,26 @@ mod tests {
         assert!(line.chars().is_empty());
         assert_eq!(line.progress_at(Duration::ZERO), None);
     }
+
+    #[test]
+    fn prefetch_generations_track_real_quality_and_session_changes() {
+        let mut service = MusicService::new(None);
+        let observer = service.clone();
+        assert_eq!(service.audio_quality_generation(), 0);
+        assert_eq!(service.session_generation(), 0);
+
+        service.set_audio_quality(AudioQuality::Exhigh);
+        assert_eq!(service.audio_quality_generation(), 0);
+        service.set_audio_quality(AudioQuality::Lossless);
+        assert_eq!(service.audio_quality_generation(), 1);
+        assert_eq!(observer.audio_quality_generation(), 1);
+        assert_eq!(service.audio_quality_snapshot(), (AudioQuality::Lossless, 1));
+
+        service.apply_cookie("MUSIC_U=session".to_string()).unwrap();
+        assert_eq!(service.session_generation(), 1);
+        assert_eq!(observer.session_generation(), 1);
+        service.clear_cookie().unwrap();
+        assert_eq!(service.session_generation(), 2);
+    }
+
 }

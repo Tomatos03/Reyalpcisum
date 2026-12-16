@@ -21,6 +21,9 @@ use crate::player::model::{
     LyricState, PlaybackFailureKind, PlaybackState, PlayerCommand, PlayerError, PlayerEvent,
     TrackInfo,
 };
+use crate::player::prefetch::{
+    next_prefetch_song, PrefetchCache, PrefetchContext, PrefetchTarget,
+};
 use crate::player::trace_enabled;
 use crate::service::dto::{
     LyricRequest, ResolvedSongUrl, SearchSong, SongDetailRequest, SongUrlRequest,
@@ -200,6 +203,24 @@ enum LoadProgress {
     },
 }
 
+/// 下一首预取任务回传的结果；失败只静默丢弃，不进入播放失败链。
+///
+/// 每个结果携带预取代际 token；队列/上下文/加载代际变化后旧结果自然失效。
+enum PrefetchProgress {
+    Url {
+        token: u64,
+        result: Result<ResolvedSongUrl, ServiceError>,
+    },
+    Detail {
+        token: u64,
+        result: Result<Option<SearchSong>, ServiceError>,
+    },
+    Lyric {
+        token: u64,
+        result: Result<Lyric, ServiceError>,
+    },
+}
+
 const DETAIL_CACHE_CAP: usize = 32;
 const DETAIL_CACHE_TTL: Duration = Duration::from_secs(300);
 
@@ -240,6 +261,11 @@ pub struct PlayerController<E: PlayerEngine = GstreamerPlayer> {
     /// 后台加载结果到达时唤醒播放循环，避免固定频率轮询 `poll_load`。
     load_notify: Arc<Notify>,
     load_tasks: Vec<JoinHandle<()>>,
+    /// 下一首单曲预取：有界缓存 + 当前唯一目标。
+    prefetch: PrefetchCache,
+    prefetch_tx: UnboundedSender<PrefetchProgress>,
+    prefetch_rx: UnboundedReceiver<PrefetchProgress>,
+    prefetch_tasks: Vec<JoinHandle<()>>,
     /// 播放引擎是否已拿到可播放的 URL。`Loading` 且为 false 时 Resume 是 no-op。
     url_ready: bool,
     /// 启动恢复的播放进度；只对 `song_id` 生效，并首次加载后消耗。
@@ -266,6 +292,7 @@ impl<E: PlayerEngine> PlayerController<E> {
     ) -> (Self, Receiver<PlayerControllerEvent>) {
         let (events, receiver) = mpsc::channel();
         let (load_tx, load_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (prefetch_tx, prefetch_rx) = tokio::sync::mpsc::unbounded_channel();
         let load_notify = Arc::new(Notify::new());
         (
             Self {
@@ -287,6 +314,10 @@ impl<E: PlayerEngine> PlayerController<E> {
                 load_rx,
                 load_notify,
                 load_tasks: Vec::new(),
+                prefetch: PrefetchCache::default(),
+                prefetch_tx,
+                prefetch_rx,
+                prefetch_tasks: Vec::new(),
                 url_ready: false,
                 resume: None,
                 failed_songs: HashSet::new(),
@@ -366,6 +397,7 @@ impl<E: PlayerEngine> PlayerController<E> {
         self.queue = PlaybackQueue::restore(snapshot);
         self.load_generation = self.load_generation.wrapping_add(1);
         self.abort_load_tasks();
+        self.reset_prefetch();
         self.failed_songs.clear();
         self.url_ready = false;
         self.current_track = None;
@@ -509,10 +541,12 @@ impl<E: PlayerEngine> PlayerController<E> {
                 self.begin_load(None, None)?;
             }
             PlayerControllerCommand::Enqueue { song_ids } => {
-                let before = self.queue.song_ids().len();
+                let before_len = self.queue.song_ids().len();
+                let previous_next = next_prefetch_song(&self.queue);
                 self.queue.append(&song_ids);
-                if self.queue.song_ids().len() != before {
+                if self.queue.song_ids().len() != before_len {
                     self.emit_queue_changed()?;
+                    self.refresh_prefetch_after_queue_change(previous_next);
                 }
             }
             PlayerControllerCommand::JumpTo {
@@ -532,12 +566,14 @@ impl<E: PlayerEngine> PlayerController<E> {
             }
             PlayerControllerCommand::ReorderQueue { song_ids } => {
                 let was_shuffled = self.queue.is_shuffled();
+                let previous_next = next_prefetch_song(&self.queue);
                 // replace_songs 会保留 current_song，因此不需要重新加载当前曲目。
                 self.queue.replace_songs(song_ids);
                 self.emit_queue_changed()?;
                 if was_shuffled {
                     self.emit(PlayerControllerEvent::ShuffleChanged { enabled: false })?;
                 }
+                self.refresh_prefetch_after_queue_change(previous_next);
             }
             PlayerControllerCommand::Next => {
                 if self.queue.next().is_some() {
@@ -561,6 +597,7 @@ impl<E: PlayerEngine> PlayerController<E> {
             PlayerControllerCommand::Stop => {
                 // 停止时取消在途加载，避免旧结果稍后写回状态。
                 self.abort_load_tasks();
+                self.reset_prefetch();
                 self.load_generation = self.load_generation.wrapping_add(1);
                 self.url_ready = false;
                 self.set_trial(false)?;
@@ -574,6 +611,7 @@ impl<E: PlayerEngine> PlayerController<E> {
             }
             PlayerControllerCommand::ClearAccountCaches => {
                 self.detail_cache.clear();
+                self.reset_prefetch();
             }
             PlayerControllerCommand::Seek { position } => {
                 self.player.handle(&PlayerCommand::Seek { position })?;
@@ -594,15 +632,23 @@ impl<E: PlayerEngine> PlayerController<E> {
                     .handle(&PlayerCommand::SetAudioDevice { device })?;
             }
             PlayerControllerCommand::SetRepeat { mode } => {
+                let changed = self.queue.repeat() != mode;
+                let previous_next = next_prefetch_song(&self.queue);
                 self.queue.set_repeat(mode);
                 self.emit(PlayerControllerEvent::RepeatModeChanged { mode })?;
+                if changed {
+                    self.refresh_prefetch_after_queue_change(previous_next);
+                }
             }
             PlayerControllerCommand::Shuffle { order } => {
+                let previous_next = next_prefetch_song(&self.queue);
                 self.queue.enable_shuffle(order);
                 self.emit(PlayerControllerEvent::ShuffleChanged { enabled: true })?;
                 self.emit_queue_changed()?;
+                self.refresh_prefetch_after_queue_change(previous_next);
             }
             PlayerControllerCommand::SetShuffle { enabled } => {
+                let previous_next = next_prefetch_song(&self.queue);
                 if enabled {
                     let order = shuffled_order(self.queue.song_ids(), current_seed());
                     self.queue.enable_shuffle(order);
@@ -611,8 +657,10 @@ impl<E: PlayerEngine> PlayerController<E> {
                 }
                 self.emit(PlayerControllerEvent::ShuffleChanged { enabled })?;
                 self.emit_queue_changed()?;
+                self.refresh_prefetch_after_queue_change(previous_next);
             }
         }
+        self.sync_prefetch_context();
         Ok(())
     }
 
@@ -727,6 +775,7 @@ impl<E: PlayerEngine> PlayerController<E> {
         self.set_trial(false)?;
 
         let Some(song_id) = self.queue.current() else {
+            self.reset_prefetch();
             self.player.handle(&PlayerCommand::Stop)?;
             self.current_track = None;
             self.emit(PlayerControllerEvent::TrackInfoChanged { track: None })?;
@@ -752,8 +801,22 @@ impl<E: PlayerEngine> PlayerController<E> {
         // 切歌期间保留上一首曲目信息，等新详情到达再替换，避免播放条控件被禁用。
 
         let generation = self.load_generation;
+        let expected_target = self.prefetch_target(song_id);
+        let now = Instant::now();
+        // 命中预取结果时一次性消费；不匹配当前音质/会话/过期则直接丢弃。
+        let cached_source = if start_source.is_none() {
+            self.prefetch.take_url(expected_target, now)
+        } else {
+            None
+        };
+        let cached_lyric = self.prefetch.take_lyric(expected_target, now);
         let start_track = start_track.filter(|track| track.id() == song_id);
         let cached_track = self.cached_detail(song_id);
+        if cached_track.is_some() {
+            self.prefetch.clear_detail_marker(song_id);
+        }
+        // 旧预取目标已随本次加载失效：取消在途任务并丢掉未消费的其余结果。
+        self.reset_prefetch();
         let immediate_track = start_track.or(cached_track);
         let skip_detail = if let Some(track) = immediate_track {
             self.remember_detail(track.clone());
@@ -764,7 +827,7 @@ impl<E: PlayerEngine> PlayerController<E> {
             false
         };
 
-        if let Some(source) = start_source {
+        if let Some(source) = start_source.or(cached_source) {
             self.set_trial(source.trial)?;
             if let Err(error) = self.player.handle(&PlayerCommand::Load { url: source.url }) {
                 // 同步 Load 失败也走统一失败链：不能把错误抛给 app 后停在 Loading。
@@ -798,14 +861,23 @@ impl<E: PlayerEngine> PlayerController<E> {
             }));
         }
 
-        let service = self.service.clone();
-        let tx = self.load_tx.clone();
-        let notify = Arc::clone(&self.load_notify);
-        self.load_tasks.push(tokio::spawn(async move {
-            let result = service.lyric(&LyricRequest::new(song_id)).await;
-            let _ = tx.send(LoadProgress::Lyric { generation, result });
-            notify.notify_one();
-        }));
+        if let Some(lyric) = cached_lyric {
+            let state = if lyric.lines().is_empty() {
+                LyricState::Empty
+            } else {
+                LyricState::Ready(Arc::new(lyric))
+            };
+            self.emit(PlayerControllerEvent::LyricChanged { state })?;
+        } else {
+            let service = self.service.clone();
+            let tx = self.load_tx.clone();
+            let notify = Arc::clone(&self.load_notify);
+            self.load_tasks.push(tokio::spawn(async move {
+                let result = service.lyric(&LyricRequest::new(song_id)).await;
+                let _ = tx.send(LoadProgress::Lyric { generation, result });
+                notify.notify_one();
+            }));
+        }
 
         Ok(())
     }
@@ -834,6 +906,8 @@ impl<E: PlayerEngine> PlayerController<E> {
         })?;
 
         if let Some(song_id) = self.queue.current() {
+            // 预取 URL 使用失败后不能继续留在缓存里被再次命中。
+            self.prefetch.discard_url(song_id);
             self.failed_songs.insert(song_id);
         }
         if let Some(next_song_id) = self.next_song_after_failure() {
@@ -844,6 +918,7 @@ impl<E: PlayerEngine> PlayerController<E> {
             // 取消仍在途的详情 / 歌词任务，避免失败后继续回写旧歌曲信息。
             self.load_generation = self.load_generation.wrapping_add(1);
             self.abort_load_tasks();
+            self.reset_prefetch();
             self.force_state(PlaybackState::Failed(message))
         }
     }
@@ -885,6 +960,7 @@ impl<E: PlayerEngine> PlayerController<E> {
 
     /// 应用后台加载结果；只接受与当前代际一致的结果。
     pub fn poll_load(&mut self) -> Result<(), ControllerError> {
+        self.sync_prefetch_context();
         while let Ok(progress) = self.load_rx.try_recv() {
             match progress {
                 LoadProgress::Url { generation, result } => {
@@ -946,6 +1022,9 @@ impl<E: PlayerEngine> PlayerController<E> {
                 }
             }
         }
+        while let Ok(progress) = self.prefetch_rx.try_recv() {
+            self.apply_prefetch_progress(progress);
+        }
         Ok(())
     }
 
@@ -955,6 +1034,170 @@ impl<E: PlayerEngine> PlayerController<E> {
             task.abort();
         }
         while self.load_rx.try_recv().is_ok() {}
+    }
+
+    /// 当前音质与会话上下文；用于预取目标匹配与失效判断。
+    fn current_prefetch_context(&self) -> PrefetchContext {
+        let (quality, quality_generation) = self.service.audio_quality_snapshot();
+        PrefetchContext {
+            quality,
+            quality_generation,
+            session_generation: self.service.session_generation(),
+        }
+    }
+
+    fn prefetch_target(&self, song_id: u64) -> PrefetchTarget {
+        PrefetchTarget {
+            song_id,
+            context: self.current_prefetch_context(),
+        }
+    }
+
+    /// 让在途预取失效、清空预取缓存，并移除尚未被正常加载消费的预取详情。
+    fn reset_prefetch(&mut self) {
+        if let Some(detail) = self.prefetch.invalidate() {
+            self.detail_cache.remove(&detail.song_id);
+        }
+        for task in self.prefetch_tasks.drain(..) {
+            task.abort();
+        }
+        while self.prefetch_rx.try_recv().is_ok() {}
+    }
+
+    /// 检测音质/会话变化并清理旧预取；返回是否发生了上下文变化。
+    fn refresh_prefetch_context(&mut self) -> bool {
+        let context = self.current_prefetch_context();
+        if self.prefetch.observe_context(context) {
+            self.reset_prefetch();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 收敛入口调用的上下文同步：上下文变化后若仍在播放，按新上下文重新预取。
+    fn sync_prefetch_context(&mut self) {
+        if self.refresh_prefetch_context() && matches!(self.state, PlaybackState::Playing) {
+            self.maybe_start_prefetch();
+        }
+    }
+
+    /// 队列顺序、循环模式或随机顺序变化后按新目标刷新预取。
+    ///
+    /// 下一首实际未变时保留现有预取进度/缓存，避免无谓地取消并重发请求。
+    fn refresh_prefetch_after_queue_change(&mut self, previous_next: Option<u64>) {
+        let next = next_prefetch_song(&self.queue);
+        if previous_next == next {
+            if next.is_some()
+                && self.prefetch.started_generation != Some(self.load_generation)
+            {
+                self.maybe_start_prefetch();
+            }
+            return;
+        }
+        self.reset_prefetch();
+        self.maybe_start_prefetch();
+    }
+
+    /// 当前曲目正常进入播放后触发一次下一首预取。
+    ///
+    /// 同一加载代际只触发一次；暂停恢复不会重复预取；`started_generation`
+    /// 在切歌/队列变化/上下文变化时由 `reset_prefetch` 清掉。
+    fn maybe_start_prefetch(&mut self) {
+        let _ = self.refresh_prefetch_context();
+        if !matches!(self.state, PlaybackState::Playing) {
+            return;
+        }
+        if self.prefetch.started_generation == Some(self.load_generation) {
+            return;
+        }
+        self.reset_prefetch();
+        self.prefetch.started_generation = Some(self.load_generation);
+
+        let Some(song_id) = next_prefetch_song(&self.queue) else {
+            return;
+        };
+        let target = self.prefetch_target(song_id);
+        // 已有详情缓存时不再重复请求详情。
+        let need_detail = self.cached_detail(song_id).is_none();
+        let pending = if need_detail { 3 } else { 2 };
+        let token = self.prefetch.start(target, self.load_generation, pending);
+
+        if need_detail {
+            let service = self.service.clone();
+            let tx = self.prefetch_tx.clone();
+            let notify = Arc::clone(&self.load_notify);
+            self.prefetch_tasks.push(tokio::spawn(async move {
+                let result = service.song_detail(&SongDetailRequest::new(song_id)).await;
+                let _ = tx.send(PrefetchProgress::Detail { token, result });
+                notify.notify_one();
+            }));
+        }
+
+        let service = self.service.clone();
+        let tx = self.prefetch_tx.clone();
+        let notify = Arc::clone(&self.load_notify);
+        self.prefetch_tasks.push(tokio::spawn(async move {
+            let result = service.song_url(&SongUrlRequest::new(song_id)).await;
+            let _ = tx.send(PrefetchProgress::Url { token, result });
+            notify.notify_one();
+        }));
+
+        let service = self.service.clone();
+        let tx = self.prefetch_tx.clone();
+        let notify = Arc::clone(&self.load_notify);
+        self.prefetch_tasks.push(tokio::spawn(async move {
+            let result = service.lyric(&LyricRequest::new(song_id)).await;
+            let _ = tx.send(PrefetchProgress::Lyric { token, result });
+            notify.notify_one();
+        }));
+    }
+
+    /// 预取结果是否仍属于当前目标：token、加载代际、上下文与队列下一首都要匹配。
+    fn prefetch_result_target(&self, token: u64) -> Option<PrefetchTarget> {
+        let target = self
+            .prefetch
+            .active_matches(token, self.load_generation)?;
+        if target.context != self.current_prefetch_context() {
+            return None;
+        }
+        if next_prefetch_song(&self.queue) != Some(target.song_id) {
+            return None;
+        }
+        Some(target)
+    }
+
+    /// 应用一条预取结果；失败静默丢弃，不向 UI 报错。
+    fn apply_prefetch_progress(&mut self, progress: PrefetchProgress) {
+        match progress {
+            PrefetchProgress::Url { token, result } => {
+                if self.prefetch_result_target(token).is_some() {
+                    if let Ok(source) = result {
+                        self.prefetch.store_url(token, source, Instant::now());
+                    }
+                }
+                self.prefetch.complete(token);
+            }
+            PrefetchProgress::Detail { token, result } => {
+                if self.prefetch_result_target(token).is_some() {
+                    if let Ok(Some(song)) = result {
+                        if let Some(track) = track_info_from_search_song(&song) {
+                            self.remember_detail(track);
+                            self.prefetch.mark_detail(token);
+                        }
+                    }
+                }
+                self.prefetch.complete(token);
+            }
+            PrefetchProgress::Lyric { token, result } => {
+                if self.prefetch_result_target(token).is_some() {
+                    if let Ok(lyric) = result {
+                        self.prefetch.store_lyric(token, lyric, Instant::now());
+                    }
+                }
+                self.prefetch.complete(token);
+            }
+        }
     }
 
     /// 更新试听标记；相同值不重复广播。
@@ -1000,7 +1243,12 @@ impl<E: PlayerEngine> PlayerController<E> {
         if trace_enabled() {
             eprintln!("[player-trace] controller emit_state={state:?}");
         }
-        self.emit(PlayerControllerEvent::StateChanged { state })
+        self.emit(PlayerControllerEvent::StateChanged { state })?;
+        if matches!(self.state, PlaybackState::Playing) {
+            // 当前曲目正常开始播放后预取队列里的实际下一首（同一代际只触发一次）。
+            self.maybe_start_prefetch();
+        }
+        Ok(())
     }
 
     /// bus 状态只做校正：去重，并忽略与最近命令目标冲突的旧事件。
@@ -1215,6 +1463,8 @@ fn shuffled_order_starting_with(ids: &[u64], seed: u64, start: u64) -> Vec<u64> 
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+
+    use crate::service::dto::AudioQuality;
 
     use super::*;
 
@@ -3143,4 +3393,174 @@ mod tests {
         assert!(drain_events(&events).is_empty());
         assert!(controller.current_track().is_none());
     }
+    #[tokio::test]
+    async fn prefetch_progress_populates_caches_and_next_load_skips_network() {
+        let (mut controller, events) = test_controller();
+        controller.queue = PlaybackQueue::new(vec![1, 2]);
+        controller.queue.start();
+        controller.load_generation = 1;
+        controller.state = PlaybackState::Playing;
+
+        let target = controller.prefetch_target(2);
+        let token = controller.prefetch.start(target, 1, 3);
+        let prefetched_lyric = lyric_with_lines(&["预取歌词"]);
+        let song: SearchSong = serde_json::from_value(serde_json::json!({
+            "id": 2,
+            "name": "预取歌曲",
+            "ar": [{"id": 42, "name": "预取歌手"}],
+            "dt": 2000
+        }))
+        .unwrap();
+
+        controller
+            .prefetch_tx
+            .send(PrefetchProgress::Url {
+                token,
+                result: Ok(source("https://example.invalid/prefetch-2.mp3", true)),
+            })
+            .unwrap();
+        controller
+            .prefetch_tx
+            .send(PrefetchProgress::Detail {
+                token,
+                result: Ok(Some(song)),
+            })
+            .unwrap();
+        controller
+            .prefetch_tx
+            .send(PrefetchProgress::Lyric {
+                token,
+                result: Ok(prefetched_lyric.clone()),
+            })
+            .unwrap();
+        controller.poll_load().unwrap();
+        assert!(drain_events(&events).is_empty(), "预取结果本身不产生 UI 事件");
+
+        controller
+            .handle(PlayerControllerCommand::PlaySong { song_id: 2 })
+            .await
+            .unwrap();
+
+        assert_eq!(controller.current_song(), Some(2));
+        assert!(controller.current_trial);
+        assert_eq!(
+            controller.current_track().map(|track| track.title()),
+            Some("预取歌曲")
+        );
+        assert!(
+            controller.load_tasks.is_empty(),
+            "URL / 详情 / 歌词都应命中预取缓存，不再发请求"
+        );
+        assert_eq!(
+            commands(&controller),
+            vec![
+                PlayerCommand::Stop,
+                PlayerCommand::Load {
+                    url: "https://example.invalid/prefetch-2.mp3".to_string()
+                }
+            ]
+        );
+        let states = lyric_states(&events);
+        assert!(
+            matches!(
+                states.as_slice(),
+                [LyricState::Loading, LyricState::Ready(lyric)] if **lyric == prefetched_lyric
+            ),
+            "{states:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prefetch_failures_are_silent_and_stale_tokens_are_ignored() {
+        let (mut controller, events) = test_controller();
+        controller.queue = PlaybackQueue::new(vec![1, 2]);
+        controller.queue.start();
+        controller.load_generation = 1;
+        controller.state = PlaybackState::Paused;
+
+        let target = controller.prefetch_target(2);
+        let token = controller.prefetch.start(target, 1, 3);
+        for progress in [
+            PrefetchProgress::Url {
+                token,
+                result: Err(ServiceError::Request("offline".to_string())),
+            },
+            PrefetchProgress::Detail {
+                token,
+                result: Err(ServiceError::Request("offline".to_string())),
+            },
+            PrefetchProgress::Lyric {
+                token,
+                result: Err(ServiceError::Request("offline".to_string())),
+            },
+        ] {
+            controller.prefetch_tx.send(progress).unwrap();
+        }
+        controller.poll_load().unwrap();
+
+        let emitted = drain_events(&events);
+        assert!(emitted.is_empty(), "预取失败不能向 UI 报错：{emitted:?}");
+        assert!(controller.detail_cache.is_empty());
+        let now = Instant::now();
+        assert!(controller.prefetch.take_url(target, now).is_none());
+        assert!(controller.prefetch.take_lyric(target, now).is_none());
+
+        // 三个结果返回后 active 已清空；旧 token 的迟到成功结果必须被丢弃。
+        controller
+            .prefetch_tx
+            .send(PrefetchProgress::Url {
+                token,
+                result: Ok(source("https://example.invalid/late.mp3", false)),
+            })
+            .unwrap();
+        controller.poll_load().unwrap();
+        assert!(controller.prefetch.take_url(target, now).is_none());
+        assert!(drain_events(&events).is_empty());
+    }
+
+    #[tokio::test]
+    async fn queue_change_and_context_change_drop_prefetched_results() {
+        let (mut controller, events) = test_controller();
+        controller.queue = PlaybackQueue::new(vec![1, 2]);
+        controller.queue.start();
+        controller.load_generation = 1;
+        controller.state = PlaybackState::Paused;
+        controller.poll_load().unwrap();
+
+        let target = controller.prefetch_target(2);
+        let token = controller.prefetch.start(target, 1, 3);
+        let now = Instant::now();
+        controller
+            .prefetch
+            .store_url(token, source("https://example.invalid/2.mp3", false), now);
+
+        controller
+            .handle(PlayerControllerCommand::SetRepeat {
+                mode: RepeatMode::One,
+            })
+            .await
+            .unwrap();
+        assert!(controller.prefetch.take_url(target, now).is_none());
+        let _ = drain_events(&events);
+
+        controller
+            .handle(PlayerControllerCommand::SetRepeat {
+                mode: RepeatMode::All,
+            })
+            .await
+            .unwrap();
+        controller.poll_load().unwrap();
+        let _ = drain_events(&events);
+        let target = controller.prefetch_target(2);
+        let token = controller.prefetch.start(target, 1, 3);
+        controller
+            .prefetch
+            .store_url(token, source("https://example.invalid/2-again.mp3", false), now);
+
+        controller.service.set_audio_quality(AudioQuality::Lossless);
+        controller.poll_load().unwrap();
+        assert!(controller.prefetch.take_url(target, now).is_none());
+        assert!(drain_events(&events).is_empty());
+    }
+
 }
