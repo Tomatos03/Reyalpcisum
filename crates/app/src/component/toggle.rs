@@ -73,7 +73,7 @@ pub(crate) fn toggle_with(
     id: &'static str,
     label: &str,
     checked: bool,
-    apply: fn(bool),
+    apply: impl Fn(bool, &mut AppShell) + 'static,
 ) -> Switch {
     let view = cx.entity().downgrade();
     let t = transition(
@@ -108,9 +108,11 @@ pub(crate) fn toggle_with(
         .active(|style| style.opacity(0.92))
         .accessibility_label(label.to_string())
         .on_change(move |next, _, _, cx| {
-            apply(next);
             if let Some(view) = view.upgrade() {
-                view.update(cx, |_, cx| cx.notify());
+                view.update(cx, |this, cx| {
+                    apply(next, this);
+                    cx.notify();
+                });
             }
         })
 }

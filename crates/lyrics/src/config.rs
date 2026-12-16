@@ -401,17 +401,43 @@ pub fn set_active_color(rgba: (u8, u8, u8, u8)) {
     save();
 }
 
+/// 设置页可修改的完整桌面歌词外观快照。
+///
+/// OSD 位置/锁定/校准等运行时状态不在其中，由 service 进程私有维护。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LyricsAppearance {
+    pub theme: u8,
+    pub opacity: u8,
+    pub base: (u8, u8, u8, u8),
+    pub active: (u8, u8, u8, u8),
+    pub display_mode: u8,
+    pub two_line_style: u8,
+    pub font_size: u8,
+    pub transparent_guide: bool,
+    pub transparent_guide_color: u8,
+}
+
 /// 一次性应用设置页快照。
 ///
 /// 拆分进程后 UI 是唯一的外观写端，service 收到整份快照后只落盘一次；
 /// 拖动透明度滑块时避免每帧多次重写配置文件。
 /// OSD 位置/锁定/校准等运行时状态仍由 service 私有，不在此快照内。
-pub fn apply_appearance(theme: u8, opacity: u8, base: (u8, u8, u8, u8), active: (u8, u8, u8, u8)) {
+pub fn apply_appearance(appearance: LyricsAppearance) {
     ensure_init();
-    THEME.store(theme.min(2), Ordering::Release);
-    OPACITY.store(opacity.min(100), Ordering::Release);
-    BASE_RGBA.store(pack_rgba(base), Ordering::Release);
-    ACTIVE_RGBA.store(pack_rgba(active), Ordering::Release);
+    THEME.store(appearance.theme.min(2), Ordering::Release);
+    OPACITY.store(appearance.opacity.min(100), Ordering::Release);
+    BASE_RGBA.store(pack_rgba(appearance.base), Ordering::Release);
+    ACTIVE_RGBA.store(pack_rgba(appearance.active), Ordering::Release);
+    DISPLAY_MODE.store(appearance.display_mode.min(1), Ordering::Release);
+    TWO_LINE_STYLE.store(appearance.two_line_style.min(1), Ordering::Release);
+    FONT_SIZE.store(appearance.font_size.clamp(16, 48), Ordering::Release);
+    TRANSPARENT_GUIDE.store(appearance.transparent_guide, Ordering::Release);
+    TRANSPARENT_GUIDE_COLOR.store(
+        appearance
+            .transparent_guide_color
+            .min(GUIDE_COLOR_WHITE),
+        Ordering::Release,
+    );
     save();
 }
 pub fn offset_ms() -> i32 {
@@ -611,6 +637,7 @@ mod tests {
 
     #[test]
     fn explicit_theme_overrides_system() {
+        let _lock = display_mode_test_lock();
         set_system_dark(true);
         set_theme(1);
         assert!(!resolved_dark(), "light 应覆盖系统暗色");
@@ -730,6 +757,7 @@ mod tests {
 
     #[test]
     fn transparent_guide_defaults_on_and_toggles() {
+        let _lock = display_mode_test_lock();
         assert!(parse_transparency("").guide(), "无配置时默认开启虚线辅助");
 
         let original = transparent_guide();
@@ -754,6 +782,7 @@ mod tests {
 
     #[test]
     fn guide_color_defaults_white_and_clamps() {
+        let _lock = display_mode_test_lock();
         let original = transparent_guide_color();
 
         assert_eq!(guide_rgb_for(GUIDE_COLOR_GRAY_BLACK), GUIDE_RGB_GRAY_BLACK);
@@ -809,5 +838,80 @@ mod tests {
 
         set_base_color(base);
         set_active_color(active);
+    }
+
+    #[test]
+    fn apply_appearance_writes_all_fields_and_clamps() {
+        let _lock = display_mode_test_lock();
+        let _color_lock = color_test_lock();
+        let original = LyricsAppearance {
+            theme: theme(),
+            opacity: opacity(),
+            base: base_color(),
+            active: active_color(),
+            display_mode: display_mode(),
+            two_line_style: two_line_style(),
+            font_size: font_size() as u8,
+            transparent_guide: transparent_guide(),
+            transparent_guide_color: transparent_guide_color(),
+        };
+
+        apply_appearance(LyricsAppearance {
+            theme: 9,
+            opacity: 255,
+            base: (0x12, 0x34, 0x56, 0x78),
+            active: (0x9A, 0xBC, 0xDE, 0x01),
+            display_mode: 9,
+            two_line_style: 9,
+            font_size: 1,
+            transparent_guide: false,
+            transparent_guide_color: 255,
+        });
+        assert_eq!(theme(), 2);
+        assert_eq!(opacity(), 100);
+        assert_eq!(base_color(), (0x12, 0x34, 0x56, 0x78));
+        assert_eq!(active_color(), (0x9A, 0xBC, 0xDE, 0x01));
+        assert_eq!(display_mode(), 1);
+        assert_eq!(two_line_style(), 1);
+        assert_eq!(font_size(), 16.0);
+        assert!(!transparent_guide());
+        assert_eq!(transparent_guide_color(), GUIDE_COLOR_WHITE);
+
+        apply_appearance(LyricsAppearance {
+            theme: 0,
+            opacity: 0,
+            base: DEFAULT_BASE_RGBA,
+            active: DEFAULT_ACTIVE_RGBA,
+            display_mode: 0,
+            two_line_style: 0,
+            font_size: 255,
+            transparent_guide: true,
+            transparent_guide_color: 0,
+        });
+        assert_eq!(theme(), 0);
+        assert_eq!(opacity(), 0);
+        assert_eq!(base_color(), DEFAULT_BASE_RGBA);
+        assert_eq!(active_color(), DEFAULT_ACTIVE_RGBA);
+        assert_eq!(display_mode(), 0);
+        assert_eq!(two_line_style(), 0);
+        assert_eq!(font_size(), 48.0);
+        assert!(transparent_guide());
+        assert_eq!(transparent_guide_color(), GUIDE_COLOR_GRAY_BLACK);
+
+        let before_restore = revision();
+        apply_appearance(original);
+        assert_eq!(theme(), original.theme);
+        assert_eq!(opacity(), original.opacity);
+        assert_eq!(base_color(), original.base);
+        assert_eq!(active_color(), original.active);
+        assert_eq!(display_mode(), original.display_mode);
+        assert_eq!(two_line_style(), original.two_line_style);
+        assert_eq!(font_size(), original.font_size as f32);
+        assert_eq!(transparent_guide(), original.transparent_guide);
+        assert_eq!(
+            transparent_guide_color(),
+            original.transparent_guide_color
+        );
+        assert_ne!(revision(), before_restore, "apply_appearance 应递增 revision");
     }
 }

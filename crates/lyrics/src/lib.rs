@@ -369,8 +369,8 @@ pub fn set_theme(value: u8) {
 }
 
 /// 一次性应用 UI 进程送来的外观快照，并立即重绘已开启的 OSD。
-pub fn apply_appearance(theme: u8, opacity: u8, base: (u8, u8, u8, u8), active: (u8, u8, u8, u8)) {
-    config::apply_appearance(theme, opacity, base, active);
+pub fn apply_appearance(appearance: LyricsAppearance) {
+    config::apply_appearance(appearance);
     if let Ok(slot) = OSD.lock() {
         if let Some(osd) = slot.as_ref() {
             osd.send(OsdCommand::RefreshTheme);

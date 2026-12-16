@@ -99,7 +99,10 @@ pub(super) fn appearance_rows(
         "lyrics-transparent-guide",
         &t!("lyrics.transparent_guide"),
         lyrics::transparent_guide(),
-        lyrics::set_transparent_guide,
+        |next, this| {
+            lyrics::set_transparent_guide(next);
+            this.host.sync_lyrics_config();
+        },
     )
     .into_any_element();
 
@@ -218,8 +221,9 @@ fn choices(
                 .radius(m::radius_sm().as_f32())
                 .text_size(11.0)
                 .primary(selected == value)
-                .on_click(cx.listener(move |_, _, _, cx| {
+                .on_click(cx.listener(move |this, _, _, cx| {
                     apply(value);
+                    this.host.sync_lyrics_config();
                     cx.notify();
                 })),
         );
@@ -244,8 +248,9 @@ fn stepper(
         IconName::Minus,
         t!("common.decrease"),
     )
-    .on_click(cx.listener(move |_, _, _, cx| {
+    .on_click(cx.listener(move |this, _, _, cx| {
         apply((value - step).max(min));
+        this.host.sync_lyrics_config();
         cx.notify();
     }));
     let inc = icon_button(
@@ -255,8 +260,9 @@ fn stepper(
         IconName::Plus,
         t!("common.increase"),
     )
-    .on_click(cx.listener(move |_, _, _, cx| {
+    .on_click(cx.listener(move |this, _, _, cx| {
         apply((value + step).min(max));
+        this.host.sync_lyrics_config();
         cx.notify();
     }));
     h_flex()
@@ -365,8 +371,9 @@ fn guide_colors(cx: &mut Context<AppShell>) -> AnyElement {
             selected,
             (r, g, b),
             Some(t!(label_key).to_string().into()),
-            cx.listener(move |_, _, _, cx| {
+            cx.listener(move |this, _, _, cx| {
                 lyrics::set_transparent_guide_color(value);
+                this.host.sync_lyrics_config();
                 cx.notify();
             }),
         ));

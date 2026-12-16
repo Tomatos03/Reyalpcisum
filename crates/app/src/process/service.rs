@@ -259,20 +259,27 @@ fn spawn_control_task(
                 }
                 UiCommand::SetLyricsConfig(config) => {
                     reyalpcisum_desktop_lyrics::apply_appearance(
-                        config.theme,
-                        config.opacity,
-                        (
-                            config.base[0],
-                            config.base[1],
-                            config.base[2],
-                            config.base[3],
-                        ),
-                        (
-                            config.active[0],
-                            config.active[1],
-                            config.active[2],
-                            config.active[3],
-                        ),
+                        reyalpcisum_desktop_lyrics::LyricsAppearance {
+                            theme: config.theme,
+                            opacity: config.opacity,
+                            base: (
+                                config.base[0],
+                                config.base[1],
+                                config.base[2],
+                                config.base[3],
+                            ),
+                            active: (
+                                config.active[0],
+                                config.active[1],
+                                config.active[2],
+                                config.active[3],
+                            ),
+                            display_mode: config.display_mode,
+                            two_line_style: config.two_line_style,
+                            font_size: config.font_size,
+                            transparent_guide: config.transparent_guide,
+                            transparent_guide_color: config.transparent_guide_color,
+                        },
                     );
                 }
                 UiCommand::SyncSession => sync_session(&host),

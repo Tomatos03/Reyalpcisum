@@ -433,6 +433,11 @@ impl AppHost {
             opacity: reyalpcisum_desktop_lyrics::opacity(),
             base: rgba(reyalpcisum_desktop_lyrics::base_color()),
             active: rgba(reyalpcisum_desktop_lyrics::active_color()),
+            display_mode: reyalpcisum_desktop_lyrics::display_mode(),
+            two_line_style: reyalpcisum_desktop_lyrics::two_line_style(),
+            font_size: reyalpcisum_desktop_lyrics::font_size() as u8,
+            transparent_guide: reyalpcisum_desktop_lyrics::transparent_guide(),
+            transparent_guide_color: reyalpcisum_desktop_lyrics::transparent_guide_color(),
         }));
     }
 

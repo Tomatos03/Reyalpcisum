@@ -50,6 +50,11 @@ pub(crate) struct LyricsConfigIpc {
     pub opacity: u8,
     pub base: [u8; 4],
     pub active: [u8; 4],
+    pub display_mode: u8,
+    pub two_line_style: u8,
+    pub font_size: u8,
+    pub transparent_guide: bool,
+    pub transparent_guide_color: u8,
 }
 
 /// 当前播放状态的完整投影；`revision` 用于 UI 丢弃重复快照。
@@ -109,6 +114,11 @@ mod tests {
             opacity: 40,
             base: [0xFF, 0xFF, 0xFF, 0xFF],
             active: [0x00, 0x71, 0xE3, 0xFF],
+            display_mode: 1,
+            two_line_style: 1,
+            font_size: 32,
+            transparent_guide: false,
+            transparent_guide_color: 0,
         };
         let bytes = serde_json::to_vec(&UiCommand::SetLyricsConfig(config)).unwrap();
         let decoded: UiCommand = serde_json::from_slice(&bytes).unwrap();
