@@ -832,9 +832,6 @@ pub(super) struct SettingsPageControls {
 }
 
 /// 设置页跨帧持有的全部交互状态与已应用的偏好。
-///
-/// 只影响“外观与加载偏好”，不参与账号失效；`settings_store.rs` 仍是唯一
-/// 的持久化读写处，这里只保存内存中的当前值。
 pub(super) struct SettingsUiState {
     pub(super) settings: HashMap<&'static str, bool>,
     pub(super) desktop_lyrics_startup: DesktopLyricsStartup,

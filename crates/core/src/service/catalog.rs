@@ -1,7 +1,4 @@
 //! UI 展示所需的服务能力：登录态、用户资料、歌单、专辑、推荐与足迹。
-//!
-//! 沿用 `MusicService` 的客户端与 cookie；设计与 `music.rs` 一样只返回领域类型，
-//! SDK 的 JSON 形状由这里按需解析，不向 UI 泄漏。
 
 use std::future::Future;
 use std::sync::Arc;

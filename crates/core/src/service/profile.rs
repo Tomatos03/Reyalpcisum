@@ -1,6 +1,5 @@
 //! 本地缓存最小用户资料与会话能力标记。
 //!
-//! 只缓存启动展示所需的 UID / 昵称 / 头像，凭据仍在 `cookie.txt`。
 //! 资料失效或退出登录时必须与 cookie 一起清除，避免显示幽灵登录态。
 
 use std::fs::{self, OpenOptions, Permissions};
@@ -29,7 +28,6 @@ impl CachedSession {
     }
 }
 
-/// 会话缓存位置；当前路径为 `<config_home>/<app_id>/session.json`。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProfileStore {
     file: PathBuf,

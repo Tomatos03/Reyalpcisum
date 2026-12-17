@@ -1,6 +1,5 @@
 //! Discover 页：问候、真实曲风场景、Hero 推荐、为你精选与新碟。
 //!
-//! 数据来自 `docs/API.md` 中真实存在的 catalog 接口：
 //! - Hero：登录态 `recommend_songs`，游客态 `personalized_newsong`
 //! - 场景：`style_list` / `style_song` / `style_playlist`
 //! - 为你精选：`personalized` 首屏，换一批走 `top_playlist_highquality`

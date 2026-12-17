@@ -74,7 +74,6 @@ refresh_caches() {
 }
 
 remove_installed_files() {
-    # reyalpcisum.desktop 是 D-Bus 单实例改造前的旧入口，顺手清理。
     rm -f "$BIN_DIR/reyalpcisum" \
           "$APPLICATIONS_DIR/$DESKTOP_ID.desktop" \
           "$APPLICATIONS_DIR/reyalpcisum.desktop" \

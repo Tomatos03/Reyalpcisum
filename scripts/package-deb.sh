@@ -1,8 +1,5 @@
 #!/bin/sh
 # 从 target/release/reyalpcisum 直接打包 amd64 .deb。
-#
-# 不依赖 cargo-deb / dpkg-buildpackage：安装布局与 install.sh 的 --system
-# 分支保持一致，只是额外带上 DEBIAN/control 与维护脚本。
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)

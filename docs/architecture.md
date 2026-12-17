@@ -91,7 +91,7 @@ IPC 协议版本为 5，单帧上限 8 MiB。socket 目录权限 `0700`、socket
 - 登录支持二维码、手机号与邮箱；cookie 写入 XDG 配置目录的 `cookie.txt`，最小用户资料写入 `session.json`。启动时先展示缓存，再异步校验。
 - 二维码状态机与账号登录切换用 revision 阻止旧异步任务回写 UI。
 
-更细的接口与状态机说明见 [api-flows.md](api-flows.md)，网易云 SDK 接口见 [API.md](API.md)。
+更细的接口与状态机说明见 [flows.md](flows.md)，网易云 SDK 接口见 [api.md](api.md)。
 
 ## 桌面集成
 

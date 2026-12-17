@@ -1,10 +1,10 @@
-# 构建与测试
+# Build and Test
 
-## 环境
+## Environment
 
-Linux（Wayland 或 X11）、Rust stable、Vulkan 或 OpenGL、PulseAudio/PipeWire。桌面歌词需要 X11/XWayland。
+Linux (Wayland or X11), Rust stable, Vulkan or OpenGL, PulseAudio/PipeWire. Desktop lyrics require X11/XWayland.
 
-Debian / Ubuntu 构建依赖：
+Debian / Ubuntu build dependencies:
 
 ```sh
 sudo apt install build-essential clang pkg-config libssl-dev libfontconfig-dev \
@@ -13,31 +13,31 @@ sudo apt install build-essential clang pkg-config libssl-dev libfontconfig-dev \
   libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
 ```
 
-运行时 GStreamer 插件：
+Runtime GStreamer plugins:
 
 ```sh
 sudo apt install gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
   gstreamer1.0-libav gstreamer1.0-plugins-bad
 ```
 
-## 常用命令
+## Common Commands
 
 ```sh
 cargo check --workspace
 cargo test --workspace
-cargo test -p reyalpcisum-core <test_name>   # 单个测试
-cargo run -p reyalpcisum-app                 # 开发构建
-cargo run -p reyalpcisum-app --release       # release 构建
+cargo test -p reyalpcisum-core <test_name>   # single test
+cargo run -p reyalpcisum-app                 # dev build
+cargo run -p reyalpcisum-app --release       # release build
 cargo build --release -p reyalpcisum-app
 ```
 
-- 首次构建会编译 GPUI 与 GStreamer 绑定，耗时明显长于普通 Rust 项目。
-- 改视图后优先用 `cargo check --workspace`，比完整构建快。
-- release 构建使用 fat LTO、`codegen-units = 1`、`strip = true`，链接阶段很慢，这是预期行为。
+- The first build compiles GPUI and GStreamer bindings, so it takes noticeably longer than a typical Rust project.
+- After view changes, prefer `cargo check --workspace`; it is faster than a full build.
+- Release builds use fat LTO, `codegen-units = 1`, and `strip = true`, so a slow link stage is expected.
 
-## GStreamer 检查
+## GStreamer Checks
 
-播放或 MV 失败时先确认插件可用：
+If playback or MV fails, first verify the plugins are available:
 
 ```sh
 gst-inspect-1.0 playbin

@@ -1,9 +1,5 @@
 //! 窗口圆角：内容层逐角圆角 + Root 表面透明。
 //!
-//! 做法参考 `mditor/crates/app/src/base/window_rounding.rs`。GPUI 的
-//! `ContentMask` 只支持矩形，因此圆角必须应用在根视图上；窗口背景设为
-//! Transparent、装饰设为 Client，圆角外才能透出桌面。
-//!
 //! 外框圆角直接由 `Theme::window_radius` 驱动（Theme 已在 `theme::apply_mode`
 //! 写入）；仅 1px 外边框宽度上游仍不可配置，由本地 vendor patch 提供
 //! `set_window_border_size` 关闭。

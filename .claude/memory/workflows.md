@@ -1,38 +1,48 @@
-# 工作流
+# Workflows
 
-## 安装与卸载
+## Install and Uninstall
 
 ```sh
-./install.sh                 # 构建 release，安装到 ~/.local
-./install.sh --no-build      # 使用已有 target/release/reyalpcisum
-sudo ./install.sh --system   # 安装到 /usr/local 与 /usr/share
+./install.sh                 # build release and install to ~/.local
+./install.sh --no-build      # use existing target/release/reyalpcisum
+sudo ./install.sh --system   # install to /usr/local and /usr/share
 ./install.sh --uninstall
 sudo ./install.sh --system --uninstall
 ```
 
-安装内容：二进制、`.desktop`、D-Bus service、hicolor 图标。桌面项与 D-Bus service 的 ID 都是 `io.github.Tomatos03.Reyalpcisum`。
+Installed items: binary, `.desktop` file, D-Bus service, and hicolor icons. Both the desktop entry and the D-Bus service use the ID `io.github.Tomatos03.Reyalpcisum`.
 
-## 第三方许可证
+## Release and Packaging
+
+- `.github/workflows/release.yml` triggers on pushing a `v*` tag. It first checks that the tag matches `[workspace.package] version` in `Cargo.toml`, then builds the release, packages a `.deb` with `./scripts/package-deb.sh "$VERSION"` into `target/deb/`, and publishes it to GitHub Releases.
+- Local packaging requires an existing `target/release/reyalpcisum`:
+
+```sh
+./scripts/package-deb.sh              # version read from Cargo.toml
+./scripts/package-deb.sh 0.1.0
+```
+
+## Third-Party Licenses
 
 ```sh
 ./scripts/update-third-party-licenses.sh
 ```
 
-脚本实际执行：
+The script actually runs:
 
 ```sh
 cargo about generate --workspace --offline about.hbs --output-file THIRD_PARTY_LICENSES.html
 ```
 
-- 需要已安装 `cargo-about`。
-- 新增依赖后，如果许可证不在 `about.toml` 的 `accepted` 列表，先补列表再生成。
-- 生成后同步更新 `THIRD_PARTY_NOTICES.md` 中的人工说明。
+- Requires `cargo-about` to be installed.
+- After adding a dependency, if its license is not in `about.toml`'s `accepted` list, add it before generating.
+- After generating, update the manual notes in `THIRD_PARTY_NOTICES.md`.
 
-## 图标
+## Icons
 
-`install.sh` 发现缺少固定尺寸 PNG 时，会调用 `assets/render-icon-sizes.py` 生成 48/64/128 尺寸。
+When `install.sh` finds fixed-size PNGs missing, it invokes `assets/render-icon-sizes.py` to generate 48/64/128 sizes.
 
-## 调试
+## Debugging
 
 ```sh
 REYALPCISUM_PERF=1 cargo run -p reyalpcisum-app --release
@@ -40,7 +50,7 @@ GPUI_WGPU_BACKENDS=vulkan cargo run -p reyalpcisum-app --release
 REYALPCISUM_TRACE_WGPU=1 cargo run -p reyalpcisum-app --release
 ```
 
-- `REYALPCISUM_PERF=1`：UI 每秒、service 每 5 秒打印 `rss/anon/file/threads`。
-- `GPUI_WGPU_BACKENDS` 可取 `auto`、`vulkan`、`gl`；默认优先硬件 Vulkan，失败回退硬件 GL，最后才允许软件 adapter。
-- `REYALPCISUM_TRACE_WGPU=1`：打印最终选择的后端与尝试失败的候选。
-- 内存观测：`grep -E 'Rss|Anonymous|Private' /proc/<pid>/smaps_rollup`。
+- `REYALPCISUM_PERF=1`: UI prints `rss/anon/file/threads` every second; service every 5 seconds.
+- `GPUI_WGPU_BACKENDS` accepts `auto`, `vulkan`, `gl`; default prefers hardware Vulkan, falls back to hardware GL, and only then allows a software adapter.
+- `REYALPCISUM_TRACE_WGPU=1`: prints the finally selected backend and failed candidates.
+- Memory observation: `grep -E 'Rss|Anonymous|Private' /proc/<pid>/smaps_rollup`.
