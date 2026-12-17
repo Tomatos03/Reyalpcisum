@@ -15,9 +15,9 @@ use gpui::prelude::FluentBuilder as _;
 use std::time::Duration;
 
 use gpui::{
-    div, img, AnyElement, BoxShadow, Context, Focusable as _, FontWeight, InteractiveElement as _,
-    IntoElement, MouseButton, ObjectFit, ParentElement as _, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, Window,
+    div, img, AnyElement, BoxShadow, Context, Focusable as _, Font, FontWeight,
+    InteractiveElement as _, IntoElement, MouseButton, ObjectFit, ParentElement as _, Pixels,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, TextRun, Window,
 };
 
 use super::metrics as m;
@@ -26,6 +26,9 @@ use super::state::View;
 use super::window_rounding;
 use super::AppShell;
 use gpui::px;
+
+/// 标题栏用户名最大显示宽度；超出时截断并通过 tooltip 展示完整名称。
+const USER_NAME_MAX_WIDTH: f32 = 120.0;
 
 impl AppShell {
     pub(super) fn render_titlebar(
@@ -254,6 +257,17 @@ impl AppShell {
                 .into_any_element()
         };
 
+        let show_user_name = layout.titlebar_height > 50.0;
+        let name_max_width = px(USER_NAME_MAX_WIDTH);
+        let name_truncated = show_user_name
+            && text_width(
+                &user_name,
+                m::text_px(11.0),
+                FontWeight(650.0),
+                window,
+                cx,
+            ) > name_max_width;
+
         let user_button = div()
             .id("titlebar-user")
             .h(px(46.0))
@@ -273,15 +287,29 @@ impl AppShell {
             .on_hover(move |hovered, _, cx| set_hovered(cx, "titlebar-user", *hovered))
             .active(|style| style.bg(m::active_black()))
             .child(titlebar_avatar)
-            .when(layout.titlebar_height > 50.0, |el| {
+            .when(show_user_name, |el| {
+                let tooltip_name = user_name.clone();
                 el.child(
-                    div().v_flex().flex_shrink_0().text_left().child(
-                        div()
-                            .text_size(m::text_px(11.0))
-                            .line_height(m::line_px(11.0))
-                            .font_weight(FontWeight(650.0))
-                            .child(user_name.clone()),
-                    ),
+                    div()
+                        .id("titlebar-user-name")
+                        .min_w_0()
+                        .max_w(name_max_width)
+                        .flex_shrink_0()
+                        .text_left()
+                        .when(name_truncated, move |el| {
+                            el.tooltip(move |window, cx| {
+                                Tooltip::new(tooltip_name.clone()).build(window, cx)
+                            })
+                        })
+                        .child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .text_size(m::text_px(11.0))
+                                .line_height(m::line_px(11.0))
+                                .font_weight(FontWeight(650.0))
+                                .child(user_name.clone()),
+                        ),
                 )
             })
             .child(
@@ -294,8 +322,6 @@ impl AppShell {
                     .justify_center()
                     .flex_shrink_0()
                     .rounded(m::radius_sm())
-                    // 参考稿 `.user-chevron` 的 2px 左间距；用负 margin 抵消通用 gap。
-                    .when(layout.titlebar_height > 50.0, |el| el.ml(px(-6.0)))
                     .bg(user_bg)
                     .on_hover(move |hovered, _, cx| set_hovered(cx, "titlebar-user", *hovered))
                     .active(|style| style.bg(m::active_black()))
@@ -693,4 +719,31 @@ impl AppShell {
 
         user_menu
     }
+}
+
+/// 按当前窗口字体实测文字宽度，用于判断用户名是否超出显示上限。
+fn text_width(
+    text: &str,
+    font_size: Pixels,
+    weight: FontWeight,
+    window: &Window,
+    cx: &Context<AppShell>,
+) -> Pixels {
+    let style = window.text_style();
+    let run = TextRun {
+        len: text.len(),
+        font: Font {
+            family: style.font_family,
+            features: style.font_features,
+            fallbacks: style.font_fallbacks,
+            weight,
+            style: style.font_style,
+        },
+        color: cx.theme().foreground,
+        ..Default::default()
+    };
+    window
+        .text_system()
+        .layout_line(text, font_size, &[run], None)
+        .width
 }
