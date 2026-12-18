@@ -134,15 +134,8 @@ pub(crate) fn virtual_album_grid_from(
         CoverTextLayout::album(),
         move |this, album, card_width, _window, cx| {
             let playing = this.is_collection_playing(CollectionKind::Album, album.id, cx);
-            content_album_card(
-                cx,
-                &this.images,
-                album,
-                id_prefix,
-                card_width,
-                playing,
-            )
-            .into_any_element()
+            content_album_card(cx, &this.images, album, id_prefix, card_width, playing)
+                .into_any_element()
         },
     )
 }

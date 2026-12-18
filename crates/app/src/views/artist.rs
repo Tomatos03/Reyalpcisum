@@ -724,10 +724,11 @@ impl AppShell {
         let service = self.service.clone();
         let view = cx.entity().downgrade();
         self.tasks.artist_detail_task = cx.spawn(async move |_, cx| {
-            let result = offload_request(async move {
-                service.artist_detail(&ArtistRequest::new(id)).await
-            })
-            .await;
+            let result =
+                offload_request(
+                    async move { service.artist_detail(&ArtistRequest::new(id)).await },
+                )
+                .await;
             let _ = view.update(cx, |this, cx| {
                 if this.artist.revision != revision
                     || this.detail_cache.generation() != cache_generation

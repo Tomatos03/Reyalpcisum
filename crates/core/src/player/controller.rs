@@ -35,15 +35,18 @@ pub enum PlayerControllerCommand {
     PlayQueue {
         song_ids: Vec<u64>,
     },
-    /// 替换队列并从指定歌曲开始播放，便于 UI 从搜索结果中部启动。
+    /// 用完整歌曲列表替换队列，并从指定歌曲开始播放。
+    ///
+    /// 列表顺序始终保留；`shuffle` 为真时生成洗牌顺序并把起点放到首位。
+    /// `repeat` 为 `Some` 时在同一命令中更新循环模式，`None` 时保留原模式。
     /// `start_source` 是 UI 已解析的播放地址与试听标记，传入后不再重复请求。
-    /// `shuffle` 为真时保留全部歌曲并洗牌，`start_song_id` 作为播放顺序第一首。
     PlayQueueAt {
         song_ids: Vec<u64>,
         start_song_id: u64,
         start_source: Option<ResolvedSongUrl>,
         start_track: Option<TrackInfo>,
         shuffle: bool,
+        repeat: Option<RepeatMode>,
     },
     /// 播放指定歌曲 ID。
     PlaySong {
@@ -53,7 +56,7 @@ pub enum PlayerControllerCommand {
     Enqueue {
         song_ids: Vec<u64>,
     },
-    /// 从当前队列的实际播放顺序中截掉指定歌曲之前的项并立即播放该曲。
+    /// 跳到当前队列实际播放顺序中的指定歌曲；保留完整队列与随机模式。
     JumpTo {
         song_id: u64,
         start_source: Option<ResolvedSongUrl>,
@@ -517,9 +520,14 @@ impl<E: PlayerEngine> PlayerController<E> {
                 start_source,
                 start_track,
                 shuffle,
+                repeat,
             } => {
                 let was_shuffled = self.queue.is_shuffled();
                 self.queue.replace_songs(song_ids);
+                if let Some(mode) = repeat {
+                    self.queue.set_repeat(mode);
+                    self.emit(PlayerControllerEvent::RepeatModeChanged { mode })?;
+                }
                 if shuffle {
                     // 随机开启时保留整张列表，只把起点提到播放顺序最前。
                     let order = shuffled_order_starting_with(
@@ -528,11 +536,9 @@ impl<E: PlayerEngine> PlayerController<E> {
                         start_song_id,
                     );
                     self.queue.enable_shuffle(order);
-                    self.queue.start_at(start_song_id);
-                } else if self.queue.truncate_from(start_song_id).is_none() {
-                    // 即使调用方传入了点击曲之前的项，也在控制器侧截掉。
-                    self.queue.start();
                 }
+                // 非随机与随机都保留完整列表；起点缺失时由 start_at 回退到第一首。
+                self.queue.start_at(start_song_id);
                 if shuffle != was_shuffled {
                     self.emit(PlayerControllerEvent::ShuffleChanged { enabled: shuffle })?;
                 }
@@ -563,14 +569,10 @@ impl<E: PlayerEngine> PlayerController<E> {
                 start_source,
                 start_track,
             } => {
-                let was_shuffled = self.queue.is_shuffled();
-                if self.queue.truncate_from(song_id).is_none() {
+                if !self.queue.play_order().contains(&song_id) {
                     return Ok(());
                 }
-                if was_shuffled {
-                    self.emit(PlayerControllerEvent::ShuffleChanged { enabled: false })?;
-                }
-                self.emit_queue_changed()?;
+                self.queue.start_at(song_id);
                 self.begin_load(start_source, start_track)?;
             }
             PlayerControllerCommand::ReorderQueue { song_ids } => {
@@ -585,18 +587,21 @@ impl<E: PlayerEngine> PlayerController<E> {
                 self.refresh_prefetch_after_queue_change(previous_next);
             }
             PlayerControllerCommand::Next => {
-                if self.queue.next().is_some() {
+                if self.queue.repeat() == RepeatMode::One && self.queue.current().is_some() {
+                    self.restart_current()?;
+                } else if self.queue.next().is_some() {
                     self.begin_load(None, None)?;
                 } else {
                     self.emit(PlayerControllerEvent::EndOfQueue {
                         reason: EndOfQueueReason::ManualNext,
                     })?;
-                    self.emit_command_state(PlaybackState::Ended)?;
                 }
             }
             PlayerControllerCommand::Previous => {
-                // 无论播放进度或是否暂停，点击上一首都直接切到上一首。
-                if self.queue.previous().is_some() {
+                // 单曲循环重播当前曲；其余模式直接切到上一首。
+                if self.queue.repeat() == RepeatMode::One && self.queue.current().is_some() {
+                    self.restart_current()?;
+                } else if self.queue.previous().is_some() {
                     self.begin_load(None, None)?;
                 } else {
                     self.emit(PlayerControllerEvent::EndOfQueue {
@@ -1367,6 +1372,37 @@ impl<E: PlayerEngine> PlayerController<E> {
         }
     }
 
+    /// 单曲循环下手动上一首/下一首：把当前曲拉回起点并继续播放。
+    fn restart_current(&mut self) -> Result<(), ControllerError> {
+        if self.queue.current().is_none() {
+            return Ok(());
+        }
+        let can_seek = self.url_ready
+            && matches!(
+                self.state,
+                PlaybackState::Playing | PlaybackState::Paused | PlaybackState::Ended
+            );
+        if !can_seek {
+            return self.begin_load(None, None);
+        }
+        if self
+            .player
+            .handle(&PlayerCommand::Seek {
+                position: Duration::ZERO,
+            })
+            .is_err()
+        {
+            return self.begin_load(None, None);
+        }
+        self.last_position = None;
+        self.emit_position(Duration::ZERO)?;
+        if !matches!(self.state, PlaybackState::Playing) {
+            self.player.handle(&PlayerCommand::Play)?;
+            self.emit_command_state(PlaybackState::Playing)?;
+        }
+        Ok(())
+    }
+
     fn toggle_play_pause(&mut self) -> Result<(), ControllerError> {
         match next_toggle_state(&self.state, self.queue.current().is_some()) {
             Some(PlaybackState::Paused) => self.pause(),
@@ -1621,8 +1657,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn play_queue_at_truncates_before_start_and_reports_order() {
+    async fn play_queue_at_keeps_full_list_starts_at_selected_and_sets_repeat() {
         let (mut controller, events) = test_controller();
+        controller.queue.set_repeat(RepeatMode::One);
 
         controller
             .handle(PlayerControllerCommand::PlayQueueAt {
@@ -1631,13 +1668,37 @@ mod tests {
                 start_source: Some(source("https://example.invalid/3.mp3", false)),
                 start_track: None,
                 shuffle: false,
+                repeat: Some(RepeatMode::All),
             })
             .await
             .unwrap();
 
-        assert_eq!(controller.queue.play_order(), &[3u64, 4]);
+        assert_eq!(controller.queue.song_ids(), &[1u64, 2, 3, 4]);
+        assert_eq!(controller.queue.play_order(), &[1u64, 2, 3, 4]);
         assert_eq!(controller.queue.current(), Some(3));
-        assert_eq!(queue_events(&events), vec![vec![3, 4]]);
+        assert_eq!(controller.queue.repeat(), RepeatMode::All);
+        assert_eq!(next_prefetch_song(&controller.queue), Some(4));
+        controller.queue.start_at(3);
+        assert_eq!(controller.queue.previous(), Some(2));
+        assert_eq!(controller.queue.next(), Some(3));
+        assert_eq!(controller.queue.next(), Some(4));
+        assert_eq!(controller.queue.next(), Some(1));
+        controller.queue.start_at(4);
+        assert_eq!(next_prefetch_song(&controller.queue), Some(1));
+
+        let mut orders = Vec::new();
+        let mut repeats = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            match event {
+                PlayerControllerEvent::QueueChanged { song_ids } => {
+                    orders.push(song_ids.as_ref().clone());
+                }
+                PlayerControllerEvent::RepeatModeChanged { mode } => repeats.push(mode),
+                _ => {}
+            }
+        }
+        assert_eq!(orders, vec![vec![1, 2, 3, 4]]);
+        assert_eq!(repeats, vec![RepeatMode::All]);
     }
 
     #[tokio::test]
@@ -1651,6 +1712,7 @@ mod tests {
                 start_source: None,
                 start_track: None,
                 shuffle: false,
+                repeat: None,
             })
             .await
             .unwrap();
@@ -1671,6 +1733,7 @@ mod tests {
                 start_source: None,
                 start_track: None,
                 shuffle: true,
+                repeat: Some(RepeatMode::All),
             })
             .await
             .unwrap();
@@ -1683,6 +1746,7 @@ mod tests {
         assert_eq!(controller.queue.play_order().first(), Some(&3));
         assert_eq!(controller.queue.current(), Some(3));
         assert!(controller.queue.is_shuffled());
+        assert_eq!(controller.queue.repeat(), RepeatMode::All);
         let (shuffle, orders) = shuffle_and_queue_events(&events);
         assert_eq!(shuffle, vec![true]);
         assert_eq!(orders.len(), 1);
@@ -1704,6 +1768,7 @@ mod tests {
                 start_source: None,
                 start_track: None,
                 shuffle: true,
+                repeat: None,
             })
             .await
             .unwrap();
@@ -1719,7 +1784,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn jump_to_truncates_in_shuffle_order_and_disables_shuffle() {
+    async fn play_queue_at_without_repeat_keeps_existing_mode() {
+        let (mut controller, events) = test_controller();
+        controller.queue.set_repeat(RepeatMode::One);
+
+        controller
+            .handle(PlayerControllerCommand::PlayQueueAt {
+                song_ids: vec![1, 2, 3],
+                start_song_id: 2,
+                start_source: None,
+                start_track: None,
+                shuffle: false,
+                repeat: None,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(controller.queue.play_order(), &[1u64, 2, 3]);
+        assert_eq!(controller.queue.current(), Some(2));
+        assert_eq!(controller.queue.repeat(), RepeatMode::One);
+        assert!(events
+            .try_iter()
+            .all(|event| !matches!(event, PlayerControllerEvent::RepeatModeChanged { .. })));
+    }
+
+    #[tokio::test]
+    async fn jump_to_keeps_full_queue_and_shuffle_order() {
         let (mut controller, events) = test_controller();
         controller.queue = PlaybackQueue::new(vec![1, 2, 3, 4]);
         controller.queue.enable_shuffle(vec![4, 2, 3, 1]);
@@ -1734,12 +1824,12 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(controller.queue.play_order(), &[3u64, 1]);
+        assert_eq!(controller.queue.play_order(), &[4u64, 2, 3, 1]);
         assert_eq!(controller.queue.current(), Some(3));
-        assert!(!controller.queue.is_shuffled());
+        assert!(controller.queue.is_shuffled());
         let (shuffle, orders) = shuffle_and_queue_events(&events);
-        assert_eq!(shuffle, vec![false]);
-        assert_eq!(orders, vec![vec![3, 1]]);
+        assert!(shuffle.is_empty());
+        assert!(orders.is_empty());
     }
 
     #[tokio::test]
@@ -2105,6 +2195,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repeat_one_manual_navigation_restarts_current_and_natural_end_repeats() {
+        let (mut controller, _events, player_events_tx) =
+            controller_with_queue(vec![1, 2, 3], RepeatMode::One);
+        controller.queue.start_at(2);
+        controller.url_ready = true;
+        controller.state = PlaybackState::Playing;
+        controller.last_position = Some(Duration::from_secs(5));
+
+        controller
+            .handle(PlayerControllerCommand::Next)
+            .await
+            .unwrap();
+        assert_eq!(controller.current_song(), Some(2));
+        assert_eq!(controller.state(), &PlaybackState::Playing);
+        assert_eq!(controller.playback_position(), Duration::ZERO);
+        assert_eq!(
+            commands(&controller),
+            vec![PlayerCommand::Seek {
+                position: Duration::ZERO
+            }]
+        );
+
+        controller.state = PlaybackState::Paused;
+        controller.last_position = Some(Duration::from_secs(4));
+        controller
+            .handle(PlayerControllerCommand::Previous)
+            .await
+            .unwrap();
+        assert_eq!(controller.current_song(), Some(2));
+        assert_eq!(controller.state(), &PlaybackState::Playing);
+        assert_eq!(controller.playback_position(), Duration::ZERO);
+        assert_eq!(
+            commands(&controller),
+            vec![
+                PlayerCommand::Seek {
+                    position: Duration::ZERO
+                },
+                PlayerCommand::Seek {
+                    position: Duration::ZERO
+                },
+                PlayerCommand::Play,
+            ]
+        );
+
+        player_events_tx.send(PlayerEvent::EndOfStream).unwrap();
+        controller.poll_events().await.unwrap();
+        assert_eq!(controller.current_song(), Some(2));
+        assert_eq!(controller.queue.current(), Some(2));
+    }
+
+    #[tokio::test]
     async fn pause_only_sends_a_command_while_playing() {
         let (mut controller, events) = test_controller();
         controller.state = PlaybackState::Paused;
@@ -2407,6 +2548,7 @@ mod tests {
                 start_source: Some(source("https://example.invalid/trial.mp3", true)),
                 start_track: None,
                 shuffle: false,
+                repeat: None,
             })
             .await
             .unwrap();
@@ -2461,6 +2603,7 @@ mod tests {
                 start_source: None,
                 start_track: Some(track.clone()),
                 shuffle: false,
+                repeat: None,
             })
             .await
             .unwrap();
@@ -2482,6 +2625,7 @@ mod tests {
                 start_source: Some(source("https://example.invalid/7.mp3", false)),
                 start_track: None,
                 shuffle: false,
+                repeat: None,
             })
             .await
             .unwrap();
@@ -2562,6 +2706,9 @@ mod tests {
         let (mut controller, events, _player_events_tx) =
             controller_with_queue(vec![7, 8], RepeatMode::None);
         controller.queue.start_at(8);
+        controller.url_ready = true;
+        controller.state = PlaybackState::Playing;
+        controller.last_position = Some(Duration::from_secs(5));
 
         controller
             .handle(PlayerControllerCommand::Next)
@@ -2575,6 +2722,37 @@ mod tests {
                 reason: EndOfQueueReason::ManualNext
             }
         )));
+        assert_eq!(controller.current_song(), Some(8));
+        assert_eq!(controller.state(), &PlaybackState::Playing);
+        assert_eq!(controller.playback_position(), Duration::from_secs(5));
+        assert!(commands(&controller).is_empty());
+    }
+
+    #[tokio::test]
+    async fn manual_previous_at_first_song_reports_manual_boundary() {
+        let (mut controller, events, _player_events_tx) =
+            controller_with_queue(vec![7, 8], RepeatMode::None);
+        controller.queue.start_at(7);
+        controller.url_ready = true;
+        controller.state = PlaybackState::Playing;
+        controller.last_position = Some(Duration::from_secs(5));
+
+        controller
+            .handle(PlayerControllerCommand::Previous)
+            .await
+            .unwrap();
+
+        let emitted = drain_events(&events);
+        assert!(emitted.iter().any(|event| matches!(
+            event,
+            PlayerControllerEvent::EndOfQueue {
+                reason: EndOfQueueReason::ManualPrevious
+            }
+        )));
+        assert_eq!(controller.current_song(), Some(7));
+        assert_eq!(controller.state(), &PlaybackState::Playing);
+        assert_eq!(controller.playback_position(), Duration::from_secs(5));
+        assert!(commands(&controller).is_empty());
     }
 
     #[tokio::test]
@@ -3302,6 +3480,7 @@ mod tests {
                 start_source: Some(source("https://example.invalid/1.mp3", false)),
                 start_track: None,
                 shuffle: false,
+                repeat: None,
             })
             .await
             .unwrap();

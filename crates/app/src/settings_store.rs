@@ -107,8 +107,7 @@ impl StoredSettings {
             } else {
                 match key {
                     "desktop-lyrics-on-start" => {
-                        settings.desktop_lyrics_startup =
-                            DesktopLyricsStartup::from_str(value);
+                        settings.desktop_lyrics_startup = DesktopLyricsStartup::from_str(value);
                     }
                     "theme" => settings.theme = theme_from_str(value),
                     "tray-theme" => settings.tray_theme = theme_from_str(value),
@@ -313,8 +312,14 @@ mod tests {
         ] {
             assert_eq!(DesktopLyricsStartup::from_str(mode.as_str()), mode);
         }
-        assert_eq!(DesktopLyricsStartup::from_str("invalid"), DesktopLyricsStartup::Off);
-        assert_eq!(DesktopLyricsStartup::from_str(""), DesktopLyricsStartup::Off);
+        assert_eq!(
+            DesktopLyricsStartup::from_str("invalid"),
+            DesktopLyricsStartup::Off
+        );
+        assert_eq!(
+            DesktopLyricsStartup::from_str(""),
+            DesktopLyricsStartup::Off
+        );
     }
 
     #[test]

@@ -476,7 +476,7 @@ sequenceDiagram
 | `PlayerControllerCommand` | 结果 |
 |---|---|
 | `PlayQueue` / `PlaySong` | 设置队列，解析 URL 与详情，开始播放 |
-| `PlayQueueAt` | 设置队列并从指定歌曲开始播放，供搜索结果中点选使用 |
+| `PlayQueueAt` | 用完整队列替换播放队列并从指定歌曲开始播放；可同时设置循环模式 |
 | `Next` / `Previous` | 改队列游标，重新解析并播放 |
 | `Pause` / `Resume` / `TogglePlayPause` | 控制播放状态 |
 | `Stop` | 停止并回到 `Idle` |
@@ -492,9 +492,9 @@ sequenceDiagram
 | `LyricChanged` | `lyric` 返回后的当前歌曲歌词；切歌时重置 |
 | `PositionChanged` / `DurationChanged` | 控制器轮询 GStreamer query 得到 |
 | `VolumeChanged` | `SetVolume` 命令成功后发出 |
-| `RepeatModeChanged` | `SetRepeat` 命令成功后发出 |
+| `RepeatModeChanged` | `SetRepeat` 或 `PlayQueueAt` 设置循环模式后发出 |
 | `ShuffleChanged` | `Shuffle` / `SetShuffle` 命令成功后发出 |
-| `EndOfQueue` | 队列结束且不可继续；`reason` 区分自然播完与手动边界 |
+| `EndOfQueue` | 队列结束且不可继续；`reason` 区分自然播完与手动边界，手动边界会通知 UI 提示 |
 | `Failed` | 服务错误或播放错误；携带 `PlaybackFailureKind` 供 UI 本地化提示 |
 
 ### 底层命令与事件

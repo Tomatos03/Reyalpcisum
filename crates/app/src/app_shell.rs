@@ -34,9 +34,10 @@ use gpui::{
     WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions,
 };
 use reyalpcisum_core::library::model::{PlaylistMeta, Song};
+use reyalpcisum_core::library::queue::RepeatMode;
 
 use reyalpcisum_core::player::controller::{
-    track_info_from_song, PlayerControllerCommand, PlayerControllerEvent,
+    track_info_from_song, EndOfQueueReason, PlayerControllerCommand, PlayerControllerEvent,
 };
 use reyalpcisum_core::player::model::{PlaybackFailureKind, PlaybackState};
 use reyalpcisum_core::service::catalog::{
@@ -2054,6 +2055,7 @@ impl AppShell {
                             Vec::new(),
                             shuffle,
                             Some(key),
+                            Some(RepeatMode::All),
                             cx,
                         );
                     }
@@ -2075,7 +2077,7 @@ impl AppShell {
         });
     }
 
-    /// 从列表的完整 ID 顺序开始播放；随机开启时保留整张列表，关闭时从点击曲播放到末尾。
+    /// 从列表的完整 ID 顺序开始播放；保留整张列表并自动切换为列表循环。
     fn play_ids_from(
         &mut self,
         ids: Vec<u64>,
@@ -2084,11 +2086,18 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let shuffle = self.shared.read(cx).player().shuffle();
-        self.play_ids_from_with_shuffle(ids, start_song_id, known, shuffle, cx);
+        self.play_ids_from_with_shuffle_and_collection(
+            ids,
+            start_song_id,
+            known,
+            shuffle,
+            None,
+            Some(RepeatMode::All),
+            cx,
+        );
     }
 
-    /// 从列表开始播放的实现：随机开启时队列是全集且起点在队首；
-    /// 随机关闭时只取「点击曲 + 其后所有歌曲」。
+    /// 显式随机播放按钮的入口：保留完整列表与随机顺序，但不覆盖当前循环模式。
     /// 点击曲不在列表中时退回只播放它自己。
     fn play_ids_from_with_shuffle(
         &mut self,
@@ -2104,6 +2113,7 @@ impl AppShell {
             known,
             shuffle,
             None,
+            None,
             cx,
         );
     }
@@ -2117,23 +2127,18 @@ impl AppShell {
         known: Vec<Song>,
         shuffle: bool,
         collection: Option<CollectionIdentity>,
+        repeat: Option<RepeatMode>,
         cx: &mut Context<Self>,
     ) {
         // UI 先本地投影，避免等待 service 回推的一帧内徽标闪回；service 仍是权威来源。
         self.shared.update(cx, |shared, _| {
             shared.set_playing_collection(collection);
         });
-        let song_ids = if shuffle {
-            if ids.contains(&start_song_id) {
-                ids
-            } else {
-                vec![start_song_id]
-            }
+        // 随机与非随机都保留完整列表；随机时由控制器把起点排到播放顺序首位。
+        let song_ids = if ids.contains(&start_song_id) {
+            ids
         } else {
-            match ids.iter().position(|&id| id == start_song_id) {
-                Some(index) => ids[index..].to_vec(),
-                None => vec![start_song_id],
-            }
+            vec![start_song_id]
         };
         self.selected_song_id = Some(start_song_id);
         self.sync_favorite(Some(start_song_id));
@@ -2143,7 +2148,7 @@ impl AppShell {
                 self.queue_songs.insert(song.id(), song);
             }
         }
-        // 队列详情可能补全专辑/封面，队列前缀的行展示缓存必须失效。
+        // 队列详情可能补全专辑/封面，队列行的展示缓存必须失效。
         self.song_row_cache.clear();
         // 新一轮列表播放允许重新尝试上一轮失败的详情请求。
         self.queue_song_attempted
@@ -2165,6 +2170,7 @@ impl AppShell {
             start_source,
             start_track,
             shuffle,
+            repeat,
         };
         if let Some(collection) = collection {
             self.host.play_collection(collection, command);
@@ -2826,6 +2832,7 @@ impl AppShell {
                             start_source: None,
                             start_track: None,
                             shuffle: false,
+                            repeat: None,
                         });
                     }
                     _ => {
@@ -4602,6 +4609,19 @@ impl AppShell {
 
     pub(super) fn show_no_track_hint(&mut self, cx: &mut Context<Self>) {
         self.show_preview_toast(t!("player.select_song_first").to_string(), cx);
+    }
+
+    pub(super) fn show_playback_boundary(
+        &mut self,
+        reason: EndOfQueueReason,
+        cx: &mut Context<Self>,
+    ) {
+        let message = match reason {
+            EndOfQueueReason::ManualNext => t!("player.no_next_track"),
+            EndOfQueueReason::ManualPrevious => t!("player.no_previous_track"),
+            EndOfQueueReason::Finished => return,
+        };
+        self.show_preview_toast(message.to_string(), cx);
     }
 
     /// 共享快照已由播放任务写入；这里同步当前主窗口自己的选择状态与收藏状态。

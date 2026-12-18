@@ -433,9 +433,7 @@ pub fn apply_appearance(appearance: LyricsAppearance) {
     FONT_SIZE.store(appearance.font_size.clamp(16, 48), Ordering::Release);
     TRANSPARENT_GUIDE.store(appearance.transparent_guide, Ordering::Release);
     TRANSPARENT_GUIDE_COLOR.store(
-        appearance
-            .transparent_guide_color
-            .min(GUIDE_COLOR_WHITE),
+        appearance.transparent_guide_color.min(GUIDE_COLOR_WHITE),
         Ordering::Release,
     );
     save();
@@ -908,10 +906,11 @@ mod tests {
         assert_eq!(two_line_style(), original.two_line_style);
         assert_eq!(font_size(), original.font_size as f32);
         assert_eq!(transparent_guide(), original.transparent_guide);
-        assert_eq!(
-            transparent_guide_color(),
-            original.transparent_guide_color
+        assert_eq!(transparent_guide_color(), original.transparent_guide_color);
+        assert_ne!(
+            revision(),
+            before_restore,
+            "apply_appearance 应递增 revision"
         );
-        assert_ne!(revision(), before_restore, "apply_appearance 应递增 revision");
     }
 }

@@ -1,4 +1,4 @@
-//! 播放队列页：展示当前播放的曲目与本次会话中接下来要播放的曲目。
+//! 播放队列页：展示完整播放队列，并标记当前正在播放的曲目。
 //!
 //! 队列 ID 由控制器通过 `QueueChanged` 发布到共享快照，当前曲目 ID 来自播放快照；
 //! 这一页只读取它们并把「播放某首」转换回控制器命令，不保存额外的队列副本。
@@ -8,13 +8,13 @@ use rust_i18n::t;
 use std::ops::Range;
 
 use gpui::assets::IconName;
-use gpui::base::{h_flex, Disableable as _, StyledExt as _};
+use gpui::base::{h_flex, transition, Disableable as _, StyledExt as _};
 use gpui::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui::component::{ActiveTheme, Icon};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, img, point, AnyElement, BoxShadow, Context, ElementId, Entity, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, MouseButton, ObjectFit, ParentElement as _, SharedString,
+    div, img, AnyElement, Context, ElementId, Entity, FontWeight, Hsla, InteractiveElement as _,
+    IntoElement, MouseButton, ObjectFit, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
 };
 use reyalpcisum_core::library::model::Song;
@@ -24,6 +24,7 @@ use reyalpcisum_core::service::dto::ResolvedSongUrl;
 use super::super::format::format_count;
 use super::super::image_cache::BoundedImageCache;
 use super::super::metrics as m;
+use super::super::motion::motion;
 use super::super::presentation::{cover_color, cover_mark, SongRowCache};
 use super::super::state::{ArtistRef, View};
 use super::super::AppShell;
@@ -87,34 +88,30 @@ fn cover_thumb(
     }
 }
 
-/// 当前曲目面板的封面：详情来源可能是播放快照而非队列行，沿用原样构造。
-fn current_cover_thumb(
-    images: &Entity<BoundedImageCache>,
-    id: u64,
-    title: &str,
-    cover_url: Option<&str>,
-    size: f32,
-) -> AnyElement {
-    cover_thumb(
-        images,
-        id,
-        cover_color(id),
-        cover_mark(title, '♪').into(),
-        cover_url
-            .filter(|url| !url.is_empty())
-            .map(crate::image_url::cover_medium)
-            .map(SharedString::from),
-        size,
-    )
+/// 当前曲之后的行可以调整顺序；当前曲及其之前的行只展示，不参与重排。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReorderSlot {
+    upcoming_index: usize,
+    can_move_up: bool,
+    can_move_down: bool,
 }
 
-/// 当前曲目之后的部分才是「Up next」；当前曲目不在队列里时整队都算待播。
-fn upcoming_ids(queue_ids: &[u64], current_id: Option<u64>) -> &[u64] {
-    let Some(ix) = current_id.and_then(|id| queue_ids.iter().position(|&song_id| song_id == id))
-    else {
-        return queue_ids;
-    };
-    &queue_ids[(ix + 1).min(queue_ids.len())..]
+fn reorder_slot(
+    queue_len: usize,
+    current_index: Option<usize>,
+    row_index: usize,
+) -> Option<ReorderSlot> {
+    let base = current_index.map(|ix| ix + 1).unwrap_or(0);
+    if row_index < base {
+        return None;
+    }
+    let upcoming_index = row_index - base;
+    let upcoming_len = queue_len.saturating_sub(base);
+    Some(ReorderSlot {
+        upcoming_index,
+        can_move_up: upcoming_index > 0,
+        can_move_down: upcoming_index + 1 < upcoming_len,
+    })
 }
 
 /// 队列页使用与窗口化列表相同的锚点算法估算可见区间，只用于按需补详情。
@@ -157,7 +154,7 @@ fn queue_visible_range(
     )
 }
 
-/// Up next 第 `index` 首上/下移动一位；`base` 是当前曲目之后的起始位置，
+/// 当前曲之后第 `index` 首上/下移动一位；`base` 是当前曲目之后的起始位置，
 /// 因此上移不会越过正在播放的曲目。
 fn reorder_indices(
     len: usize,
@@ -208,170 +205,18 @@ impl AppShell {
         let small = layout.small;
         let player = self.shared.read(cx).player().clone();
         let current_id = player.song_id();
-        let queue_ids = player.queue_ids();
-        let current_song = current_id.and_then(|id| self.queue_songs.get(&id));
-
-        let (title, artist, artist_id, album, art_url) = match current_song {
-            Some(song) => {
-                let name = song.artist();
-                (
-                    song.title().to_string(),
-                    if name.is_empty() {
-                        t!("common.unknown_artist").to_string()
-                    } else {
-                        name.to_string()
-                    },
-                    song.artist_id().filter(|_| !name.is_empty()),
-                    song.album().to_string(),
-                    song.cover_url().map(str::to_string),
-                )
-            }
-            None => match player.track() {
-                Some(track) => {
-                    let name = track.artist();
-                    (
-                        track.title().to_string(),
-                        if name.is_empty() {
-                            t!("common.unknown_artist").to_string()
-                        } else {
-                            name.to_string()
-                        },
-                        track.artist_id().filter(|_| !name.is_empty()),
-                        String::new(),
-                        track.art_url().map(str::to_string),
-                    )
-                }
-                // 曲目已确定但详情还没到：显示加载占位，不误报“无歌曲”。
-                None if current_id.is_some() => (
-                    t!("lyrics.song_loading").to_string(),
-                    t!("load_more.loading").to_string(),
-                    None,
-                    String::new(),
-                    None,
-                ),
-                None => (
-                    t!("player.nothing_playing").to_string(),
-                    t!("player.start_hint").to_string(),
-                    None,
-                    String::new(),
-                    None,
-                ),
-            },
-        };
-        let subtitle: AnyElement = match artist_id {
-            Some(artist_id) => {
-                let click_name = artist.clone();
-                let artist_link = div()
-                    .id(ElementId::Name("queue-current-artist".into()))
-                    .min_w_0()
-                    .max_w_full()
-                    .truncate()
-                    .cursor_pointer()
-                    .hover(|style| style.text_color(m::blue()))
-                    .active(|style| style.opacity(0.7))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.go_to_artist(
-                            ArtistRef {
-                                id: artist_id,
-                                name: click_name.clone(),
-                                avatar_url: String::new(),
-                            },
-                            cx,
-                        );
-                    }))
-                    .child(artist);
-                if album.is_empty() {
-                    artist_link.into_any_element()
-                } else {
-                    h_flex()
-                        .min_w_0()
-                        .max_w_full()
-                        .items_center()
-                        .child(artist_link)
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .child(format!(" · {album}")),
-                        )
-                        .into_any_element()
-                }
-            }
-            None => {
-                let text = if album.is_empty() {
-                    artist
-                } else {
-                    t!("common.artist_album", artist = artist, album = album).to_string()
-                };
-                div().max_w_full().truncate().child(text).into_any_element()
-            }
-        };
-
-        let upcoming = upcoming_ids(queue_ids, current_id);
-        let total = upcoming.len();
+        let playing = player.state().is_playing();
+        let queue_ids = player.queue_ids().to_vec();
+        let total = queue_ids.len();
+        let current_index =
+            current_id.and_then(|id| queue_ids.iter().position(|&song_id| song_id == id));
         // 队列可能包含整张歌单或全部搜索结果：只为当前可见窗口补详情。
         let row_height = queue_row_height(small);
         let geometry = RowGeometry::uniform(px(row_height), total);
         let visible = queue_visible_range(self, cx, window, &geometry);
         let visible_start = visible.start.min(total);
         let visible_end = visible.end.min(total);
-        self.ensure_queue_song_details(&upcoming[visible_start..visible_end], cx);
-
-        let cover = current_cover_thumb(
-            &self.images,
-            current_id.unwrap_or(0),
-            &title,
-            art_url.as_deref(),
-            if small { 64.0 } else { 76.0 },
-        );
-        let current_panel = div()
-            .w_full()
-            .flex()
-            .items_center()
-            .gap(px(if small { 13.0 } else { 18.0 }))
-            .when(small, |el| el.items_start())
-            .p(px(if small { 14.0 } else { 20.0 }))
-            .rounded(m::radius_lg())
-            .bg(m::surface_group())
-            .shadow(vec![BoxShadow {
-                color: m::alpha(0x0000000A),
-                offset: point(px(0.0), px(4.0)),
-                blur_radius: px(12.0),
-                spread_radius: px(0.0),
-                inset: false,
-            }])
-            .child(cover)
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .v_flex()
-                    .items_start()
-                    .child(
-                        div()
-                            .mt(px(7.0))
-                            .w_full()
-                            .truncate()
-                            .text_size(m::text_px(if small { 17.0 } else { 20.0 }))
-                            .font_weight(FontWeight(700.0))
-                            .text_color(cx.theme().foreground)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .mt(px(3.0))
-                            .max_w_full()
-                            .truncate()
-                            .text_size(m::text_px(11.0))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(subtitle),
-                    ),
-            )
-            .when(!small, |el| {
-                el.child(note_text(cx, &t!("queue.current_track")))
-            });
+        self.ensure_queue_song_details(&queue_ids[visible_start..visible_end], cx);
 
         let count = t!("common.count_tracks", count = format_count(total as u64)).to_string();
         let browse = SoftButton::new("queue-browse-recent", t!("queue.browse_recent")).on_click(
@@ -400,7 +245,7 @@ impl AppShell {
                     &self.smooth_scroll,
                     window,
                     WindowedListSpec {
-                        id: "queue-upcoming-windowed",
+                        id: "queue-tracks-windowed",
                         scroll: self.scroll.queue_song_scroll.clone(),
                         geometry,
                         columns: 1,
@@ -408,7 +253,8 @@ impl AppShell {
                     move |this, range, window, cx| {
                         range
                             .filter_map(|offset| {
-                                let song_id = *upcoming.get(offset)?;
+                                let song_id = *queue_ids.get(offset)?;
+                                let reorder = reorder_slot(total, current_index, offset);
                                 Some(queue_row(
                                     cx,
                                     window,
@@ -417,8 +263,9 @@ impl AppShell {
                                     song_id,
                                     this.queue_songs.get(&song_id),
                                     offset + 1,
-                                    total,
                                     current_id,
+                                    playing,
+                                    reorder,
                                     small,
                                 ))
                             })
@@ -432,12 +279,11 @@ impl AppShell {
             .v_flex()
             .w_full()
             .child(heading(cx, layout, None, &t!("player.queue"), None, None))
-            .child(current_panel)
             .child(
                 div()
-                    .mt(px(30.0))
+                    .mt(px(20.0))
                     .child(section_heading(
-                        &t!("queue.up_next"),
+                        &t!("queue.all_tracks"),
                         Some(note_text(cx, &count).into_any_element()),
                     ))
                     .child(div().mt(px(14.0)).child(list)),
@@ -484,13 +330,26 @@ fn queue_row(
     song_id: u64,
     song: Option<&Song>,
     index: usize,
-    total: usize,
     current_id: Option<u64>,
+    playing: bool,
+    reorder: Option<ReorderSlot>,
     small: bool,
 ) -> AnyElement {
     let key = format!("queue-track-{song_id}");
-    let t = page_hover_t(&key, window, cx, 240);
-    let row_bg = m::mix(cx.theme().transparent, m::hover_black(), t);
+    let hover_t = page_hover_t(&key, window, cx, 240);
+    let is_current = current_id == Some(song_id);
+    // 与「我的喜欢」页一致：当前曲切歌时背景、标题和指示槽平滑过渡。
+    let active_t = transition(
+        format!("now-playing-{key}"),
+        if is_current { 1.0_f32 } else { 0.0 },
+        motion(240),
+        window,
+        cx,
+    );
+    let hover_bg = m::mix(cx.theme().transparent, m::hover_black(), hover_t);
+    let current_bg = m::mix(m::blue_soft(), m::blue_soft_active(), hover_t);
+    let row_bg = m::mix(hover_bg, current_bg, active_t);
+    let title_color = m::mix(m::button_neutral_foreground_hover(), m::blue(), active_t);
     let variant = ButtonCustomVariant::new(cx)
         .color(cx.theme().transparent)
         .hover(cx.theme().transparent)
@@ -558,12 +417,16 @@ fn queue_row(
             .child(artist.clone())
             .into_any_element(),
     };
-    let accessible_label = t!(
-        "common.play_artist_title",
-        artist = artist.as_ref(),
-        title = title.as_ref()
-    )
-    .to_string();
+    let accessible_label = if is_current {
+        t!("common.now_playing_title", title = title.as_ref()).to_string()
+    } else {
+        t!(
+            "common.play_artist_title",
+            artist = artist.as_ref(),
+            title = title.as_ref()
+        )
+        .to_string()
+    };
     let title_clone = title.clone();
     let cover = match row.as_ref() {
         Some(v) => cover_thumb(
@@ -590,11 +453,37 @@ fn queue_row(
         .gap(px(13.0))
         .child(
             div()
+                .relative()
                 .w(px(if small { 22.0 } else { 30.0 }))
+                .h(px(NOW_PLAYING_BARS_HEIGHT))
                 .flex_shrink_0()
-                .text_size(m::text_px(10.0))
-                .text_color(cx.theme().muted_foreground)
-                .child(format!("{index:02}")),
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .opacity(1.0 - active_t)
+                        .text_size(m::text_px(10.0))
+                        .text_color(m::muted())
+                        .child(format!("{index:02}")),
+                )
+                .when(active_t > NOW_PLAYING_EPSILON, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .opacity(active_t)
+                            .child(now_playing_bars(playing, 1.0)),
+                    )
+                }),
         )
         .child(
             h_flex()
@@ -616,6 +505,7 @@ fn queue_row(
                                 .truncate()
                                 .text_size(m::text_px(11.0))
                                 .font_weight(FontWeight(650.0))
+                                .text_color(title_color)
                                 .child(title),
                         )
                         .child(artist_element),
@@ -673,6 +563,8 @@ fn queue_row(
     let down_key = format!("queue-move-down-{song_id}");
     let up_t = page_hover_t(&up_key, window, cx, 220);
     let down_t = page_hover_t(&down_key, window, cx, 220);
+    let can_move_up = reorder.is_some_and(|slot| slot.can_move_up);
+    let can_move_down = reorder.is_some_and(|slot| slot.can_move_down);
     let up_label = t!("queue.move_up", title = title_clone).to_string();
     let down_label = t!("queue.move_down", title = title_clone).to_string();
     let up_variant = ButtonCustomVariant::new(cx)
@@ -681,7 +573,7 @@ fn queue_row(
         .foreground(m::mix(
             m::muted(),
             cx.theme().foreground,
-            if index == 0 { 0.0 } else { up_t },
+            if can_move_up { up_t } else { 0.0 },
         ))
         .active(m::active_black())
         .shadow(false);
@@ -691,7 +583,7 @@ fn queue_row(
         .foreground(m::mix(
             m::muted(),
             cx.theme().foreground,
-            if index + 1 == total { 0.0 } else { down_t },
+            if can_move_down { down_t } else { 0.0 },
         ))
         .active(m::active_black())
         .shadow(false);
@@ -709,9 +601,11 @@ fn queue_row(
                 .h(px(26.0))
                 .p(px(0.0))
                 .rounded(m::radius_sm())
-                .disabled(index == 0)
+                .disabled(!can_move_up)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    move_queue_track(this, current_id, index.saturating_sub(1), -1, cx);
+                    if let Some(slot) = reorder {
+                        move_queue_track(this, current_id, slot.upcoming_index, -1, cx);
+                    }
                 })),
         );
     let move_down = div()
@@ -729,9 +623,11 @@ fn queue_row(
                 .h(px(26.0))
                 .p(px(0.0))
                 .rounded(m::radius_sm())
-                .disabled(index + 1 == total)
+                .disabled(!can_move_down)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    move_queue_track(this, current_id, index.saturating_sub(1), 1, cx);
+                    if let Some(slot) = reorder {
+                        move_queue_track(this, current_id, slot.upcoming_index, 1, cx);
+                    }
                 })),
         );
 
@@ -765,27 +661,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn upcoming_excludes_current_and_keeps_order() {
-        let ids = vec![1, 2, 3];
-        assert_eq!(upcoming_ids(&ids, Some(2)), &[3]);
+    fn reorder_slot_only_exposes_tracks_after_current() {
+        assert_eq!(reorder_slot(5, Some(2), 0), None);
+        assert_eq!(reorder_slot(5, Some(2), 2), None);
+        assert_eq!(
+            reorder_slot(5, Some(2), 3),
+            Some(ReorderSlot {
+                upcoming_index: 0,
+                can_move_up: false,
+                can_move_down: true,
+            })
+        );
+        assert_eq!(
+            reorder_slot(5, Some(2), 4),
+            Some(ReorderSlot {
+                upcoming_index: 1,
+                can_move_up: true,
+                can_move_down: false,
+            })
+        );
     }
 
     #[test]
-    fn upcoming_is_empty_after_the_last_track() {
-        let ids = vec![1, 2];
-        assert!(upcoming_ids(&ids, Some(2)).is_empty());
-    }
-
-    #[test]
-    fn all_songs_are_upcoming_before_playback_starts() {
-        let ids = vec![1, 2];
-        assert_eq!(upcoming_ids(&ids, None), &[1, 2]);
-    }
-
-    #[test]
-    fn current_missing_from_queue_keeps_whole_queue_upcoming() {
-        let ids = vec![1, 2, 3];
-        assert_eq!(upcoming_ids(&ids, Some(9)), &[1, 2, 3]);
+    fn reorder_slot_without_current_exposes_the_whole_queue() {
+        assert_eq!(
+            reorder_slot(2, None, 0),
+            Some(ReorderSlot {
+                upcoming_index: 0,
+                can_move_up: false,
+                can_move_down: true,
+            })
+        );
+        assert_eq!(
+            reorder_slot(2, None, 1),
+            Some(ReorderSlot {
+                upcoming_index: 1,
+                can_move_up: true,
+                can_move_down: false,
+            })
+        );
     }
 
     #[test]

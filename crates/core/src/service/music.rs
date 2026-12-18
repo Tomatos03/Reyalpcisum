@@ -431,7 +431,9 @@ impl MusicService {
     /// 邮箱登录。返回可直接交给 `apply_cookie` 持久化的 cookie。
     pub async fn login_email(&self, email: &str, password: &str) -> Result<String, ServiceError> {
         let request = EmailLoginRequest::new(email, password);
-        let response = self.request(self.api().login(&query_from(&request))).await?;
+        let response = self
+            .request(self.api().login(&query_from(&request)))
+            .await?;
         check_response(&response.status, &response.body)?;
         require_login_cookie(&response)
     }
@@ -439,7 +441,9 @@ impl MusicService {
     /// 手机号 + 密码登录。
     pub async fn login_phone(&self, phone: &str, password: &str) -> Result<String, ServiceError> {
         let request = PhoneLoginRequest::with_password(phone, password);
-        let response = self.request(self.api().login_cellphone(&query_from(&request))).await?;
+        let response = self
+            .request(self.api().login_cellphone(&query_from(&request)))
+            .await?;
         check_response(&response.status, &response.body)?;
         require_login_cookie(&response)
     }
@@ -451,7 +455,9 @@ impl MusicService {
         captcha: &str,
     ) -> Result<String, ServiceError> {
         let request = PhoneLoginRequest::with_captcha(phone, captcha);
-        let response = self.request(self.api().login_cellphone(&query_from(&request))).await?;
+        let response = self
+            .request(self.api().login_cellphone(&query_from(&request)))
+            .await?;
         check_response(&response.status, &response.body)?;
         require_login_cookie(&response)
     }
@@ -460,7 +466,9 @@ impl MusicService {
     /// 返回新 cookie，由调用方决定是否应用与持久化。
     pub async fn refresh_login(&self) -> Result<String, ServiceError> {
         let request = RefreshLoginRequest;
-        let response = self.request(self.api().login_refresh(&query_from(&request))).await?;
+        let response = self
+            .request(self.api().login_refresh(&query_from(&request)))
+            .await?;
         check_response(&response.status, &response.body)?;
         require_login_cookie(&response)
     }
@@ -468,7 +476,9 @@ impl MusicService {
     /// 向手机号发送登录验证码。
     pub async fn send_login_captcha(&self, phone: &str) -> Result<(), ServiceError> {
         let request = CaptchaSentRequest::new(phone);
-        let response = self.request(self.api().captcha_sent(&query_from(&request))).await?;
+        let response = self
+            .request(self.api().captcha_sent(&query_from(&request)))
+            .await?;
         check_response(&response.status, &response.body)
     }
 
@@ -694,7 +704,9 @@ impl MusicService {
 
     /// 把歌曲加入或移出“我喜欢的音乐”。
     pub async fn like_song(&self, request: &LikeRequest) -> Result<(), ServiceError> {
-        let response = self.request(self.api().song_like(&query_from(request))).await?;
+        let response = self
+            .request(self.api().song_like(&query_from(request)))
+            .await?;
         check_response(&response.status, &response.body)?;
         Ok(())
     }
@@ -709,7 +721,9 @@ impl MusicService {
             return Ok(lyric);
         }
 
-        let response = self.request(self.api().lyric_new(&query_from(request))).await?;
+        let response = self
+            .request(self.api().lyric_new(&query_from(request)))
+            .await?;
         check_response(&response.status, &response.body)?;
 
         let payload: LyricResponse = decode(response.body)?;
@@ -729,7 +743,9 @@ impl MusicService {
         &self,
         request: &PlaylistDetailRequest,
     ) -> Result<Playlist, ServiceError> {
-        let response = self.request(self.api().playlist_detail(&query_from(request))).await?;
+        let response = self
+            .request(self.api().playlist_detail(&query_from(request)))
+            .await?;
         check_response(&response.status, &response.body)?;
 
         let payload: PlaylistDetailResponse = decode(response.body)?;
@@ -738,7 +754,9 @@ impl MusicService {
 
     /// 生成二维码登录用的 key。
     pub async fn qr_key(&self, request: &QrKeyRequest) -> Result<String, ServiceError> {
-        let response = self.request(self.api().login_qr_key(&query_from(request))).await?;
+        let response = self
+            .request(self.api().login_qr_key(&query_from(request)))
+            .await?;
         check_response(&response.status, &response.body)?;
         let payload: QrKeyResponse = decode(response.body)?;
         Ok(payload.unikey)
@@ -746,7 +764,9 @@ impl MusicService {
 
     /// 按 key 生成二维码内容；`qrimg` 返回纯 base64（不带 data URL 前缀）。
     pub async fn qr_create(&self, request: &QrCreateRequest) -> Result<QrCreateData, ServiceError> {
-        let response = self.request(self.api().login_qr_create(&query_from(request))).await?;
+        let response = self
+            .request(self.api().login_qr_create(&query_from(request)))
+            .await?;
         check_response(&response.status, &response.body)?;
         let payload: QrCreateResponse = decode(response.body)?;
         let mut data = payload.data;
@@ -756,7 +776,9 @@ impl MusicService {
 
     /// 轮询扫码状态；800-803 是流程状态，不按接口错误处理。
     pub async fn qr_check(&self, request: &QrCheckRequest) -> Result<QrLoginStatus, ServiceError> {
-        let response = self.request(self.api().login_qr_check(&query_from(request))).await?;
+        let response = self
+            .request(self.api().login_qr_check(&query_from(request)))
+            .await?;
         if response.status != 200 {
             return Err(ServiceError::Request(format!(
                 "HTTP 状态 {}",
@@ -1493,7 +1515,10 @@ mod tests {
         service.set_audio_quality(AudioQuality::Lossless);
         assert_eq!(service.audio_quality_generation(), 1);
         assert_eq!(observer.audio_quality_generation(), 1);
-        assert_eq!(service.audio_quality_snapshot(), (AudioQuality::Lossless, 1));
+        assert_eq!(
+            service.audio_quality_snapshot(),
+            (AudioQuality::Lossless, 1)
+        );
 
         service.apply_cookie("MUSIC_U=session".to_string()).unwrap();
         assert_eq!(service.session_generation(), 1);
@@ -1561,11 +1586,9 @@ mod tests {
             now,
         );
         assert!(caches.cached_lyric(CacheKey::new(1, 0, 0), now).is_none());
-        assert!(
-            caches
-                .cached_lyric(CacheKey::new(LYRIC_CACHE_CAP as u64 + 1, 0, 0), now)
-                .is_some()
-        );
+        assert!(caches
+            .cached_lyric(CacheKey::new(LYRIC_CACHE_CAP as u64 + 1, 0, 0), now)
+            .is_some());
 
         // 单条超过 512 KiB 预算的歌词直接跳过缓存。
         let oversized = lyric(&"长".repeat(LYRIC_CACHE_BUDGET_BYTES / 3 + 16));

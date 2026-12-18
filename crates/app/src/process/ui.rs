@@ -283,6 +283,14 @@ fn apply_event(host: &AppHost, event: ServiceCommand, cx: &mut gpui::AsyncApp) -
                 });
             }
         }
+        ServiceCommand::PlaybackBoundary { reason } => {
+            let view = host.active_view.lock().ok().and_then(|guard| guard.clone());
+            if let Some(view) = view {
+                let _ = cx.update(|cx| {
+                    view.update(cx, |view, cx| view.show_playback_boundary(reason, cx))
+                });
+            }
+        }
         ServiceCommand::Shutdown => return false,
     }
     true

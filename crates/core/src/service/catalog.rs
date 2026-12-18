@@ -601,7 +601,9 @@ impl MusicService {
         &self,
         request: &UserRequest,
     ) -> Result<Option<UserProfile>, ServiceError> {
-        let response = self.request(self.api().user_detail(&query_from(request))).await?;
+        let response = self
+            .request(self.api().user_detail(&query_from(request)))
+            .await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         Ok(profile_from(&body, &["profile"]))
@@ -621,14 +623,18 @@ impl MusicService {
         &self,
         request: &UserPlaylistRequest,
     ) -> Result<Vec<CatalogPlaylist>, ServiceError> {
-        let response = self.request(self.api().user_playlist(&query_from(request))).await?;
+        let response = self
+            .request(self.api().user_playlist(&query_from(request)))
+            .await?;
         check_response(&response.status, &response.body)?;
         Ok(playlists_from(&decode(response.body)?, &["playlist"]))
     }
 
     /// 普通用户公开资料；缺少 `profile` 或 uid 为 0 时视为响应异常。
     pub async fn user_profile(&self, request: &UserRequest) -> Result<UserDetail, ServiceError> {
-        let response = self.request(self.api().user_detail(&query_from(request))).await?;
+        let response = self
+            .request(self.api().user_detail(&query_from(request)))
+            .await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         user_detail_from(&body)
@@ -640,7 +646,9 @@ impl MusicService {
         &self,
         request: &UserPlaylistRequest,
     ) -> Result<CatalogPage<CatalogPlaylist>, ServiceError> {
-        let response = self.request(self.api().user_playlist(&query_from(request))).await?;
+        let response = self
+            .request(self.api().user_playlist(&query_from(request)))
+            .await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         Ok(user_playlists_page_from(
@@ -655,7 +663,9 @@ impl MusicService {
         &self,
         request: &UserFollowRequest,
     ) -> Result<CatalogPage<UserSummary>, ServiceError> {
-        let response = self.request(self.api().user_follows(&query_from(request))).await?;
+        let response = self
+            .request(self.api().user_follows(&query_from(request)))
+            .await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         let items = users_from(&body, &["follow"]);
@@ -672,7 +682,9 @@ impl MusicService {
         &self,
         request: &UserFollowRequest,
     ) -> Result<CatalogPage<UserSummary>, ServiceError> {
-        let response = self.request(self.api().user_followeds(&query_from(request))).await?;
+        let response = self
+            .request(self.api().user_followeds(&query_from(request)))
+            .await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         let items = users_from(&body, &["followeds", "follow"]);
@@ -690,14 +702,18 @@ impl MusicService {
         &self,
         request: &UserPlaylistRequest,
     ) -> Result<Option<u64>, ServiceError> {
-        let response = self.request(self.api().user_playlist(&query_from(request))).await?;
+        let response = self
+            .request(self.api().user_playlist(&query_from(request)))
+            .await?;
         check_response(&response.status, &response.body)?;
         Ok(favorite_playlist_id_from(&decode(response.body)?))
     }
 
     /// “我喜欢的音乐”歌曲 ID 列表。
     pub async fn liked_song_ids(&self, request: &UserRequest) -> Result<Vec<u64>, ServiceError> {
-        let response = self.request(self.api().likelist(&query_from(request))).await?;
+        let response = self
+            .request(self.api().likelist(&query_from(request)))
+            .await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         Ok(body
@@ -767,8 +783,9 @@ impl MusicService {
         favorite_playlist_id: u64,
     ) -> Result<Vec<Song>, ServiceError> {
         let request = HeartbeatRequest::new(seed_song_id, favorite_playlist_id);
-        let response =
-            self.request(self.api().playmode_intelligence_list(&query_from(&request))).await?;
+        let response = self
+            .request(self.api().playmode_intelligence_list(&query_from(&request)))
+            .await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         let ids = heartbeat_song_ids_from(&body);
@@ -809,7 +826,9 @@ impl MusicService {
         &self,
         request: &SimiSongRequest,
     ) -> Result<Vec<Song>, ServiceError> {
-        let response = self.request(self.api().simi_song(&query_from(request))).await?;
+        let response = self
+            .request(self.api().simi_song(&query_from(request)))
+            .await?;
         check_response(&response.status, &response.body)?;
         Ok(similar_songs_from(&decode(response.body)?))
     }
@@ -845,7 +864,9 @@ impl MusicService {
         &self,
         request: &PageRequest,
     ) -> Result<Vec<CatalogAlbum>, ServiceError> {
-        let response = self.request(self.api().album_sublist(&query_from(request))).await?;
+        let response = self
+            .request(self.api().album_sublist(&query_from(request)))
+            .await?;
         check_response(&response.status, &response.body)?;
         Ok(albums_from(&decode(response.body)?, &["data"]))
     }
@@ -855,14 +876,18 @@ impl MusicService {
         &self,
         request: &PageRequest,
     ) -> Result<Vec<CatalogPlaylist>, ServiceError> {
-        let response = self.request(self.api().personalized(&query_from(request))).await?;
+        let response = self
+            .request(self.api().personalized(&query_from(request)))
+            .await?;
         check_response(&response.status, &response.body)?;
         Ok(playlists_from(&decode(response.body)?, &["result"]))
     }
 
     /// 每日推荐歌曲，用于 Discover 页的 Hero。
     pub async fn recommended_songs(&self) -> Result<Vec<Song>, ServiceError> {
-        let response = self.request(self.api().recommend_songs(&Query::new())).await?;
+        let response = self
+            .request(self.api().recommend_songs(&Query::new()))
+            .await?;
         check_response(&response.status, &response.body)?;
         Ok(daily_songs_from(&decode(response.body)?))
     }
@@ -870,7 +895,9 @@ impl MusicService {
     /// 推荐新音乐；游客态的 Discover Hero 使用它，不需要登录。
     pub async fn recommended_new_songs(&self, limit: u32) -> Result<Vec<Song>, ServiceError> {
         let query = Query::new().param("limit", &limit.to_string());
-        let response = self.request(self.api().personalized_newsong(&query)).await?;
+        let response = self
+            .request(self.api().personalized_newsong(&query))
+            .await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         let items = body
@@ -955,7 +982,9 @@ impl MusicService {
 
     /// 歌单分类树；顺序沿用接口 `sub` 数组，保证一级/二级 chip 稳定。
     pub async fn playlist_categories(&self) -> Result<Vec<PlaylistCategory>, ServiceError> {
-        let response = self.request(self.api().playlist_catlist(&Query::new())).await?;
+        let response = self
+            .request(self.api().playlist_catlist(&Query::new()))
+            .await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         Ok(playlist_categories_from(&body))
@@ -1000,7 +1029,9 @@ impl MusicService {
             .param("cat", cat)
             .param("before", &before.to_string())
             .param("limit", &limit.to_string());
-        let response = self.request(self.api().top_playlist_highquality(&query)).await?;
+        let response = self
+            .request(self.api().top_playlist_highquality(&query))
+            .await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         let mut items = playlists_from(&body, &["playlists"]);
@@ -1069,7 +1100,9 @@ impl MusicService {
         &self,
         request: &AlbumRequest,
     ) -> Result<AlbumDynamic, ServiceError> {
-        let response = self.request(self.api().album_detail_dynamic(&query_from(request))).await?;
+        let response = self
+            .request(self.api().album_detail_dynamic(&query_from(request)))
+            .await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         Ok(album_dynamic_from(&body))
@@ -1080,7 +1113,9 @@ impl MusicService {
         &self,
         request: &ArtistAlbumRequest,
     ) -> Result<Vec<CatalogAlbum>, ServiceError> {
-        let response = self.request(self.api().artist_album(&query_from(request))).await?;
+        let response = self
+            .request(self.api().artist_album(&query_from(request)))
+            .await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         let mut albums = albums_from(&body, &["hotAlbums"]);
@@ -1150,7 +1185,9 @@ impl MusicService {
         &self,
         request: &ArtistRequest,
     ) -> Result<String, ServiceError> {
-        let response = self.request(self.api().artist_desc(&query_from(request))).await?;
+        let response = self
+            .request(self.api().artist_desc(&query_from(request)))
+            .await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         Ok(artist_description_from(&body))
@@ -1161,7 +1198,9 @@ impl MusicService {
         &self,
         request: &ArtistSongRequest,
     ) -> Result<CatalogPage<Song>, ServiceError> {
-        let response = self.request(self.api().artist_songs(&query_from(request))).await?;
+        let response = self
+            .request(self.api().artist_songs(&query_from(request)))
+            .await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         Ok(artist_songs_page_from(&body, request.limit, request.offset))
@@ -1172,7 +1211,9 @@ impl MusicService {
         &self,
         request: &ArtistMvRequest,
     ) -> Result<CatalogPage<ArtistMv>, ServiceError> {
-        let response = self.request(self.api().artist_mv(&query_from(request))).await?;
+        let response = self
+            .request(self.api().artist_mv(&query_from(request)))
+            .await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         Ok(artist_mvs_page_from(&body, request.limit, request.offset))
@@ -1183,14 +1224,18 @@ impl MusicService {
         &self,
         request: &SimiMvRequest,
     ) -> Result<Vec<ArtistMv>, ServiceError> {
-        let response = self.request(self.api().simi_mv(&query_from(request))).await?;
+        let response = self
+            .request(self.api().simi_mv(&query_from(request)))
+            .await?;
         check_response(&response.status, &response.body)?;
         Ok(similar_mvs_from(&decode(response.body)?))
     }
 
     /// MV 详情；`data` 对象或顶层 payload 都兼容。
     pub async fn mv_detail(&self, request: &MvDetailRequest) -> Result<MvDetail, ServiceError> {
-        let response = self.request(self.api().mv_detail(&query_from(request))).await?;
+        let response = self
+            .request(self.api().mv_detail(&query_from(request)))
+            .await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         Ok(mv_detail_from(&body))
@@ -1198,7 +1243,9 @@ impl MusicService {
 
     /// MV 播放地址。空 URL 表示无版权或会员限制。
     pub async fn mv_url(&self, request: &MvUrlRequest) -> Result<MvStream, ServiceError> {
-        let response = self.request(self.api().mv_url(&query_from(request))).await?;
+        let response = self
+            .request(self.api().mv_url(&query_from(request)))
+            .await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         mv_stream_from(&body)
@@ -1288,7 +1335,9 @@ impl MusicService {
         let query = Query::new()
             .param("id", &id.to_string())
             .param("name", name);
-        let response = self.request(self.api().playlist_name_update(&query)).await?;
+        let response = self
+            .request(self.api().playlist_name_update(&query))
+            .await?;
         check_response(&response.status, &response.body)
     }
 
@@ -1300,7 +1349,9 @@ impl MusicService {
         let query = Query::new()
             .param("id", &id.to_string())
             .param("desc", description);
-        let response = self.request(self.api().playlist_desc_update(&query)).await?;
+        let response = self
+            .request(self.api().playlist_desc_update(&query))
+            .await?;
         check_response(&response.status, &response.body)
     }
 
@@ -1308,7 +1359,9 @@ impl MusicService {
         let query = Query::new()
             .param("id", &id.to_string())
             .param("tags", tags);
-        let response = self.request(self.api().playlist_tags_update(&query)).await?;
+        let response = self
+            .request(self.api().playlist_tags_update(&query))
+            .await?;
         check_response(&response.status, &response.body)
     }
 
@@ -3546,10 +3599,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(peak.load(Ordering::SeqCst), 3);
-        assert_eq!(
-            batches,
-            vec![vec![1], vec![2], vec![3], vec![4], vec![5]]
-        );
+        assert_eq!(batches, vec![vec![1], vec![2], vec![3], vec![4], vec![5]]);
     }
 
     #[tokio::test]
@@ -3566,9 +3616,6 @@ mod tests {
             }
         })
         .await;
-        assert!(matches!(
-            result,
-            Err(ServiceError::Api { code: 500, .. })
-        ));
+        assert!(matches!(result, Err(ServiceError::Api { code: 500, .. })));
     }
 }

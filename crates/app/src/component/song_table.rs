@@ -44,7 +44,7 @@ const NOW_PLAYING_BAR_WIDTH: f32 = 2.0;
 const NOW_PLAYING_BAR_GAP: f32 = 2.0;
 const NOW_PLAYING_BAR_HEIGHTS: [f32; 3] = [6.0, 11.0, 4.0];
 /// 指示槽高度略高于最高一根竖条，保证 44px 紧凑行也放得下。
-const NOW_PLAYING_BARS_HEIGHT: f32 = 12.0;
+pub(crate) const NOW_PLAYING_BARS_HEIGHT: f32 = 12.0;
 /// 暂停时均衡器整体变淡，但仍保留蓝色标识。
 const NOW_PLAYING_BARS_PAUSED_OPACITY: f32 = 0.45;
 /// 低于该值视为过渡起点，不为不可见状态构建子元素。

@@ -480,6 +480,9 @@ player.heartbeat_failed:
 player.previous:
   en: Previous
   zh-CN: 上一首
+player.no_previous_track:
+  en: This is the first track; there is no previous track
+  zh-CN: 已经是第一首歌曲，没有上一首歌曲
 player.pause:
   en: Pause
   zh-CN: 暂停
@@ -489,6 +492,9 @@ player.play:
 player.next:
   en: Next
   zh-CN: 下一首
+player.no_next_track:
+  en: This is the last track; there is no next track
+  zh-CN: 已经是最后一首歌曲，没有下一首歌曲
 player.seek_back:
   en: Back 10 seconds
   zh-CN: 后退 10 秒
@@ -989,9 +995,6 @@ playlist.empty_hint:
   zh-CN: 向歌单添加歌曲后会显示在这里。
 
 # Queue
-queue.current_track:
-  en: CURRENT TRACK
-  zh-CN: 当前曲目
 queue.browse_recent:
   en: Browse recently played
   zh-CN: 浏览最近播放
@@ -999,11 +1002,11 @@ queue.empty:
   en: Nothing queued
   zh-CN: 队列为空
 queue.empty_hint:
-  en: There are no upcoming tracks. Pick a song from your library to keep listening.
-  zh-CN: 暂无待播曲目，从音乐库中选择歌曲继续播放。
-queue.up_next:
-  en: Up next
-  zh-CN: 接下来播放
+  en: There are no songs in the playback queue. Pick a song from your library to start listening.
+  zh-CN: 播放队列为空，从音乐库中选择歌曲开始播放。
+queue.all_tracks:
+  en: All tracks
+  zh-CN: 全部歌曲
 
 queue.playing_selected:
   en: Playing selected track

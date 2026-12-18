@@ -188,7 +188,9 @@ impl PlaybackQueue {
         self.current_song
     }
 
-    /// 前进到下一曲。空队列或不可继续时返回 `None`，当前歌曲保持不变。
+    /// 自然播完后前进到下一曲。空队列或不可继续时返回 `None`，当前歌曲保持不变。
+    ///
+    /// 单曲循环返回当前曲；列表循环回绕到队首；顺序播放到末尾返回 `None`。
     pub fn next(&mut self) -> Option<u64> {
         if self.play_order.is_empty() {
             return None;
@@ -214,8 +216,8 @@ impl PlaybackQueue {
         self.current_song
     }
 
-    /// 回到上一曲。当前歌曲不在队列中时回到最后一首；
-    /// 在队列开头时按循环模式回绕或保持当前歌曲。
+    /// 用户手动点「上一首」。当前歌曲不在队列中时回到最后一首；
+    /// 列表循环在队首回绕到队尾，单曲循环与顺序播放在队首返回 `None`。
     pub fn previous(&mut self) -> Option<u64> {
         if self.play_order.is_empty() {
             return None;
@@ -225,9 +227,8 @@ impl PlaybackQueue {
         let ix = match self.cursor() {
             None => len - 1,
             Some(0) => match self.repeat {
-                RepeatMode::One => 0,
                 RepeatMode::All => len - 1,
-                RepeatMode::None => return Some(self.current_song?),
+                RepeatMode::One | RepeatMode::None => return None,
             },
             Some(ix) => ix - 1,
         };
@@ -297,9 +298,15 @@ mod tests {
         assert_eq!(queue.previous(), Some(1));
         assert_eq!(queue.previous(), Some(3));
 
+        queue.set_repeat(RepeatMode::One);
+        queue.start();
+        assert_eq!(queue.previous(), None);
+        assert_eq!(queue.current(), Some(1));
+
         queue.set_repeat(RepeatMode::None);
         queue.start();
-        assert_eq!(queue.previous(), Some(1));
+        assert_eq!(queue.previous(), None);
+        assert_eq!(queue.current(), Some(1));
     }
 
     #[test]

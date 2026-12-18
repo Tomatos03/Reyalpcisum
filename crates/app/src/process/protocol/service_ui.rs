@@ -2,7 +2,9 @@
 //!
 //! 传输格式与 Unix socket 收发见 `crate::process::ipc`。
 
-use reyalpcisum_core::player::controller::{PlayerControllerCommand, PlayerControllerEvent};
+use reyalpcisum_core::player::controller::{
+    EndOfQueueReason, PlayerControllerCommand, PlayerControllerEvent,
+};
 use reyalpcisum_core::service::dto::AudioQuality;
 use serde::{Deserialize, Serialize};
 
@@ -131,6 +133,10 @@ pub(crate) enum ServiceCommand {
         kind: HeartbeatFailureKind,
         message: String,
     },
+    /// 手动上一首/下一首触达队列边界；UI 显示对应提示，不中断当前播放。
+    PlaybackBoundary {
+        reason: EndOfQueueReason,
+    },
     /// service 正在退出，UI 应清理窗口并结束。
     Shutdown,
 }
@@ -221,6 +227,20 @@ mod tests {
     }
 
     #[test]
+    fn playback_boundary_round_trips() {
+        let command = ServiceCommand::PlaybackBoundary {
+            reason: EndOfQueueReason::ManualPrevious,
+        };
+        let encoded = serde_json::to_vec(&command).unwrap();
+        match serde_json::from_slice::<ServiceCommand>(&encoded).unwrap() {
+            ServiceCommand::PlaybackBoundary { reason } => {
+                assert_eq!(reason, EndOfQueueReason::ManualPrevious);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
     fn playing_collection_round_trips_in_player_state_and_play_command() {
         let collection = CollectionIdentity {
             kind: CollectionKind::Album,
@@ -245,16 +265,24 @@ mod tests {
                 start_source: None,
                 start_track: None,
                 shuffle: false,
+                repeat: Some(reyalpcisum_core::library::queue::RepeatMode::All),
             },
         };
         let bytes = serde_json::to_vec(&command).unwrap();
         match serde_json::from_slice::<UiCommand>(&bytes).unwrap() {
             UiCommand::PlayCollection {
                 collection: decoded_collection,
-                command: PlayerControllerCommand::PlayQueueAt { song_ids, .. },
+                command:
+                    PlayerControllerCommand::PlayQueueAt {
+                        song_ids, repeat, ..
+                    },
             } => {
                 assert_eq!(decoded_collection, collection);
                 assert_eq!(song_ids, vec![1, 2]);
+                assert_eq!(
+                    repeat,
+                    Some(reyalpcisum_core::library::queue::RepeatMode::All)
+                );
             }
             other => panic!("unexpected command: {other:?}"),
         }

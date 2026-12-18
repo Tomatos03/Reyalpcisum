@@ -144,16 +144,16 @@ impl DetailSnapshot {
                 snapshot.song_ids.len(),
                 snapshot.album_meta.song_ids.len(),
             ),
-            Self::Artist(snapshot) => {
-                artist_weight(snapshot.songs.len(), snapshot.albums.len(), snapshot.mvs.len())
-            }
-            Self::User(snapshot) => {
-                user_weight(
-                    snapshot.playlists.len(),
-                    snapshot.following.len(),
-                    snapshot.followers.len(),
-                )
-            }
+            Self::Artist(snapshot) => artist_weight(
+                snapshot.songs.len(),
+                snapshot.albums.len(),
+                snapshot.mvs.len(),
+            ),
+            Self::User(snapshot) => user_weight(
+                snapshot.playlists.len(),
+                snapshot.following.len(),
+                snapshot.followers.len(),
+            ),
         }
     }
 }
@@ -349,7 +349,9 @@ mod tests {
         assert!(cache.insert(DetailKey::Playlist(7), collection(1, 1)));
         assert!(cache.insert(DetailKey::Album(7), collection(2, 2)));
         let playlist = cache.take(DetailKey::Playlist(7)).unwrap();
-        assert!(matches!(playlist, DetailSnapshot::Collection(snapshot) if snapshot.songs.len() == 1));
+        assert!(
+            matches!(playlist, DetailSnapshot::Collection(snapshot) if snapshot.songs.len() == 1)
+        );
         let album = cache.take(DetailKey::Album(7)).unwrap();
         assert!(matches!(album, DetailSnapshot::Collection(snapshot) if snapshot.songs.len() == 2));
     }

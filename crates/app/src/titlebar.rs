@@ -260,13 +260,8 @@ impl AppShell {
         let show_user_name = layout.titlebar_height > 50.0;
         let name_max_width = px(USER_NAME_MAX_WIDTH);
         let name_truncated = show_user_name
-            && text_width(
-                &user_name,
-                m::text_px(11.0),
-                FontWeight(650.0),
-                window,
-                cx,
-            ) > name_max_width;
+            && text_width(&user_name, m::text_px(11.0), FontWeight(650.0), window, cx)
+                > name_max_width;
 
         let user_button = div()
             .id("titlebar-user")

@@ -99,7 +99,11 @@ impl PrefetchCache {
     }
 
     /// 校验结果 token 与加载代际是否属于当前活跃预取。
-    pub(crate) fn active_matches(&self, token: u64, load_generation: u64) -> Option<PrefetchTarget> {
+    pub(crate) fn active_matches(
+        &self,
+        token: u64,
+        load_generation: u64,
+    ) -> Option<PrefetchTarget> {
         self.active
             .as_ref()
             .filter(|active| active.token == token && active.load_generation == load_generation)
@@ -121,12 +125,7 @@ impl PrefetchCache {
     }
 
     /// 写入预取 URL；token 已失效或没有活跃目标时忽略并返回 `false`。
-    pub(crate) fn store_url(
-        &mut self,
-        token: u64,
-        source: ResolvedSongUrl,
-        now: Instant,
-    ) -> bool {
+    pub(crate) fn store_url(&mut self, token: u64, source: ResolvedSongUrl, now: Instant) -> bool {
         let Some(target) = self.active_target(token) else {
             return false;
         };
@@ -176,11 +175,7 @@ impl PrefetchCache {
     }
 
     /// 取出匹配目标的预取歌词（一次性消费）；不匹配或过期时丢弃。
-    pub(crate) fn take_lyric(
-        &mut self,
-        expected: PrefetchTarget,
-        now: Instant,
-    ) -> Option<Lyric> {
+    pub(crate) fn take_lyric(&mut self, expected: PrefetchTarget, now: Instant) -> Option<Lyric> {
         let entry = self.lyric.take()?;
         if entry.target != expected
             || now.saturating_duration_since(entry.fetched_at) > PREFETCH_LYRIC_TTL
@@ -227,10 +222,7 @@ impl PrefetchCache {
     /// 是否仍有活跃目标或已缓存结果（用于测试/上下文校验）。
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
-        self.active.is_none()
-            && self.url.is_none()
-            && self.lyric.is_none()
-            && self.detail.is_none()
+        self.active.is_none() && self.url.is_none() && self.lyric.is_none() && self.detail.is_none()
     }
 
     fn active_target(&self, token: u64) -> Option<PrefetchTarget> {
@@ -423,11 +415,19 @@ mod tests {
         let new_token = cache.start(new_target, 2, 1);
         assert_ne!(old_token, new_token);
         let now = Instant::now();
-        assert!(!cache.store_url(old_token, source("https://example.invalid/old.mp3", false), now));
+        assert!(!cache.store_url(
+            old_token,
+            source("https://example.invalid/old.mp3", false),
+            now
+        ));
         assert!(!cache.store_lyric(old_token, lyric(&["旧"]), now));
         assert!(!cache.mark_detail(old_token));
 
-        assert!(cache.store_url(new_token, source("https://example.invalid/new.mp3", false), now));
+        assert!(cache.store_url(
+            new_token,
+            source("https://example.invalid/new.mp3", false),
+            now
+        ));
         cache.complete(old_token);
         assert!(cache.active.is_some());
         cache.complete(new_token);
@@ -458,7 +458,11 @@ mod tests {
         let token = cache.start(t, 1, 3);
         cache.invalidate();
         assert_eq!(cache.active_matches(token, 1), None);
-        assert!(!cache.store_url(token, source("https://example.invalid/1.mp3", false), Instant::now()));
+        assert!(!cache.store_url(
+            token,
+            source("https://example.invalid/1.mp3", false),
+            Instant::now()
+        ));
         assert!(!cache.store_lyric(token, lyric(&["旧"]), Instant::now()));
         assert!(!cache.mark_detail(token));
     }

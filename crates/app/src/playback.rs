@@ -654,13 +654,15 @@ impl PlaybackRuntime {
             batch.push(event);
         }
         for event in coalesce_volume_events(batch) {
-            if matches!(
-                event,
-                PlayerControllerEvent::EndOfQueue {
-                    reason: EndOfQueueReason::Finished
+            if let PlayerControllerEvent::EndOfQueue { reason } = &event {
+                match reason {
+                    EndOfQueueReason::Finished => self.start_heartbeat_request(controller),
+                    EndOfQueueReason::ManualNext | EndOfQueueReason::ManualPrevious => {
+                        let _ = self
+                            .ui
+                            .send_event(ServiceCommand::PlaybackBoundary { reason: *reason });
+                    }
                 }
-            ) {
-                self.start_heartbeat_request(controller);
             }
             if let PlayerControllerEvent::VolumeChanged { volume } = event {
                 // 先让 UI 拿到最新值，再做可能阻塞的 D-Bus 发布。
@@ -1447,6 +1449,7 @@ mod tests {
                 start_source: None,
                 start_track: None,
                 shuffle: false,
+                repeat: None,
             },
             PlayerControllerCommand::PlaySong { song_id: 1 },
             PlayerControllerCommand::ReorderQueue {
