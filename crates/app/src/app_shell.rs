@@ -2202,6 +2202,54 @@ impl AppShell {
         }
     }
 
+    /// 当前播放队列是否由 Discover Hero 列表启动。
+    ///
+    /// Hero 不是歌单/专辑合集，没有 `CollectionIdentity`；这里用权威队列集合
+    /// 与当前 Hero 曲目集合比对，刷新 Hero 或队列被改动后会自动失效。
+    pub(super) fn is_discover_hero_active(&self, cx: &App) -> bool {
+        if self.discover.hero_id_set.is_empty() || self.collection_play_pending.is_some() {
+            return false;
+        }
+        discover_hero_queue_matches(self.shared.read(cx).player(), &self.discover.hero_id_set)
+    }
+
+    pub(super) fn is_discover_hero_playing(&self, cx: &App) -> bool {
+        self.is_discover_hero_active(cx) && {
+            let state = self.shared.read(cx).player().state();
+            state.is_playing() || matches!(state, PlaybackState::Loading)
+        }
+    }
+
+    pub(crate) fn toggle_discover_hero_playback(&mut self, cx: &mut Context<Self>) {
+        enum Action {
+            Toggle,
+            Ignore,
+            Start,
+        }
+
+        if self.discover.hero_songs.is_empty() {
+            return;
+        }
+        let active = self.is_discover_hero_active(cx);
+        let action = {
+            let player = self.shared.read(cx).player();
+            if active && player.song_id().is_some() {
+                match player.state() {
+                    PlaybackState::Playing | PlaybackState::Paused => Action::Toggle,
+                    PlaybackState::Loading => Action::Ignore,
+                    _ => Action::Start,
+                }
+            } else {
+                Action::Start
+            }
+        };
+        match action {
+            Action::Toggle => self.toggle_playback(cx),
+            Action::Ignore => {}
+            Action::Start => self.play_all_discover(cx),
+        }
+    }
+
     pub(crate) fn play_liked_song(&mut self, song_id: u64, cx: &mut Context<Self>) {
         let ids = if self.liked.song_ids.contains(&song_id) {
             self.liked.song_ids.clone()
@@ -2544,7 +2592,7 @@ impl AppShell {
         });
     }
 
-    /// 心动模式：会话内开启/关闭，不改变 `PlaybackMode` 的三态循环。
+    /// 心动模式：会话内开启/关闭，不改变随机与循环模式。
     pub(super) fn toggle_heartbeat(&mut self, cx: &mut Context<Self>) {
         match self.heartbeat.state {
             HeartbeatState::Pending => return,
@@ -5204,6 +5252,16 @@ impl AppShell {
     }
 }
 
+/// Discover Hero 没有合集身份，用权威队列集合与当前 Hero 曲目集合判断。
+fn discover_hero_queue_matches(player: &state::PlayerSnapshot, hero_ids: &HashSet<u64>) -> bool {
+    let Some(song_id) = player.song_id() else {
+        return false;
+    };
+    player.playing_collection().is_none()
+        && hero_ids.contains(&song_id)
+        && player.queue_id_set().as_ref() == hero_ids
+}
+
 impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let perf_frame = perf::begin_frame();
@@ -5552,6 +5610,52 @@ mod playlist_dialog_tests {
             vec!["chill", "focus", "夜间"]
         );
         assert!(playlist_tag_list("").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod discover_hero_tests {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    use reyalpcisum_core::player::controller::PlayerControllerEvent;
+    use reyalpcisum_core::player::model::PlaybackState;
+
+    use super::discover_hero_queue_matches;
+    use crate::state::{CollectionIdentity, CollectionKind, PlayerSnapshot};
+
+    #[test]
+    fn hero_queue_matches_only_the_current_hero_song_set() {
+        let hero: HashSet<u64> = [10, 20, 30].into_iter().collect();
+        let mut player = PlayerSnapshot::new();
+        assert!(!discover_hero_queue_matches(&player, &hero));
+
+        player.apply(PlayerControllerEvent::QueueChanged {
+            song_ids: Arc::new(vec![30, 10, 20]),
+        });
+        player.apply(PlayerControllerEvent::CurrentSongChanged { song_id: Some(10) });
+        player.apply(PlayerControllerEvent::StateChanged {
+            state: PlaybackState::Playing,
+        });
+        assert!(discover_hero_queue_matches(&player, &hero));
+
+        player.apply(PlayerControllerEvent::CurrentSongChanged { song_id: Some(99) });
+        assert!(!discover_hero_queue_matches(&player, &hero));
+
+        player.apply(PlayerControllerEvent::CurrentSongChanged { song_id: Some(20) });
+        player.apply(PlayerControllerEvent::QueueChanged {
+            song_ids: Arc::new(vec![30, 20]),
+        });
+        assert!(!discover_hero_queue_matches(&player, &hero));
+
+        player.apply(PlayerControllerEvent::QueueChanged {
+            song_ids: Arc::new(vec![30, 10, 20]),
+        });
+        player.set_playing_collection(Some(CollectionIdentity {
+            kind: CollectionKind::Playlist,
+            id: 7,
+        }));
+        assert!(!discover_hero_queue_matches(&player, &hero));
     }
 }
 

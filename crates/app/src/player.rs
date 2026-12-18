@@ -569,58 +569,107 @@ fn hover_progress<V>(key: &str, ms: u64, window: &mut Window, cx: &mut Context<V
     )
 }
 
-/// 播放条与沉浸页共用的播放模式三态：列表循环 → 单曲循环 → 随机播放。
-/// 下一态总是由当前 `PlayerSnapshot` 推导，视图不保存本地副本。
+/// 播放条与沉浸页共用的循环模式三态：循环播放 → 单曲循环 → 顺序播放。
+/// 随机播放是独立开关，不参与这里的循环轮换。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PlaybackMode {
-    ListLoop,
-    SingleLoop,
-    Shuffle,
+pub(super) enum LoopMode {
+    All,
+    One,
+    Sequential,
 }
 
-impl PlaybackMode {
-    /// 随机优先于循环；`RepeatMode::None` 与 `All` 都显示为列表循环。
-    pub(super) fn from_state(shuffle: bool, repeat: RepeatMode) -> Self {
-        if shuffle {
-            Self::Shuffle
-        } else if repeat == RepeatMode::One {
-            Self::SingleLoop
-        } else {
-            Self::ListLoop
+impl LoopMode {
+    pub(super) fn from_repeat(repeat: RepeatMode) -> Self {
+        match repeat {
+            RepeatMode::All => Self::All,
+            RepeatMode::One => Self::One,
+            RepeatMode::None => Self::Sequential,
         }
     }
 
     pub(super) fn next(self) -> Self {
         match self {
-            Self::ListLoop => Self::SingleLoop,
-            Self::SingleLoop => Self::Shuffle,
-            Self::Shuffle => Self::ListLoop,
+            Self::All => Self::One,
+            Self::One => Self::Sequential,
+            Self::Sequential => Self::All,
         }
     }
 
-    /// 切换到该模式需要发送的 `(shuffle, repeat)`；调用方先发 shuffle 再发 repeat。
-    pub(super) fn commands(self) -> (bool, RepeatMode) {
+    pub(super) fn repeat(self) -> RepeatMode {
         match self {
-            Self::ListLoop => (false, RepeatMode::All),
-            Self::SingleLoop => (false, RepeatMode::One),
-            Self::Shuffle => (true, RepeatMode::All),
+            Self::All => RepeatMode::All,
+            Self::One => RepeatMode::One,
+            Self::Sequential => RepeatMode::None,
         }
     }
 
     pub(super) fn icon(self) -> IconName {
         match self {
-            Self::ListLoop => IconName::Repeat,
-            Self::SingleLoop => IconName::Repeat1,
-            Self::Shuffle => IconName::Shuffle,
+            Self::All => IconName::Repeat,
+            Self::One => IconName::Repeat1,
+            Self::Sequential => IconName::ListOrdered,
         }
     }
 
     /// tooltip 与 accessibility label 共用当前模式名；沉浸页也复用这段文案。
     pub(super) fn label(self) -> String {
         match self {
-            Self::ListLoop => t!("player.mode_repeat_all").to_string(),
-            Self::SingleLoop => t!("player.mode_repeat_one").to_string(),
-            Self::Shuffle => t!("player.mode_shuffle").to_string(),
+            Self::All => t!("player.mode_repeat_all").to_string(),
+            Self::One => t!("player.mode_repeat_one").to_string(),
+            Self::Sequential => t!("player.mode_sequential").to_string(),
+        }
+    }
+}
+
+/// 随机按钮的 tooltip / accessibility label 同时说明当前可执行的动作。
+pub(super) fn shuffle_mode_label(shuffle: bool) -> String {
+    if shuffle {
+        t!("player.mode_shuffle_off").to_string()
+    } else {
+        t!("player.mode_shuffle").to_string()
+    }
+}
+
+/// 随机按钮只切换随机状态，不触碰循环模式。
+pub(super) fn toggle_shuffle_command(current: bool) -> PlayerControllerCommand {
+    PlayerControllerCommand::SetShuffle { enabled: !current }
+}
+
+/// 循环按钮只推进循环模式，不触碰随机状态。
+pub(super) fn cycle_loop_command(current: RepeatMode) -> PlayerControllerCommand {
+    PlayerControllerCommand::SetRepeat {
+        mode: LoopMode::from_repeat(current).next().repeat(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ToggleButtonPalette {
+    background: Hsla,
+    background_hover: Hsla,
+    background_active: Hsla,
+    foreground: Hsla,
+    foreground_hover: Hsla,
+}
+
+/// 随机与桌面歌词等开关按钮共用的主题感知配色。
+///
+/// 激活态以随机按钮的实心强调蓝为准，避免暗色主题下白图标落在浅蓝上。
+fn toggle_button_palette(active: bool) -> ToggleButtonPalette {
+    if active {
+        ToggleButtonPalette {
+            background: metrics::button_accent_background(),
+            background_hover: metrics::button_accent_background_hover(),
+            background_active: metrics::button_accent_background_active(),
+            foreground: metrics::primary_foreground(),
+            foreground_hover: metrics::primary_foreground(),
+        }
+    } else {
+        ToggleButtonPalette {
+            background: metrics::surface_control(),
+            background_hover: metrics::player_surface_hover(),
+            background_active: metrics::active_black(),
+            foreground: metrics::player_control(),
+            foreground_hover: metrics::text(),
         }
     }
 }
@@ -807,7 +856,8 @@ impl super::AppShell {
         let play_t = hover_progress("player-play", 180, window, cx);
         let next_t = hover_progress("player-next", 180, window, cx);
         let seek_forward_t = hover_progress("player-seek-forward", 180, window, cx);
-        let play_mode_t = hover_progress("player-play-mode", 260, window, cx);
+        let shuffle_t = hover_progress("player-shuffle", 260, window, cx);
+        let loop_mode_t = hover_progress("player-loop-mode", 260, window, cx);
         let queue_t = hover_progress("player-queue", 260, window, cx);
         let desktop_lyrics_t = hover_progress("player-desktop-lyrics", 260, window, cx);
         let desktop_lyrics_active = self.shared.read(cx).osd_enabled();
@@ -849,8 +899,21 @@ impl super::AppShell {
             HeartbeatState::On => t!("player.heartbeat_disable"),
         }
         .to_string();
-        let playback_mode = PlaybackMode::from_state(shuffle, repeat);
-        let play_mode_label = playback_mode.label();
+        let loop_mode = LoopMode::from_repeat(repeat);
+        let loop_mode_label = loop_mode.label();
+        let shuffle_label = shuffle_mode_label(shuffle);
+        let shuffle_palette = toggle_button_palette(shuffle);
+        let desktop_lyrics_palette = toggle_button_palette(desktop_lyrics_active);
+        let desktop_lyrics_fg = if desktop_lyrics_active {
+            metrics::primary_foreground()
+        } else {
+            metrics::player_control()
+        };
+        let desktop_lyrics_fg_hover = if desktop_lyrics_active {
+            metrics::primary_foreground()
+        } else {
+            metrics::blue()
+        };
         let favorite_base_fg = if favorite {
             metrics::blue()
         } else {
@@ -1349,10 +1412,36 @@ impl super::AppShell {
             )
             .child(transport_surface(
                 icon_width,
-                metrics::surface_control(),
-                Button::new("player-play-mode")
+                shuffle_palette.background,
+                Button::new("player-shuffle")
                     .custom(hover_variant(
-                        play_mode_t,
+                        shuffle_t,
+                        shuffle_palette.background,
+                        shuffle_palette.background_hover,
+                        shuffle_palette.foreground,
+                        shuffle_palette.foreground_hover,
+                        shuffle_palette.background_active,
+                        cx,
+                    ))
+                    .icon(Icon::new(IconName::Shuffle).with_size(px(16.0)))
+                    .tooltip(shuffle_label.clone())
+                    .accessibility_label(shuffle_label)
+                    .w(px(icon_width))
+                    .h(px(control_height))
+                    .min_w(px(icon_width))
+                    .p(px(0.0))
+                    .rounded(m::radius_lg())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let current = this.shared.read(cx).player().shuffle();
+                        this.send_command(toggle_shuffle_command(current));
+                    })),
+            ))
+            .child(transport_surface(
+                icon_width,
+                metrics::surface_control(),
+                Button::new("player-loop-mode")
+                    .custom(hover_variant(
+                        loop_mode_t,
                         transparent,
                         metrics::player_surface_hover(),
                         metrics::player_control(),
@@ -1360,59 +1449,41 @@ impl super::AppShell {
                         metrics::active_black(),
                         cx,
                     ))
-                    .icon(Icon::new(playback_mode.icon()).with_size(px(16.0)))
-                    .tooltip(play_mode_label.clone())
-                    .accessibility_label(play_mode_label)
+                    .icon(Icon::new(loop_mode.icon()).with_size(px(16.0)))
+                    .tooltip(loop_mode_label.clone())
+                    .accessibility_label(loop_mode_label)
                     .w(px(icon_width))
                     .h(px(control_height))
                     .min_w(px(icon_width))
                     .p(px(0.0))
                     .rounded(m::radius_lg())
-                    .on_click(cx.listener(move |this, _, _, _| {
-                        // 顺序固定：先同步 shuffle，再同步 repeat，避免中间态被外部观察。
-                        let (shuffle, repeat) = playback_mode.next().commands();
-                        this.send_command(PlayerControllerCommand::SetShuffle { enabled: shuffle });
-                        this.send_command(PlayerControllerCommand::SetRepeat { mode: repeat });
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let current = this.shared.read(cx).player().repeat();
+                        this.send_command(cycle_loop_command(current));
                     })),
             ))
             .child(transport_surface(
                 lyrics_switch_width,
-                if desktop_lyrics_active {
-                    metrics::blue_soft()
-                } else {
-                    metrics::surface_control()
-                },
+                desktop_lyrics_palette.background,
                 Button::new("player-desktop-lyrics")
                     .custom(hover_variant(
                         desktop_lyrics_t,
-                        transparent,
-                        metrics::surface_hover(),
-                        if desktop_lyrics_active {
-                            metrics::blue()
-                        } else {
-                            metrics::player_control()
-                        },
-                        metrics::blue(),
-                        metrics::mix(
-                            if desktop_lyrics_active {
-                                metrics::blue()
-                            } else {
-                                metrics::player_control()
-                            },
-                            metrics::active_black(),
-                            0.92,
-                        ),
+                        desktop_lyrics_palette.background,
+                        desktop_lyrics_palette.background_hover,
+                        desktop_lyrics_fg,
+                        desktop_lyrics_fg_hover,
+                        desktop_lyrics_palette.background_active,
                         cx,
                     ))
                     .child(
                         div()
                             .text_size(px(15.0))
                             .font_weight(FontWeight(600.0))
-                            .text_color(if desktop_lyrics_active {
-                                metrics::blue()
-                            } else {
-                                metrics::player_control()
-                            })
+                            .text_color(metrics::mix(
+                                desktop_lyrics_fg,
+                                desktop_lyrics_fg_hover,
+                                desktop_lyrics_t,
+                            ))
                             .child("词"),
                     )
                     .tooltip(if desktop_lyrics_active {
@@ -2127,10 +2198,12 @@ mod tests {
     use reyalpcisum_core::library::queue::RepeatMode;
 
     use super::{
-        cup_water_edges, fill_cup_air_path, fill_cup_water_path, volume_icon, CupPathSink,
-        PlaybackMode,
+        cup_water_edges, cycle_loop_command, fill_cup_air_path, fill_cup_water_path,
+        toggle_button_palette, toggle_shuffle_command, volume_icon, CupPathSink, LoopMode,
     };
+    use crate::metrics;
     use crate::volume::ratio_from_y;
+    use reyalpcisum_core::player::controller::PlayerControllerCommand;
 
     #[test]
     fn volume_icon_reflects_the_level() {
@@ -2145,54 +2218,98 @@ mod tests {
     }
 
     #[test]
-    fn playback_mode_prefers_shuffle_over_repeat() {
+    fn loop_mode_maps_each_repeat_mode() {
+        assert_eq!(LoopMode::from_repeat(RepeatMode::All), LoopMode::All);
+        assert_eq!(LoopMode::from_repeat(RepeatMode::One), LoopMode::One);
         assert_eq!(
-            PlaybackMode::from_state(true, RepeatMode::None),
-            PlaybackMode::Shuffle
+            LoopMode::from_repeat(RepeatMode::None),
+            LoopMode::Sequential
         );
-        assert_eq!(
-            PlaybackMode::from_state(true, RepeatMode::All),
-            PlaybackMode::Shuffle
-        );
-        assert_eq!(
-            PlaybackMode::from_state(true, RepeatMode::One),
-            PlaybackMode::Shuffle
-        );
-        assert_eq!(
-            PlaybackMode::from_state(false, RepeatMode::One),
-            PlaybackMode::SingleLoop
-        );
-        assert_eq!(
-            PlaybackMode::from_state(false, RepeatMode::All),
-            PlaybackMode::ListLoop
-        );
-        assert_eq!(
-            PlaybackMode::from_state(false, RepeatMode::None),
-            PlaybackMode::ListLoop
-        );
+        for repeat in [RepeatMode::All, RepeatMode::One, RepeatMode::None] {
+            assert_eq!(LoopMode::from_repeat(repeat).repeat(), repeat);
+        }
     }
 
     #[test]
-    fn playback_mode_cycles_list_single_shuffle() {
-        let mut mode = PlaybackMode::ListLoop;
-        for expected in [
-            PlaybackMode::SingleLoop,
-            PlaybackMode::Shuffle,
-            PlaybackMode::ListLoop,
-        ] {
+    fn loop_mode_cycles_all_one_sequential() {
+        let mut mode = LoopMode::All;
+        for expected in [LoopMode::One, LoopMode::Sequential, LoopMode::All] {
             mode = mode.next();
             assert_eq!(mode, expected);
         }
     }
 
     #[test]
-    fn playback_mode_maps_to_controller_commands() {
-        assert_eq!(PlaybackMode::ListLoop.commands(), (false, RepeatMode::All));
+    fn loop_mode_icons_are_distinct() {
+        assert!(matches!(LoopMode::All.icon(), IconName::Repeat));
+        assert!(matches!(LoopMode::One.icon(), IconName::Repeat1));
+        assert!(matches!(LoopMode::Sequential.icon(), IconName::ListOrdered));
+    }
+
+    #[test]
+    fn mode_buttons_emit_only_their_own_command() {
         assert_eq!(
-            PlaybackMode::SingleLoop.commands(),
-            (false, RepeatMode::One)
+            toggle_shuffle_command(false),
+            PlayerControllerCommand::SetShuffle { enabled: true }
         );
-        assert_eq!(PlaybackMode::Shuffle.commands(), (true, RepeatMode::All));
+        assert_eq!(
+            toggle_shuffle_command(true),
+            PlayerControllerCommand::SetShuffle { enabled: false }
+        );
+        assert_eq!(
+            cycle_loop_command(RepeatMode::All),
+            PlayerControllerCommand::SetRepeat {
+                mode: RepeatMode::One
+            }
+        );
+        assert_eq!(
+            cycle_loop_command(RepeatMode::One),
+            PlayerControllerCommand::SetRepeat {
+                mode: RepeatMode::None
+            }
+        );
+        assert_eq!(
+            cycle_loop_command(RepeatMode::None),
+            PlayerControllerCommand::SetRepeat {
+                mode: RepeatMode::All
+            }
+        );
+    }
+
+    #[test]
+    fn toggle_palette_uses_theme_accent_when_active() {
+        let was_dark = metrics::is_dark();
+        metrics::set_dark(false);
+        let light_inactive = toggle_button_palette(false);
+        let light_active = toggle_button_palette(true);
+        let light_surface = metrics::surface_control();
+        let light_accent = (
+            metrics::button_accent_background(),
+            metrics::button_accent_background_hover(),
+            metrics::button_accent_background_active(),
+            metrics::primary_foreground(),
+        );
+        metrics::set_dark(true);
+        let dark_active = toggle_button_palette(true);
+        let dark_accent = (
+            metrics::button_accent_background(),
+            metrics::button_accent_background_hover(),
+            metrics::button_accent_background_active(),
+            metrics::primary_foreground(),
+        );
+        let dark_blue = metrics::blue();
+        metrics::set_dark(was_dark);
+
+        assert_eq!(light_inactive.background, light_surface);
+        assert_eq!(light_active.background, light_accent.0);
+        assert_eq!(light_active.background_hover, light_accent.1);
+        assert_eq!(light_active.background_active, light_accent.2);
+        assert_eq!(light_active.foreground, light_accent.3);
+        assert_eq!(dark_active.background, dark_accent.0);
+        assert_eq!(dark_active.background_hover, dark_accent.1);
+        assert_eq!(dark_active.background_active, dark_accent.2);
+        assert_eq!(dark_active.foreground, dark_accent.3);
+        assert_ne!(dark_active.background, dark_blue);
     }
 
     #[test]

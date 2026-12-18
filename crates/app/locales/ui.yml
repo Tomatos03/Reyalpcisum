@@ -394,14 +394,20 @@ player.repeat_one:
   en: Turn on repeat one
   zh-CN: 开启单曲循环
 player.mode_repeat_all:
-  en: Repeat all
-  zh-CN: 列表循环
+  en: Loop playback
+  zh-CN: 循环播放
 player.mode_repeat_one:
   en: Repeat one
   zh-CN: 单曲循环
+player.mode_sequential:
+  en: Play in order
+  zh-CN: 顺序播放
 player.mode_shuffle:
   en: Shuffle
   zh-CN: 随机播放
+player.mode_shuffle_off:
+  en: Turn off shuffle
+  zh-CN: 关闭随机播放
 player.repeat:
   en: Repeat
   zh-CN: 循环

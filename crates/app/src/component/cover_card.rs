@@ -140,7 +140,6 @@ struct CoverCard {
     text_layout: CoverTextLayout,
     images: Entity<BoundedImageCache>,
     playing: bool,
-    keep_badge_visible: bool,
     on_click: Option<ClickHandler>,
     on_play_click: Option<ClickHandler>,
     on_detail_click: Option<ClickHandler>,
@@ -174,7 +173,6 @@ impl CoverCard {
             text_layout,
             images,
             playing: false,
-            keep_badge_visible: false,
             on_click: None,
             on_play_click: None,
             on_detail_click: None,
@@ -184,12 +182,6 @@ impl CoverCard {
     /// 当前集合是否正在播放，用于把右下角徽标切换成暂停图标。
     fn playing(mut self, playing: bool) -> Self {
         self.playing = playing;
-        self
-    }
-
-    /// 正在播放时让右下角徽标无需悬停也保持可见（仅专辑页网格开启）。
-    fn keep_playing_badge_visible(mut self, keep: bool) -> Self {
-        self.keep_badge_visible = keep;
         self
     }
 
@@ -233,7 +225,6 @@ impl RenderOnce for CoverCard {
             text_layout,
             images,
             playing,
-            keep_badge_visible,
             on_click,
             on_play_click,
             on_detail_click,
@@ -338,7 +329,8 @@ impl RenderOnce for CoverCard {
                     .child(cover_meta_text(meta)),
             );
         }
-        let badge_pinned = playing && keep_badge_visible;
+        // 正在播放的卡片无需悬停也常驻暂停徽标；其余卡片仍只在悬停时显示播放按钮。
+        let badge_pinned = playing;
         let badge_opacity = if badge_pinned { 1.0 } else { t };
         let play_label: SharedString = if playing {
             t!("player.pause").to_string().into()
@@ -586,7 +578,6 @@ pub(crate) fn content_album_card(
     id_prefix: &'static str,
     max_width: f32,
     playing: bool,
-    keep_badge_visible: bool,
 ) -> impl IntoElement {
     let name = album.name.clone();
     let cover_url = album.cover_url.clone();
@@ -621,7 +612,6 @@ pub(crate) fn content_album_card(
         images.clone(),
     )
     .playing(playing)
-    .keep_playing_badge_visible(keep_badge_visible)
     .on_click(cx.listener(move |this, _, _, cx| {
         this.push_view(
             View::Playlist(CollectionRef::album(

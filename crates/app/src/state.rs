@@ -1123,6 +1123,8 @@ impl PlaylistDetailState {
 /// Discover 页：Hero 曲目、场景曲风、推荐歌单、新碟与各自的加载/错误状态。
 pub(super) struct DiscoverState {
     pub(super) hero_songs: Vec<Song>,
+    /// 当前 Hero 曲目 ID 集合；Hero 数据变更时同步更新，避免每次渲染重新构建。
+    pub(super) hero_id_set: HashSet<u64>,
     pub(super) playlists: Vec<CatalogPlaylist>,
     pub(super) albums: Vec<CatalogAlbum>,
     /// 榜单速览：`toplist` 返回的榜单（每项都是可播放歌单）。
@@ -1155,6 +1157,7 @@ impl Default for DiscoverState {
     fn default() -> Self {
         Self {
             hero_songs: Vec::new(),
+            hero_id_set: HashSet::new(),
             playlists: Vec::new(),
             albums: Vec::new(),
             charts: Vec::new(),
@@ -1228,10 +1231,20 @@ impl Default for SquareState {
 }
 
 impl DiscoverState {
+    pub(super) fn set_hero_songs(&mut self, songs: Vec<Song>) {
+        self.hero_id_set = songs.iter().map(Song::id).collect();
+        self.hero_songs = songs;
+    }
+
+    pub(super) fn clear_hero_songs(&mut self) {
+        self.hero_songs.clear();
+        self.hero_id_set.clear();
+    }
+
     pub(super) fn reset(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.aux_revision = self.aux_revision.wrapping_add(1);
-        self.hero_songs.clear();
+        self.clear_hero_songs();
         self.playlists.clear();
         self.albums.clear();
         self.style_tags.clear();
@@ -1470,7 +1483,7 @@ pub(crate) enum HomeLoadState {
     Failed(String),
 }
 
-/// 播放条心动模式的会话状态；不是 `PlaybackMode` 的第四种模式。
+/// 播放条心动模式的会话状态；与随机开关、循环模式相互独立。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum HeartbeatState {
     #[default]
@@ -2220,5 +2233,16 @@ mod tests {
             assert_eq!(UserTab::from_index(tab.index()), tab);
         }
         assert_eq!(UserTab::default(), UserTab::Playlists);
+    }
+
+    #[test]
+    fn discover_hero_id_set_stays_in_sync_with_songs() {
+        let mut discover = DiscoverState::default();
+        discover.set_hero_songs(vec![liked_song(7), liked_song(8)]);
+        assert_eq!(discover.hero_id_set, HashSet::from([7, 8]));
+
+        discover.clear_hero_songs();
+        assert!(discover.hero_songs.is_empty());
+        assert!(discover.hero_id_set.is_empty());
     }
 }

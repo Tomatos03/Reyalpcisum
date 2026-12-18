@@ -36,7 +36,10 @@ use super::state::{favorite_for, ArtistRef, ProgressState, SharedState};
 
 /// 沉浸页辅助按钮的背景/前景色过渡时长（HTML `.overlay-icon-button` 等 180ms）。
 const ICON_MOTION_MS: u64 = 180;
-use super::player::{volume_icon, PlaybackMode, TRANSPORT_SEEK_STEP};
+use super::player::{
+    cycle_loop_command, shuffle_mode_label, toggle_shuffle_command, volume_icon, LoopMode,
+    TRANSPORT_SEEK_STEP,
+};
 use super::volume::{ratio_from_y, VolumeDragSource, VolumeState};
 
 /// 竖向音量条的高度（HTML `.volume-range-control`）。
@@ -1084,9 +1087,11 @@ impl super::AppShell {
         let has_song = player.song_id().is_some();
         let favorite = favorite_for(player.song_id(), &self.liked.song_ids);
         let playing = player.state().is_playing();
-        // 三态与图标完全复用底部条；默认（repeat=All, shuffle=false）为列表循环。
-        let playback_mode = PlaybackMode::from_state(player.shuffle(), player.repeat());
-        let mode_tooltip = playback_mode.label();
+        // 循环模式与随机开关复用底部条的状态映射，二者互不影响。
+        let shuffle = player.shuffle();
+        let loop_mode = LoopMode::from_repeat(player.repeat());
+        let shuffle_tooltip = shuffle_mode_label(shuffle);
+        let loop_mode_tooltip = loop_mode.label();
 
         let title = player
             .track()
@@ -1336,23 +1341,44 @@ impl super::AppShell {
                         h_flex()
                             .items_center()
                             .gap(px(3.0))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(36.0))
+                                    .h(px(36.0))
+                                    .rounded(px(36.0 * 0.30))
+                                    .when(shuffle, |el| el.bg(m::button_accent_background()))
+                                    .child(immersive_icon_button(
+                                        "immersive-shuffle",
+                                        Icon::new(IconName::Shuffle),
+                                        19.0,
+                                        36.0,
+                                        if shuffle {
+                                            m::primary_foreground()
+                                        } else {
+                                            m::alpha(0xFFFFFFC2)
+                                        },
+                                        false,
+                                        shuffle_tooltip,
+                                        |this, _, cx| {
+                                            let current = this.shared.read(cx).player().shuffle();
+                                            this.send_command(toggle_shuffle_command(current));
+                                        },
+                                        window,
+                                        cx,
+                                    )),
+                            )
                             .child(immersive_icon_button(
-                                "immersive-play-mode",
-                                Icon::new(playback_mode.icon()),
+                                "immersive-loop-mode",
+                                Icon::new(loop_mode.icon()),
                                 19.0,
                                 36.0,
                                 m::alpha(0xFFFFFFC2),
                                 false,
-                                mode_tooltip,
-                                move |this, _, _| {
-                                    // 顺序固定：先同步 shuffle，再同步 repeat，避免中间态被外部观察。
-                                    let (shuffle, repeat) = playback_mode.next().commands();
-                                    this.send_command(PlayerControllerCommand::SetShuffle {
-                                        enabled: shuffle,
-                                    });
-                                    this.send_command(PlayerControllerCommand::SetRepeat {
-                                        mode: repeat,
-                                    });
+                                loop_mode_tooltip,
+                                |this, _, cx| {
+                                    let current = this.shared.read(cx).player().repeat();
+                                    this.send_command(cycle_loop_command(current));
                                 },
                                 window,
                                 cx,

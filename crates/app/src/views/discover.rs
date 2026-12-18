@@ -87,7 +87,7 @@ fn hero_backdrop_placeholder() -> AnyElement {
         .into_any_element()
 }
 
-fn hero_play_button(cx: &mut Context<AppShell>, window: &mut Window) -> Button {
+fn hero_play_button(cx: &mut Context<AppShell>, window: &mut Window, playing: bool) -> Button {
     let key = "discover-hero-play";
     let t = page_hover_t(key, window, cx, 300);
     let bg = m::mix(
@@ -101,10 +101,20 @@ fn hero_play_button(cx: &mut Context<AppShell>, window: &mut Window) -> Button {
         .hover(bg)
         .active(m::button_accent_background_active())
         .shadow(false);
+    let label = if playing {
+        t!("player.pause").to_string()
+    } else {
+        t!("discover.play_all").to_string()
+    };
+    let icon = if playing {
+        IconName::Pause
+    } else {
+        IconName::Play
+    };
     Button::new(key)
         .custom(variant)
-        .accessibility_label(t!("discover.play_all").to_string())
-        .icon(Icon::new(IconName::Play).w(px(20.0)).h(px(20.0)))
+        .accessibility_label(label)
+        .icon(Icon::new(icon).w(px(20.0)).h(px(20.0)))
         .w(px(54.0))
         .h(px(54.0))
         .rounded_full()
@@ -270,11 +280,14 @@ impl AppShell {
             );
 
         if small {
+            let hero_playing = self.is_discover_hero_playing(cx);
             copy = copy.child(div().mt(px(20.0)).w_full().h_flex().justify_end().child(
-                hero_play_button(cx, window).on_click(cx.listener(|this, _, _, cx| {
-                    this.play_all_discover(cx);
-                    cx.notify();
-                })),
+                hero_play_button(cx, window, hero_playing).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.toggle_discover_hero_playback(cx);
+                        cx.notify();
+                    },
+                )),
             ));
         }
 
@@ -401,11 +414,14 @@ impl AppShell {
                         .child(genre_filter),
                 );
             if show_play {
+                let hero_playing = self.is_discover_hero_playing(cx);
                 card = card.child(div().absolute().bottom(px(20.0)).right(px(20.0)).child(
-                    hero_play_button(cx, window).on_click(cx.listener(|this, _, _, cx| {
-                        this.play_all_discover(cx);
-                        cx.notify();
-                    })),
+                    hero_play_button(cx, window, hero_playing).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.toggle_discover_hero_playback(cx);
+                            cx.notify();
+                        },
+                    )),
                 ));
             }
         }
@@ -774,7 +790,7 @@ impl AppShell {
         let signed_in = self.auth.auth_state.is_signed_in();
         let tab = self.discover.tab.clone();
 
-        self.discover.hero_songs.clear();
+        self.discover.clear_hero_songs();
         self.discover.playlists.clear();
         self.discover.albums.clear();
         self.discover.charts.clear();
@@ -888,7 +904,7 @@ impl AppShell {
                 if hero_current {
                     let daily = matches!(tab, DiscoverTab::Daily);
                     let hero_state = apply_discover_section(hero, signed_in, |page| {
-                        this.discover.hero_songs = page.items;
+                        this.discover.set_hero_songs(page.items);
                         this.discover.hero_cursor = page.next_cursor;
                         this.discover.hero_has_more = page.has_more;
                     });
@@ -951,7 +967,7 @@ impl AppShell {
         let revision = self.discover.revision;
         let signed_in = self.auth.auth_state.is_signed_in();
 
-        self.discover.hero_songs.clear();
+        self.discover.clear_hero_songs();
         self.discover.playlists.clear();
         self.discover.hero_state = HomeLoadState::Loading;
         self.discover.playlists_state = HomeLoadState::Loading;
@@ -1033,7 +1049,7 @@ impl AppShell {
                 }
                 let daily = matches!(tab, DiscoverTab::Daily);
                 this.discover.hero_state = apply_discover_section(hero, signed_in, |page| {
-                    this.discover.hero_songs = page.items;
+                    this.discover.set_hero_songs(page.items);
                     this.discover.hero_cursor = page.next_cursor;
                     this.discover.hero_has_more = page.has_more;
                 });
@@ -1165,7 +1181,7 @@ impl AppShell {
                     match result {
                         Ok(page) => {
                             let same = same_songs(&this.discover.hero_songs, &page.items);
-                            this.discover.hero_songs = page.items;
+                            this.discover.set_hero_songs(page.items);
                             this.discover.hero_cursor = page.next_cursor;
                             this.discover.hero_has_more = page.has_more;
                             this.discover.hero_state = HomeLoadState::Ready;
