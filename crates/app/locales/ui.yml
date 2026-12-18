@@ -1344,10 +1344,6 @@ queue.locate_current:
   en: Locate current track
   zh-CN: 定位到正在播放的歌曲
 
-queue.playing_selected:
-  en: Playing selected track
-  zh-CN: 正在播放所选曲目
-
 # Recent
 recent.sign_in:
   en: Sign in to see your history

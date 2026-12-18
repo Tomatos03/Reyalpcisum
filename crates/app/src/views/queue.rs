@@ -744,7 +744,6 @@ fn queue_row(
                 start_source,
                 start_track,
             });
-            this.show_preview_toast(t!("queue.playing_selected").to_string(), cx);
             cx.notify();
         }))
         .child(content);
