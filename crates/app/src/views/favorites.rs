@@ -10,7 +10,10 @@ use gpui::base::{h_flex, StyledExt as _};
 use gpui::component::{ActiveTheme, Icon};
 use gpui::prelude::FluentBuilder as _;
 
-use gpui::{div, Context, FontWeight, IntoElement, ParentElement as _, Styled as _, Window};
+use gpui::{
+    div, img, AnyElement, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    ObjectFit, ParentElement as _, Styled as _, StyledImage as _, Window,
+};
 
 // 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::super::format::format_count;
@@ -31,6 +34,68 @@ use reyalpcisum_core::service::music::ServiceError;
 use std::time::{Duration, Instant};
 
 use crate::component::*;
+use crate::image_cache::BoundedImageCache;
+
+/// 首曲封面：仅在存在喜欢歌曲且第一首封面 URL 非空时返回 `(url, song_id)`。
+fn first_liked_cover(songs: &[Song]) -> Option<(&str, u64)> {
+    let first = songs.first()?;
+    let url = first.cover_url().filter(|url| !url.is_empty())?;
+    Some((url, first.id()))
+}
+
+/// 顶部歌单卡片的方形封面位：有首曲封面时展示封面 + 半透明黑遮罩 + 居中白心，
+/// 否则（无喜欢歌曲、加载中或加载失败）回退到灰底白心的 `symbol_square`。
+fn liked_cover_square(
+    size: f32,
+    cover: Option<(&str, u64)>,
+    images: &Entity<BoundedImageCache>,
+) -> AnyElement {
+    let Some((url, song_id)) = cover else {
+        return symbol_square(size, "♥").into_any_element();
+    };
+    let radius = if size >= 90.0 {
+        m::radius_md()
+    } else {
+        m::radius_lg()
+    };
+    let fallback = move || symbol_square(size, "♥").into_any_element();
+    div()
+        .relative()
+        .w(px(size))
+        .h(px(size))
+        .flex_shrink_0()
+        .child(
+            img(crate::image_url::card_shared(url))
+                .image_cache(images)
+                .id(("favorites-cover", song_id))
+                .w(px(size))
+                .h(px(size))
+                .rounded(radius)
+                .object_fit(ObjectFit::Cover)
+                .with_loading(fallback)
+                .with_fallback(move || symbol_square(size, "♥").into_any_element()),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(radius)
+                .bg(m::alpha(0x00000080)),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(m::text_px(size * 0.44))
+                .font_weight(FontWeight(600.0))
+                .text_color(m::cover_white())
+                .child("♥"),
+        )
+        .into_any_element()
+}
 
 impl AppShell {
     pub(super) fn render_favorites_page(
@@ -174,7 +239,11 @@ impl AppShell {
                     .mb(px(28.0))
                     .rounded(m::radius_lg())
                     .bg(m::surface_favorites())
-                    .child(symbol_square(if small { 70.0 } else { 96.0 }, "♥"))
+                    .child(liked_cover_square(
+                        if small { 70.0 } else { 96.0 },
+                        first_liked_cover(&self.liked.songs),
+                        &self.images,
+                    ))
                     .child(
                         div()
                             .min_w_0()
@@ -520,5 +589,40 @@ impl AppShell {
         }
         self.liked.more_error = None;
         self.advance_liked_cursor(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn song(id: u64, cover: Option<&str>) -> Song {
+        Song::new(id, format!("song {id}"), "artist", Duration::from_secs(60)).with_meta(
+            String::new(),
+            cover.map(str::to_string),
+            None,
+        )
+    }
+
+    #[test]
+    fn first_liked_cover_returns_first_song_cover() {
+        let songs = vec![song(7, Some("https://example.com/7.jpg")), song(8, None)];
+        assert_eq!(
+            first_liked_cover(&songs),
+            Some(("https://example.com/7.jpg", 7))
+        );
+    }
+
+    #[test]
+    fn first_liked_cover_none_when_no_songs() {
+        assert_eq!(first_liked_cover(&[]), None);
+    }
+
+    #[test]
+    fn first_liked_cover_none_when_cover_empty() {
+        let songs = vec![song(7, Some(""))];
+        assert_eq!(first_liked_cover(&songs), None);
+        let songs = vec![song(7, None)];
+        assert_eq!(first_liked_cover(&songs), None);
     }
 }
