@@ -729,7 +729,10 @@ impl RenderOnce for Button {
             .justify_center()
             .cursor_default()
             .when(
-                interactive && (self.variant.is_link() || self.variant.is_text()),
+                interactive
+                    && (self.variant.is_link()
+                        || self.variant.is_text()
+                        || matches!(self.variant, ButtonVariant::Custom(_))),
                 |this| this.cursor_pointer(),
             )
             .when(

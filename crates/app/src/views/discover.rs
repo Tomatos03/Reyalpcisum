@@ -3,7 +3,7 @@
 //! - Hero：登录态 `recommend_songs`，游客态 `personalized_newsong`
 //! - 场景：`style_list` / `style_song` / `style_playlist`
 //! - 为你精选：`personalized` 首屏，换一批走 `top_playlist_highquality`
-//! - 新碟：`album_newest` 首屏，查看全部走 `album_new`
+//! - 新碟：`album_newest` 首屏先展示两行，末尾「查看更多」走 `album_new`
 //!
 //! 所有可见数量、时长、歌名、曲风都来自接口响应；没有字段支撑的「更新于」不展示。
 
@@ -533,20 +533,8 @@ impl AppShell {
     ) -> AnyElement {
         let state = self.discover.albums_state.clone();
         let ready = matches!(state, HomeLoadState::Ready);
-        let trailing: AnyElement = if self.discover.albums_loading {
-            note_text(cx, &t!("load_more.loading")).into_any_element()
-        } else if ready && !self.discover.albums_has_more {
-            note_text(cx, &t!("load_more.end_hint")).into_any_element()
-        } else {
-            link_button(cx, "discover-albums-more", &t!("common.see_all"))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.load_more_discover_albums(cx);
-                    cx.notify();
-                }))
-                .into_any_element()
-        };
 
-        // 新碟初始只展示两行；「查看全部」加载后展示完整列表。
+        // 新碟初始只展示两行；末尾「查看更多」加载后展示全部已加载列表。
         let album_grid = layout.cover_grid(m::PAGE_MAX_WIDTH);
         let album_count = self.discover.albums.len();
         let visible_albums = if self.discover.albums_expanded {
@@ -573,7 +561,26 @@ impl AppShell {
         if let Some(notice) = &self.discover.albums_notice {
             body = body.child(discover_notice(cx, notice));
         }
-        body = body.child(div().mb(px(DISCOVER_GRID_SECTION_GAP)).v_flex().child(grid));
+        body = body.child(grid);
+        if ready && album_count > 0 {
+            if self.discover.albums_has_more {
+                let label = if self.discover.albums_loading {
+                    t!("load_more.loading").to_string()
+                } else {
+                    t!("discover.albums_view_more").to_string()
+                };
+                body = body.child(load_more_row(
+                    SoftButton::new("discover-albums-more", label)
+                        .disabled(self.discover.albums_loading)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.load_more_discover_albums(cx);
+                            cx.notify();
+                        })),
+                ));
+            } else {
+                body = body.child(load_more_end_row(&t!("load_more.end")));
+            }
+        }
 
         let content = content_list_state(
             cx,
@@ -601,10 +608,7 @@ impl AppShell {
             .w_full()
             .mb(px(12.0))
             .v_flex()
-            .child(discover_section_head(
-                &t!("discover.albums_title"),
-                Some(trailing),
-            ))
+            .child(discover_section_head(&t!("discover.albums_title"), None))
             .child(content)
             .into_any_element()
     }
@@ -791,7 +795,7 @@ fn same_playlists(old: &[CatalogPlaylist], new: &[CatalogPlaylist]) -> bool {
 const DISCOVER_HERO_LIMIT: u32 = 20;
 /// Discover「为你精选」与「换一批」每页的歌单数。
 const DISCOVER_PLAYLIST_LIMIT: u32 = 9;
-/// Discover「查看全部」每页的新碟数。
+/// Discover「查看更多」每页的新碟数。
 const DISCOVER_ALBUM_PAGE: u32 = 12;
 
 impl AppShell {
@@ -946,10 +950,6 @@ impl AppShell {
                         this.discover.albums = items;
                     });
                     this.discover.albums_state = albums_state;
-                    if !matches!(this.discover.albums_state, HomeLoadState::Ready) {
-                        // 首屏新碟失败时仍允许「查看全部」直接尝试 `album_new`。
-                        this.discover.albums_has_more = true;
-                    }
 
                     apply_discover_section(tags, signed_in, |tags| {
                         this.discover.style_tags = tags;
@@ -1250,16 +1250,9 @@ impl AppShell {
         });
     }
 
-    /// 「查看全部」：通过 `album_new` 继续加载真实专辑，并按 ID 去重。
+    /// 「查看更多」：通过 `album_new` 继续加载真实专辑，并按 ID 去重。
     pub(crate) fn load_more_discover_albums(&mut self, cx: &mut Context<Self>) {
-        if self.discover.albums_loading {
-            return;
-        }
-        if !self.discover.albums_has_more {
-            if !self.discover.albums.is_empty() {
-                self.discover.albums_notice = Some(t!("load_more.end_hint").to_string());
-                cx.notify();
-            }
+        if self.discover.albums_loading || !self.discover.albums_has_more {
             return;
         }
         let aux_revision = self.discover.aux_revision;
@@ -1299,15 +1292,10 @@ impl AppShell {
                         }
                         this.discover.album_offset =
                             this.discover.album_offset.saturating_add(returned);
-                        if added > 0 {
-                            this.discover.albums_expanded = true;
-                        }
+                        this.discover.albums_expanded = true;
                         this.discover.albums_has_more = returned >= DISCOVER_ALBUM_PAGE;
                         this.discover.albums_state = HomeLoadState::Ready;
-                        if returned == 0 {
-                            this.discover.albums_notice =
-                                Some(t!("load_more.end_hint").to_string());
-                        } else if added == 0 {
+                        if returned > 0 && added == 0 {
                             this.discover.albums_notice =
                                 Some(t!("discover.no_new_batch").to_string());
                         }

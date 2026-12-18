@@ -1170,7 +1170,7 @@ pub(super) struct DiscoverState {
     pub(super) playlists_loading: bool,
     pub(super) playlists_notice: Option<String>,
     pub(super) album_offset: u32,
-    /// 「查看全部」加载过更多新碟后，网格不再只显示两行。
+    /// 点击末尾「查看更多」加载过更多新碟后，网格不再只显示两行。
     pub(super) albums_expanded: bool,
     pub(super) albums_has_more: bool,
     pub(super) albums_loading: bool,

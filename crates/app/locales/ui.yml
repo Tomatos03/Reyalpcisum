@@ -746,6 +746,9 @@ discover.albums_title:
 discover.albums_note:
   en: New albums from the catalog.
   zh-CN: 来自曲库的新专辑。
+discover.albums_view_more:
+  en: View more
+  zh-CN: 查看更多
 discover.charts_title:
   en: Top charts
   zh-CN: 排行榜
