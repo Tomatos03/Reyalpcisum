@@ -1185,20 +1185,11 @@ impl Default for DiscoverState {
     }
 }
 
-/// 歌单广场的两个数据源：网友热门与精品歌单。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum SquareTab {
-    #[default]
-    Hot,
-    HighQuality,
-}
-
 /// 歌单广场：分类树、当前筛选与首屏/分页数据。
 pub(super) struct SquareState {
     pub(super) categories: Vec<PlaylistCategory>,
     pub(super) categories_state: HomeLoadState,
-    pub(super) tab: SquareTab,
-    /// 选中的分类组名。
+    /// 选中的一级分类组名；为空表示选中「全部」。
     pub(super) category: Option<String>,
     /// 选中的二级标签。
     pub(super) tag: Option<String>,
@@ -1216,7 +1207,6 @@ impl Default for SquareState {
         Self {
             categories: Vec::new(),
             categories_state: HomeLoadState::Idle,
-            tab: SquareTab::Hot,
             category: None,
             tag: None,
             playlists: Vec::new(),
@@ -1227,6 +1217,34 @@ impl Default for SquareState {
             notice: None,
             revision: 0,
         }
+    }
+}
+
+impl SquareState {
+    /// 回到「全部」筛选并清空列表与分页状态，保留已加载的分类树缓存。
+    pub(super) fn reset_filter(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.category = None;
+        self.tag = None;
+        self.playlists.clear();
+        self.state = HomeLoadState::Idle;
+        self.cursor = 0;
+        self.has_more = false;
+        self.loading_more = false;
+        self.notice = None;
+    }
+
+    /// 选中一级分类：只清空旧歌单并等待选择二级标签，不发起请求。
+    pub(super) fn select_category(&mut self, name: String) {
+        self.reset_filter();
+        self.category = Some(name);
+        self.state = HomeLoadState::Ready;
+    }
+
+    /// 选中二级标签：保留一级分类选中态。
+    pub(super) fn select_tag(&mut self, tag: String) {
+        self.revision = self.revision.wrapping_add(1);
+        self.tag = Some(tag);
     }
 }
 
@@ -2244,5 +2262,69 @@ mod tests {
         discover.clear_hero_songs();
         assert!(discover.hero_songs.is_empty());
         assert!(discover.hero_id_set.is_empty());
+    }
+
+    fn catalog_playlist(id: u64) -> CatalogPlaylist {
+        CatalogPlaylist {
+            id,
+            name: format!("playlist {id}"),
+            cover_url: String::new(),
+            track_count: 0,
+            update_time: 0,
+            is_liked: false,
+            creator_id: 0,
+        }
+    }
+
+    #[test]
+    fn square_state_defaults_to_all() {
+        let square = SquareState::default();
+        assert!(square.category.is_none());
+        assert!(square.tag.is_none());
+    }
+
+    #[test]
+    fn square_state_reset_clears_filters_and_pagination() {
+        let mut square = SquareState::default();
+        square.categories = vec![PlaylistCategory {
+            name: "语种".to_string(),
+            tags: vec!["华语".to_string()],
+        }];
+        square.category = Some("语种".to_string());
+        square.tag = Some("华语".to_string());
+        square.playlists = vec![catalog_playlist(1)];
+        square.state = HomeLoadState::Ready;
+        square.cursor = 30;
+        square.has_more = true;
+        square.loading_more = true;
+        square.notice = Some("notice".to_string());
+        let revision = square.revision;
+
+        square.reset_filter();
+
+        assert!(square.revision > revision);
+        assert!(square.category.is_none());
+        assert!(square.tag.is_none());
+        assert!(square.playlists.is_empty());
+        assert_eq!(square.cursor, 0);
+        assert!(!square.has_more);
+        assert!(!square.loading_more);
+        assert!(square.notice.is_none());
+        assert_eq!(square.categories.len(), 1);
+    }
+
+    #[test]
+    fn square_state_category_clears_tag_and_tag_selection_sets_tag() {
+        let mut square = SquareState::default();
+        square.playlists = vec![catalog_playlist(1)];
+
+        square.select_category("风格".to_string());
+        assert_eq!(square.category.as_deref(), Some("风格"));
+        assert!(square.tag.is_none());
+        assert!(square.playlists.is_empty());
+
+        square.select_tag("流行".to_string());
+        assert_eq!(square.category.as_deref(), Some("风格"));
+        assert_eq!(square.tag.as_deref(), Some("流行"));
     }
 }

@@ -746,12 +746,15 @@ square.eyebrow:
 square.subtitle:
   en: A square of real playlists from the catalog.
   zh-CN: 来自曲库的真实歌单广场。
-square.hot:
-  en: Popular
-  zh-CN: 热门推荐
-square.high_quality:
-  en: Curated
-  zh-CN: 精品歌单
+square.all:
+  en: All
+  zh-CN: 全部
+square.select_tag_title:
+  en: Choose a subcategory
+  zh-CN: 请选择二级分类
+square.select_tag_hint:
+  en: Select a subcategory to browse playlists.
+  zh-CN: 选择二级分类后查看歌单。
 square.no_playlists:
   en: No playlists to show
   zh-CN: 暂无歌单

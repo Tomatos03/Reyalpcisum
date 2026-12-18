@@ -1,7 +1,7 @@
 //! 歌单广场：按分类与标签浏览真实歌单。
 //!
-//! 一级 chip 对应 `playlist_catlist` 的分组，二级 chip 是该组的标签；
-//! 「热门推荐」走 `top_playlist`，「精品歌单」走 `top_playlist_highquality`。
+//! 一级 chip 为「全部」与 `playlist_catlist` 的分组，二级 chip 是该组的标签；
+//! 「全部」和二级标签统一走 `top_playlist`。
 
 use rust_i18n::t;
 
@@ -12,7 +12,6 @@ use gpui::{div, Context, ElementId, IntoElement, ParentElement as _, Styled as _
 use super::super::metrics as m;
 use gpui::px;
 
-use super::super::state::SquareTab;
 use super::super::AppShell;
 use super::discover::discover_request;
 use crate::load::offload_request;
@@ -44,36 +43,22 @@ impl AppShell {
         let categories = self.square.categories.clone();
         let selected_category = self.square.category.clone();
         let selected_tag = self.square.tag.clone();
-        let tab = self.square.tab;
 
-        // 一级 chip：两个数据源与所有分类组。
+        // 一级 chip：「全部」与所有分类组。
         let mut primary = h_flex()
             .w_full()
             .flex_wrap()
             .gap(px(8.0))
             .mb(px(20.0))
             .child(
-                PillButton::new("square-tab-hot", t!("square.hot").to_string())
-                    .active(matches!(tab, SquareTab::Hot) && selected_category.is_none())
+                PillButton::new("square-all", t!("square.all").to_string())
+                    .active(selected_category.is_none())
                     .padding_x(12.0)
                     .text_size(11.0)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.select_square_tab(SquareTab::Hot, cx);
+                        this.select_square_all(cx);
                         cx.notify();
                     })),
-            )
-            .child(
-                PillButton::new(
-                    "square-tab-high-quality",
-                    t!("square.high_quality").to_string(),
-                )
-                .active(matches!(tab, SquareTab::HighQuality) && selected_category.is_none())
-                .padding_x(12.0)
-                .text_size(11.0)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.select_square_tab(SquareTab::HighQuality, cx);
-                    cx.notify();
-                })),
             );
 
         for category in &categories {
@@ -118,55 +103,66 @@ impl AppShell {
             });
 
         let grid_metrics = layout.cover_grid(m::PAGE_MAX_WIDTH);
-        let grid = virtual_square_playlist_grid(
-            self,
-            cx,
-            &self.smooth_scroll,
-            window,
-            grid_metrics.columns,
-            grid_metrics.card_width,
-            self.scroll.square_playlist_scroll.clone(),
-        );
+        let awaiting_tag = selected_category.is_some() && selected_tag.is_none();
+        let content = if awaiting_tag {
+            content_empty_state(
+                cx,
+                "♫",
+                &t!("square.select_tag_title"),
+                &t!("square.select_tag_hint"),
+                None,
+            )
+        } else {
+            let grid = virtual_square_playlist_grid(
+                self,
+                cx,
+                &self.smooth_scroll,
+                window,
+                grid_metrics.columns,
+                grid_metrics.card_width,
+                self.scroll.square_playlist_scroll.clone(),
+            );
 
-        let has_playlists = !self.square.playlists.is_empty();
-        let mut body = div().v_flex().w_full().child(grid);
-        if let Some(notice) = &self.square.notice {
-            body = body.child(div().mt(px(12.0)).child(note_text(cx, notice)));
-        }
-        if has_playlists && self.square.has_more {
-            body = body.child(load_more_row(
-                load_more_button("square-load-more", self.square.loading_more).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.load_more_square(cx);
-                        cx.notify();
-                    }),
-                ),
-            ));
-        } else if !self.square.has_more && has_playlists {
-            body = body.child(load_more_end_row(&t!("load_more.end")));
-        }
+            let has_playlists = !self.square.playlists.is_empty();
+            let mut body = div().v_flex().w_full().child(grid);
+            if let Some(notice) = &self.square.notice {
+                body = body.child(div().mt(px(12.0)).child(note_text(cx, notice)));
+            }
+            if has_playlists && self.square.has_more {
+                body = body.child(load_more_row(
+                    load_more_button("square-load-more", self.square.loading_more).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.load_more_square(cx);
+                            cx.notify();
+                        }),
+                    ),
+                ));
+            } else if !self.square.has_more && has_playlists {
+                body = body.child(load_more_end_row(&t!("load_more.end")));
+            }
 
-        let content = content_list_state(
-            cx,
-            &self.square.state,
-            &t!("common.loading_recommendations"),
-            ContentEmpty {
-                glyph: "♫",
-                title: &t!("square.no_playlists"),
-                detail: &t!("square.no_playlists_hint"),
-                action: None,
-            },
-            "square-retry",
-            AppShell::load_square,
-            !has_playlists,
-            ContentSkeleton::Grid {
-                cards: 6,
-                columns: grid_metrics.columns,
-                card_width: grid_metrics.card_width,
-                text_layout: CoverTextLayout::playlist(),
-            },
-            body.into_any_element(),
-        );
+            content_list_state(
+                cx,
+                &self.square.state,
+                &t!("common.loading_recommendations"),
+                ContentEmpty {
+                    glyph: "♫",
+                    title: &t!("square.no_playlists"),
+                    detail: &t!("square.no_playlists_hint"),
+                    action: None,
+                },
+                "square-retry",
+                AppShell::load_square,
+                !has_playlists,
+                ContentSkeleton::Grid {
+                    cards: 6,
+                    columns: grid_metrics.columns,
+                    card_width: grid_metrics.card_width,
+                    text_layout: CoverTextLayout::playlist(),
+                },
+                body.into_any_element(),
+            )
+        };
 
         div()
             .v_flex()
@@ -182,11 +178,10 @@ impl AppShell {
 const SQUARE_PLAYLIST_LIMIT: u32 = 24;
 
 impl AppShell {
-    /// 歌单广场完整刷新：分类树按需加载一次，首屏歌单按当前 tab 与标签重载。
+    /// 歌单广场完整刷新：分类树按需加载一次，首屏歌单按当前标签重载。
     pub(crate) fn load_square(&mut self, cx: &mut Context<Self>) {
         self.square.revision = self.square.revision.wrapping_add(1);
         let revision = self.square.revision;
-        let tab = self.square.tab;
         let cat = self
             .square
             .tag
@@ -218,25 +213,8 @@ impl AppShell {
                     }
                 };
                 let page = async {
-                    match tab {
-                        SquareTab::Hot => {
-                            discover_request(service.top_playlists(
-                                &cat,
-                                "hot",
-                                SQUARE_PLAYLIST_LIMIT,
-                                0,
-                            ))
-                            .await
-                        }
-                        SquareTab::HighQuality => {
-                            discover_request(service.highquality_playlists(
-                                &cat,
-                                0,
-                                SQUARE_PLAYLIST_LIMIT,
-                            ))
-                            .await
-                        }
-                    }
+                    discover_request(service.top_playlists(&cat, "hot", SQUARE_PLAYLIST_LIMIT, 0))
+                        .await
                 };
                 futures::join!(categories, page)
             })
@@ -283,30 +261,30 @@ impl AppShell {
         });
     }
 
-    /// 切换热门/精品：清空二级筛选并重载首屏。
-    pub(crate) fn select_square_tab(&mut self, tab: SquareTab, cx: &mut Context<Self>) {
-        self.square.tab = tab;
-        self.square.category = None;
-        self.square.tag = None;
+    /// 选中「全部」：清空分类与标签并重载首屏。
+    pub(crate) fn select_square_all(&mut self, cx: &mut Context<Self>) {
+        self.square.reset_filter();
         self.load_square(cx);
     }
 
-    /// 选中一级分类：自动落到该组第一个标签；无标签时退回「全部」。
+    /// 选中一级分类：默认激活该组第一个二级标签并重载首屏。
     pub(crate) fn select_square_category(&mut self, name: String, cx: &mut Context<Self>) {
-        let tag = self
+        let first_tag = self
             .square
             .categories
             .iter()
             .find(|category| category.name == name)
             .and_then(|category| category.tags.first().cloned());
-        self.square.category = Some(name);
-        self.square.tag = tag;
-        self.load_square(cx);
+        self.square.select_category(name);
+        if let Some(tag) = first_tag {
+            self.square.select_tag(tag);
+            self.load_square(cx);
+        }
     }
 
     /// 选中二级标签：只重载网格的首屏。
     pub(crate) fn select_square_tag(&mut self, tag: String, cx: &mut Context<Self>) {
-        self.square.tag = Some(tag);
+        self.square.select_tag(tag);
         self.load_square(cx);
     }
 
@@ -316,7 +294,6 @@ impl AppShell {
             return;
         }
         let revision = self.square.revision;
-        let tab = self.square.tab;
         let cat = self
             .square
             .tag
@@ -330,25 +307,13 @@ impl AppShell {
         let view = cx.entity().downgrade();
         self.tasks.square_more_task = cx.spawn(async move |_, cx| {
             let result = offload_request(async move {
-                match tab {
-                    SquareTab::Hot => {
-                        discover_request(service.top_playlists(
-                            &cat,
-                            "hot",
-                            SQUARE_PLAYLIST_LIMIT,
-                            cursor as u32,
-                        ))
-                        .await
-                    }
-                    SquareTab::HighQuality => {
-                        discover_request(service.highquality_playlists(
-                            &cat,
-                            cursor,
-                            SQUARE_PLAYLIST_LIMIT,
-                        ))
-                        .await
-                    }
-                }
+                discover_request(service.top_playlists(
+                    &cat,
+                    "hot",
+                    SQUARE_PLAYLIST_LIMIT,
+                    cursor as u32,
+                ))
+                .await
             })
             .await;
 

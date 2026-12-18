@@ -2975,7 +2975,8 @@ impl AppShell {
             View::Discover if matches!(self.discover.hero_state, HomeLoadState::Idle) => {
                 self.load_discover(cx);
             }
-            View::PlaylistSquare if matches!(self.square.state, HomeLoadState::Idle) => {
+            View::PlaylistSquare => {
+                self.square.reset_filter();
                 self.load_square(cx);
             }
             View::RecentlyPlayed if matches!(self.library.songs_state, HomeLoadState::Idle) => {
