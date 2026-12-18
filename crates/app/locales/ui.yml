@@ -539,9 +539,6 @@ immersive.no_lyrics_hint:
 immersive.no_song:
   en: No song is playing
   zh-CN: 当前没有播放歌曲
-immersive.added_to_queue:
-  en: Added to queue
-  zh-CN: 已加入播放队列
 immersive.choose_song:
   en: Choose a song from your library to start listening.
   zh-CN: 从音乐库中选择一首歌曲开始播放。
@@ -554,9 +551,33 @@ immersive.exit_fullscreen:
 immersive.collapse:
   en: Collapse player
   zh-CN: 收起播放器
-immersive.add_to_queue:
-  en: Add current song to queue
-  zh-CN: 将当前歌曲加入播放队列
+immersive.add_to_playlist:
+  en: Add to playlist
+  zh-CN: 添加到歌单
+immersive.add_to_playlist_title:
+  en: Add to playlist
+  zh-CN: 添加到歌单
+immersive.add_to_playlist_loading:
+  en: Loading playlists…
+  zh-CN: 正在加载歌单…
+immersive.add_to_playlist_empty:
+  en: You haven't created any playlists yet.
+  zh-CN: 你还没有创建歌单。
+immersive.add_to_playlist_load_failed:
+  en: "Could not load playlists: %{error}"
+  zh-CN: "加载歌单失败：%{error}"
+immersive.add_to_playlist_add:
+  en: Add
+  zh-CN: 添加
+immersive.add_to_playlist_adding:
+  en: Adding…
+  zh-CN: 正在添加…
+immersive.add_to_playlist_added:
+  en: "Added to playlist · %{name}"
+  zh-CN: "已添加到歌单 · %{name}"
+immersive.add_to_playlist_failed:
+  en: "Could not add to playlist: %{error}"
+  zh-CN: "添加到歌单失败：%{error}"
 
 # Albums
 albums.sign_in_hint:

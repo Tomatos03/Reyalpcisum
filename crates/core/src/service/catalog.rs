@@ -630,6 +630,19 @@ impl MusicService {
         Ok(playlists_from(&decode(response.body)?, &["playlist"]))
     }
 
+    /// 当前用户创建的歌单；过滤「我喜欢的音乐」与非本人创建的条目，保持接口顺序。
+    pub async fn created_playlists(
+        &self,
+        request: &UserPlaylistRequest,
+    ) -> Result<Vec<CatalogPlaylist>, ServiceError> {
+        let response = self
+            .request(self.api().user_playlist_create(&query_from(request)))
+            .await?;
+        check_response(&response.status, &response.body)?;
+        let body: Value = decode(response.body)?;
+        Ok(created_playlists_from(&body, request.uid))
+    }
+
     /// 普通用户公开资料；缺少 `profile` 或 uid 为 0 时视为响应异常。
     pub async fn user_profile(&self, request: &UserRequest) -> Result<UserDetail, ServiceError> {
         let response = self
@@ -1277,6 +1290,18 @@ impl MusicService {
         Ok(())
     }
 
+    /// 向歌单添加一首歌曲；`pid` 一次只能指定一个歌单。
+    pub async fn add_song_to_playlist(
+        &self,
+        playlist_id: u64,
+        song_id: u64,
+    ) -> Result<(), ServiceError> {
+        let query = add_song_to_playlist_query(playlist_id, song_id);
+        let response = self.request(self.api().playlist_tracks(&query)).await?;
+        check_response(&response.status, &response.body)?;
+        Ok(())
+    }
+
     /// 更新歌单名称。单字段请求，不存在跨字段的部分成功。
     ///
     /// 请求失败时重读一次详情：如果服务端已经是目标值，说明写入其实生效、
@@ -1596,6 +1621,28 @@ fn user_summary_page(
         next_cursor: offset as u64 + returned as u64,
         has_more: page_has_more_from(&body, returned, limit, offset),
     }
+}
+
+/// 创建歌单响应可能是顶层 `playlist`，也可能包在 `data.playlist` 里。
+/// 「我喜欢的音乐」（`specialType == 5`）不计入用户创建的普通歌单；
+/// `creator_id == 0` 表示接口未提供创建者，保留该条目。
+fn created_playlists_from(body: &Value, uid: u64) -> Vec<CatalogPlaylist> {
+    let mut playlists = playlists_from(body, &["playlist"]);
+    if playlists.is_empty() {
+        playlists = playlists_from(body, &["data", "playlist"]);
+    }
+    playlists.retain(|playlist| {
+        !playlist.is_liked && (playlist.creator_id == 0 || playlist.creator_id == uid)
+    });
+    playlists
+}
+
+/// `playlist_tracks(op=add)` 的参数构造；`pid` 只能是一个歌单 ID。
+fn add_song_to_playlist_query(playlist_id: u64, song_id: u64) -> Query {
+    Query::new()
+        .param("op", "add")
+        .param("pid", &playlist_id.to_string())
+        .param("tracks", &song_id.to_string())
 }
 
 fn user_playlists_page_from(body: &Value, limit: u32, offset: u32) -> CatalogPage<CatalogPlaylist> {
@@ -3558,6 +3605,67 @@ mod tests {
         let page = user_playlists_page_from(&serde_json::json!({}), 30, 0);
         assert!(page.items.is_empty());
         assert!(!page.has_more);
+    }
+
+    #[test]
+    fn created_playlists_parses_top_level_and_data_wrapper() {
+        let body = serde_json::json!({
+            "playlist": [
+                {"id": 10, "name": "Top", "creator": {"userId": 42}},
+                {"id": 11, "name": "Top 2", "creator": {"userId": "42"}}
+            ]
+        });
+        let playlists = created_playlists_from(&body, 42);
+        assert_eq!(
+            playlists.iter().map(|item| item.id).collect::<Vec<_>>(),
+            vec![10, 11]
+        );
+        assert_eq!(playlists[0].name, "Top");
+
+        let wrapped = serde_json::json!({
+            "data": {
+                "playlist": [
+                    {"id": 20, "name": "Wrapped", "creator": {"userId": 42}}
+                ]
+            }
+        });
+        let playlists = created_playlists_from(&wrapped, 42);
+        assert_eq!(playlists.len(), 1);
+        assert_eq!(playlists[0].id, 20);
+        assert_eq!(playlists[0].name, "Wrapped");
+    }
+
+    #[test]
+    fn created_playlists_filters_liked_and_foreign_creator_in_order() {
+        let body = serde_json::json!({
+            "playlist": [
+                {"id": 1, "name": "Keep", "creator": {"userId": 42}},
+                {"id": 2, "name": "Liked", "specialType": 5, "creator": {"userId": 42}},
+                {"id": 3, "name": "Foreign", "creator": {"userId": 7}},
+                {"id": 4, "name": "Unknown creator"},
+                {"id": 5, "name": "Keep last", "creator": {"userId": 42}}
+            ]
+        });
+        let playlists = created_playlists_from(&body, 42);
+        assert_eq!(
+            playlists.iter().map(|item| item.id).collect::<Vec<_>>(),
+            vec![1, 4, 5]
+        );
+    }
+
+    #[test]
+    fn created_playlists_empty_response_is_empty() {
+        for body in [serde_json::json!({}), serde_json::json!({"playlist": []})] {
+            assert!(created_playlists_from(&body, 42).is_empty());
+        }
+    }
+
+    #[test]
+    fn add_song_to_playlist_query_uses_documented_param_names() {
+        let query = add_song_to_playlist_query(24381616, 347231);
+        assert_eq!(query.get("op"), Some("add"));
+        assert_eq!(query.get("pid"), Some("24381616"));
+        assert_eq!(query.get("tracks"), Some("347231"));
     }
 
     #[test]

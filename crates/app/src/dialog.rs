@@ -1,6 +1,6 @@
 //! 通用对话框：Apple 风格的确认弹窗与按钮。
 
-use gpui::base::{transition, StyledExt as _};
+use gpui::base::{transition, Disableable as _, StyledExt as _};
 use gpui::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui::{
     div, point, px, AnyElement, App, BoxShadow, ClickEvent, Context, Div, Entity, FontWeight, Hsla,
@@ -33,6 +33,7 @@ pub(super) struct DialogButton {
     label: SharedString,
     action: DialogAction,
     view: Entity<AppShell>,
+    disabled: bool,
     click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
 }
 
@@ -43,6 +44,11 @@ impl DialogButton {
         listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.click = Some(Box::new(listener));
+        self
+    }
+
+    pub(super) fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
         self
     }
 }
@@ -132,9 +138,12 @@ impl RenderOnce for DialogButton {
             set_hovered(cx, hover_key_out.as_str(), false);
         });
 
+        if self.disabled {
+            button = button.disabled(true).opacity(0.5);
+        }
         match self.click {
-            Some(click) => button.on_click(click),
-            None => button,
+            Some(click) if !self.disabled => button.on_click(click),
+            _ => button,
         }
     }
 }
@@ -151,6 +160,7 @@ pub(super) fn dialog_button(
         label: label.into(),
         action,
         view: cx.entity(),
+        disabled: false,
         click: None,
     }
 }

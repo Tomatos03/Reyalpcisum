@@ -1391,23 +1391,9 @@ impl super::AppShell {
                                 36.0,
                                 m::alpha(0xFFFFFFC2),
                                 !has_song,
-                                t!("immersive.add_to_queue").to_string(),
+                                t!("immersive.add_to_playlist").to_string(),
                                 |this, _, cx| {
-                                    let Some(song_id) = this.shared.read(cx).player().song_id()
-                                    else {
-                                        this.show_preview_toast(
-                                            t!("immersive.no_song").to_string(),
-                                            cx,
-                                        );
-                                        return;
-                                    };
-                                    this.send_command(PlayerControllerCommand::Enqueue {
-                                        song_ids: vec![song_id],
-                                    });
-                                    this.show_preview_toast(
-                                        t!("immersive.added_to_queue").to_string(),
-                                        cx,
-                                    );
+                                    this.open_add_to_playlist_dialog(cx);
                                 },
                                 window,
                                 cx,

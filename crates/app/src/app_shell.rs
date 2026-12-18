@@ -26,12 +26,13 @@ use gpui::component::slider::{SliderEvent, SliderState};
 use gpui::component::{ActiveTheme, Icon, IndexPath};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, ease_out_quint, point, size, Animation, AnimationExt as _, AnyElement, App,
+    div, ease_out_quint, img, point, size, Animation, AnimationExt as _, AnyElement, App,
     AppContext as _, Bounds, Context, CursorStyle, Decorations, ElementId, Entity, FocusHandle,
-    Focusable as _, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton,
+    Focusable as _, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton, ObjectFit,
     ParentElement as _, Render, ResizeEdge, Rgba, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Tiling, Window,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task, Tiling,
+    Window, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
+    WindowOptions,
 };
 use reyalpcisum_core::library::model::{PlaylistMeta, Song};
 use reyalpcisum_core::library::queue::RepeatMode;
@@ -335,6 +336,9 @@ const SEARCH_QUEUE_BACKFILL_INTERVAL: Duration = Duration::from_millis(1200);
 /// 歌单编辑弹窗的固定尺寸（逻辑像素）。
 const PLAYLIST_EDIT_DIALOG_WIDTH: f32 = 460.0;
 const PLAYLIST_EDIT_DESCRIPTION_HEIGHT: f32 = 96.0;
+/// 添加到歌单弹窗的固定尺寸与列表可视高度（逻辑像素）。
+const ADD_TO_PLAYLIST_DIALOG_WIDTH: f32 = 420.0;
+const ADD_TO_PLAYLIST_LIST_MAX_HEIGHT: f32 = 300.0;
 /// 主窗口边缘缩放的命中带厚度（参考稿像素，随窗口缩放）。
 pub(super) const RESIZE_EDGE: f32 = 8.0;
 /// 四角缩放命中区的边长；角落优先于相邻的边。
@@ -460,6 +464,11 @@ pub struct AppShell {
     /// 删除歌单的确认弹窗。
     pub(crate) playlist_delete: Option<PlaylistDeleteDialog>,
     pub(crate) playlist_delete_task: Task<()>,
+    /// 沉浸页「添加到歌单」弹窗；打开时捕获歌曲与账号，加载/提交任务各自持有 token。
+    pub(crate) add_to_playlist: Option<AddToPlaylistDialog>,
+    pub(crate) add_to_playlist_load_task: Task<()>,
+    pub(crate) add_to_playlist_submit_task: Task<()>,
+    pub(crate) add_to_playlist_token: u64,
     /// 简介/艺人资料全文弹窗的来源；歌单、专辑与艺人共用同一个弹窗。
     pub(crate) description_dialog: DescriptionDialog,
 
@@ -602,6 +611,19 @@ pub(crate) struct PlaylistDeleteDialog {
     id: u64,
     name: String,
     deleting: bool,
+}
+
+/// 添加到歌单弹窗：`song_id` 与 `uid` 在打开时捕获，提交不随播放变化。
+pub(crate) struct AddToPlaylistDialog {
+    song_id: u64,
+    uid: u64,
+    playlists: Vec<CatalogPlaylist>,
+    state: HomeLoadState,
+    selected: Option<u64>,
+    submitting: bool,
+    /// 当前在飞的加载/提交请求 token；旧回调 token 不匹配即丢弃。
+    load_token: Option<u64>,
+    submit_token: Option<u64>,
 }
 
 /// 编辑弹窗里的字段标题；与占位符文案共用，保持中英文切换一致。
@@ -862,6 +884,10 @@ impl AppShell {
             playlist_edit_task: Task::ready(()),
             playlist_delete: None,
             playlist_delete_task: Task::ready(()),
+            add_to_playlist: None,
+            add_to_playlist_load_task: Task::ready(()),
+            add_to_playlist_submit_task: Task::ready(()),
+            add_to_playlist_token: 0,
             description_dialog: DescriptionDialog::Closed,
             auth: AuthSession {
                 auth_state,
@@ -2882,6 +2908,10 @@ impl AppShell {
         self.playlist_edit_task = Task::ready(());
         self.playlist_delete = None;
         self.playlist_delete_task = Task::ready(());
+        self.add_to_playlist = None;
+        self.add_to_playlist_load_task = Task::ready(());
+        self.add_to_playlist_submit_task = Task::ready(());
+        self.add_to_playlist_token = self.add_to_playlist_token.wrapping_add(1);
         self.description_dialog = DescriptionDialog::Closed;
         // 艺人公开资料可以保留，但关注状态必须回到未关注，并让旧请求失效。
         self.artist.revision = self.artist.revision.wrapping_add(1);
@@ -3739,6 +3769,246 @@ impl AppShell {
         });
     }
 
+    fn next_add_to_playlist_token(&mut self) -> u64 {
+        self.add_to_playlist_token = self.add_to_playlist_token.wrapping_add(1);
+        self.add_to_playlist_token
+    }
+
+    /// 沉浸页「添加到歌单」入口：捕获当前歌曲并重新拉取本人创建的歌单。
+    pub(super) fn open_add_to_playlist_dialog(&mut self, cx: &mut Context<Self>) {
+        let Some(song_id) = self.shared.read(cx).player().song_id() else {
+            self.show_preview_toast(t!("immersive.no_song").to_string(), cx);
+            return;
+        };
+        let signed_in = self.auth.auth_state.is_signed_in();
+        let uid = self.home.user.as_ref().map(|user| user.uid);
+        let Some(uid) = uid.filter(|_| signed_in) else {
+            self.show_preview_toast(t!("auth.sign_in_first").to_string(), cx);
+            if self.shared.read(cx).show_lyrics() {
+                self.shared.update(cx, |shared, cx| {
+                    shared.set_show_lyrics(false);
+                    cx.notify();
+                });
+            }
+            self.open_sign_in(cx);
+            cx.notify();
+            return;
+        };
+        self.add_to_playlist_submit_task = Task::ready(());
+        self.add_to_playlist = Some(AddToPlaylistDialog {
+            song_id,
+            uid,
+            playlists: Vec::new(),
+            state: HomeLoadState::Loading,
+            selected: None,
+            submitting: false,
+            load_token: None,
+            submit_token: None,
+        });
+        self.start_add_to_playlist_load(cx);
+    }
+
+    fn start_add_to_playlist_load(&mut self, cx: &mut Context<Self>) {
+        let Some(uid) = self.add_to_playlist.as_ref().map(|dialog| dialog.uid) else {
+            return;
+        };
+        let token = self.next_add_to_playlist_token();
+        if let Some(dialog) = self.add_to_playlist.as_mut() {
+            dialog.state = HomeLoadState::Loading;
+            dialog.playlists.clear();
+            dialog.selected = None;
+            dialog.submitting = false;
+            dialog.load_token = Some(token);
+            dialog.submit_token = None;
+        }
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.add_to_playlist_load_task = cx.spawn(async move |_, cx| {
+            let request = UserPlaylistRequest::new(uid).with_page(1000, 0);
+            let result =
+                offload_request(async move { service.created_playlists(&request).await }).await;
+            let _ = view.update(cx, |this, cx| match result {
+                Ok(playlists) => {
+                    let Some(dialog) = this.add_to_playlist.as_mut() else {
+                        return;
+                    };
+                    if dialog.load_token != Some(token) {
+                        return;
+                    }
+                    dialog.playlists = playlists;
+                    dialog.state = HomeLoadState::Ready;
+                    dialog.load_token = None;
+                    cx.notify();
+                }
+                Err(ServiceError::AuthRequired(_)) => {
+                    if this
+                        .add_to_playlist
+                        .as_ref()
+                        .is_some_and(|dialog| dialog.load_token == Some(token))
+                    {
+                        this.invalidate_session();
+                        cx.notify();
+                    }
+                }
+                Err(ServiceError::Api { code: 301, .. }) => {
+                    let handled = match this.add_to_playlist.as_mut() {
+                        Some(dialog) if dialog.load_token == Some(token) => {
+                            dialog.state =
+                                HomeLoadState::Failed(t!("auth.sign_in_first").to_string());
+                            dialog.load_token = None;
+                            true
+                        }
+                        _ => false,
+                    };
+                    if handled {
+                        this.show_preview_toast(t!("auth.sign_in_first").to_string(), cx);
+                        cx.notify();
+                    }
+                }
+                Err(error) => {
+                    let message =
+                        t!("immersive.add_to_playlist_load_failed", error = error).to_string();
+                    let Some(dialog) = this.add_to_playlist.as_mut() else {
+                        return;
+                    };
+                    if dialog.load_token != Some(token) {
+                        return;
+                    }
+                    eprintln!("Loading created playlists failed: {error}");
+                    dialog.state = HomeLoadState::Failed(message);
+                    dialog.load_token = None;
+                    cx.notify();
+                }
+            });
+        });
+        cx.notify();
+    }
+
+    fn retry_add_to_playlist(&mut self, cx: &mut Context<Self>) {
+        if self
+            .add_to_playlist
+            .as_ref()
+            .is_some_and(|dialog| !dialog.submitting)
+        {
+            self.start_add_to_playlist_load(cx);
+        }
+    }
+
+    fn close_add_to_playlist_dialog(&mut self, cx: &mut Context<Self>) {
+        if self
+            .add_to_playlist
+            .as_ref()
+            .is_some_and(|dialog| dialog.submitting)
+        {
+            return;
+        }
+        self.add_to_playlist = None;
+        self.add_to_playlist_load_task = Task::ready(());
+        self.add_to_playlist_submit_task = Task::ready(());
+        cx.notify();
+    }
+
+    fn select_add_to_playlist(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(dialog) = self.add_to_playlist.as_mut() else {
+            return;
+        };
+        if dialog.submitting || !matches!(dialog.state, HomeLoadState::Ready) {
+            return;
+        }
+        if dialog.selected != Some(id) {
+            dialog.selected = Some(id);
+            cx.notify();
+        }
+    }
+
+    fn submit_add_to_playlist(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.add_to_playlist.as_ref() else {
+            return;
+        };
+        if dialog.submitting || !matches!(dialog.state, HomeLoadState::Ready) {
+            return;
+        }
+        let Some(playlist_id) = dialog.selected else {
+            return;
+        };
+        let Some(name) = dialog
+            .playlists
+            .iter()
+            .find(|playlist| playlist.id == playlist_id)
+            .map(|playlist| playlist.name.clone())
+        else {
+            return;
+        };
+        let song_id = dialog.song_id;
+        let token = self.next_add_to_playlist_token();
+        if let Some(dialog) = self.add_to_playlist.as_mut() {
+            dialog.submitting = true;
+            dialog.submit_token = Some(token);
+        }
+        cx.notify();
+
+        let service = self.service.clone();
+        let view = cx.entity().downgrade();
+        self.add_to_playlist_submit_task = cx.spawn(async move |_, cx| {
+            let result =
+                offload_request(
+                    async move { service.add_song_to_playlist(playlist_id, song_id).await },
+                )
+                .await;
+            let _ = view.update(cx, |this, cx| {
+                if !this
+                    .add_to_playlist
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.submit_token == Some(token))
+                {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        this.add_to_playlist = None;
+                        this.add_to_playlist_load_task = Task::ready(());
+                        this.invalidate_detail_cache(detail_cache::DetailKey::Playlist(
+                            playlist_id,
+                        ));
+                        this.detail_cache.invalidate_user_playlist_refs(playlist_id);
+                        let viewing = this.router.page() == NavPage::Playlist
+                            && this.router.current().playlist_kind() == CollectionKind::Playlist
+                            && this.router.current().playlist_id() == Some(playlist_id);
+                        if viewing {
+                            this.load_playlist(cx);
+                        }
+                        this.show_preview_toast(
+                            t!("immersive.add_to_playlist_added", name = name).to_string(),
+                            cx,
+                        );
+                    }
+                    Err(ServiceError::AuthRequired(_)) => {
+                        this.invalidate_session();
+                    }
+                    Err(ServiceError::Api { code: 301, .. }) => {
+                        if let Some(dialog) = this.add_to_playlist.as_mut() {
+                            dialog.submitting = false;
+                            dialog.submit_token = None;
+                        }
+                        this.show_preview_toast(t!("auth.sign_in_first").to_string(), cx);
+                    }
+                    Err(error) => {
+                        if let Some(dialog) = this.add_to_playlist.as_mut() {
+                            dialog.submitting = false;
+                            dialog.submit_token = None;
+                        }
+                        eprintln!("Adding song to playlist failed: {error}");
+                        this.show_preview_toast(
+                            t!("immersive.add_to_playlist_failed", error = error).to_string(),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
     fn render_create_playlist_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let cancel = dialog::dialog_button(
             cx,
@@ -3985,6 +4255,201 @@ impl AppShell {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.submit_playlist_field(field, cx);
             }))
+    }
+
+    fn render_add_to_playlist_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(dialog) = self.add_to_playlist.as_ref() else {
+            return div().into_any_element();
+        };
+        let submitting = dialog.submitting;
+        let ready = matches!(dialog.state, HomeLoadState::Ready);
+        let selected = dialog.selected;
+        let cancel = dialog::dialog_button(
+            cx,
+            "add-to-playlist-cancel",
+            t!("common.cancel"),
+            dialog::DialogAction::Cancel,
+        )
+        .disabled(submitting)
+        .on_click(cx.listener(|this, _, _, cx| this.close_add_to_playlist_dialog(cx)));
+        let confirm_label = if submitting {
+            t!("immersive.add_to_playlist_adding")
+        } else {
+            t!("immersive.add_to_playlist_add")
+        };
+        let confirm = dialog::dialog_button(
+            cx,
+            "add-to-playlist-confirm",
+            confirm_label,
+            dialog::DialogAction::Primary,
+        )
+        .disabled(submitting || !ready || selected.is_none())
+        .on_click(cx.listener(|this, _, _, cx| this.submit_add_to_playlist(cx)));
+
+        let body: AnyElement = match &dialog.state {
+            HomeLoadState::Idle | HomeLoadState::Loading => div()
+                .w_full()
+                .py(px(28.0))
+                .flex()
+                .justify_center()
+                .text_size(metrics::text_px(12.0))
+                .text_color(metrics::secondary())
+                .child(t!("immersive.add_to_playlist_loading").to_string())
+                .into_any_element(),
+            HomeLoadState::Failed(message) => div()
+                .w_full()
+                .v_flex()
+                .items_center()
+                .gap(px(12.0))
+                .py(px(12.0))
+                .child(
+                    div()
+                        .w_full()
+                        .text_center()
+                        .text_size(metrics::text_px(12.0))
+                        .line_height(metrics::line_px(12.0))
+                        .text_color(metrics::secondary())
+                        .child(message.clone()),
+                )
+                .child(
+                    dialog::dialog_button(
+                        cx,
+                        "add-to-playlist-retry",
+                        t!("common.retry"),
+                        dialog::DialogAction::Cancel,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.retry_add_to_playlist(cx))),
+                )
+                .into_any_element(),
+            HomeLoadState::Ready if dialog.playlists.is_empty() => div()
+                .w_full()
+                .py(px(28.0))
+                .flex()
+                .justify_center()
+                .text_size(metrics::text_px(12.0))
+                .text_color(metrics::secondary())
+                .child(t!("immersive.add_to_playlist_empty").to_string())
+                .into_any_element(),
+            HomeLoadState::Ready => {
+                let rows = dialog.playlists.iter().map(|playlist| {
+                    let is_selected = selected == Some(playlist.id);
+                    let row_id = format!("add-to-playlist-row-{}", playlist.id);
+                    let cover: AnyElement = if playlist.cover_url.is_empty() {
+                        div()
+                            .w(px(40.0))
+                            .h(px(40.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(metrics::radius_sm())
+                            .bg(metrics::surface_soft())
+                            .child(
+                                Icon::new(IconName::ListMusic)
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .text_color(metrics::secondary()),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .w(px(40.0))
+                            .h(px(40.0))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .rounded(metrics::radius_sm())
+                            .child(
+                                img(crate::image_url::row(&playlist.cover_url))
+                                    .image_cache(&self.images)
+                                    .id(("add-to-playlist-cover", playlist.id))
+                                    .w_full()
+                                    .h_full()
+                                    .rounded(metrics::radius_sm())
+                                    .object_fit(ObjectFit::Cover),
+                            )
+                            .into_any_element()
+                    };
+                    let row_id_for_click = playlist.id;
+                    div()
+                        .id(row_id)
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(metrics::radius_sm())
+                        .when(is_selected, |el| el.bg(metrics::blue_soft()))
+                        .when(!is_selected && !submitting, |el| {
+                            el.hover(|style| style.bg(metrics::hover_black()))
+                        })
+                        .when(!submitting, |el| el.cursor_pointer())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_add_to_playlist(row_id_for_click, cx);
+                        }))
+                        .child(cover)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(metrics::text_px(13.0))
+                                .font_weight(FontWeight(if is_selected { 600.0 } else { 500.0 }))
+                                .text_color(if is_selected {
+                                    metrics::blue()
+                                } else {
+                                    metrics::text()
+                                })
+                                .child(playlist.name.clone()),
+                        )
+                });
+                div()
+                    .id("add-to-playlist-list")
+                    .w_full()
+                    .max_h(px(ADD_TO_PLAYLIST_LIST_MAX_HEIGHT))
+                    .overflow_y_scroll()
+                    .child(div().w_full().v_flex().gap(px(2.0)).children(rows))
+                    .into_any_element()
+            }
+        };
+
+        div()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .right(px(0.0))
+            .bottom(px(0.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(metrics::alpha(0x00000033))
+            .occlude()
+            .child(
+                dialog::dialog_surface(1.0)
+                    .w(px(ADD_TO_PLAYLIST_DIALOG_WIDTH))
+                    .max_w(px(ADD_TO_PLAYLIST_DIALOG_WIDTH))
+                    .child(
+                        div()
+                            .w_full()
+                            .text_center()
+                            .text_size(metrics::text_px(17.0))
+                            .font_weight(FontWeight(650.0))
+                            .text_color(metrics::text())
+                            .child(t!("immersive.add_to_playlist_title")),
+                    )
+                    .child(body)
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(12.0))
+                            .child(cancel)
+                            .child(confirm),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_playlist_delete_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -5531,6 +5996,9 @@ impl Render for AppShell {
                     lyrics_open,
                     immersive_background,
                 ))
+            })
+            .when(self.add_to_playlist.is_some(), |el| {
+                el.child(self.render_add_to_playlist_dialog(cx))
             })
             .when(self.mv_open, |el| el.child(self.mv_player.clone()))
             .when(self.create_playlist_open, |el| {
