@@ -7,5 +7,6 @@ mod cache;
 pub mod catalog;
 pub mod cookie;
 pub mod dto;
+mod lyric_cache;
 pub mod music;
 pub mod profile;

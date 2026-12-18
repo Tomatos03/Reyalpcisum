@@ -3,6 +3,7 @@
 //! Wayland 上从托盘恢复窗口需要 activation token：已有窗口时注入 token 后激活，
 //! 窗口已关闭到托盘时重建；播放和托盘任务必须留在窗口之外。
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -61,6 +62,8 @@ pub struct AppHost {
     osd_wakeup: Arc<Notify>,
     /// 每次 OSD 开关自增；播放循环据此判断需要完整重推时间轴。
     osd_epoch: Arc<AtomicU64>,
+    /// 本进程内已自动强制重拉过歌词的歌曲 ID（仅用于失败态每首歌重试一次）。
+    auto_reload_lyric_attempted: Arc<Mutex<HashSet<u64>>>,
 }
 
 impl AppHost {
@@ -129,6 +132,7 @@ impl AppHost {
             player_revision: Arc::new(AtomicU64::new(0)),
             osd_wakeup: Arc::clone(&osd_wakeup),
             osd_epoch: Arc::clone(&osd_epoch),
+            auto_reload_lyric_attempted: Arc::new(Mutex::new(HashSet::new())),
         };
 
         spawn_playback(
@@ -188,6 +192,7 @@ impl AppHost {
             player_revision: Arc::new(AtomicU64::new(initial.player.revision)),
             osd_wakeup: Arc::new(Notify::new()),
             osd_epoch: Arc::new(AtomicU64::new(0)),
+            auto_reload_lyric_attempted: Arc::new(Mutex::new(HashSet::new())),
         };
 
         // 首帧快照只写一次实体，窗口创建时立即是 service 的实时状态。
@@ -371,11 +376,33 @@ impl AppHost {
         }
         let frame = osd_frame(self.shared.read(cx), self.progress.read(cx));
         match reyalpcisum_desktop_lyrics::enable(frame, super::i18n::osd_hints()) {
-            Ok(()) => self.set_osd_enabled(cx, true),
+            Ok(()) => {
+                self.set_osd_enabled(cx, true);
+                self.load_current_lyric_on_open(cx);
+            }
             Err(error) => {
                 eprintln!("Open desktop lyrics failed: {error}");
                 self.set_osd_enabled(cx, false);
             }
+        }
+    }
+
+    /// 开启桌面歌词时按需加载当前歌曲歌词：`Empty` 命中缓存或请求，`Failed` 每首歌重试一次。
+    fn load_current_lyric_on_open(&self, cx: &mut App) {
+        let (song_id, lyric_state) = {
+            let shared = self.shared.read(cx);
+            let player = shared.player();
+            (player.song_id(), player.lyric_state().clone())
+        };
+        let decision = {
+            let mut attempted = self
+                .auto_reload_lyric_attempted
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            crate::player::auto_load_lyric_on_open(song_id, &lyric_state, &mut attempted)
+        };
+        if let Some((song_id, force)) = decision {
+            self.send_command(PlayerControllerCommand::ReloadLyric { song_id, force });
         }
     }
 

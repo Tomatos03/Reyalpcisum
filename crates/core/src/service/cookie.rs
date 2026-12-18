@@ -40,6 +40,11 @@ impl CookieStore {
         &self.file
     }
 
+    /// 当前歌曲歌词缓存文件：与 cookie 同目录的 `lyric-cache.json`。
+    pub fn lyric_cache_path(&self) -> PathBuf {
+        self.file.with_file_name("lyric-cache.json")
+    }
+
     /// 读取 cookie；文件不存在返回 `None`，空文件也视为 `None`。
     pub fn load(&self) -> io::Result<Option<String>> {
         let content = match fs::read_to_string(&self.file) {

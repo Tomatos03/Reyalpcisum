@@ -7,7 +7,6 @@ pub mod controller;
 pub mod engine;
 pub mod model;
 pub mod mpris;
-pub(crate) mod prefetch;
 pub mod video;
 
 use std::sync::OnceLock;

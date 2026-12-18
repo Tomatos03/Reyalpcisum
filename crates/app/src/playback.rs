@@ -24,7 +24,7 @@ use reyalpcisum_core::player::controller::{
     ControllerError, EndOfQueueReason, PlayerController, PlayerControllerCommand,
     PlayerControllerEvent,
 };
-use reyalpcisum_core::player::model::{PlaybackFailureKind, PlaybackState};
+use reyalpcisum_core::player::model::{LyricState, PlaybackFailureKind, PlaybackState};
 use reyalpcisum_core::player::mpris::MprisBridge;
 use reyalpcisum_core::service::music::{MusicService, ServiceError};
 
@@ -258,7 +258,9 @@ pub(super) async fn run(
         .await;
 
     // 默认不自动播放；只有设置开启且恢复出的队列非空时才启动。
+    let mut autoplay_started = false;
     if autoplay_queue_on_start() && !controller.queue().song_ids().is_empty() {
+        autoplay_started = true;
         let command = if controller.current_song().is_some() {
             PlayerControllerCommand::Resume
         } else {
@@ -267,6 +269,35 @@ pub(super) async fn run(
         };
         if let Err(error) = tokio_scope::scope(controller.handle(command)).await {
             runtime.report_error(error, cx);
+        }
+    }
+
+    // 自动播放已由 begin_load 加载当前歌词；未自动播放时，只有桌面歌词
+    // 按设置开启才在启动阶段为当前歌曲按需恢复歌词，其余情况保持 Empty。
+    if !autoplay_started {
+        let osd_enabled = cx.update(|cx| runtime.shared.read(cx).osd_enabled());
+        let song_id = controller.current_song();
+        let (shared_song_id, lyric_state) = cx.update(|cx| {
+            let shared = runtime.shared.read(cx);
+            let player = shared.player();
+            (player.song_id(), player.lyric_state().clone())
+        });
+        if let Some(song_id) = startup_desktop_lyric_request(
+            osd_enabled,
+            autoplay_started,
+            song_id,
+            shared_song_id,
+            &lyric_state,
+        ) {
+            if let Err(error) =
+                tokio_scope::scope(controller.handle(PlayerControllerCommand::ReloadLyric {
+                    song_id,
+                    force: false,
+                }))
+                .await
+            {
+                runtime.report_error(error, cx);
+            }
         }
     }
 
@@ -387,6 +418,24 @@ fn merge_deadline(resync_at: &mut Option<Instant>, deadline: Option<Instant>) {
     if let Some(deadline) = deadline {
         *resync_at = Some(resync_at.map_or(deadline, |at| at.min(deadline)));
     }
+}
+
+/// 启动时是否为桌面歌词按需恢复当前歌曲歌词。
+///
+/// 仅在桌面歌词实际开启、未自动开始播放、当前歌曲已恢复且歌词状态为
+/// `Empty`（未主动加载过）时触发；`Loading` / `Ready` 不重复请求。
+fn startup_desktop_lyric_request(
+    osd_enabled: bool,
+    autoplay_started: bool,
+    controller_song: Option<u64>,
+    shared_song: Option<u64>,
+    lyric_state: &LyricState,
+) -> Option<u64> {
+    if !osd_enabled || autoplay_started {
+        return None;
+    }
+    let song_id = controller_song?;
+    (shared_song == Some(song_id) && matches!(lyric_state, LyricState::Empty)).then_some(song_id)
 }
 
 /// 播放中固定 48ms 刷新进度；暂停 / Idle 仅在 OSD 开启时保留 1s 兜底，
@@ -1365,6 +1414,34 @@ mod tests {
                     len: 3,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn startup_desktop_lyric_only_restores_when_osd_enabled_and_idle_empty() {
+        assert_eq!(
+            startup_desktop_lyric_request(true, false, Some(7), Some(7), &LyricState::Empty),
+            Some(7)
+        );
+        assert_eq!(
+            startup_desktop_lyric_request(false, false, Some(7), Some(7), &LyricState::Empty),
+            None
+        );
+        assert_eq!(
+            startup_desktop_lyric_request(true, true, Some(7), Some(7), &LyricState::Empty),
+            None
+        );
+        assert_eq!(
+            startup_desktop_lyric_request(true, false, Some(7), Some(7), &LyricState::Loading),
+            None
+        );
+        assert_eq!(
+            startup_desktop_lyric_request(true, false, Some(7), Some(8), &LyricState::Empty),
+            None
+        );
+        assert_eq!(
+            startup_desktop_lyric_request(true, false, None, None, &LyricState::Empty),
+            None
         );
     }
 
