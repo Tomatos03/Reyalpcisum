@@ -602,21 +602,22 @@ impl AppShell {
                 .into_any_element();
         }
 
-        let card_width = mv_grid.card_width;
+        // 用显式列数的 Grid + 流体卡片：列数由响应式计算，卡片宽度由实际容器均分，
+        // 避免 flex-wrap 因亚像素误差提前换行，也能在侧栏过渡期间跟随内容区伸展。
         let grid = div()
             .w_full()
-            .flex()
-            .flex_wrap()
+            .grid()
+            .grid_cols(mv_grid.columns.max(1) as u16)
             .gap(px(m::GRID_GAP))
             .children(self.artist.mvs.iter().map(|mv| {
                 let id = mv.id;
-                mv_card(&self.images, mv, card_width, MvCardTone::Page).on_click(cx.listener(
-                    move |this, _, window, cx| {
+                mv_card(&self.images, mv, MvCardWidth::Fill, MvCardTone::Page).on_click(
+                    cx.listener(move |this, _, window, cx| {
                         // 让根视图持有焦点，MV 打开后 Esc 始终可用。
                         this.focus_handle.focus(window, cx);
                         this.open_mv(id, window, cx);
-                    },
-                ))
+                    }),
+                )
             }));
 
         div()

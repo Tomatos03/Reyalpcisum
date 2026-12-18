@@ -3,7 +3,7 @@
 //! `SharedState` 保存低频播放状态，两个窗口只读它；
 //! 高频进度单独放在 `ProgressState`，避免每帧失效整个窗口。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -1661,6 +1661,11 @@ pub struct SharedState {
     /// 进度条拖动预览：（0..1 的比例，目标位置）。拖动时优先于播放器位置展示。
     scrub_preview: Option<(f32, Duration)>,
     scrub_dragging: bool,
+    /// 沉浸页歌曲信息块当前帧使用的等比缩放系数；仅渲染期读取，不触发状态通知。
+    immersive_details_scale: Cell<f32>,
+    /// 沉浸页宽/紧凑过渡期的歌词视口覆盖：是否激活与当前插值高度。
+    lyrics_transition_active: Cell<bool>,
+    lyrics_transition_height: Cell<f32>,
 }
 
 impl SharedState {
@@ -1673,6 +1678,9 @@ impl SharedState {
             immersive_volume_open: false,
             scrub_preview: None,
             scrub_dragging: false,
+            immersive_details_scale: Cell::new(1.0),
+            lyrics_transition_active: Cell::new(false),
+            lyrics_transition_height: Cell::new(0.0),
         }
     }
 
@@ -1708,6 +1716,28 @@ impl SharedState {
 
     pub fn set_show_lyrics(&mut self, value: bool) {
         self.show_lyrics = value;
+    }
+
+    /// 沉浸页左栏当前帧的等比缩放系数；由父视图写入，供进度/音量子视图同步缩放。
+    pub(crate) fn immersive_details_scale(&self) -> f32 {
+        self.immersive_details_scale.get()
+    }
+
+    pub(crate) fn set_immersive_details_scale(&self, scale: f32) {
+        self.immersive_details_scale.set(scale);
+    }
+
+    /// 沉浸页宽/紧凑过渡期的歌词视口覆盖状态；仅渲染期读取。
+    pub(crate) fn lyrics_transition(&self) -> (bool, f32) {
+        (
+            self.lyrics_transition_active.get(),
+            self.lyrics_transition_height.get(),
+        )
+    }
+
+    pub(crate) fn set_lyrics_transition(&self, active: bool, height: f32) {
+        self.lyrics_transition_active.set(active);
+        self.lyrics_transition_height.set(height);
     }
 
     pub fn osd_enabled(&self) -> bool {

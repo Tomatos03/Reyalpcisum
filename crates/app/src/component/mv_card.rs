@@ -29,6 +29,13 @@ pub(crate) enum MvCardTone {
     Overlay,
 }
 
+/// 卡片宽度模式：艺人页网格由 Grid 列宽决定，播放层相关视频保持固定宽度。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum MvCardWidth {
+    Fixed(f32),
+    Fill,
+}
+
 impl MvCardTone {
     fn title_color(self) -> gpui::Hsla {
         match self {
@@ -73,11 +80,11 @@ fn mv_cover_placeholder() -> AnyElement {
         .into_any_element()
 }
 
-/// 单张 MV 卡片。宽度由调用方按当前列数传入；点击由调用方绑定。
+/// 单张 MV 卡片。宽度由调用方按当前布局传入；点击由调用方绑定。
 pub(crate) fn mv_card(
     images: &Entity<BoundedImageCache>,
     mv: &ArtistMv,
-    max_width: f32,
+    width: MvCardWidth,
     tone: MvCardTone,
 ) -> gpui::Stateful<gpui::Div> {
     let id = mv.id;
@@ -150,9 +157,8 @@ pub(crate) fn mv_card(
 
     // 卡片本身不铺底色、不描边、不加内边距：只保留视频封面与文字，
     // 与专辑/歌单封面卡的排版保持一致。
-    div()
+    let card = div()
         .id(tone.card_id(id))
-        .w(px(max_width))
         .flex_shrink_0()
         .v_flex()
         .gap(px(10.0))
@@ -160,7 +166,12 @@ pub(crate) fn mv_card(
         .active(|style| style.opacity(0.92))
         .aria_label(title)
         .child(cover_frame)
-        .child(title_row)
+        .child(title_row);
+
+    match width {
+        MvCardWidth::Fixed(max_width) => card.w(px(max_width)),
+        MvCardWidth::Fill => card.w_full().min_w_0(),
+    }
 }
 
 #[cfg(test)]

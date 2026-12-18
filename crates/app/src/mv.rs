@@ -31,7 +31,7 @@ use reyalpcisum_core::service::music::MusicService;
 use rust_i18n::t;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
-use super::component::{mv_card, MvCardTone};
+use super::component::{mv_card, MvCardTone, MvCardWidth};
 use super::format::{format_count, format_date};
 use super::image_cache::BoundedImageCache;
 use super::metrics as m;
@@ -1226,13 +1226,20 @@ impl MvPlayerView {
                             div().w_full().flex().gap(px(MORE_GAP)).children(
                                 chunk.iter().copied().map(|mv| {
                                     let id = mv.id;
-                                    mv_card(&self.images, mv, card_width, MvCardTone::Overlay)
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation()
-                                        })
-                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                    mv_card(
+                                        &self.images,
+                                        mv,
+                                        MvCardWidth::Fixed(card_width),
+                                        MvCardTone::Overlay,
+                                    )
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
                                             this.open_related(id, window, cx)
-                                        }))
+                                        },
+                                    ))
                                 }),
                             )
                         }))

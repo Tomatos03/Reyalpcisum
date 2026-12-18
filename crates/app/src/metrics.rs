@@ -67,6 +67,7 @@ impl Layout {
     }
 
     /// MV 网格：16:9 卡片比封面更宽，使用独立最小卡片宽度。
+    /// 详情页 980px 内容宽度下按 240px 最小宽度最多排 3 列。
     pub fn mv_grid(&self, max_content_width: f32) -> GridMetrics {
         GridMetrics::fit(
             self.content_width_capped(max_content_width),
@@ -165,7 +166,10 @@ pub const ALBUM_SINGLE_ROW_MAX_CARD_WIDTH: f32 = 220.0;
 /// 专辑单行按 4 列槽位线性缩放：内容区越窄卡片越小，到 170 后停止。
 const ALBUM_SINGLE_ROW_SLOTS: usize = 4;
 /// MV 卡片的最小宽度；列数确定后同样均分剩余宽度。
-pub const MV_MIN_CARD_WIDTH: f32 = 300.0;
+///
+/// 980px 详情内容宽度下按此阈值最多排 3 列；缩窄时先缩小卡片，
+/// 降到该值后再减少列数，避免 2 列大卡片在中等宽度下留下右侧空白。
+pub const MV_MIN_CARD_WIDTH: f32 = 240.0;
 /// 网格最大列数，避免超宽屏无限增列。
 pub const GRID_MAX_COLUMNS: usize = 8;
 /// 网格型页面的最大内容宽度；2560 宽下仍可容纳 8 列。
@@ -231,21 +235,16 @@ pub fn album_grid_metrics(content_width: f32) -> GridMetrics {
 /// 只有少量专辑时仍收窄列数组成单行，但卡片不再固定放大到旧上限：
 /// 宽度按 4 列槽位随内容宽度线性缩小，落在 `[ALBUM_MIN_CARD_WIDTH,
 /// ALBUM_SINGLE_ROW_MAX_CARD_WIDTH]` 之间；极窄内容区仍保证不溢出。
-pub fn album_single_row_metrics(
-    grid: GridMetrics,
-    item_count: usize,
-    gap: f32,
-) -> (usize, f32) {
+pub fn album_single_row_metrics(grid: GridMetrics, item_count: usize, gap: f32) -> (usize, f32) {
     let natural_columns = grid.columns.max(1);
     if item_count == 0 || item_count >= natural_columns {
         return (natural_columns, grid.card_width);
     }
     let content = grid.width.max(0.0);
     let fill = ((content - gap * item_count.saturating_sub(1) as f32) / item_count as f32).max(1.0);
-    let slot =
-        ((content - gap * ALBUM_SINGLE_ROW_SLOTS.saturating_sub(1) as f32)
-            / ALBUM_SINGLE_ROW_SLOTS as f32)
-            .max(1.0);
+    let slot = ((content - gap * ALBUM_SINGLE_ROW_SLOTS.saturating_sub(1) as f32)
+        / ALBUM_SINGLE_ROW_SLOTS as f32)
+        .max(1.0);
     let min_card = ALBUM_MIN_CARD_WIDTH.min(fill).max(1.0);
     let card = slot
         .min(ALBUM_SINGLE_ROW_MAX_CARD_WIDTH)
@@ -833,11 +832,12 @@ mod tests {
         assert!((small.card_width - 215.0).abs() < 0.01);
         assert!((small.width - small_layout.content_width()).abs() < 0.01);
 
-        // 901：紧凑侧栏下内容仍有 770，MV 网格 2 列并占满。
+        // 901：紧凑侧栏下内容仍有 770，MV 网格 3 列并占满。
         let compact = layout(901.0);
         assert_eq!(compact.sidebar_width, SIDEBAR_COMPACT_WIDTH);
         let mv = compact.mv_grid(PAGE_MAX_WIDTH);
-        assert_eq!(mv.columns, 2);
+        assert_eq!(mv.columns, 3);
+        assert!((mv.card_width - 244.0).abs() < 0.01);
         assert!((mv.width - compact.content_width()).abs() < 0.01);
 
         // 980 的详情页内容：4 列 230.75，右边缘不再留白。
@@ -982,9 +982,7 @@ mod tests {
     #[test]
     fn album_single_row_shrinks_linearly_and_uses_smaller_cap() {
         // 1 张专辑也随内容宽度线性缩小：737→170、837→195、937→220。
-        let one = |content: f32| {
-            album_single_row_metrics(album_grid_metrics(content), 1, GRID_GAP)
-        };
+        let one = |content: f32| album_single_row_metrics(album_grid_metrics(content), 1, GRID_GAP);
         let (c0, w0) = one(737.0);
         let (c1, w1) = one(837.0);
         let (c2, w2) = one(937.0);
@@ -1002,8 +1000,7 @@ mod tests {
 
         // 宽屏单行封顶 220（旧上限 270），封面高度由 aspect_ratio 同步减小。
         let wide_grid = layout(2560.0).album_grid(PAGE_MAX_WIDTH);
-        let (wide_columns, wide_card) =
-            album_single_row_metrics(wide_grid, 1, GRID_GAP);
+        let (wide_columns, wide_card) = album_single_row_metrics(wide_grid, 1, GRID_GAP);
         assert_eq!(wide_columns, 1);
         assert!((wide_card - ALBUM_SINGLE_ROW_MAX_CARD_WIDTH).abs() < 0.01);
         assert!(wide_card < COVER_MAX_CARD_WIDTH);
@@ -1036,7 +1033,10 @@ mod tests {
             album_single_row_metrics(grid, grid.columns, GRID_GAP),
             (grid.columns, grid.card_width)
         );
-        assert_eq!(album_single_row_metrics(grid, 0, GRID_GAP), (grid.columns, grid.card_width));
+        assert_eq!(
+            album_single_row_metrics(grid, 0, GRID_GAP),
+            (grid.columns, grid.card_width)
+        );
     }
 
     #[test]
@@ -1103,6 +1103,77 @@ mod tests {
             );
             cover_previous = cover;
             mv_previous = mv;
+        }
+    }
+
+    #[test]
+    fn mv_grid_fills_detail_content_without_right_gap() {
+        // 详情页宽度上限 980：3 列卡片应随内容宽度均分并精确铺满。
+        let detail = Layout::from_size(1480.0, 900.0, false);
+        let detail_grid = detail.mv_grid(DETAIL_MAX_WIDTH);
+        assert_eq!(detail_grid.columns, 3);
+        assert!((detail_grid.card_width - 314.0).abs() < 0.01);
+        assert!((detail_grid.width - DETAIL_MAX_WIDTH).abs() < 0.01);
+
+        // 1180 窗口处于中档线性侧栏（约 216.58px），内容宽约 895.42：3 列并铺满，
+        // 不再退化为 2 列大卡片。
+        let medium = Layout::from_size(1180.0, 900.0, false);
+        let medium_content = medium.content_width_capped(DETAIL_MAX_WIDTH);
+        let medium_grid = medium.mv_grid(DETAIL_MAX_WIDTH);
+        assert!((medium.sidebar_width - 216.576).abs() < 0.01);
+        assert_eq!(medium_grid.columns, 3);
+        assert!((medium_grid.width - medium_content).abs() < 0.01);
+
+        // 最小窗口 800 内容 683：2 列约 332，仍铺满内容区。
+        let narrow = Layout::from_size(800.0, 900.0, false);
+        let narrow_grid = narrow.mv_grid(DETAIL_MAX_WIDTH);
+        assert_eq!(narrow_grid.columns, 2);
+        assert!((narrow_grid.card_width - 332.0).abs() < 0.01);
+        assert!((narrow_grid.width - 683.0).abs() < 0.01);
+
+        // 3→2 列边界：内容 758 为 3 列 240；757 为 2 列 369。
+        let three_bottom = Layout::from_size(889.0, 900.0, false);
+        let three_grid = three_bottom.mv_grid(DETAIL_MAX_WIDTH);
+        assert_eq!(three_grid.columns, 3);
+        assert!((three_grid.card_width - 240.0).abs() < 0.01);
+        let two_start = Layout::from_size(888.0, 900.0, false);
+        let two_grid = two_start.mv_grid(DETAIL_MAX_WIDTH);
+        assert_eq!(two_grid.columns, 2);
+        assert!((two_grid.card_width - 369.0).abs() < 0.01);
+
+        // 全宽度扫描：详情页列数在各档位内单调、网格铺满内容且不越界。
+        // 1030→1031 紧凑切中档会重置内容宽度（3→2 列），之后继续单调回升到 3 列。
+        let mut previous_columns = 0;
+        for width in 800..=3000 {
+            if width == 1031 {
+                previous_columns = 0;
+            }
+            let layout = Layout::from_size(width as f32, 900.0, false);
+            let content = layout.content_width_capped(DETAIL_MAX_WIDTH);
+            let grid = layout.mv_grid(DETAIL_MAX_WIDTH);
+            assert!(
+                grid.columns >= previous_columns,
+                "mv columns dropped at width {width}: {previous_columns} -> {}",
+                grid.columns
+            );
+            assert!(
+                (1..=3).contains(&grid.columns),
+                "unexpected mv columns {} at width {width}",
+                grid.columns
+            );
+            assert!(
+                (grid.width - content).abs() < 0.01,
+                "mv grid does not fill content at width {width}: {} vs {content}",
+                grid.width
+            );
+            if grid.columns > 1 {
+                assert!(
+                    grid.card_width >= MV_MIN_CARD_WIDTH - 0.01,
+                    "mv card below minimum at width {width}: {}",
+                    grid.card_width
+                );
+            }
+            previous_columns = grid.columns;
         }
     }
 

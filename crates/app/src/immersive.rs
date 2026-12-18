@@ -16,11 +16,11 @@ use gpui::base::{
 use gpui::component::{tooltip::Tooltip, Icon};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    canvas, div, img, point, px, relative, size, AnyElement, BoxShadow, Context, DispatchPhase,
-    ElementId, Entity, Font, FontWeight, Hitbox, HitboxBehavior, Hsla, InteractiveElement as _,
-    IntoElement, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, ParentElement as _, SharedString, Size, StatefulInteractiveElement as _,
-    StyleRefinement, Styled as _, StyledImage as _, StyledText, Subscription, TextRun, Window,
+    canvas, div, img, point, px, relative, size, AnyElement, Context, DispatchPhase, ElementId,
+    Entity, Font, FontWeight, Hitbox, HitboxBehavior, Hsla, InteractiveElement as _, IntoElement,
+    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    ParentElement as _, SharedString, Size, StatefulInteractiveElement as _, StyleRefinement,
+    Styled as _, StyledImage as _, StyledText, Subscription, TextRun, Window,
 };
 use reyalpcisum_core::library::model::{Lyric, LyricLine};
 use reyalpcisum_core::player::controller::PlayerControllerCommand;
@@ -50,6 +50,355 @@ const IMMERSIVE_SHORT_TRANSITION_HEIGHT: f32 = 800.0;
 const IMMERSIVE_NARROW_TRANSITION_WIDTH: f32 = 1020.0;
 /// 沉浸页宽档布局尺寸达到完全展开的窗口宽度；1120..1240 之间随宽度线性变化。
 const IMMERSIVE_WIDE_MIN_WIDTH: f32 = 1240.0;
+/// 紧凑模式纯歌词 ↔ 播放信息切换时长与轻微水平位移幅度。
+const IMMERSIVE_COMPACT_TRANSITION_MS: u64 = 240;
+const IMMERSIVE_COMPACT_SHIFT_PX: f32 = 12.0;
+const IMMERSIVE_COMPACT_EDGE_EPSILON: f32 = 0.0001;
+/// 紧凑模式顶部栏切换按钮与收起按钮之间的间距。
+const IMMERSIVE_TOP_BAR_ACTION_GAP: f32 = 4.0;
+/// 歌词全高尺寸规则（紧凑纯歌词与宽窗共用）。
+const IMMERSIVE_LYRICS_FULL_HEIGHT_RATIO: f32 = 0.68;
+const IMMERSIVE_LYRICS_FULL_MAX_HEIGHT: f32 = 570.0;
+
+/// 窄窗紧凑模式下互斥展示的视图，仅保存于内存。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ImmersiveCompactView {
+    #[default]
+    Lyrics,
+    Details,
+}
+
+impl ImmersiveCompactView {
+    fn toggled(self) -> Self {
+        match self {
+            Self::Lyrics => Self::Details,
+            Self::Details => Self::Lyrics,
+        }
+    }
+
+    fn target_progress(self) -> f32 {
+        match self {
+            Self::Lyrics => 0.0,
+            Self::Details => 1.0,
+        }
+    }
+}
+
+/// 紧凑模式切换时两层的透明度与水平位移：`progress` 0 为歌词、1 为播放信息。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CompactLayerMotion {
+    lyrics_opacity: f32,
+    lyrics_shift: f32,
+    details_opacity: f32,
+    details_shift: f32,
+}
+
+fn compact_layer_motion(progress: f32) -> CompactLayerMotion {
+    let progress = progress.clamp(0.0, 1.0);
+    CompactLayerMotion {
+        lyrics_opacity: 1.0 - progress,
+        lyrics_shift: IMMERSIVE_COMPACT_SHIFT_PX * progress,
+        details_opacity: progress,
+        details_shift: -IMMERSIVE_COMPACT_SHIFT_PX * (1.0 - progress),
+    }
+}
+
+/// 紧凑视图切换/进入动画统一使用的 240ms 缓动。
+fn immersive_compact_transition() -> Transition {
+    Transition::new(Duration::from_millis(IMMERSIVE_COMPACT_TRANSITION_MS)).easing(
+        Easing::CubicBezier {
+            x1: 0.25,
+            y1: 0.1,
+            x2: 0.25,
+            y2: 1.0,
+        },
+    )
+}
+
+/// 过渡期间两层叠放；到达端点后只保留活动层，避免非活动层接收事件或撑高滚动区。
+fn compact_layer_visibility(progress: f32) -> (bool, bool) {
+    let progress = progress.clamp(0.0, 1.0);
+    (
+        progress < 1.0 - IMMERSIVE_COMPACT_EDGE_EPSILON,
+        progress > IMMERSIVE_COMPACT_EDGE_EPSILON,
+    )
+}
+
+/// 缩窄到中档上限（1120px）时直接进入紧凑模式，避免双栏被挤压的中间态；
+/// 无歌曲时保留居中空状态。
+const IMMERSIVE_COMPACT_MAX_WIDTH: f32 = m::BREAKPOINT_IMMERSIVE_MEDIUM;
+
+fn immersive_compact_active(viewport_width: f32, has_song: bool) -> bool {
+    viewport_width <= IMMERSIVE_COMPACT_MAX_WIDTH && has_song
+}
+
+/// 紧凑模式下播放信息已等比缩放到舞台内，不再启用页面滚动；
+/// 仅无歌曲的窄窗空态保留页面滚动兜底。
+fn immersive_page_scrollable(viewport_width: f32, viewport_height: f32, has_song: bool) -> bool {
+    let layout = immersive_layout(viewport_width, viewport_height);
+    layout.scrollable && layout.narrow && !has_song
+}
+
+fn immersive_lyrics_full_max_height(viewport_height: f32) -> f32 {
+    (viewport_height * IMMERSIVE_LYRICS_FULL_HEIGHT_RATIO).min(IMMERSIVE_LYRICS_FULL_MAX_HEIGHT)
+}
+
+/// 紧凑纯歌词高度：沿用全高规则，并限制在 stage 可视高度内，
+/// 使歌词视口本身能在 stage 内垂直居中。
+fn immersive_compact_lyrics_height(viewport_width: f32, viewport_height: f32) -> f32 {
+    let full = immersive_lyrics_full_max_height(viewport_height);
+    if immersive_compact_active(viewport_width, true) {
+        full.min(immersive_layout(viewport_width, viewport_height).stage_inner_height())
+    } else {
+        full
+    }
+}
+
+/// 非紧凑宽窗的歌词视口与左栏/内容区等高，使上下边界对齐；
+/// 紧凑与窄窗空态沿用原高度规则。
+fn immersive_lyrics_viewport_height(
+    viewport_width: f32,
+    viewport_height: f32,
+    narrow_blend: f32,
+    compact: bool,
+) -> f32 {
+    if compact {
+        return immersive_compact_lyrics_height(viewport_width, viewport_height);
+    }
+    if let Some(content_height) =
+        immersive_layout(viewport_width, viewport_height).fixed_content_height
+    {
+        return content_height;
+    }
+    let narrow_max_height = (viewport_height * 0.5).clamp(260.0, 480.0);
+    lerp_scalar(
+        immersive_lyrics_full_max_height(viewport_height),
+        narrow_max_height,
+        narrow_blend,
+    )
+}
+
+/// 歌词行槽位几何：所有行使用同一槽位高度并微调行间距，使视口恰好容纳
+/// 整数行完整歌词；滚动偏移按槽位对齐，容器上下边缘不会切到半行文字。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LyricsSlotLayout {
+    row_height: f32,
+    gap: f32,
+    visible_rows: usize,
+}
+
+impl LyricsSlotLayout {
+    fn pitch(self) -> f32 {
+        self.row_height + self.gap
+    }
+}
+
+/// 计算恰好放入视口的整数行布局。
+///
+/// VirtualList 会把每行高度和 gap 吸附到设备像素；这里同样按设备像素整数
+/// 选择行数/行距，并向下取整，保证整块歌词高度不超过视口，剩余不足一行的
+/// 余量留作空白，不会裁切最后一行。
+fn lyrics_slot_layout(
+    viewport_height: f32,
+    base_row_height: f32,
+    preferred_gap: f32,
+    scale_factor: f32,
+) -> LyricsSlotLayout {
+    let scale = scale_factor.max(0.01);
+    let height = viewport_height.max(0.0);
+    let h_dev = (height * scale + 1e-4).floor().max(0.0) as i64;
+    let row_dev = (base_row_height * scale).round().max(1.0) as i64;
+    let preferred_gap_dev = (preferred_gap * scale).round().max(0.0) as i64;
+    if h_dev <= row_dev || preferred_gap_dev <= 0 {
+        return LyricsSlotLayout {
+            row_height: h_dev as f32 / scale,
+            gap: 0.0,
+            visible_rows: 1,
+        };
+    }
+    let ideal = (h_dev + preferred_gap_dev) as f32 / (row_dev + preferred_gap_dev) as f32;
+    let floor = ideal.floor().max(1.0) as usize;
+    let mut best: Option<(f32, LyricsSlotLayout)> = None;
+    for rows in [floor, floor + 1] {
+        if rows < 2 {
+            continue;
+        }
+        let remaining = h_dev - rows as i64 * row_dev;
+        if remaining < 0 {
+            continue;
+        }
+        let gap_dev = remaining / (rows as i64 - 1);
+        let score = (gap_dev - preferred_gap_dev).abs() as f32;
+        if best
+            .as_ref()
+            .is_none_or(|(best_score, _)| score < *best_score)
+        {
+            best = Some((
+                score,
+                LyricsSlotLayout {
+                    row_height: row_dev as f32 / scale,
+                    gap: gap_dev as f32 / scale,
+                    visible_rows: rows,
+                },
+            ));
+        }
+    }
+    best.map(|(_, layout)| layout).unwrap_or(LyricsSlotLayout {
+        row_height: h_dev as f32 / scale,
+        gap: 0.0,
+        visible_rows: 1,
+    })
+}
+/// 歌词自动跟随目标（槽位对齐）：
+/// - 开头：活跃歌词从顶部逐行下移；
+/// - 中段：固定在中间槽位滚动；
+/// - 结尾：到达最大滚动距离后继续逐行下移，最后一行贴住视口底部。
+fn lyrics_follow_target(
+    active_index: usize,
+    total_rows: usize,
+    visible_rows: usize,
+    pitch: f32,
+    content_height: f32,
+    viewport_height: f32,
+) -> f32 {
+    if pitch <= 0.0 || total_rows == 0 {
+        return 0.0;
+    }
+    let max_top = total_rows.saturating_sub(visible_rows);
+    let center_slot = visible_rows.saturating_sub(1) / 2;
+    let top_row = active_index.saturating_sub(center_slot).min(max_top);
+    let max_scroll = (content_height - viewport_height).max(0.0);
+    let offset = -(top_row as f32 * pitch);
+    offset.max(-max_scroll)
+}
+
+/// 手动滚动停止后，把偏移吸附到最近的完整歌词行边界。
+fn lyrics_snap_offset(
+    offset: f32,
+    pitch: f32,
+    total_rows: usize,
+    visible_rows: usize,
+    content_height: f32,
+    viewport_height: f32,
+) -> f32 {
+    if pitch <= 0.0 || total_rows == 0 {
+        return 0.0;
+    }
+    let max_top = total_rows.saturating_sub(visible_rows);
+    let top = (-offset / pitch).round().clamp(0.0, max_top as f32);
+    let max_scroll = (content_height - viewport_height).max(0.0);
+    let offset = -(top * pitch);
+    offset.max(-max_scroll)
+}
+
+/// 把一次滚轮输入换算成整行步数：
+/// - 离散滚轮（Lines）按系统行数换算为歌词行；
+/// - 像素/触控板输入按歌词槽位间距累计，满半行步进一行，快速连续输入可一次多行。
+fn wheel_row_steps(
+    accum_rows: &mut f32,
+    direction: &mut f32,
+    delta_y: f32,
+    pitch: f32,
+    discrete_lines: bool,
+) -> i32 {
+    if pitch <= 0.0 || delta_y == 0.0 {
+        return 0;
+    }
+    if discrete_lines {
+        return delta_y.round() as i32;
+    }
+    if *direction != 0.0 && direction.signum() != delta_y.signum() {
+        *accum_rows = 0.0;
+    }
+    *direction = delta_y.signum();
+    *accum_rows += delta_y / pitch;
+    let steps = accum_rows.round() as i32;
+    if steps != 0 {
+        *accum_rows -= steps as f32;
+    }
+    steps
+}
+
+/// 紧凑纯歌词沿用宽档的行距/留白/居中基准；非紧凑仍按窄档堆叠规则插值。
+fn immersive_lyrics_line_blend(base_narrow_blend: f32, compact: bool) -> f32 {
+    if compact {
+        0.0
+    } else {
+        base_narrow_blend
+    }
+}
+
+/// 过渡期歌词矩形：在真实宽窗右栏矩形与紧凑全宽歌词矩形之间线性插值。
+fn lyrics_transition_rect(
+    wide: &ImmersiveLayout,
+    compact: &ImmersiveLayout,
+    viewport_height: f32,
+    progress: f32,
+) -> (f32, f32, f32, f32) {
+    let wide_height = wide.fixed_content_height.unwrap_or(0.0);
+    let content_x = wide.padding_x + (wide.stage_width - wide.content_width) / 2.0;
+    let left_x = content_x + wide.content_padding_x;
+    let right_x = left_x + wide.left_width + wide.gap + IMMERSIVE_RIGHT_PAD_LEFT;
+    let wide_rect = (
+        right_x,
+        (viewport_height - wide_height) / 2.0,
+        (wide.right_width - IMMERSIVE_RIGHT_PAD_LEFT).max(0.0),
+        wide_height,
+    );
+    let compact_height =
+        immersive_lyrics_full_max_height(viewport_height).min(compact.stage_inner_height());
+    let compact_rect = (
+        compact.padding_x,
+        (viewport_height - compact_height) / 2.0,
+        compact.stage_width,
+        compact_height,
+    );
+    let p = progress.clamp(0.0, 1.0);
+    (
+        lerp_scalar(wide_rect.0, compact_rect.0, p),
+        lerp_scalar(wide_rect.1, compact_rect.1, p),
+        lerp_scalar(wide_rect.2, compact_rect.2, p),
+        lerp_scalar(wide_rect.3, compact_rect.3, p),
+    )
+}
+
+/// 离开紧凑模式后到动画结束前，双栏布局中左栏淡入、歌词列右移。
+fn compact_leave_active(compact: bool, narrow: bool, has_song: bool, progress: f32) -> bool {
+    !compact && !narrow && has_song && progress > IMMERSIVE_COMPACT_EDGE_EPSILON
+}
+
+/// 歌词行实际渲染字号/字重：活跃行 24+3、700，其余行 21+3、580。
+const IMMERSIVE_LYRIC_ACTIVE_FONT: f32 = 24.0;
+const IMMERSIVE_LYRIC_FONT: f32 = 21.0;
+const IMMERSIVE_LYRIC_FONT_SIZE_BUMP: f32 = 3.0;
+const IMMERSIVE_LYRIC_ACTIVE_WEIGHT: f32 = 700.0;
+/// 手动滚动停止后吸附到最近完整歌词行的时长。
+const IMMERSIVE_LYRIC_SNAP_MS: u64 = 140;
+
+/// 宽窗 content 内部左右固定留白。
+const IMMERSIVE_CONTENT_PADDING_X: f32 = 40.0;
+/// 左右两栏之间的固定间距。
+const IMMERSIVE_CONTENT_GAP: f32 = 48.0;
+/// content 高度随窗口高度线性变化的比例；高度不足时以顶部栏上下对称边界收口。
+const IMMERSIVE_CONTENT_HEIGHT_RATIO: f32 = 0.82;
+/// 宽窗左栏除封面外固定内容的高度（信息行 74 + 进度 46 + 播放控制 52 + 间距 75，
+/// 约 247px，额外留少量余量），用于给弹性间距保留非负空间，避免矮窗时溢出。
+const IMMERSIVE_LEFT_CHROME_HEIGHT: f32 = 252.0;
+
+/// 控件组间距随窗口宽高仅做微弱的线性变化（基准值上下浮动 5%）。
+fn immersive_section_gap(base: f32, viewport_width: f32, viewport_height: f32) -> f32 {
+    let width_t = unit_clamp(viewport_width, IMMERSIVE_COMPACT_MAX_WIDTH, 1600.0);
+    let height_t = unit_clamp(viewport_height, IMMERSIVE_SHORT_MAX_HEIGHT, 960.0);
+    let weight = (width_t + height_t) * 0.5;
+    base * lerp_scalar(0.95, 1.05, weight)
+}
+/// 紧凑播放信息基准尺寸：列宽 430、封面 400，随可用舞台等比线性缩放。
+const IMMERSIVE_COMPACT_DETAILS_WIDTH: f32 = 430.0;
+const IMMERSIVE_COMPACT_DETAILS_ART: f32 = 400.0;
+const IMMERSIVE_COMPACT_DETAILS_HEIGHT: f32 =
+    IMMERSIVE_COMPACT_DETAILS_ART + IMMERSIVE_LEFT_CHROME_HEIGHT;
+/// 右栏内部左侧留白（与 `.pl(px(10.0))` 一致）。
+const IMMERSIVE_RIGHT_PAD_LEFT: f32 = 10.0;
 
 /// 沉浸页按窗口宽度在三档之间连续插值的权重，避免跨断点突然跳变。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -105,6 +454,242 @@ fn immersive_short_weight(viewport_height: f32) -> f32 {
     )
 }
 
+/// 沉浸页内容区在 stage 内的对称安全留白（取原上下留白的平均值）。
+const IMMERSIVE_STAGE_PADDING_Y_WIDE: f32 = 27.0;
+const IMMERSIVE_STAGE_PADDING_Y_NARROW: f32 = 24.0;
+
+/// 沉浸页主内容的纯布局结果：尺寸、间距与滚动判定集中在这里，便于测试。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ImmersiveLayout {
+    narrow: bool,
+    scrollable: bool,
+    padding_x: f32,
+    top_bar_height: f32,
+    stage_width: f32,
+    stage_height: f32,
+    stage_padding_y: f32,
+    gap: f32,
+    content_padding_x: f32,
+    fixed_content_height: Option<f32>,
+    art_side: f32,
+    left_width: f32,
+    right_width: f32,
+    content_width: f32,
+    content_max_width: f32,
+    /// 左栏内容整体等比缩放系数：紧凑模式按舞台适配，宽窗极矮时等比兜底，其余为 1。
+    details_scale: f32,
+}
+
+/// 宽窗下 content 宽高为随窗口线性变化的固定值；内部左右两栏等分剩余宽度。
+fn immersive_layout(viewport_width: f32, viewport_height: f32) -> ImmersiveLayout {
+    immersive_layout_inner(viewport_width, viewport_height, 0)
+}
+
+/// 过渡动画使用的宽窗布局：即使宽度已进入紧凑档，也按当前窗口尺寸计算
+/// 真实双栏左栏/右栏几何，让过渡容器仍随窗口线性变化。
+fn immersive_wide_layout(viewport_width: f32, viewport_height: f32) -> ImmersiveLayout {
+    immersive_layout_inner(viewport_width, viewport_height, 1)
+}
+
+/// 过渡动画使用的紧凑布局目标：即使宽度已超出紧凑档，也按紧凑几何计算终点。
+fn immersive_compact_layout(viewport_width: f32, viewport_height: f32) -> ImmersiveLayout {
+    immersive_layout_inner(viewport_width, viewport_height, 2)
+}
+
+fn immersive_layout_inner(viewport_width: f32, viewport_height: f32, mode: u8) -> ImmersiveLayout {
+    let narrow = match mode {
+        1 => false,
+        2 => true,
+        _ => viewport_width <= IMMERSIVE_COMPACT_MAX_WIDTH,
+    };
+    // 紧凑档冻结窄窗尺寸，避免 900..1020 之间的挤压中间态。
+    let width_blend = if narrow {
+        ImmersiveWidthBlend {
+            narrow: 1.0,
+            medium: 0.0,
+            wide: 0.0,
+        }
+    } else {
+        immersive_width_blend(viewport_width)
+    };
+    let short_weight = immersive_short_weight(viewport_height);
+    let scrollable = narrow || short_weight > 0.0;
+    let padding_x = width_blend.mix(20.0, 40.0, 48.0);
+    let top_bar_height = lerp_scalar(68.0, 62.0, width_blend.narrow);
+    let stage_width = (viewport_width - 2.0 * padding_x).max(0.0);
+    let stage_height = (viewport_height - top_bar_height).max(0.0);
+    let stage_padding_y = lerp_scalar(
+        IMMERSIVE_STAGE_PADDING_Y_WIDE,
+        IMMERSIVE_STAGE_PADDING_Y_NARROW,
+        width_blend.narrow,
+    );
+    // 舞台内容盒高度：顶部栏与上下对称留白之间，紧凑播放信息在此范围内等比缩放。
+    let stage_inner_height =
+        (stage_height - stage_padding_y - (top_bar_height + stage_padding_y)).max(0.0);
+    let content_max_width = width_blend.mix(430.0, 1000.0, 1160.0);
+    let content_width = stage_width.min(content_max_width);
+    let gap = IMMERSIVE_CONTENT_GAP;
+    let inner_width = (content_width - 2.0 * IMMERSIVE_CONTENT_PADDING_X).max(0.0);
+    let column_width = ((inner_width - gap) / 2.0).max(0.0);
+    // 歌曲信息块采用统一基准比例（430 × 652）；宽窗与紧凑模式都按可用宽高等比线性缩放。
+    let (fixed_content_height, left_width, right_width, details_scale) = if narrow {
+        let scale = (stage_width / IMMERSIVE_COMPACT_DETAILS_WIDTH)
+            .min(stage_inner_height / IMMERSIVE_COMPACT_DETAILS_HEIGHT)
+            .max(0.0);
+        // 紧凑模式：播放信息保留左栏宽度并居中，歌词占满整个 stage 可用宽度。
+        (None, content_width, stage_width, scale)
+    } else {
+        let max_content_height = (viewport_height * IMMERSIVE_CONTENT_HEIGHT_RATIO)
+            .min((viewport_height - 2.0 * top_bar_height).max(0.0));
+        let scale = (column_width / IMMERSIVE_COMPACT_DETAILS_WIDTH)
+            .min(max_content_height / IMMERSIVE_COMPACT_DETAILS_HEIGHT)
+            .max(0.0);
+        let content_height = IMMERSIVE_COMPACT_DETAILS_HEIGHT * scale;
+        (Some(content_height), column_width, column_width, scale)
+    };
+    let art_side = IMMERSIVE_COMPACT_DETAILS_ART * details_scale;
+    ImmersiveLayout {
+        narrow,
+        scrollable,
+        padding_x,
+        top_bar_height,
+        stage_width,
+        stage_height,
+        stage_padding_y,
+        gap,
+        content_padding_x: IMMERSIVE_CONTENT_PADDING_X,
+        fixed_content_height,
+        art_side,
+        left_width,
+        right_width,
+        content_width,
+        content_max_width,
+        details_scale,
+    }
+}
+
+impl ImmersiveLayout {
+    /// stage 底部额外预留顶部栏高度，让内容在整窗内垂直居中，
+    /// 同时滚动区域的顶部仍从顶部栏下方开始。
+    fn stage_padding_bottom(&self) -> f32 {
+        self.top_bar_height + self.stage_padding_y
+    }
+
+    /// stage 内容盒高度（扣除上下留白）；滚动区域高度与之一致。
+    fn stage_inner_height(&self) -> f32 {
+        (self.stage_height - self.stage_padding_y - self.stage_padding_bottom()).max(0.0)
+    }
+}
+
+#[cfg(test)]
+impl ImmersiveLayout {
+    /// stage 的可用内容盒：左右为覆盖层内边距内区域，上下从顶部栏下方开始并预留底部对称区域。
+    fn stage_rect(&self) -> LayoutRect {
+        LayoutRect {
+            x: self.padding_x,
+            y: self.top_bar_height + self.stage_padding_y,
+            width: self.stage_width,
+            height: self.stage_inner_height(),
+        }
+    }
+
+    fn content_height(&self, left_height: f32, right_height: f32) -> f32 {
+        if let Some(height) = self.fixed_content_height {
+            return height;
+        }
+        left_height.max(right_height)
+    }
+
+    /// content 在 stage（或滚动内容）中的纵向位置。
+    fn content_top(&self, content_height: f32) -> f32 {
+        let inner = self.stage_inner_height();
+        if self.narrow && self.scrollable && content_height > inner {
+            self.top_bar_height + self.stage_padding_y
+        } else {
+            let viewport_height = self.stage_height + self.top_bar_height;
+            viewport_height / 2.0 - content_height / 2.0
+        }
+    }
+
+    fn scroll_max_y(&self, content_height: f32) -> f32 {
+        (content_height - self.stage_inner_height()).max(0.0)
+    }
+
+    fn content_rect(&self, left_height: f32, right_height: f32) -> LayoutRect {
+        let height = self.content_height(left_height, right_height);
+        LayoutRect {
+            x: self.padding_x + (self.stage_width - self.content_width) / 2.0,
+            y: self.content_top(height),
+            width: self.content_width,
+            height,
+        }
+    }
+
+    fn left_rect(&self, left_height: f32, right_height: f32) -> LayoutRect {
+        let content = self.content_rect(left_height, right_height);
+        LayoutRect {
+            x: content.x + self.content_padding_x,
+            y: content.y,
+            width: self.left_width,
+            height: content.height,
+        }
+    }
+
+    fn right_rect(&self, left_height: f32, right_height: f32) -> LayoutRect {
+        let content = self.content_rect(left_height, right_height);
+        LayoutRect {
+            x: content.x + self.content_padding_x + self.left_width + self.gap,
+            y: content.y,
+            width: self.right_width,
+            height: content.height,
+        }
+    }
+
+    /// 紧凑纯歌词占满 stage 可用宽度，在 stage 内水平、垂直居中。
+    fn compact_lyrics_rect(&self, lyrics_height: f32) -> LayoutRect {
+        assert!(self.narrow);
+        LayoutRect {
+            x: self.padding_x,
+            y: self.content_top(lyrics_height),
+            width: self.stage_width,
+            height: lyrics_height,
+        }
+    }
+
+    /// 紧凑播放信息按基准尺寸等比线性缩放后，在 stage 内水平、垂直居中。
+    fn compact_details_rect(&self) -> LayoutRect {
+        assert!(self.narrow);
+        let width = IMMERSIVE_COMPACT_DETAILS_WIDTH * self.details_scale;
+        let height = IMMERSIVE_COMPACT_DETAILS_HEIGHT * self.details_scale;
+        LayoutRect {
+            x: self.padding_x + (self.stage_width - width) / 2.0,
+            y: self.content_top(height),
+            width,
+            height,
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LayoutRect {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+#[cfg(test)]
+impl LayoutRect {
+    fn center_x(self) -> f32 {
+        self.x + self.width / 2.0
+    }
+
+    fn center_y(self) -> f32 {
+        self.y + self.height / 2.0
+    }
+}
+
 /// 活跃歌词换行时的一次平滑重定位；状态归 ImmersiveLyricsView 所有。
 #[derive(Clone, Copy)]
 struct LyricsFollowAnim {
@@ -114,16 +699,17 @@ struct LyricsFollowAnim {
     duration: Duration,
 }
 
-/// 歌词行的虚拟列表几何：行高按目标字号计算，180ms 字号/字重过渡只影响绘制。
+/// 歌词行虚拟列表几何：行高按目标字号计算，180ms 字号/字重过渡只影响绘制。
 ///
-/// 首行包含顶部留白、末行包含底部留白，让留白成为滚动内容的一部分；
+/// 首行只包含顶部留白（当前为 0，让最早歌词从顶部开始），末行包含底部留白，
 /// 中间行之间由 VirtualList 的 gap 提供 17/19 间距。
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct LyricsRowMetrics {
     inactive_height: f32,
     active_height: f32,
     gap: f32,
-    padding: f32,
+    padding_top: f32,
+    padding_bottom: f32,
     active_index: Option<usize>,
     line_count: usize,
 }
@@ -139,9 +725,9 @@ impl LyricsRowMetrics {
 
     fn item_height(self, index: usize) -> f32 {
         self.row_height(index)
-            + if index == 0 { self.padding } else { 0.0 }
+            + if index == 0 { self.padding_top } else { 0.0 }
             + if index + 1 == self.line_count {
-                self.padding
+                self.padding_bottom
             } else {
                 0.0
             }
@@ -161,7 +747,8 @@ impl LyricsRowMetrics {
             0.0
         };
         self.inactive_height * line_count
-            + 2.0 * self.padding
+            + self.padding_top
+            + self.padding_bottom
             + self.gap * self.line_count.saturating_sub(1) as f32
             + active_extra
     }
@@ -188,6 +775,28 @@ fn lyric_display_state(state: &LyricState) -> LyricDisplayState {
         LyricState::Ready(lyric) if !lyric.lines().is_empty() => LyricDisplayState::Lyrics,
         LyricState::Ready(_) | LyricState::Empty => LyricDisplayState::Empty,
         LyricState::Failed(_) => LyricDisplayState::Failed,
+    }
+}
+
+/// 空态/加载/失败状态的文案与是否显示重试按钮；父视图测宽与子视图渲染共用。
+fn lyric_status_copy(state: LyricDisplayState) -> (String, String, bool) {
+    match state {
+        LyricDisplayState::Loading => (
+            t!("immersive.lyrics_loading").to_string(),
+            t!("immersive.lyrics_loading_hint").to_string(),
+            false,
+        ),
+        LyricDisplayState::Empty => (
+            t!("immersive.no_lyrics").to_string(),
+            t!("immersive.no_lyrics_hint").to_string(),
+            true,
+        ),
+        LyricDisplayState::Failed => (
+            t!("immersive.lyrics_failed").to_string(),
+            t!("immersive.lyrics_failed_hint").to_string(),
+            true,
+        ),
+        LyricDisplayState::Lyrics => unreachable!("lyrics state has its own render branch"),
     }
 }
 
@@ -313,7 +922,11 @@ fn transition_lyric_row(
                 ElementId::named_usize("immersive-lyric-weight", index),
                 "value",
             ),
-            if active { 700.0 } else { 580.0 },
+            if active {
+                IMMERSIVE_LYRIC_ACTIVE_WEIGHT
+            } else {
+                580.0
+            },
             policy.clone(),
             window,
             cx,
@@ -335,9 +948,21 @@ pub(super) struct ImmersiveLyricsView {
     scroll: VirtualListScrollHandle,
     /// 与主内容区共享同一个轻量补间状态，不拥有独立副本。
     smooth_scroll: Entity<SmoothScroll>,
+    _smooth_scroll_subscription: Subscription,
     centered_lyric: Option<usize>,
     active_lyric_index: Option<usize>,
     follow_anim: Option<LyricsFollowAnim>,
+    /// 手动滚动后等待吸附；自动跟随时为 false。
+    user_scrolled: bool,
+    /// 上一帧的槽位几何（pitch、最大顶行）用于窗口缩放/高度变化时重新对齐。
+    last_scroll_layout: Option<(u32, usize)>,
+    /// 最近一帧的歌词槽位几何，供滚轮按整行步进使用。
+    scroll_pitch: f32,
+    scroll_max_top: usize,
+    scroll_max_scroll: f32,
+    /// 像素滚轮/触控板累计的未满一行滚动量（单位：行）及最近方向。
+    wheel_accum_rows: f32,
+    wheel_direction: f32,
     row_metrics_cache: Option<(LyricsRowMetrics, Rc<Vec<Size<gpui::Pixels>>>)>,
     line_texts_cache: Option<(Arc<Lyric>, Rc<Vec<SharedString>>)>,
 }
@@ -352,6 +977,7 @@ impl ImmersiveLyricsView {
     ) -> Self {
         let progress_subscription = cx.observe(&progress, |_, _, cx| cx.notify());
         let shared_subscription = cx.observe(&shared, |_, _, cx| cx.notify());
+        let smooth_scroll_subscription = cx.observe(&smooth_scroll, |_, _, cx| cx.notify());
         Self {
             shared,
             progress,
@@ -360,9 +986,17 @@ impl ImmersiveLyricsView {
             commands,
             scroll: VirtualListScrollHandle::new(),
             smooth_scroll,
+            _smooth_scroll_subscription: smooth_scroll_subscription,
             centered_lyric: None,
             active_lyric_index: None,
             follow_anim: None,
+            user_scrolled: false,
+            last_scroll_layout: None,
+            scroll_pitch: 0.0,
+            scroll_max_top: 0,
+            scroll_max_scroll: 0.0,
+            wheel_accum_rows: 0.0,
+            wheel_direction: 0.0,
             row_metrics_cache: None,
             line_texts_cache: None,
         }
@@ -398,9 +1032,67 @@ impl ImmersiveLyricsView {
 
     /// 用户滚动/按下歌词时中断自动居中；程序化 set_offset 不会产生 ScrollEvent。
     pub(super) fn interrupt_follow(&mut self) {
-        if self.follow_anim.take().is_some() || self.centered_lyric != self.active_lyric_index {
-            self.centered_lyric = self.active_lyric_index;
+        self.follow_anim = None;
+        self.centered_lyric = self.active_lyric_index;
+        self.user_scrolled = true;
+    }
+
+    /// 歌词区滚轮按整行步进：离散滚轮一格一行，像素/触控板累计到半行后移动一行。
+    /// 快速连续滚动会基于尚未完成的目标行继续累加，不会丢步或停在半行。
+    pub(super) fn scroll_by_wheel(
+        &mut self,
+        delta_y: f32,
+        discrete_lines: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let pitch = self.scroll_pitch;
+        if pitch <= 0.0 || delta_y == 0.0 {
+            return;
         }
+        // GPUI 滚轮增量与滚动偏移同向（正增量向上滚），换算成行号时取反。
+        let delta_y = -delta_y;
+        let was_user = self.user_scrolled;
+        let actual_offset = self.scroll.offset().y.as_f32();
+        let base_row = if was_user {
+            self.follow_anim
+                .map(|anim| (-anim.to / pitch).round())
+                .unwrap_or_else(|| (-actual_offset / pitch).round())
+        } else {
+            (-actual_offset / pitch).round()
+        };
+        self.user_scrolled = true;
+        self.centered_lyric = self.active_lyric_index;
+        if !was_user {
+            self.follow_anim = None;
+        }
+        let steps = wheel_row_steps(
+            &mut self.wheel_accum_rows,
+            &mut self.wheel_direction,
+            delta_y,
+            pitch,
+            discrete_lines,
+        );
+        if steps == 0 {
+            cx.notify();
+            return;
+        }
+        let max_top = self.scroll_max_top as i32;
+        let target_row = (base_row as i32 + steps).clamp(0, max_top);
+        let target = (-(target_row as f32 * pitch)).max(-self.scroll_max_scroll);
+        let current = self.scroll.offset().y.as_f32();
+        let target_changed = self
+            .follow_anim
+            .map_or(true, |anim| (anim.to - target).abs() > 0.01);
+        if (current - target).abs() > 0.01 && target_changed {
+            let rows_moved = (target_row - base_row as i32).abs().max(1) as u64;
+            self.follow_anim = Some(LyricsFollowAnim {
+                from: current,
+                to: target,
+                started_at: Instant::now(),
+                duration: Duration::from_millis((150 + rows_moved * 24).clamp(150, 300)),
+            });
+        }
+        cx.notify();
     }
 }
 
@@ -411,7 +1103,9 @@ impl gpui::Render for ImmersiveLyricsView {
             smooth.register_area("immersive-lyrics-lines", scroll);
         });
         let viewport = window.viewport_size();
-        let narrow_blend = immersive_width_blend(viewport.width.as_f32()).narrow;
+        let base_narrow_blend = immersive_width_blend(viewport.width.as_f32()).narrow;
+        let (lyrics_transition_active, transition_height) =
+            self.shared.read(cx).lyrics_transition();
         let position = self.progress.read(cx).position();
         // 借用的 guard 必须在这里释放，后面 transition 需要可变 cx。
         let (lyric, display_state, song_id) = {
@@ -426,41 +1120,115 @@ impl gpui::Render for ImmersiveLyricsView {
         let line_texts = self.cached_line_texts(&lyric);
 
         let active_index = lyric.line_index_at(position);
-        let active_font = 24.0;
-        let lyric_font = 21.0;
-        let narrow_max_height = (viewport.height.as_f32() * 0.5).clamp(260.0, 480.0);
-        let full_max_height = (viewport.height.as_f32() * 0.68).min(570.0);
-        let lyrics_max_height = lerp_scalar(full_max_height, narrow_max_height, narrow_blend);
+        let active_font = IMMERSIVE_LYRIC_ACTIVE_FONT;
+        let lyric_font = IMMERSIVE_LYRIC_FONT;
+        let compact = immersive_compact_active(viewport.width.as_f32(), song_id.is_some());
+        // 紧凑纯歌词使用全宽/全高布局：行距、首末留白与居中基准都沿用宽档规则。
+        let narrow_blend = immersive_lyrics_line_blend(base_narrow_blend, compact);
+        let lyrics_max_height = if lyrics_transition_active {
+            transition_height
+        } else {
+            immersive_lyrics_viewport_height(
+                viewport.width.as_f32(),
+                viewport.height.as_f32(),
+                narrow_blend,
+                compact,
+            )
+        };
+        let static_centered = compact;
         let line_count = lyric.lines().len();
+        let preferred_gap = lerp_scalar(19.0, 17.0, narrow_blend);
+        // 所有歌词行共用同一槽位高度，并微调行间距让视口恰好容纳整数行，
+        // 保证容器上下边缘始终切在完整行边界上。
+        let base_row_height = active_font * 1.5 + 4.0;
+        let slots = lyrics_slot_layout(
+            lyrics_max_height,
+            base_row_height,
+            preferred_gap,
+            window.scale_factor(),
+        );
+        let pitch = slots.pitch();
+        let max_top = line_count.saturating_sub(slots.visible_rows);
+        self.scroll_pitch = pitch;
+        self.scroll_max_top = max_top;
         let metrics = LyricsRowMetrics {
-            inactive_height: lyric_font * 1.5 + 4.0,
-            active_height: active_font * 1.5 + 4.0,
-            gap: lerp_scalar(19.0, 17.0, narrow_blend),
-            padding: lerp_scalar(280.0, 4.0, narrow_blend),
+            inactive_height: slots.row_height,
+            active_height: slots.row_height,
+            gap: slots.gap,
+            padding_top: 0.0,
+            padding_bottom: 0.0,
             active_index,
             line_count,
         };
+        let content_height = metrics.content_height();
+        self.scroll_max_scroll = (content_height - lyrics_max_height).max(0.0);
 
+        let layout_key = Some((pitch.to_bits(), max_top));
+        let geometry_changed = self.last_scroll_layout != layout_key;
+        self.last_scroll_layout = layout_key;
         self.active_lyric_index = active_index;
         if active_index.is_none() {
             self.centered_lyric = None;
             self.follow_anim = None;
-        }
-        if let Some(index) = active_index {
-            if self.centered_lyric != Some(index) {
+            self.user_scrolled = false;
+        } else if let Some(index) = active_index {
+            let active_changed = self.centered_lyric != Some(index);
+            if active_changed {
                 self.centered_lyric = Some(index);
-                // 与优化前完全一致的居中目标：窄布局的 line_base 仍取 0，
-                // 行间仍按 19 计算，避免改变既有滚动位置。
-                let line_base = lerp_scalar(280.0, 0.0, narrow_blend);
-                let line_center = line_base
-                    + index as f32 * (metrics.inactive_height + metrics.gap)
-                    + metrics.active_height / 2.0;
-                let target = -((line_center - lyrics_max_height / 2.0).max(0.0));
+                self.user_scrolled = false;
+                self.wheel_accum_rows = 0.0;
+                self.wheel_direction = 0.0;
+            }
+            if active_changed || (geometry_changed && !self.user_scrolled) {
+                let target = lyrics_follow_target(
+                    index,
+                    line_count,
+                    slots.visible_rows,
+                    pitch,
+                    content_height,
+                    lyrics_max_height,
+                );
+                if active_changed {
+                    self.follow_anim = Some(LyricsFollowAnim {
+                        from: self.scroll.offset().y.as_f32(),
+                        to: target,
+                        started_at: Instant::now(),
+                        duration: Duration::from_millis(380),
+                    });
+                } else {
+                    // 窗口高度变化时槽位几何逐帧变化，直接对齐到新的行边界，
+                    // 避免重复启动动画停在半行位置导致首/末行闪现。
+                    self.follow_anim = None;
+                    self.scroll.set_offset(point(px(0.0), px(target)));
+                }
+            }
+        }
+        // 手动滚动惯性结束后，吸附到最近完整行边界（不改变用户滚动到的位置语义）。
+        let smooth_animating = self
+            .smooth_scroll
+            .read(cx)
+            .is_animating("immersive-lyrics-lines");
+        if self.follow_anim.is_none() && self.user_scrolled && !smooth_animating {
+            let current = self.scroll.offset().y.as_f32();
+            let snapped = lyrics_snap_offset(
+                current,
+                pitch,
+                line_count,
+                slots.visible_rows,
+                content_height,
+                lyrics_max_height,
+            );
+            if geometry_changed {
+                // 窗口高度变化时手动滚动位置也直接对齐到新的行边界。
+                if (current - snapped).abs() > 0.01 {
+                    self.scroll.set_offset(point(px(0.0), px(snapped)));
+                }
+            } else if (current - snapped).abs() > 1.0 {
                 self.follow_anim = Some(LyricsFollowAnim {
-                    from: self.scroll.offset().y.as_f32(),
-                    to: target,
+                    from: current,
+                    to: snapped,
                     started_at: Instant::now(),
-                    duration: Duration::from_millis(380),
+                    duration: Duration::from_millis(IMMERSIVE_LYRIC_SNAP_MS),
                 });
             }
         }
@@ -528,24 +1296,7 @@ impl gpui::Render for ImmersiveLyricsView {
             }
         });
         let content: AnyElement = if display_state != LyricDisplayState::Lyrics {
-            let (title, detail, can_retry) = match display_state {
-                LyricDisplayState::Loading => (
-                    t!("immersive.lyrics_loading").to_string(),
-                    t!("immersive.lyrics_loading_hint").to_string(),
-                    false,
-                ),
-                LyricDisplayState::Empty => (
-                    t!("immersive.no_lyrics").to_string(),
-                    t!("immersive.no_lyrics_hint").to_string(),
-                    true,
-                ),
-                LyricDisplayState::Failed => (
-                    t!("immersive.lyrics_failed").to_string(),
-                    t!("immersive.lyrics_failed_hint").to_string(),
-                    true,
-                ),
-                LyricDisplayState::Lyrics => unreachable!("handled above"),
-            };
+            let (title, detail, can_retry) = lyric_status_copy(display_state);
             let retry = song_id
                 .filter(|_| can_retry)
                 .map(|song_id| immersive_retry_button(song_id, self.commands.clone()));
@@ -573,7 +1324,7 @@ impl gpui::Render for ImmersiveLyricsView {
             // 留白不用 VirtualList 自带的 padding（它会从可见高度里扣除），
             // 也不用独立 spacer（list gap 会在 spacer 和首/末行之间多插一道间距），
             // 而是并入首/末行 item 高度，让留白随内容一起滚动。
-            let list_height = metrics.content_height().min(lyrics_max_height);
+            let list_height = content_height.min(lyrics_max_height);
             let item_sizes = self.cached_item_sizes(metrics);
             v_virtual_list(
                 cx.entity(),
@@ -626,14 +1377,26 @@ impl gpui::Render for ImmersiveLyricsView {
                                             ..Default::default()
                                         });
                                     }
-                                    StyledText::new(line_texts[ix].clone())
-                                        .with_runs(runs)
+                                    div()
+                                        .w_full()
+                                        .when(static_centered, |el| el.text_center())
+                                        .child(
+                                            StyledText::new(line_texts[ix].clone()).with_runs(runs),
+                                        )
                                         .into_any_element()
                                 }
-                                None => div().child(line_texts[ix].clone()).into_any_element(),
+                                None => div()
+                                    .w_full()
+                                    .when(static_centered, |el| el.text_center())
+                                    .child(line_texts[ix].clone())
+                                    .into_any_element(),
                             }
                         } else {
-                            div().child(line_texts[ix].clone()).into_any_element()
+                            div()
+                                .w_full()
+                                .when(static_centered, |el| el.text_center())
+                                .child(line_texts[ix].clone())
+                                .into_any_element()
                         };
                         // 绝对行索引保证虚拟列表滚动时身份稳定，且不会与窗口内
                         // 相对下标或重复文本/时间戳冲突。
@@ -644,16 +1407,21 @@ impl gpui::Render for ImmersiveLyricsView {
                             div()
                                 .w_full()
                                 .h(px(metrics.item_height(ix)))
-                                .when(ix == 0, |el| el.pt(px(metrics.padding)))
-                                .when(ix + 1 == line_count, |el| el.pb(px(metrics.padding)))
+                                .when(ix == 0, |el| el.pt(px(metrics.padding_top)))
+                                .when(ix + 1 == line_count, |el| el.pb(px(metrics.padding_bottom)))
                                 .child(
                                     div()
                                         .id(id)
                                         .w_full()
+                                        .h_full()
+                                        .flex()
+                                        .items_center()
+                                        .when(static_centered, |el| el.justify_center())
                                         .py(px(2.0))
                                         .pl(px(shift))
+                                        .when(static_centered, |el| el.text_center())
                                         .rounded(m::radius_sm())
-                                        .text_size(px(size + 3.0))
+                                        .text_size(px(size + IMMERSIVE_LYRIC_FONT_SIZE_BUMP))
                                         .line_height(px(size * 1.5))
                                         .font_weight(FontWeight(weight))
                                         .text_color(color)
@@ -686,10 +1454,14 @@ impl gpui::Render for ImmersiveLyricsView {
             .into_any_element()
         };
 
-        // 外层只负责事件；内缩、滚动和留白全部属于滚动内容。
-        div()
-            .id("immersive-lyrics-shell")
-            .w_full()
+        // 外层只负责事件；宽窗时铺满右栏高度，歌词视口与内容区上下边界对齐。
+        let shell = div().id("immersive-lyrics-shell").w_full();
+        let shell = if compact && !lyrics_transition_active {
+            shell
+        } else {
+            shell.h_full().flex().flex_col()
+        };
+        shell
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, _| {
@@ -736,10 +1508,15 @@ impl ImmersiveProgressView {
 impl gpui::Render for ImmersiveProgressView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let text = |value: f32| m::text_px(value);
-        let (position, duration, scrub) = {
+        let (position, duration, scrub, scale) = {
             let progress = self.progress.read(cx);
-            let scrub = self.shared.read(cx).scrub_preview();
-            (progress.position(), progress.duration(), scrub)
+            let shared = self.shared.read(cx);
+            (
+                progress.position(),
+                progress.duration(),
+                shared.scrub_preview(),
+                shared.immersive_details_scale(),
+            )
         };
         let progress_ratio = match scrub {
             Some((fraction, _)) => fraction,
@@ -755,14 +1532,14 @@ impl gpui::Render for ImmersiveProgressView {
                 div()
                     .relative()
                     .w_full()
-                    .h(px(16.0))
+                    .h(px(16.0 * scale))
                     .child(
                         div()
                             .absolute()
                             .left_0()
                             .right_0()
-                            .top(px(6.0))
-                            .h(px(4.0))
+                            .top(px(6.0 * scale))
+                            .h(px(4.0 * scale))
                             .rounded_full()
                             .bg(m::alpha(0xFFFFFF30))
                             .child(
@@ -791,12 +1568,12 @@ impl gpui::Render for ImmersiveProgressView {
             )
             .child(
                 div()
-                    .mt(px(7.0))
+                    .mt(px(7.0 * scale))
                     .w_full()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .text_size(text(11.0))
+                    .text_size(px(text(11.0).as_f32() * scale))
                     .text_color(m::alpha(0xFFFFFF9E))
                     .child(super::player::clock(shown_position))
                     .child(super::player::clock(duration)),
@@ -1032,7 +1809,7 @@ impl ImmersiveVolumeView {
 impl gpui::Render for ImmersiveVolumeView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let text = |value: f32| m::text_px(value);
-        let (open, volume_fraction, percent) = {
+        let (open, volume_fraction, percent, scale) = {
             let shared = self.shared.read(cx);
             let volume = self.volume.read(cx);
             (
@@ -1040,6 +1817,7 @@ impl gpui::Render for ImmersiveVolumeView {
                 // 用连续比例：拖动时水条与滑块跟手，不等内核回传。
                 volume.ratio().clamp(0.0, 1.0),
                 volume.percent(),
+                shared.immersive_details_scale(),
             )
         };
 
@@ -1060,8 +1838,8 @@ impl gpui::Render for ImmersiveVolumeView {
         let toggle = immersive_icon_button(
             "immersive-volume-toggle",
             Icon::new(volume_icon(percent)),
-            19.0,
-            36.0,
+            19.0 * scale,
+            36.0 * scale,
             m::alpha(0xFFFFFFC2),
             false,
             t!("player.volume", volume = percent).to_string(),
@@ -1091,16 +1869,16 @@ impl gpui::Render for ImmersiveVolumeView {
                 el.child(
                     div()
                         .absolute()
-                        .left(px(-16.0))
-                        .bottom(px(46.0 + (1.0 - popover_progress) * 6.0))
-                        .w(px(68.0))
+                        .left(px(-16.0 * scale))
+                        .bottom(px((46.0 + (1.0 - popover_progress) * 6.0) * scale))
+                        .w(px(68.0 * scale))
                         .v_flex()
                         .items_center()
-                        .gap(px(9.0))
-                        .p(px(8.0))
-                        .pt(px(12.0))
-                        .pb(px(9.0))
-                        .rounded(m::radius_lg())
+                        .gap(px(9.0 * scale))
+                        .p(px(8.0 * scale))
+                        .pt(px(12.0 * scale))
+                        .pb(px(9.0 * scale))
+                        .rounded(px(m::radius_lg().as_f32() * scale))
                         .bg(m::color(0x2C2C2E))
                         .shadow_xs()
                         .opacity(popover_progress)
@@ -1109,7 +1887,7 @@ impl gpui::Render for ImmersiveVolumeView {
                         })
                         .child(
                             div()
-                                .text_size(text(10.0))
+                                .text_size(px(text(10.0).as_f32() * scale))
                                 .font_weight(FontWeight(600.0))
                                 .text_color(m::alpha(0xFFFFFF99))
                                 .child(format!("{percent}%")),
@@ -1117,14 +1895,14 @@ impl gpui::Render for ImmersiveVolumeView {
                         .child(
                             div()
                                 .relative()
-                                .w(px(18.0))
-                                .h(px(VOLUME_TRACK_HEIGHT))
+                                .w(px(18.0 * scale))
+                                .h(px(VOLUME_TRACK_HEIGHT * scale))
                                 .child(
                                     div()
                                         .absolute()
                                         .top(px(0.0))
-                                        .left(px(7.0))
-                                        .w(px(4.0))
+                                        .left(px(7.0 * scale))
+                                        .w(px(4.0 * scale))
                                         .h_full()
                                         .rounded_full()
                                         .bg(m::alpha(0xFFFFFF38)),
@@ -1133,9 +1911,9 @@ impl gpui::Render for ImmersiveVolumeView {
                                     div()
                                         .absolute()
                                         .bottom(px(0.0))
-                                        .left(px(7.0))
-                                        .w(px(4.0))
-                                        .h(px(VOLUME_TRACK_HEIGHT * volume_fraction))
+                                        .left(px(7.0 * scale))
+                                        .w(px(4.0 * scale))
+                                        .h(px(VOLUME_TRACK_HEIGHT * scale * volume_fraction))
                                         .rounded_full()
                                         .bg(m::immersive_text()),
                                 )
@@ -1143,10 +1921,12 @@ impl gpui::Render for ImmersiveVolumeView {
                                     // 圆心落在水面线上（HTML `translate(-50%, 50%)`）。
                                     div()
                                         .absolute()
-                                        .left(px(3.0))
-                                        .bottom(px(VOLUME_TRACK_HEIGHT * volume_fraction - 6.0))
-                                        .w(px(12.0))
-                                        .h(px(12.0))
+                                        .left(px(3.0 * scale))
+                                        .bottom(px(
+                                            (VOLUME_TRACK_HEIGHT * volume_fraction - 6.0) * scale
+                                        ))
+                                        .w(px(12.0 * scale))
+                                        .h(px(12.0 * scale))
                                         .rounded_full()
                                         .bg(m::immersive_text()),
                                 )
@@ -1205,6 +1985,118 @@ impl super::AppShell {
         })
     }
 
+    fn immersive_transport_controls(
+        has_song: bool,
+        play_icon: IconName,
+        play_tooltip: String,
+        scale: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_center()
+            .gap(px(10.0 * scale))
+            .child(immersive_icon_button(
+                "immersive-seek-back",
+                Icon::new(IconName::Rewind),
+                19.0 * scale,
+                36.0 * scale,
+                m::alpha(0xFFFFFFA3),
+                !has_song,
+                t!("player.seek_back").to_string(),
+                move |this, _, cx| {
+                    if has_song {
+                        let target = {
+                            let progress = this.progress.read(cx);
+                            progress.position().saturating_sub(TRANSPORT_SEEK_STEP)
+                        };
+                        this.send_command(PlayerControllerCommand::Seek { position: target });
+                    }
+                },
+                window,
+                cx,
+            ))
+            .child(immersive_icon_button(
+                "immersive-previous",
+                Icon::new(IconName::SkipBack),
+                19.0 * scale,
+                36.0 * scale,
+                m::alpha(0xFFFFFFA3),
+                !has_song,
+                t!("player.previous").to_string(),
+                move |this, _, _| {
+                    if has_song {
+                        this.send_command(PlayerControllerCommand::Previous);
+                    }
+                },
+                window,
+                cx,
+            ))
+            .child(immersive_icon_button(
+                "immersive-play-toggle",
+                Icon::new(play_icon),
+                22.0 * scale,
+                52.0 * scale,
+                m::immersive_text(),
+                !has_song,
+                play_tooltip,
+                move |this, _, cx| {
+                    if has_song {
+                        this.toggle_playback(cx);
+                    }
+                },
+                window,
+                cx,
+            ))
+            .child(immersive_icon_button(
+                "immersive-next",
+                Icon::new(IconName::SkipForward),
+                19.0 * scale,
+                36.0 * scale,
+                m::alpha(0xFFFFFFA3),
+                !has_song,
+                t!("player.next").to_string(),
+                move |this, _, _| {
+                    if has_song {
+                        this.send_command(PlayerControllerCommand::Next);
+                    }
+                },
+                window,
+                cx,
+            ))
+            .child(immersive_icon_button(
+                "immersive-seek-forward",
+                Icon::new(IconName::FastForward),
+                19.0 * scale,
+                36.0 * scale,
+                m::alpha(0xFFFFFFA3),
+                !has_song,
+                t!("player.seek_forward").to_string(),
+                move |this, _, cx| {
+                    if has_song {
+                        let target = {
+                            let progress = this.progress.read(cx);
+                            let position = progress.position();
+                            let duration = progress.duration();
+                            if duration.is_zero() {
+                                None
+                            } else {
+                                Some((position + TRANSPORT_SEEK_STEP).min(duration))
+                            }
+                        };
+                        if let Some(target) = target {
+                            this.send_command(PlayerControllerCommand::Seek { position: target });
+                        }
+                    }
+                },
+                window,
+                cx,
+            ))
+            .into_any_element()
+    }
+
     pub(super) fn render_fullscreen_lyrics(
         &mut self,
         window: &mut Window,
@@ -1212,27 +2104,101 @@ impl super::AppShell {
         open_progress: f32,
         background: Hsla,
     ) -> impl IntoElement {
-        let text = |value: f32| m::text_px(value);
         let viewport = window.viewport_size();
         let viewport_width = viewport.width.as_f32();
         let viewport_height = viewport.height.as_f32();
-        // 布局方向仍以 900 为界：窄窗上下堆叠，其余左右双栏；数值尺寸在三档间连续插值。
-        let narrow = viewport_width <= m::BREAKPOINT_IMMERSIVE_NARROW;
-        let width_blend = immersive_width_blend(viewport_width);
-        // 高度不足时收紧留白并允许滚动；720..800 之间随高度连续过渡。
-        let short_weight = immersive_short_weight(viewport_height);
-        let scrollable = narrow || short_weight > 0.0;
         let fullscreen_tooltip = if window.is_fullscreen() {
             t!("immersive.exit_fullscreen").to_string()
         } else {
             t!("immersive.enter_fullscreen").to_string()
         };
-        // 歌词、进度与音量浮层都由独立子 Entity 渲染；这里不读取音量值。
+        let layout = immersive_layout(viewport_width, viewport_height);
+        // 布局方向仍以 900 为界：窄窗有歌曲时进入紧凑模式，其余保持双栏/空态。
+        let narrow = layout.narrow;
+        // 歌词、进度与音量浮层都由独立子 Entity 渲染；父视图只负责固定容器布局。
         let player = {
             let shared = self.shared.read(cx);
             shared.player().clone()
         };
         let has_song = player.song_id().is_some();
+        let compact = immersive_compact_active(viewport_width, has_song);
+        if self.immersive_compact_mode != compact {
+            self.immersive_compact_mode = compact;
+            self.reset_immersive_compact_view();
+        } else if !compact && self.immersive_compact_view != ImmersiveCompactView::Lyrics {
+            self.reset_immersive_compact_view();
+        }
+        let compact_view = self.immersive_compact_view;
+        let compact_progress = if compact {
+            transition(
+                ElementId::named_usize(
+                    "immersive-compact-view",
+                    self.immersive_compact_transition_epoch,
+                ),
+                compact_view.target_progress(),
+                immersive_compact_transition(),
+                window,
+                cx,
+            )
+        } else {
+            0.0
+        };
+        // 跨 900px 从双栏进入紧凑纯歌词：宽窗时持续把目标维持在 0，
+        // 进入紧凑档后目标变为 1，从 0 平滑过渡到 1。
+        let compact_enter_progress = transition(
+            ElementId::named_usize("immersive-compact-enter", 0),
+            if compact { 1.0 } else { 0.0 },
+            immersive_compact_transition(),
+            window,
+            cx,
+        );
+        let compact_enter_active = compact
+            && compact_view == ImmersiveCompactView::Lyrics
+            && compact_enter_progress < 1.0 - IMMERSIVE_COMPACT_EDGE_EPSILON;
+        let leave_active = compact_leave_active(compact, narrow, has_song, compact_enter_progress);
+        let transition_active = compact_enter_active || leave_active;
+        let enter_clamped = compact_enter_progress.clamp(0.0, 1.0);
+        // 过渡时同时计算当前窗口下的真实宽窗几何与紧凑目标几何，
+        // 每帧按进度插值；所有元素都从实际位置出发，不再先跳位再滑动。
+        let wide_transition =
+            transition_active.then(|| immersive_wide_layout(viewport_width, viewport_height));
+        let compact_transition =
+            transition_active.then(|| immersive_compact_layout(viewport_width, viewport_height));
+        let left_layout = wide_transition.as_ref().unwrap_or(&layout);
+        let transition_lyrics_rect =
+            if let (Some(wide), Some(compact)) = (&wide_transition, &compact_transition) {
+                Some(lyrics_transition_rect(
+                    wide,
+                    compact,
+                    viewport_height,
+                    enter_clamped,
+                ))
+            } else {
+                None
+            };
+        let transition_lyrics_height = transition_lyrics_rect.map_or(0.0, |rect| rect.3);
+        self.shared
+            .read(cx)
+            .set_lyrics_transition(transition_lyrics_rect.is_some(), transition_lyrics_height);
+        let (overlay_padding_x, top_bar_height) =
+            if let (Some(wide), Some(compact)) = (&wide_transition, &compact_transition) {
+                (
+                    lerp_scalar(wide.padding_x, compact.padding_x, enter_clamped),
+                    lerp_scalar(wide.top_bar_height, compact.top_bar_height, enter_clamped),
+                )
+            } else {
+                (layout.padding_x, layout.top_bar_height)
+            };
+        let (show_lyrics_layer, show_details_layer) = if compact {
+            compact_layer_visibility(compact_progress)
+        } else {
+            (true, true)
+        };
+        let compact_motion = compact_layer_motion(compact_progress);
+        let lyrics_layer_opacity = compact_motion.lyrics_opacity;
+        let lyrics_layer_shift = compact_motion.lyrics_shift;
+        let details_layer_opacity = compact_motion.details_opacity;
+        let details_layer_shift = compact_motion.details_shift;
         let favorite = favorite_for(player.song_id(), &self.liked.song_ids);
         let playing = player.state().is_playing();
         // 循环模式复用底部条的状态映射。
@@ -1254,13 +2220,12 @@ impl super::AppShell {
             .map(|c| c.to_string())
             .unwrap_or_default();
 
-        // 封面：窄档 400、中档 320、宽档按高度 240..400，三档间连续插值。
-        let wide_art_side = (viewport_height * 0.56).clamp(240.0, 400.0);
-        let art_side_value = width_blend.mix(400.0, 320.0, wide_art_side);
-        let art_side = px(art_side_value);
-        // 左栏宽 minmax(330, 440)；中档上限 360，宽档回到 440。
-        let column_cap = width_blend.mix(440.0, 360.0, 440.0);
-        let column_width = px((art_side_value + 40.0).min(column_cap));
+        // 左栏内容与内部独立子视图（进度、音量）共用同一缩放系数。
+        let details_scale = left_layout.details_scale;
+        let art_side = px(left_layout.art_side);
+        self.shared
+            .read(cx)
+            .set_immersive_details_scale(details_scale);
         let ring = |fraction: f32, opacity: u32| -> AnyElement {
             div()
                 .absolute()
@@ -1269,7 +2234,7 @@ impl super::AppShell {
                 .w(relative(fraction))
                 .h(relative(fraction))
                 .rounded_full()
-                .border(px(2.0))
+                .border(px(2.0 * details_scale))
                 .border_color(m::alpha(opacity))
                 .into_any_element()
         };
@@ -1283,7 +2248,7 @@ impl super::AppShell {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(monogram_size + 3.0))
+                    .text_size(px(monogram_size + 3.0 * details_scale))
                     .font_weight(FontWeight(700.0))
                     .text_color(m::alpha(0xFFFFFFF0))
                     .child(mark.clone())
@@ -1292,21 +2257,14 @@ impl super::AppShell {
         };
         let artwork_frame = {
             let side = art_side;
-            let radius = m::radius_lg();
+            let radius = px(m::radius_lg().as_f32() * details_scale);
             move || {
                 div()
                     .relative()
                     .w(side)
                     .h(side)
-                    // 对齐 HTML `--radius-lg: 17px` + 微阴影。
+                    // 与参考稿圆角一致；封面不再叠加外阴影，避免出现一层外部容器。
                     .rounded(radius)
-                    .shadow(vec![BoxShadow {
-                        color: m::alpha(0x00000029),
-                        blur_radius: px(14.0),
-                        spread_radius: px(0.0),
-                        offset: point(px(0.0), px(4.0)),
-                        inset: false,
-                    }])
                     .overflow_hidden()
             }
         };
@@ -1316,9 +2274,8 @@ impl super::AppShell {
             .and_then(|track| track.art_url().map(|url| (track.id(), url.to_string())))
         {
             Some((id, url)) => artwork_frame()
-                .child(ring(0.75, 0xFFFFFF33))
-                .child(ring(0.47, 0xFFFFFF3D))
-                .child(monogram())
+                // 有封面时不再把圆环/首字母兜底垫在图片下面，
+                // 避免过渡动画的半透明让兜底图案透过封面显示。
                 .child(
                     img(crate::image_url::hero(url))
                         .image_cache(&self.images)
@@ -1328,7 +2285,7 @@ impl super::AppShell {
                         .w_full()
                         .h_full()
                         // ContentMask 只支持矩形，图片自己也要带上圆角。
-                        .rounded(m::radius_lg())
+                        .rounded(px(m::radius_lg().as_f32() * details_scale))
                         .object_fit(ObjectFit::Cover)
                         .with_fallback(monogram),
                 )
@@ -1356,8 +2313,44 @@ impl super::AppShell {
             t!("player.add_liked").to_string()
         };
 
+        let toggle_opacity = if transition_active {
+            enter_clamped
+        } else {
+            1.0
+        };
+        let compact_toggle = (compact || leave_active).then(|| {
+            let (icon, tooltip) = match compact_view {
+                ImmersiveCompactView::Lyrics => (
+                    IconName::GalleryVerticalEnd,
+                    t!("immersive.show_now_playing").to_string(),
+                ),
+                ImmersiveCompactView::Details => (
+                    IconName::ScrollText,
+                    t!("immersive.show_lyrics").to_string(),
+                ),
+            };
+            div().opacity(toggle_opacity).child(immersive_icon_button(
+                "immersive-compact-toggle",
+                Icon::new(icon),
+                19.0,
+                38.0,
+                m::alpha(0xFFFFFFB8),
+                false,
+                tooltip,
+                |this, _, cx| {
+                    this.immersive_compact_view = this.immersive_compact_view.toggled();
+                    this.scroll
+                        .fullscreen_overlay_scroll
+                        .set_offset(point(px(0.0), px(0.0)));
+                    cx.notify();
+                },
+                window,
+                cx,
+            ))
+        });
+
         let top_bar = div()
-            .h(px(lerp_scalar(68.0, 62.0, width_blend.narrow)))
+            .h(px(top_bar_height))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -1380,333 +2373,344 @@ impl super::AppShell {
                 window,
                 cx,
             ))
-            .child(immersive_icon_button(
-                "immersive-close",
-                Icon::new(IconName::ChevronDown),
-                19.0,
-                38.0,
-                m::alpha(0xFFFFFFB8),
-                false,
-                t!("immersive.collapse").to_string(),
-                |this, _, cx| {
-                    this.shared.update(cx, |shared, cx| {
-                        shared.set_show_lyrics(false);
-                        cx.notify();
-                    });
-                },
-                window,
-                cx,
-            ));
-
-        let width_gap = lerp_scalar(48.0, 64.0, width_blend.wide);
-        let gap = px(lerp_scalar(width_gap, 48.0, short_weight));
-        let left = div()
-            .flex_shrink_0()
-            // 对齐 HTML 网格第一列 minmax(330px, 440px)：封面/信息 400 居中。
-            .when(narrow, |el| el.w_full())
-            .when(!narrow, |el| el.w(column_width))
-            .v_flex()
-            .items_center()
-            .on_mouse_down(MouseButton::Left, |_, window, _| {
-                window.start_window_move();
-            })
-            .child(artwork)
             .child(
                 h_flex()
-                    .mt(px(24.0))
-                    .w(art_side)
                     .items_center()
-                    .gap(px(16.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .v_flex()
-                            .items_start()
-                            .child(
-                                div()
-                                    .w_full()
-                                    .truncate()
-                                    .text_size(text(23.0))
-                                    .font_weight(FontWeight(650.0))
-                                    .text_color(m::immersive_text())
-                                    .child(title),
-                            )
-                            .child(match artist_id {
-                                Some(id) if !artist.is_empty() => {
-                                    let click_name = artist.clone();
-                                    div()
-                                        .id("immersive-artist-link")
-                                        .mt(px(6.0))
-                                        .max_w_full()
-                                        .truncate()
-                                        .text_size(text(13.0))
-                                        .text_color(m::alpha(0xFFFFFF9E))
-                                        .cursor_pointer()
-                                        .hover(|style| style.text_color(m::immersive_text()))
-                                        .active(|style| style.opacity(0.7))
-                                        // 左栏整体按下用于拖动窗口；链接自己吞掉避免误拖。
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation()
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            // 先收起沉浸覆盖层，再跳转到艺人页。
-                                            this.shared.update(cx, |shared, cx| {
-                                                shared.set_show_lyrics(false);
-                                                cx.notify();
-                                            });
-                                            this.go_to_artist(
-                                                ArtistRef {
-                                                    id,
-                                                    name: click_name.clone(),
-                                                    avatar_url: String::new(),
-                                                },
-                                                cx,
-                                            );
-                                        }))
-                                        .child(artist.clone())
-                                        .into_any_element()
-                                }
-                                _ => div()
-                                    .mt(px(6.0))
-                                    .max_w_full()
-                                    .truncate()
-                                    .text_size(text(13.0))
-                                    .text_color(m::alpha(0xFFFFFF9E))
-                                    .child(artist)
-                                    .into_any_element(),
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(3.0))
-                            .child(immersive_icon_button(
-                                "immersive-loop-mode",
-                                Icon::new(loop_mode.icon()),
-                                19.0,
-                                36.0,
-                                m::alpha(0xFFFFFFC2),
-                                false,
-                                loop_mode_tooltip,
-                                |this, _, cx| {
-                                    let current = this.shared.read(cx).player().repeat();
-                                    this.send_command(cycle_loop_command(current));
-                                },
-                                window,
-                                cx,
-                            ))
-                            .child(
-                                self.immersive_volume.clone().cached(
-                                    StyleRefinement::default()
-                                        .w(px(36.0))
-                                        .h(px(36.0))
-                                        .flex_shrink_0(),
-                                ),
-                            )
-                            .when(has_song, |group| {
-                                group.child(immersive_icon_button(
-                                    "immersive-favorite",
-                                    if favorite {
-                                        Icon::new(IconName::Heart)
-                                            .data(super::player::FILLED_HEART_SVG)
-                                    } else {
-                                        Icon::new(IconName::Heart)
-                                    },
-                                    19.0,
-                                    36.0,
-                                    if favorite {
-                                        m::immersive_text()
-                                    } else {
-                                        m::alpha(0xFFFFFFC2)
-                                    },
-                                    false,
-                                    favorite_tooltip,
-                                    |this, _, cx| {
-                                        this.toggle_like(cx);
-                                    },
-                                    window,
-                                    cx,
-                                ))
-                            })
-                            .child(immersive_icon_button(
-                                "immersive-add-to-queue",
-                                Icon::new(IconName::ListPlus),
-                                19.0,
-                                36.0,
-                                m::alpha(0xFFFFFFC2),
-                                !has_song,
-                                t!("immersive.add_to_playlist").to_string(),
-                                |this, _, cx| {
-                                    this.open_add_to_playlist_dialog(cx);
-                                },
-                                window,
-                                cx,
-                            )),
-                    ),
-            )
-            // 进度条与时间由独立 Entity 渲染，父视图不再读取 ProgressState。
-            .child(
-                div()
-                    .mt(px(29.0))
-                    .w(art_side)
-                    .child(self.immersive_progress.clone()),
-            )
-            .child(
-                h_flex()
-                    .mt(px(22.0))
-                    .w(art_side)
-                    .items_center()
-                    .justify_center()
-                    .gap(px(10.0))
+                    .gap(px(IMMERSIVE_TOP_BAR_ACTION_GAP))
+                    .when_some(compact_toggle, |group, toggle| group.child(toggle))
                     .child(immersive_icon_button(
-                        "immersive-seek-back",
-                        Icon::new(IconName::Rewind),
+                        "immersive-close",
+                        Icon::new(IconName::ChevronDown),
                         19.0,
-                        36.0,
-                        m::alpha(0xFFFFFFA3),
-                        !has_song,
-                        t!("player.seek_back").to_string(),
-                        move |this, _, cx| {
-                            if has_song {
-                                let target = {
-                                    let progress = this.progress.read(cx);
-                                    progress.position().saturating_sub(TRANSPORT_SEEK_STEP)
-                                };
-                                this.send_command(PlayerControllerCommand::Seek {
-                                    position: target,
-                                });
-                            }
-                        },
-                        window,
-                        cx,
-                    ))
-                    .child(immersive_icon_button(
-                        "immersive-previous",
-                        Icon::new(IconName::SkipBack),
-                        19.0,
-                        36.0,
-                        m::alpha(0xFFFFFFA3),
-                        !has_song,
-                        t!("player.previous").to_string(),
-                        move |this, _, _| {
-                            if has_song {
-                                this.send_command(PlayerControllerCommand::Previous);
-                            }
-                        },
-                        window,
-                        cx,
-                    ))
-                    .child(immersive_icon_button(
-                        "immersive-play-toggle",
-                        Icon::new(play_icon),
-                        22.0,
-                        52.0,
-                        m::immersive_text(),
-                        !has_song,
-                        play_tooltip,
-                        move |this, _, cx| {
-                            if has_song {
-                                this.toggle_playback(cx);
-                            }
-                        },
-                        window,
-                        cx,
-                    ))
-                    .child(immersive_icon_button(
-                        "immersive-next",
-                        Icon::new(IconName::SkipForward),
-                        19.0,
-                        36.0,
-                        m::alpha(0xFFFFFFA3),
-                        !has_song,
-                        t!("player.next").to_string(),
-                        move |this, _, _| {
-                            if has_song {
-                                this.send_command(PlayerControllerCommand::Next);
-                            }
-                        },
-                        window,
-                        cx,
-                    ))
-                    .child(immersive_icon_button(
-                        "immersive-seek-forward",
-                        Icon::new(IconName::FastForward),
-                        19.0,
-                        36.0,
-                        m::alpha(0xFFFFFFA3),
-                        !has_song,
-                        t!("player.seek_forward").to_string(),
-                        move |this, _, cx| {
-                            if has_song {
-                                let target = {
-                                    let progress = this.progress.read(cx);
-                                    let position = progress.position();
-                                    let duration = progress.duration();
-                                    if duration.is_zero() {
-                                        None
-                                    } else {
-                                        Some((position + TRANSPORT_SEEK_STEP).min(duration))
-                                    }
-                                };
-                                if let Some(target) = target {
-                                    this.send_command(PlayerControllerCommand::Seek {
-                                        position: target,
-                                    });
-                                }
-                            }
+                        38.0,
+                        m::alpha(0xFFFFFFB8),
+                        false,
+                        t!("immersive.collapse").to_string(),
+                        |this, _, cx| {
+                            this.shared.update(cx, |shared, cx| {
+                                shared.set_show_lyrics(false);
+                                cx.notify();
+                            });
                         },
                         window,
                         cx,
                     )),
             );
 
-        // 歌词列与跟随动画都在独立 Entity 中，父视图只负责外壳布局。
-        let lyrics_list = self.immersive_lyrics.clone();
-
-        let mut right = div().min_w_0().v_flex();
-        right = if narrow {
-            // 参考稿 `.immersive-lyrics`：窄窗口在封面下方另起一块，顶部细分割线。
-            right
-                .w_full()
-                .pt(px(28.0))
-                .pb(px(10.0))
-                .border_t(px(1.0))
-                .border_color(m::alpha(0xFFFFFF29))
+        let gap = px(layout.gap);
+        // 过渡时仍需要真实宽窗左栏参与动画；紧凑 Lyrics 常规状态不渲染左栏。
+        let need_left = has_song && (transition_active || !narrow || show_details_layer);
+        let left_wide_style = !narrow || transition_active;
+        let left_scale = details_scale;
+        let scaled_px = move |value: f32| px(value * left_scale);
+        let scaled_text = move |value: f32| px(m::text_px(value).as_f32() * left_scale);
+        // 控件组间距只随窗口宽高做微弱线性变化，不吞掉全部剩余高度。
+        let info_gap = immersive_section_gap(24.0, viewport_width, viewport_height);
+        let progress_gap = immersive_section_gap(29.0, viewport_width, viewport_height);
+        let transport_gap = immersive_section_gap(22.0, viewport_width, viewport_height);
+        let mut left: Option<AnyElement> = if need_left {
+            Some(
+                div()
+                    // 歌曲信息块始终按同一基准比例缩放，宽度由 details_scale 决定。
+                    .w(px(IMMERSIVE_COMPACT_DETAILS_WIDTH * left_scale))
+                    .when(!left_wide_style, |el| el.flex_none())
+                    // 宽窗：置于左栏中，纵向铺满 content，并把极小余量分摊到组间距。
+                    .when(left_wide_style, |el| el.h_full().justify_between())
+                    .v_flex()
+                    .items_center()
+                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                        window.start_window_move();
+                    })
+                    .child(artwork)
+                    .child(
+                        h_flex()
+                            .mt(scaled_px(info_gap))
+                            .w_full()
+                            .items_center()
+                            .gap(scaled_px(16.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .v_flex()
+                                    .items_start()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .text_size(scaled_text(23.0))
+                                            .font_weight(FontWeight(650.0))
+                                            .text_color(m::immersive_text())
+                                            .child(title),
+                                    )
+                                    .child(match artist_id {
+                                        Some(id) if !artist.is_empty() => {
+                                            let click_name = artist.clone();
+                                            div()
+                                                .id("immersive-artist-link")
+                                                .mt(scaled_px(6.0))
+                                                .max_w_full()
+                                                .truncate()
+                                                .text_size(scaled_text(13.0))
+                                                .text_color(m::alpha(0xFFFFFF9E))
+                                                .cursor_pointer()
+                                                .hover(|style| {
+                                                    style.text_color(m::immersive_text())
+                                                })
+                                                .active(|style| style.opacity(0.7))
+                                                // 左栏整体按下用于拖动窗口；链接自己吞掉避免误拖。
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    // 先收起沉浸覆盖层，再跳转到艺人页。
+                                                    this.shared.update(cx, |shared, cx| {
+                                                        shared.set_show_lyrics(false);
+                                                        cx.notify();
+                                                    });
+                                                    this.go_to_artist(
+                                                        ArtistRef {
+                                                            id,
+                                                            name: click_name.clone(),
+                                                            avatar_url: String::new(),
+                                                        },
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(artist.clone())
+                                                .into_any_element()
+                                        }
+                                        _ => div()
+                                            .mt(scaled_px(6.0))
+                                            .max_w_full()
+                                            .truncate()
+                                            .text_size(scaled_text(13.0))
+                                            .text_color(m::alpha(0xFFFFFF9E))
+                                            .child(artist)
+                                            .into_any_element(),
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(scaled_px(3.0))
+                                    .child(immersive_icon_button(
+                                        "immersive-loop-mode",
+                                        Icon::new(loop_mode.icon()),
+                                        19.0 * left_scale,
+                                        36.0 * left_scale,
+                                        m::alpha(0xFFFFFFC2),
+                                        false,
+                                        loop_mode_tooltip,
+                                        |this, _, cx| {
+                                            let current = this.shared.read(cx).player().repeat();
+                                            this.send_command(cycle_loop_command(current));
+                                        },
+                                        window,
+                                        cx,
+                                    ))
+                                    .child(
+                                        self.immersive_volume.clone().cached(
+                                            StyleRefinement::default()
+                                                .w(scaled_px(36.0))
+                                                .h(scaled_px(36.0))
+                                                .flex_shrink_0(),
+                                        ),
+                                    )
+                                    .when(has_song, |group| {
+                                        group.child(immersive_icon_button(
+                                            "immersive-favorite",
+                                            if favorite {
+                                                Icon::new(IconName::Heart)
+                                                    .data(super::player::FILLED_HEART_SVG)
+                                            } else {
+                                                Icon::new(IconName::Heart)
+                                            },
+                                            19.0 * left_scale,
+                                            36.0 * left_scale,
+                                            if favorite {
+                                                m::immersive_text()
+                                            } else {
+                                                m::alpha(0xFFFFFFC2)
+                                            },
+                                            false,
+                                            favorite_tooltip,
+                                            |this, _, cx| {
+                                                this.toggle_like(cx);
+                                            },
+                                            window,
+                                            cx,
+                                        ))
+                                    })
+                                    .child(immersive_icon_button(
+                                        "immersive-add-to-queue",
+                                        Icon::new(IconName::ListPlus),
+                                        19.0 * left_scale,
+                                        36.0 * left_scale,
+                                        m::alpha(0xFFFFFFC2),
+                                        !has_song,
+                                        t!("immersive.add_to_playlist").to_string(),
+                                        |this, _, cx| {
+                                            this.open_add_to_playlist_dialog(cx);
+                                        },
+                                        window,
+                                        cx,
+                                    )),
+                            ),
+                    )
+                    // 进度条与时间由独立 Entity 渲染，父视图不再读取 ProgressState。
+                    .child(
+                        div()
+                            .mt(scaled_px(progress_gap))
+                            .w_full()
+                            .child(self.immersive_progress.clone()),
+                    )
+                    // 播放控制始终属于左栏信息，紧凑 Details 页面也完整展示。
+                    .child(div().mt(scaled_px(transport_gap)).child(
+                        Self::immersive_transport_controls(
+                            has_song,
+                            play_icon,
+                            play_tooltip,
+                            left_scale,
+                            window,
+                            cx,
+                        ),
+                    ))
+                    .into_any_element(),
+            )
         } else {
-            // 高度跟随布局行（而不是窗口视口），否则会超出覆盖层被裁掉。
-            right
-                .flex_1()
-                .h_full()
-                .justify_center()
-                .py(px(12.0))
-                .pl(px(10.0))
+            None
         };
-        let right = right.child(lyrics_list);
 
-        // 外层负责把限宽的内容块水平居中（相当于 HTML `margin: 0 auto`）。
-        let mut content = div()
-            .w_full()
-            .max_w(px(width_blend.mix(430.0, 1000.0, 1160.0)))
-            .flex();
-        let content_pt = lerp_scalar(20.0, 18.0, width_blend.narrow);
-        let content_pb = lerp_scalar(34.0, 30.0, width_blend.narrow);
-        content = if narrow {
-            content
-                .flex_col()
+        // 宽/紧凑几何过渡期间不渲染普通两套 content，改由过渡叠加层按插值矩形绘制。
+        let content: AnyElement = if transition_active {
+            div().into_any_element()
+        } else if compact {
+            let mut stack = div()
+                .id("immersive-compact-stage")
+                .grid()
+                .grid_cols(1)
+                .grid_rows_max_content(1)
                 .items_center()
-                .justify_start()
-                .gap(gap)
-                .pt(px(content_pt))
-                .pb(px(content_pb))
+                .w_full();
+            if show_lyrics_layer {
+                stack = stack.child(
+                    div()
+                        .row_start(1)
+                        .col_start(1)
+                        .w_full()
+                        .opacity(lyrics_layer_opacity)
+                        .child(
+                            div()
+                                .relative()
+                                .left(px(lyrics_layer_shift))
+                                .w_full()
+                                .child(self.immersive_lyrics.clone()),
+                        ),
+                );
+            }
+            if show_details_layer {
+                stack = stack.child(
+                    div()
+                        .row_start(1)
+                        .col_start(1)
+                        .w_full()
+                        .opacity(details_layer_opacity)
+                        .child(
+                            div()
+                                .relative()
+                                .left(px(details_layer_shift))
+                                .w_full()
+                                .flex()
+                                .justify_center()
+                                .child(left.take().expect("compact details requires left column")),
+                        ),
+                );
+            }
+            stack.into_any_element()
         } else {
-            content
-                .h_full()
+            let lyrics_list = self.immersive_lyrics.clone();
+            let mut right = div().min_w_0().v_flex();
+            right = if narrow {
+                // 参考稿 `.immersive-lyrics`：无歌曲窄窗空态保持原布局。
+                right
+                    .w_full()
+                    .flex_none()
+                    .pt(px(28.0))
+                    .pb(px(10.0))
+                    .border_t(px(1.0))
+                    .border_color(m::alpha(0xFFFFFF29))
+            } else {
+                // 与左栏按 1:1 平分去掉固定 padding 与 gap 后的剩余宽度。
+                right.flex_1().h_full().pl(px(IMMERSIVE_RIGHT_PAD_LEFT))
+            };
+            let right = right.child(lyrics_list);
+
+            // content：固定宽高并随窗口线性变化；内部左右等分，剩余空间由子项铺满。
+            let content = div()
+                .flex()
+                .flex_none()
+                .when(narrow, |el| el.flex_col())
                 .items_center()
                 .justify_center()
                 .gap(gap)
-                .pt(px(content_pt))
-                .pb(px(content_pb))
+                .w(px(layout.content_width))
+                .max_w(px(layout.content_max_width))
+                .when(!narrow, |el| {
+                    el.h(px(layout.fixed_content_height.unwrap_or_default()))
+                        .px(px(layout.content_padding_x))
+                });
+            let content = if has_song {
+                let left_column = div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .justify_center()
+                    .child(left.take().expect("wide layout requires left column"));
+                content.child(left_column).child(right)
+            } else {
+                content.child(immersive_empty_state(
+                    &t!("player.nothing_playing"),
+                    &t!("immersive.choose_song"),
+                    true,
+                ))
+            };
+            content.into_any_element()
+        };
+
+        // stage 占据顶部栏下方剩余区域，content 在其内水平、垂直居中。
+        let page_scrollable = immersive_page_scrollable(viewport_width, viewport_height, has_song);
+        let stage = div()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .pt(px(layout.stage_padding_y))
+            .pb(px(layout.stage_padding_bottom()));
+        let stage = if page_scrollable {
+            stage.child(
+                div()
+                    .id("immersive-stage-scroll")
+                    .w_full()
+                    .h_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll.fullscreen_overlay_scroll)
+                    .child(
+                        // 至少铺满可视高度：内容不足一屏时居中，超出时从顶部正常滚动。
+                        div()
+                            .w_full()
+                            .min_h(px(layout.stage_inner_height()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(content),
+                    ),
+            )
+        } else {
+            stage.child(content)
         };
 
         let overlay = div()
@@ -1720,52 +2724,64 @@ impl super::AppShell {
             .h_full()
             .flex()
             .flex_col()
-            // 窄窗口或低高度时整页可滚动（对齐参考稿 `overflow: auto`）。
-            .when(scrollable, |el| {
-                el.overflow_y_scroll()
-                    .track_scroll(&self.scroll.fullscreen_overlay_scroll)
-            })
-            .when(!scrollable, |el| el.overflow_hidden())
+            .overflow_hidden()
             // 对齐 HTML `.now-playing-overlay` 的水平内边距；里面的 1160 区块自己居中。
-            .px(px(width_blend.mix(20.0, 40.0, 48.0)))
+            .px(px(overlay_padding_x))
             .bg(background)
             .text_color(m::immersive_text())
             // 遮住标题栏/侧边栏/内容/播放条，避免点击穿透到背后。
             .occlude()
             .child(top_bar)
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(narrow, |el| el.flex_none())
-                    .when(!narrow, |el| el.flex_1().min_h_0())
-                    .child(if has_song {
-                        content.child(left).child(right).into_any_element()
-                    } else {
-                        content
-                            .h_full()
-                            .items_center()
-                            .justify_center()
-                            .child(immersive_empty_state(
-                                &t!("player.nothing_playing"),
-                                &t!("immersive.choose_song"),
-                                true,
-                            ))
-                            .into_any_element()
-                    }),
-            );
+            .child(stage);
         // 覆盖层也要与窗口圆角一致（对应 HTML 桌面容器的 overflow: hidden）。
-        super::window_rounding::round_untiled(overlay, window)
+        let overlay = super::window_rounding::round_untiled(overlay, window);
+        let mut layer = div().absolute().inset_0().child(overlay);
+        // 过渡叠加层：真实宽窗左栏原地淡出/淡入。
+        if let (Some(wide), Some(left_block)) = (wide_transition.as_ref(), left.take()) {
+            let content_height = wide.fixed_content_height.unwrap_or(0.0);
+            let content_x = wide.padding_x + (wide.stage_width - wide.content_width) / 2.0;
+            let left_x = content_x + wide.content_padding_x;
+            let left_y = (viewport_height - content_height) / 2.0;
+            layer = layer.child(
+                div()
+                    .absolute()
+                    .left(px(left_x))
+                    .top(px(left_y))
+                    .w(px(wide.left_width))
+                    .h(px(content_height))
+                    .flex()
+                    .justify_center()
+                    .opacity(1.0 - enter_clamped)
+                    .child(left_block),
+            );
+        }
+        // 歌词层在真实右栏矩形与紧凑全宽矩形之间连续插值，居中混合在最后阶段完成。
+        if let Some((x, y, width, height)) = transition_lyrics_rect {
+            layer = layer.child(
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(width))
+                    .h(px(height))
+                    .child(self.immersive_lyrics.clone()),
+            );
+        }
+        layer.into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        immersive_short_weight, immersive_width_blend, lyric_display_state, lyric_row_role,
-        split_lyric_line, LyricDisplayState, LyricRowRole, LyricsRowMetrics,
+        compact_layer_motion, compact_layer_visibility, compact_leave_active,
+        immersive_compact_active, immersive_compact_layout, immersive_compact_lyrics_height,
+        immersive_layout, immersive_lyrics_full_max_height, immersive_lyrics_line_blend,
+        immersive_lyrics_viewport_height, immersive_section_gap, immersive_short_weight,
+        immersive_wide_layout, immersive_width_blend, lyric_display_state, lyric_row_role,
+        lyrics_follow_target, lyrics_slot_layout, lyrics_snap_offset, lyrics_transition_rect,
+        split_lyric_line, wheel_row_steps, ImmersiveCompactView, LyricDisplayState, LyricRowRole,
+        LyricsRowMetrics,
     };
     use reyalpcisum_core::library::model::{Lyric, LyricChar, LyricLine};
     use reyalpcisum_core::player::model::LyricState;
@@ -1777,7 +2793,8 @@ mod tests {
             inactive_height: 30.0,
             active_height: 40.0,
             gap: 19.0,
-            padding: 280.0,
+            padding_top: 0.0,
+            padding_bottom: 0.0,
             active_index,
             line_count,
         }
@@ -1786,7 +2803,8 @@ mod tests {
     fn narrow_metrics(active_index: Option<usize>, line_count: usize) -> LyricsRowMetrics {
         LyricsRowMetrics {
             gap: 17.0,
-            padding: 4.0,
+            padding_top: 4.0,
+            padding_bottom: 4.0,
             ..metrics(active_index, line_count)
         }
     }
@@ -1838,6 +2856,448 @@ mod tests {
         assert!((immersive_short_weight(760.0) - 0.5).abs() < 0.001);
         assert_eq!(immersive_short_weight(800.0), 0.0);
         assert_eq!(immersive_short_weight(900.0), 0.0);
+    }
+
+    #[test]
+    fn wide_layout_uses_fixed_content_and_equal_columns() {
+        for (width, height, content_width, content_height, column_width) in [
+            (1440.0_f32, 900.0_f32, 1160.0_f32, 738.0_f32, 516.0_f32),
+            (1300.0, 850.0, 1160.0, 697.0, 516.0),
+        ] {
+            let layout = immersive_layout(width, height);
+            assert!(!layout.narrow, "{width}x{height}");
+            assert!(!layout.scrollable, "{width}x{height}");
+            assert!(
+                (layout.content_width - content_width).abs() < 0.001,
+                "{width}x{height}"
+            );
+            assert!(
+                (layout.fixed_content_height.unwrap() - content_height).abs() < 0.01,
+                "{width}x{height}"
+            );
+            assert!((layout.left_width - column_width).abs() < 0.001);
+            assert!((layout.right_width - column_width).abs() < 0.001);
+            assert!((layout.left_width - layout.right_width).abs() < 0.001);
+            assert!((layout.gap - 48.0).abs() < 0.001);
+            assert!((layout.content_padding_x - 40.0).abs() < 0.001);
+            // 固定高度扣除信息/控制区后约束封面，同时左右栏宽一致。
+            assert!(layout.art_side <= column_width + 0.001);
+            assert!(layout.art_side > 0.0);
+
+            let left = layout.left_rect(621.0, 594.0);
+            let right = layout.right_rect(621.0, 594.0);
+            let content = layout.content_rect(621.0, 594.0);
+
+            // content 整体在窗口水平、垂直居中。
+            assert!((content.center_x() - width / 2.0).abs() < 0.01);
+            assert!((content.center_y() - height / 2.0).abs() < 0.01);
+
+            // 左右容器 1:1，内部固定 padding + 固定 gap。
+            assert!((left.width - right.width).abs() < 0.001);
+            assert!((left.x - (content.x + layout.content_padding_x)).abs() < 0.001);
+            assert!((right.x - (left.x + left.width + layout.gap)).abs() < 0.001);
+            assert!(
+                ((content.x + content.width - layout.content_padding_x) - (right.x + right.width))
+                    .abs()
+                    < 0.001
+            );
+            // 左右容器纵向铺满 content 高度。
+            assert!((left.height - content.height).abs() < 0.001);
+            assert!((right.height - content.height).abs() < 0.001);
+            // 内部空间被两栏完整占据：2 * column + gap + 2 * padding = content 宽。
+            assert!(
+                (2.0 * column_width + layout.gap + 2.0 * layout.content_padding_x
+                    - layout.content_width)
+                    .abs()
+                    < 0.001
+            );
+        }
+
+        // content 高度随窗口高度线性变化；矮窗按顶部栏边界收口。
+        let layout = immersive_layout(1440.0, 600.0);
+        assert_eq!(layout.top_bar_height, 68.0);
+        assert!((layout.fixed_content_height.unwrap() - 464.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn wide_lyrics_viewport_spans_left_column_height() {
+        // 宽窗歌词视口与左栏/内容区等高，上下边界对齐。
+        for (width, height) in [(1440.0_f32, 900.0_f32), (1300.0, 850.0), (1121.0, 900.0)] {
+            let layout = immersive_layout(width, height);
+            assert!(!layout.narrow);
+            let content_height = layout.fixed_content_height.unwrap();
+            let blend = immersive_width_blend(width).narrow;
+            let viewport_height = immersive_lyrics_viewport_height(width, height, blend, false);
+            assert!(
+                (viewport_height - content_height).abs() < 0.001,
+                "{width}x{height}: viewport {viewport_height}, content {content_height}"
+            );
+            let left = layout.left_rect(621.0, 594.0);
+            let right = layout.right_rect(621.0, 594.0);
+            assert!((right.y - left.y).abs() < 0.001);
+            assert!((right.y + right.height - (left.y + left.height)).abs() < 0.001);
+        }
+        // 紧凑模式仍沿用全高上限 / stage 可视高度规则。
+        assert!((immersive_lyrics_viewport_height(800.0, 900.0, 0.0, true) - 570.0).abs() < 0.001);
+        assert!(
+            (immersive_lyrics_viewport_height(800.0, 520.0, 0.0, true)
+                - immersive_compact_lyrics_height(800.0, 520.0))
+            .abs()
+                < 0.001
+        );
+    }
+
+    #[test]
+    fn details_scale_follows_available_box_linearly() {
+        for (width, height) in [
+            (400.0_f32, 900.0_f32),
+            (800.0, 520.0),
+            (800.0, 600.0),
+            (800.0, 900.0),
+            (1120.0, 900.0),
+        ] {
+            let layout = immersive_layout(width, height);
+            assert!(layout.narrow);
+            let scale = layout.details_scale;
+            assert!(scale > 0.0);
+            let details = layout.compact_details_rect();
+            assert!(
+                details.width <= layout.stage_width + 0.001,
+                "{width}x{height}: width {} > stage {}",
+                details.width,
+                layout.stage_width
+            );
+            assert!(
+                details.height <= layout.stage_inner_height() + 0.001,
+                "{width}x{height}: height {} > inner {}",
+                details.height,
+                layout.stage_inner_height()
+            );
+            assert_eq!(layout.scroll_max_y(details.height), 0.0);
+            assert!((details.width - super::IMMERSIVE_COMPACT_DETAILS_WIDTH * scale).abs() < 0.001);
+        }
+
+        // 高度受限时缩放系数随高度线性变化，且宽窗保持 1。
+        let scales: Vec<f32> = [600.0_f32, 700.0, 800.0]
+            .into_iter()
+            .map(|height| immersive_layout(800.0, height).details_scale)
+            .collect();
+        let first_step = scales[1] - scales[0];
+        let second_step = scales[2] - scales[1];
+        assert!((first_step - second_step).abs() < 0.001);
+        assert!(first_step > 0.0);
+    }
+
+    #[test]
+    fn wide_cover_leaves_non_negative_slack_for_left_chrome() {
+        // 宽窗左栏用弹性间距铺满 content；封面加固定信息区不能超过 content 高度。
+        for (width, height) in [
+            (1121.0_f32, 900.0_f32),
+            (1200.0, 600.0),
+            (1249.0, 628.0),
+            (1300.0, 850.0),
+            (1440.0, 900.0),
+            (1440.0, 600.0),
+            (1440.0, 480.0),
+            (1600.0, 1000.0),
+        ] {
+            let layout = immersive_layout(width, height);
+            assert!(!layout.narrow);
+            let content_height = layout.fixed_content_height.unwrap();
+            let chrome = super::IMMERSIVE_LEFT_CHROME_HEIGHT * layout.details_scale;
+            assert!(
+                layout.art_side + chrome <= content_height + 0.001,
+                "{width}x{height}: art {} + chrome {chrome} > content {content_height}",
+                layout.art_side
+            );
+            // 内容整体落在顶部栏之间，不被容器遮住。
+            let content_top = (height - content_height) / 2.0;
+            assert!(content_top >= layout.top_bar_height - 0.001);
+            assert!(content_top + content_height <= height - layout.top_bar_height + 0.001);
+        }
+    }
+
+    #[test]
+    fn section_gaps_vary_only_weakly_and_linearly_with_window() {
+        // 基准尺寸两端分别对应 -5% / +5%，中点为原基准值。
+        let low = immersive_section_gap(24.0, 1120.0, 720.0);
+        let mid = immersive_section_gap(24.0, 1360.0, 840.0);
+        let high = immersive_section_gap(24.0, 1600.0, 960.0);
+        assert!((low - 24.0 * 0.95).abs() < 0.001);
+        assert!((mid - 24.0).abs() < 0.001);
+        assert!((high - 24.0 * 1.05).abs() < 0.001);
+        // 变化幅度最多只占基准值 ±5%。
+        assert!((high - low) <= 24.0 * 0.1 + 0.001);
+        // 固定宽度、高度线性变化时，间距也线性变化。
+        let h1 = immersive_section_gap(29.0, 1360.0, 720.0);
+        let h2 = immersive_section_gap(29.0, 1360.0, 840.0);
+        let h3 = immersive_section_gap(29.0, 1360.0, 960.0);
+        assert!(((h2 - h1) - (h3 - h2)).abs() < 0.001);
+    }
+
+    #[test]
+    fn wide_song_info_keeps_base_aspect_ratio_when_window_grows() {
+        // 很高的窗口下，歌曲信息块按列宽受限缩放，保持 430 × 652 的基准比例，
+        // 封面不会和进度条等宽，也不会因高度限制被单独压小。
+        let layout = immersive_layout(1440.0, 1200.0);
+        assert!(!layout.narrow);
+        let expected_column = (1160.0 - 2.0 * 40.0 - 48.0) / 2.0;
+        assert!((layout.left_width - expected_column).abs() < 0.001);
+        let expected_scale = expected_column / super::IMMERSIVE_COMPACT_DETAILS_WIDTH;
+        assert!((layout.details_scale - expected_scale).abs() < 0.001);
+        let content_height = layout.fixed_content_height.unwrap();
+        assert!(
+            (content_height - super::IMMERSIVE_COMPACT_DETAILS_HEIGHT * expected_scale).abs()
+                < 0.001
+        );
+        assert!(
+            (layout.art_side - super::IMMERSIVE_COMPACT_DETAILS_ART * expected_scale).abs() < 0.001
+        );
+        // 封面宽 / 信息块宽始终为 400 / 430，小于进度条等宽块。
+        assert!(layout.art_side < layout.left_width);
+        assert!(
+            (layout.art_side / (super::IMMERSIVE_COMPACT_DETAILS_WIDTH * layout.details_scale)
+                - super::IMMERSIVE_COMPACT_DETAILS_ART / super::IMMERSIVE_COMPACT_DETAILS_WIDTH)
+                .abs()
+                < 1e-4
+        );
+        // 左右仍对齐同一 content 高度。
+        let left = layout.left_rect(600.0, 600.0);
+        let right = layout.right_rect(600.0, 600.0);
+        assert!((left.height - content_height).abs() < 0.001);
+        assert!((right.height - content_height).abs() < 0.001);
+    }
+
+    #[test]
+    fn wide_short_window_scales_linearly_without_page_scroll() {
+        // 宽度 1249、高度 628 的矮窗：内容高度收口到顶部栏之间，封面线性缩小，控制完整可见。
+        let short = immersive_layout(1249.0, 628.0);
+        assert!(!short.narrow);
+        let content_height = short.fixed_content_height.unwrap();
+        assert!((content_height - 492.0).abs() < 0.01);
+        let expected_scale = 492.0 / super::IMMERSIVE_COMPACT_DETAILS_HEIGHT;
+        assert!((short.details_scale - expected_scale).abs() < 0.001);
+        assert!(
+            (short.art_side - super::IMMERSIVE_COMPACT_DETAILS_ART * expected_scale).abs() < 0.01
+        );
+        // 信息块整体缩放：封面不会相对进度条过小，比例保持 400 / 430。
+        assert!(
+            (short.art_side / (super::IMMERSIVE_COMPACT_DETAILS_WIDTH * expected_scale)
+                - super::IMMERSIVE_COMPACT_DETAILS_ART / super::IMMERSIVE_COMPACT_DETAILS_WIDTH)
+                .abs()
+                < 1e-4
+        );
+        assert!(!super::immersive_page_scrollable(1249.0, 628.0, true));
+
+        // 高度再大幅缩小时左栏整体等比缩放，仍完整落在 content 内。
+        let tiny = immersive_layout(1440.0, 480.0);
+        assert!(!tiny.narrow);
+        let tiny_content = tiny.fixed_content_height.unwrap();
+        assert!((tiny_content - 344.0).abs() < 0.01);
+        assert!(tiny.details_scale < 1.0);
+        let tiny_chrome = super::IMMERSIVE_LEFT_CHROME_HEIGHT * tiny.details_scale;
+        assert!(tiny.art_side + tiny_chrome <= tiny_content + 0.001);
+        assert!(
+            (tiny.art_side + tiny_chrome - tiny_content).abs() < 0.001,
+            "等比缩放后刚好铺满"
+        );
+        let top = (480.0 - tiny_content) / 2.0;
+        assert!(top >= tiny.top_bar_height - 0.001);
+        assert!(top + tiny_content <= 480.0 - tiny.top_bar_height + 0.001);
+    }
+
+    #[test]
+    fn compact_mode_boundary_defaults_to_full_width_lyrics() {
+        // 紧凑模式默认歌词，两层切换互斥且在过渡期间叠放。
+        assert_eq!(
+            ImmersiveCompactView::default(),
+            ImmersiveCompactView::Lyrics
+        );
+        assert_eq!(
+            ImmersiveCompactView::Lyrics.toggled(),
+            ImmersiveCompactView::Details
+        );
+        assert_eq!(
+            ImmersiveCompactView::Details.toggled(),
+            ImmersiveCompactView::Lyrics
+        );
+        assert_eq!(ImmersiveCompactView::Lyrics.target_progress(), 0.0);
+        assert_eq!(ImmersiveCompactView::Details.target_progress(), 1.0);
+        assert_eq!(compact_layer_visibility(0.0), (true, false));
+        assert_eq!(compact_layer_visibility(0.5), (true, true));
+        assert_eq!(compact_layer_visibility(1.0), (false, true));
+        // 过渡末端的浮点残差也不应让非活动层残留。
+        assert_eq!(compact_layer_visibility(0.00005), (true, false));
+        assert_eq!(compact_layer_visibility(0.99995), (false, true));
+
+        let start = compact_layer_motion(0.0);
+        assert_eq!(start.lyrics_opacity, 1.0);
+        assert_eq!(start.lyrics_shift, 0.0);
+        assert_eq!(start.details_opacity, 0.0);
+        assert_eq!(start.details_shift, -12.0);
+        let middle = compact_layer_motion(0.5);
+        assert_eq!(middle.lyrics_opacity, 0.5);
+        assert_eq!(middle.lyrics_shift, 6.0);
+        assert_eq!(middle.details_opacity, 0.5);
+        assert_eq!(middle.details_shift, -6.0);
+        let end = compact_layer_motion(1.0);
+        assert_eq!(end.lyrics_opacity, 0.0);
+        assert_eq!(end.lyrics_shift, 12.0);
+        assert_eq!(end.details_opacity, 1.0);
+        assert_eq!(end.details_shift, 0.0);
+
+        // 过渡矩形从真实宽窗右栏连续插值到紧凑全宽，不再先右移再左移。
+        let wide = immersive_wide_layout(1120.0, 900.0);
+        let compact = immersive_compact_layout(1120.0, 900.0);
+        let start_rect = lyrics_transition_rect(&wide, &compact, 900.0, 0.0);
+        let middle_rect = lyrics_transition_rect(&wide, &compact, 900.0, 0.5);
+        let end_rect = lyrics_transition_rect(&wide, &compact, 900.0, 1.0);
+        let expected_start_x = wide.padding_x
+            + (wide.stage_width - wide.content_width) / 2.0
+            + wide.content_padding_x
+            + wide.left_width
+            + wide.gap
+            + super::IMMERSIVE_RIGHT_PAD_LEFT;
+        let expected_start_width = wide.right_width - super::IMMERSIVE_RIGHT_PAD_LEFT;
+        assert!((start_rect.0 - expected_start_x).abs() < 0.001);
+        assert!((start_rect.2 - expected_start_width).abs() < 0.001);
+        assert!((start_rect.3 - wide.fixed_content_height.unwrap()).abs() < 0.001);
+        assert!((end_rect.0 - compact.padding_x).abs() < 0.001);
+        assert!((end_rect.2 - compact.stage_width).abs() < 0.001);
+        assert!((middle_rect.0 - (start_rect.0 + end_rect.0) / 2.0).abs() < 0.001);
+        assert!((middle_rect.2 - (start_rect.2 + end_rect.2) / 2.0).abs() < 0.001);
+
+        assert!(compact_leave_active(false, false, true, 1.0));
+        assert!(compact_leave_active(false, false, true, 0.5));
+        assert!(!compact_leave_active(false, false, true, 0.0));
+        assert!(!compact_leave_active(true, true, true, 0.5));
+        assert!(!compact_leave_active(false, true, true, 0.5));
+        assert!(!compact_leave_active(false, false, false, 0.5));
+
+        // <=1120 直接进入紧凑纯歌词；1121 保持双栏布局；无歌曲不进入紧凑模式。
+        assert!(immersive_compact_active(1120.0, true));
+        assert!(immersive_compact_active(1000.0, true));
+        assert!(!immersive_compact_active(1120.0, false));
+        assert!(!immersive_compact_active(1121.0, true));
+
+        let at_1120 = immersive_layout(1120.0, 900.0);
+        assert!(at_1120.narrow);
+        assert!((at_1120.padding_x - 20.0).abs() < 0.001);
+        assert!((at_1120.content_width - 430.0).abs() < 0.001);
+        let lyrics_height = immersive_lyrics_full_max_height(900.0);
+        assert!((lyrics_height - 570.0).abs() < 0.001);
+        // 紧凑纯歌词不继承窄窗堆叠的行距/留白插值。
+        assert_eq!(immersive_lyrics_line_blend(1.0, true), 0.0);
+        assert_eq!(immersive_lyrics_line_blend(1.0, false), 1.0);
+        let lyrics = at_1120.compact_lyrics_rect(lyrics_height);
+        assert!((lyrics.width - at_1120.stage_width).abs() < 0.001);
+        assert!((lyrics.width - at_1120.right_width).abs() < 0.001);
+        assert!((lyrics.x - at_1120.padding_x).abs() < 0.001);
+        assert!(lyrics.width > at_1120.content_width);
+        assert!(lyrics_height > (900.0_f32 * 0.5).clamp(260.0, 480.0));
+
+        let at_1121 = immersive_layout(1121.0, 900.0);
+        assert!(!at_1121.narrow);
+        assert!(at_1121.fixed_content_height.is_some());
+        assert!((at_1121.left_width - at_1121.right_width).abs() < 0.001);
+        // 刚过宽窗阈值时列宽受限，歌曲信息块按基准比例整体缩放。
+        let scale_1121 = at_1121.left_width / super::IMMERSIVE_COMPACT_DETAILS_WIDTH;
+        assert!(
+            (at_1121.fixed_content_height.unwrap()
+                - super::IMMERSIVE_COMPACT_DETAILS_HEIGHT * scale_1121)
+                .abs()
+                < 0.01
+        );
+        assert!(
+            (at_1121.art_side - super::IMMERSIVE_COMPACT_DETAILS_ART * scale_1121).abs() < 0.01
+        );
+    }
+
+    #[test]
+    fn compact_layout_centers_lyrics_and_details_independently() {
+        let layout = immersive_layout(800.0, 900.0);
+        assert!(layout.narrow);
+        assert!(layout.scrollable);
+        assert!(layout.fixed_content_height.is_none());
+        let stage = layout.stage_rect();
+        let center_y = stage.center_y();
+
+        // 纯歌词占满 stage 可用宽度，并在 stage 内水平、垂直居中。
+        let lyrics_height = immersive_compact_lyrics_height(800.0, 900.0);
+        assert!((lyrics_height - 570.0).abs() < 0.001);
+        let lyrics = layout.compact_lyrics_rect(lyrics_height);
+        assert!((lyrics.center_x() - stage.center_x()).abs() < 0.01);
+        assert!((lyrics.center_y() - center_y).abs() < 0.01);
+        assert!((lyrics.width - stage.width).abs() < 0.001);
+        assert!(lyrics.width > layout.content_width);
+        assert_eq!(layout.scroll_max_y(lyrics.height), 0.0);
+
+        // 播放信息按基准尺寸等比线性填满 stage 内容盒并居中，不再需要页面滚动。
+        assert!(layout.details_scale > 0.0);
+        let details = layout.compact_details_rect();
+        let expected_width = super::IMMERSIVE_COMPACT_DETAILS_WIDTH * layout.details_scale;
+        assert!((details.width - expected_width).abs() < 0.001);
+        assert!((details.center_x() - stage.center_x()).abs() < 0.01);
+        assert!((details.center_y() - center_y).abs() < 0.01);
+        assert!(details.y >= stage.y - 0.001);
+        assert_eq!(layout.scroll_max_y(details.height), 0.0);
+        assert!(!super::immersive_page_scrollable(800.0, 900.0, true));
+    }
+
+    #[test]
+    fn compact_views_fit_and_scroll_in_short_windows() {
+        let layout = immersive_layout(800.0, 600.0);
+        assert!(layout.narrow);
+        assert!(layout.scrollable);
+
+        // 600 高时紧凑歌词高度收紧到 stage 可视高度，并在其中垂直居中。
+        let inner = layout.stage_inner_height();
+        let lyrics_height = immersive_compact_lyrics_height(800.0, 600.0);
+        assert!((lyrics_height - immersive_lyrics_full_max_height(600.0)).abs() < 0.001);
+        assert!(lyrics_height <= inner + 0.001);
+        let lyrics = layout.compact_lyrics_rect(lyrics_height);
+        assert_eq!(layout.scroll_max_y(lyrics.height), 0.0);
+        assert!((lyrics.center_y() - 300.0).abs() < 0.01);
+        assert!((lyrics.center_x() - 400.0).abs() < 0.01);
+
+        // 播放信息在矮窗中等比缩小，完整落入 stage 且不启用页面滚动。
+        let details = layout.compact_details_rect();
+        assert!(layout.details_scale < 1.0);
+        assert!(details.width <= layout.stage_width + 0.001);
+        assert!(details.height <= inner + 0.001);
+        assert_eq!(layout.scroll_max_y(details.height), 0.0);
+        assert!((details.center_x() - 400.0).abs() < 0.01);
+        assert!((details.center_y() - 300.0).abs() < 0.01);
+        assert!(details.y >= layout.top_bar_height + layout.stage_padding_y - 0.001);
+        assert!(!super::immersive_page_scrollable(800.0, 600.0, true));
+        // 宽窗矮屏同样通过线性缩放适配，不再启用页面滚动。
+        assert!(!super::immersive_page_scrollable(1440.0, 600.0, true));
+
+        // 更矮窗口下纯歌词收紧为可视高度并保持水平、垂直居中。
+        let shorter = immersive_layout(800.0, 520.0);
+        let short_lyrics_height = immersive_compact_lyrics_height(800.0, 520.0);
+        assert!((short_lyrics_height - shorter.stage_inner_height()).abs() < 0.001);
+        let short_lyrics = shorter.compact_lyrics_rect(short_lyrics_height);
+        assert_eq!(shorter.scroll_max_y(short_lyrics.height), 0.0);
+        assert!((short_lyrics.center_x() - 400.0).abs() < 0.01);
+        assert!((short_lyrics.center_y() - 260.0).abs() < 0.01);
+        assert!(short_lyrics.y >= shorter.top_bar_height + shorter.stage_padding_y - 0.001);
+    }
+
+    #[test]
+    fn short_layout_fits_without_clipping_top_or_exceeding_bottom() {
+        let layout = immersive_layout(1440.0, 600.0);
+        assert!(!layout.narrow);
+        assert!(!super::immersive_page_scrollable(1440.0, 600.0, true));
+
+        let content = layout.content_rect(560.0, 420.0);
+        // 内容上下边界落在顶部栏之间，不被舞台或窗口裁切。
+        assert!(content.y >= layout.top_bar_height - 0.001);
+        assert!(content.y + content.height <= 600.0 - layout.top_bar_height + 0.001);
+        // content 仍在窗口内垂直居中。
+        assert!((content.center_y() - 300.0).abs() < 0.01);
+        // 水平仍居中。
+        assert!((content.center_x() - 720.0).abs() < 0.01);
     }
 
     #[test]
@@ -1900,7 +3360,7 @@ mod tests {
     fn content_height_sums_rows_gap_and_outer_padding() {
         let metrics = metrics(Some(1), 3);
         let rows: f32 = (0..3).map(|ix| metrics.row_height(ix)).sum();
-        assert_eq!(metrics.content_height(), rows + 2.0 * 280.0 + 2.0 * 19.0);
+        assert_eq!(metrics.content_height(), rows + 2.0 * 19.0);
     }
 
     #[test]
@@ -1908,14 +3368,15 @@ mod tests {
         for line_count in [0usize, 1, 2, 7, 100] {
             let candidates = [None, Some(0), Some(line_count.saturating_sub(1)), Some(999)];
             for active_index in candidates {
-                for (inactive, active, gap, padding) in
-                    [(30.0, 40.0, 19.0, 280.0), (22.5, 28.75, 17.0, 4.0)]
+                for (inactive, active, gap, padding_top, padding_bottom) in
+                    [(30.0, 40.0, 19.0, 0.0, 0.0), (22.5, 28.75, 17.0, 4.0, 4.0)]
                 {
                     let metrics = LyricsRowMetrics {
                         inactive_height: inactive,
                         active_height: active,
                         gap,
-                        padding,
+                        padding_top,
+                        padding_bottom,
                         active_index,
                         line_count,
                     };
@@ -1950,10 +3411,161 @@ mod tests {
     #[test]
     fn first_and_last_items_include_outer_padding() {
         let metrics = metrics(Some(2), 4);
-        assert_eq!(metrics.item_height(0), metrics.row_height(0) + 280.0);
+        assert_eq!(
+            metrics.item_height(0),
+            metrics.row_height(0) + metrics.padding_top
+        );
         assert_eq!(metrics.item_height(1), metrics.row_height(1));
         assert_eq!(metrics.item_height(2), metrics.row_height(2));
-        assert_eq!(metrics.item_height(3), metrics.row_height(3) + 280.0);
+        assert_eq!(
+            metrics.item_height(3),
+            metrics.row_height(3) + metrics.padding_bottom
+        );
+    }
+
+    #[test]
+    fn lyrics_slots_fit_integer_rows_without_clipping() {
+        for (height, base_row, preferred_gap) in [
+            (738.0_f32, 40.0_f32, 19.0_f32),
+            (570.0, 40.0, 19.0),
+            (450.0, 40.0, 19.0),
+            (100.0, 40.0, 19.0),
+            (30.0, 40.0, 19.0),
+        ] {
+            let slots = lyrics_slot_layout(height, base_row, preferred_gap, 1.0);
+            assert!(slots.visible_rows >= 1);
+            let rows = slots.visible_rows as f32;
+            let total = rows * slots.row_height + (rows - 1.0) * slots.gap;
+            assert!(
+                total <= height + 0.001 && height - total < slots.pitch() + 1.0,
+                "height {height}: rows {} row {} gap {} total {total}",
+                slots.visible_rows,
+                slots.row_height,
+                slots.gap
+            );
+            if slots.visible_rows >= 2 {
+                assert!((slots.gap - preferred_gap).abs() < 9.0);
+            }
+        }
+    }
+
+    #[test]
+    fn wheel_steps_are_row_based_for_slow_fast_and_discrete_inputs() {
+        let pitch = 55.0;
+        // 离散滚轮一格一行，快速滚轮一次多行。
+        let mut accum = 0.0;
+        let mut direction = 0.0;
+        assert_eq!(
+            wheel_row_steps(&mut accum, &mut direction, 1.0, pitch, true),
+            1
+        );
+        assert_eq!(
+            wheel_row_steps(&mut accum, &mut direction, -3.0, pitch, true),
+            -3
+        );
+        assert_eq!(
+            wheel_row_steps(&mut accum, &mut direction, 12.0, pitch, true),
+            12
+        );
+        // 像素输入：慢速累计未满半行不移动，满半行后整行步进并保留余量。
+        let mut accum = 0.0;
+        let mut direction = 0.0;
+        assert_eq!(
+            wheel_row_steps(&mut accum, &mut direction, 15.0, pitch, false),
+            0
+        );
+        assert_eq!(
+            wheel_row_steps(&mut accum, &mut direction, 20.0, pitch, false),
+            1
+        );
+        assert!(accum < 0.0);
+        // 方向反转时清空反向余量。
+        assert_eq!(
+            wheel_row_steps(&mut accum, &mut direction, -5.0, pitch, false),
+            0
+        );
+        assert!((accum + 5.0 / pitch).abs() < 1e-4);
+        // 快速像素输入一次换算为多行。
+        let mut accum = 0.0;
+        let mut direction = 0.0;
+        assert_eq!(
+            wheel_row_steps(&mut accum, &mut direction, 6.0 * pitch, pitch, false),
+            6
+        );
+        assert!(accum.abs() < 1e-4);
+    }
+
+    #[test]
+    fn lyrics_follow_and_snap_align_to_row_boundaries() {
+        let height = 738.0;
+        let slots = lyrics_slot_layout(height, 40.0, 19.0, 1.0);
+        let pitch = slots.pitch();
+        let visible = slots.visible_rows;
+        let line_count = 40usize;
+        let max_top = line_count - visible;
+        let content_height =
+            line_count as f32 * slots.row_height + (line_count - 1) as f32 * slots.gap;
+        let center_slot = (visible - 1) / 2;
+        let top_row = |index: usize| index.saturating_sub(center_slot).min(max_top);
+
+        // 开头活跃行从顶部逐行下移。
+        for index in 0..=center_slot {
+            let target =
+                lyrics_follow_target(index, line_count, visible, pitch, content_height, height);
+            assert_eq!(target, -(top_row(index) as f32 * pitch));
+            if index <= center_slot {
+                assert_eq!(top_row(index), 0, "index {index}");
+            }
+        }
+        // 中段固定在中间槽位。
+        for index in center_slot..30 {
+            let target =
+                lyrics_follow_target(index, line_count, visible, pitch, content_height, height);
+            let slot = (target / -pitch).round() as usize;
+            assert_eq!(index - slot, center_slot, "index {index}");
+        }
+        // 末尾到达最大滚动距离后，活跃行继续下移，最后一行贴底。
+        let last = line_count - 1;
+        let last_target =
+            lyrics_follow_target(last, line_count, visible, pitch, content_height, height);
+        let max_scroll = (content_height - height).max(0.0);
+        assert!((last_target + max_scroll.min(max_top as f32 * pitch)).abs() < 0.001);
+        assert_eq!(last - max_top, visible - 1);
+        // 手动滚动偏移吸附到最近行边界并限制在合法范围。
+        assert!(
+            (lyrics_snap_offset(
+                -3.0 * pitch - 0.4 * pitch,
+                pitch,
+                line_count,
+                visible,
+                content_height,
+                height,
+            ) + 3.0 * pitch)
+                .abs()
+                < 0.001
+        );
+        assert!(
+            (lyrics_snap_offset(
+                -3.0 * pitch - 0.6 * pitch,
+                pitch,
+                line_count,
+                visible,
+                content_height,
+                height,
+            ) + 4.0 * pitch)
+                .abs()
+                < 0.001
+        );
+        assert!(
+            (lyrics_snap_offset(50.0, pitch, line_count, visible, content_height, height)).abs()
+                < 0.001
+        );
+        assert!(
+            (lyrics_snap_offset(-9999.0, pitch, line_count, visible, content_height, height,)
+                + max_scroll)
+                .abs()
+                < 0.001
+        );
     }
 
     fn yrc_line() -> LyricLine {

@@ -566,6 +566,12 @@ immersive.exit_fullscreen:
 immersive.collapse:
   en: Collapse player
   zh-CN: 收起播放器
+immersive.show_now_playing:
+  en: Show now playing
+  zh-CN: 查看播放信息
+immersive.show_lyrics:
+  en: Show lyrics
+  zh-CN: 查看歌词
 immersive.add_to_playlist:
   en: Add to playlist
   zh-CN: 添加到歌单

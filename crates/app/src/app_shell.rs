@@ -554,6 +554,14 @@ pub struct AppShell {
     pub(crate) immersive_progress: Entity<immersive::ImmersiveProgressView>,
     /// 沉浸页音量浮层：音量变化只重绘这一小块。
     pub(crate) immersive_volume: Entity<immersive::ImmersiveVolumeView>,
+    /// 窄窗紧凑模式当前展示的互斥视图；仅内存态，不持久化。
+    pub(crate) immersive_compact_view: immersive::ImmersiveCompactView,
+    /// 上一帧是否处于紧凑模式，用于跨断点或切歌时重置视图。
+    pub(crate) immersive_compact_mode: bool,
+    /// 进入紧凑模式或重新打开沉浸页时递增，重置切换过渡状态。
+    pub(crate) immersive_compact_transition_epoch: usize,
+    /// 本次沉浸页打开会话是否已初始化，确保重新打开默认歌词。
+    pub(crate) immersive_compact_session_open: bool,
     /// 应用内 MV 播放层；生命周期跟随主窗口。
     pub(crate) mv_player: Entity<mv::MvPlayerView>,
     pub(crate) mv_open: bool,
@@ -675,6 +683,13 @@ impl AppShell {
     /// 托盘/第二实例激活时由 `process::ui` 聚焦主窗口。
     pub(crate) fn focus_handle(&self) -> &gpui::FocusHandle {
         &self.focus_handle
+    }
+
+    /// 重置紧凑视图为默认歌词，并更换过渡 epoch 避免旧进度回落动画。
+    pub(crate) fn reset_immersive_compact_view(&mut self) {
+        self.immersive_compact_view = immersive::ImmersiveCompactView::Lyrics;
+        self.immersive_compact_transition_epoch =
+            self.immersive_compact_transition_epoch.wrapping_add(1);
     }
 
     pub fn new(
@@ -1074,6 +1089,10 @@ impl AppShell {
             immersive_lyrics,
             immersive_progress,
             immersive_volume,
+            immersive_compact_view: immersive::ImmersiveCompactView::Lyrics,
+            immersive_compact_mode: false,
+            immersive_compact_transition_epoch: 0,
+            immersive_compact_session_open: false,
             mv_player,
             mv_open: false,
             scroll: ScrollHandles::new(),
@@ -5892,9 +5911,18 @@ impl Render for AppShell {
         // 区间驱动，不再在外层滚动容器上逐帧填满，否则大歌单会一次拉完。
 
         // 沉浸式播放页：对齐 HTML 的 480ms 上滑/下滑。
+        let immersive_requested = self.shared.read(cx).show_lyrics();
+        if immersive_requested {
+            if !self.immersive_compact_session_open {
+                self.immersive_compact_session_open = true;
+                self.reset_immersive_compact_view();
+            }
+        } else {
+            self.immersive_compact_session_open = false;
+        }
         let lyrics_open = transition(
             ("immersive-lyrics", "open"),
-            if self.shared.read(cx).show_lyrics() {
+            if immersive_requested {
                 1.0_f32
             } else {
                 0.0_f32

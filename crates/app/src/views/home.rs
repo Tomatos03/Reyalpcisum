@@ -449,11 +449,8 @@ impl AppShell {
         let album_display = (natural_album_columns * 2).min(self.home.albums.len());
         // 单行不足自然列数时收窄列数；卡片宽度走共享的单行规则，
         // 随内容区宽度线性缩小而不是固定放大，多行网格保持自然列宽。
-        let (album_columns, card_width) = m::album_single_row_metrics(
-            album_grid_metrics,
-            album_display,
-            COVER_GRID_COMPACT_GAP,
-        );
+        let (album_columns, card_width) =
+            m::album_single_row_metrics(album_grid_metrics, album_display, COVER_GRID_COMPACT_GAP);
         let album_rows = album_display.div_ceil(album_columns);
         let album_row_height =
             cover_grid_uniform_row_height(card_width, CoverTextLayout::album(), COVER_GRID_ROW_GAP);

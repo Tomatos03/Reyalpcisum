@@ -13,7 +13,7 @@ use gpui::base::VirtualListScrollHandle;
 
 use gpui::{
     canvas, point, px, size, Context, DispatchPhase, Entity, IntoElement, IsZero, Pixels, Point,
-    ScrollEvent, ScrollHandle, ScrollSource, Size, Styled as _, WeakEntity, Window,
+    ScrollDelta, ScrollEvent, ScrollHandle, ScrollSource, Size, Styled as _, WeakEntity, Window,
 };
 
 use super::component::virtual_list::RowGeometry;
@@ -325,6 +325,11 @@ impl SmoothScroll {
         sizes
     }
 
+    /// 该区域当前是否还有滚轮/程序化动画在推进。
+    pub(super) fn is_animating(&self, key: &'static str) -> bool {
+        self.animations.contains_key(&key)
+    }
+
     /// 丢掉该区域的弹簧动画：重锚定之后不能让动画把位置拉回旧目标。
     pub(super) fn cancel_animation(&mut self, key: &'static str) {
         self.animations.remove(&key);
@@ -422,6 +427,20 @@ impl SmoothScroll {
             claimed: None,
             in_content,
         };
+        // 歌词区域按行滚动：拦截滚轮并交给歌词视图做整行步进，
+        // 不走通用像素弹簧，避免快速/慢速滚动出现半行或失效。
+        let over_lyrics = !over_mv_page
+            && self
+                .areas
+                .get("immersive-lyrics-lines")
+                .is_some_and(|handle| handle.bounds().contains(&event.position));
+        if over_lyrics && !delta.y.is_zero() {
+            self.animations.remove("immersive-lyrics-lines");
+            return CaptureOutcome {
+                claimed: Some("immersive-lyrics-lines"),
+                in_content,
+            };
+        }
         if !self.enabled || reduced_motion {
             return outcome;
         }
@@ -679,8 +698,14 @@ pub(super) fn capture_layer(
                     return;
                 };
                 if key == "immersive-lyrics-lines" {
+                    let (delta_y, discrete_lines) = match event.delta {
+                        ScrollDelta::Lines(delta) => (delta.y, true),
+                        ScrollDelta::Pixels(delta) => (delta.y.as_f32(), false),
+                    };
                     let lyrics = view.read(cx).immersive_lyrics.clone();
-                    lyrics.update(cx, |lyrics, _| lyrics.interrupt_follow());
+                    lyrics.update(cx, |lyrics, cx| {
+                        lyrics.scroll_by_wheel(delta_y, discrete_lines, cx)
+                    });
                 }
                 cx.stop_propagation();
             });
