@@ -530,6 +530,9 @@ pub struct AppShell {
     pub(crate) settings_ui: SettingsUiState,
     /// 侧栏动画结束后的稳定宽度；动画期间页面布局使用更窄的内容宽度。
     pub(crate) sidebar_settled_width: f32,
+    /// 侧栏是否处于过渡分支：紧凑档、手动折叠，或刚离开它们尚未播完的 320ms 过渡。
+    /// 仅决定是否经过动画；实际宽度仍唯一由 `layout.sidebar_width` 提供。
+    pub(crate) sidebar_motion_active: bool,
     /// 上一次触发重新布局的窗口尺寸；仅移动窗口时 bounds 事件不应重建整个视图。
     pub(crate) observed_viewport: gpui::Size<gpui::Pixels>,
     /// 滚轮补间状态，由独立 Entity 驱动，不触发主视图重建。
@@ -1059,6 +1062,7 @@ impl AppShell {
                 update_latest: None,
             },
             sidebar_settled_width: 0.0,
+            sidebar_motion_active: false,
             observed_viewport: window.viewport_size(),
             smooth_scroll,
             shared,
@@ -5812,31 +5816,54 @@ impl Render for AppShell {
         layout.compact_list = self.setting_enabled("settings-compact");
         // 侧边栏折叠：窄窗口自动紧凑，宽窗口由设置项决定；自动折叠不写回设置。
         let sidebar_collapsed = self.setting_enabled("settings-sidebar-collapsed");
+        let compact_sidebar = layout.viewport_width <= metrics::BREAKPOINT_COMPACT_SIDEBAR;
         let sidebar_base_width = layout.sidebar_width;
         let sidebar_target_width = if sidebar_collapsed {
             metrics::SIDEBAR_COLLAPSED_WIDTH
         } else {
             sidebar_base_width
         };
-        // 直接对侧栏宽度做过渡：窗口跨过断点触发自动紧凑时也走同一条 320ms
-        // 动画，而不是瞬间从 205 跳到 81。
-        let sidebar_motion = transition_with_status(
-            ("sidebar-width", "value"),
-            sidebar_target_width,
-            Transition::new(Duration::from_millis(320)).easing(Easing::CubicBezier {
-                x1: 0.25,
-                y1: 0.1,
-                x2: 0.25,
-                y2: 1.0,
-            }),
-            window,
-            cx,
-        );
-        layout.sidebar_width = sidebar_motion.value;
-        let sidebar_animating = matches!(
-            sidebar_motion.status,
-            MotionStatus::Running | MotionStatus::Delayed
-        );
+        // 紧凑档、手动折叠，以及从紧凑/折叠状态退出的 320ms 过渡继续走动画；
+        // 中档未折叠时直接跟随窗口线性宽度，不做时间动画。
+        let (sidebar_width, sidebar_animating) =
+            if sidebar_collapsed || compact_sidebar || self.sidebar_motion_active {
+                let sidebar_motion = transition_with_status(
+                    ("sidebar-width", "value"),
+                    sidebar_target_width,
+                    Transition::new(Duration::from_millis(320)).easing(Easing::CubicBezier {
+                        x1: 0.25,
+                        y1: 0.1,
+                        x2: 0.25,
+                        y2: 1.0,
+                    }),
+                    window,
+                    cx,
+                );
+                let animating = matches!(
+                    sidebar_motion.status,
+                    MotionStatus::Running | MotionStatus::Delayed
+                );
+                // 停留在紧凑档或手动折叠时保持过渡分支，以便离开/展开时继续动画；
+                // 退出到非紧凑且过渡结束后切回直接线性路径。
+                if sidebar_collapsed || compact_sidebar {
+                    self.sidebar_motion_active = true;
+                } else if !animating {
+                    self.sidebar_motion_active = false;
+                }
+                (sidebar_motion.value, animating)
+            } else {
+                // 将过渡状态同步到当前实际宽度（零时长，不产生动画），
+                // 确保之后进入紧凑档或手动折叠时从该宽度开始过渡。
+                let _ = transition_with_status(
+                    ("sidebar-width", "value"),
+                    sidebar_target_width,
+                    Transition::new(Duration::ZERO),
+                    window,
+                    cx,
+                );
+                (sidebar_target_width, false)
+            };
+        layout.sidebar_width = sidebar_width;
         // 动画期间页面使用“更窄的内容宽度”（即更大的侧栏），避免实际内容区
         // 还没展开时网格先按最终宽度计算而溢出；动画结束后再切到目标宽度。
         let previous_settled_width = if self.sidebar_settled_width > 0.0 {

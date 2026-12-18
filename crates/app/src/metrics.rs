@@ -80,13 +80,7 @@ impl Layout {
         let chrome_small = viewport_width <= BREAKPOINT_SMALL;
         let compact_sidebar = viewport_width <= BREAKPOINT_COMPACT_SIDEBAR;
         let medium_sidebar = viewport_width <= BREAKPOINT_MEDIUM_SIDEBAR;
-        let sidebar_width = if compact_sidebar {
-            SIDEBAR_COMPACT_WIDTH
-        } else if medium_sidebar {
-            SIDEBAR_MEDIUM_WIDTH
-        } else {
-            SIDEBAR_WIDE_WIDTH
-        };
+        let sidebar_width = sidebar_width_for(viewport_width);
         let content_padding_x = if chrome_small {
             18.0
         } else if compact_sidebar {
@@ -284,6 +278,23 @@ pub const SIDEBAR_MEDIUM_WIDTH: f32 = 205.0;
 pub const SIDEBAR_WIDE_WIDTH: f32 = 229.0;
 /// 用户手动折叠后的图标栏宽度：比自动紧凑档再窄 5px。
 pub const SIDEBAR_COLLAPSED_WIDTH: f32 = 76.0;
+
+/// 按窗口宽度计算基础侧栏宽度。
+///
+/// 紧凑档固定 81px；中档在 205–229px 之间随窗口宽度连续线性变化；
+/// 宽屏档固定 229px。保留浮点精度，拖动窗口时宽度连续变化。
+pub fn sidebar_width_for(viewport_width: f32) -> f32 {
+    if viewport_width <= BREAKPOINT_COMPACT_SIDEBAR {
+        SIDEBAR_COMPACT_WIDTH
+    } else if viewport_width <= BREAKPOINT_MEDIUM_SIDEBAR {
+        let t = ((viewport_width - BREAKPOINT_COMPACT_SIDEBAR)
+            / (BREAKPOINT_MEDIUM_SIDEBAR - BREAKPOINT_COMPACT_SIDEBAR))
+            .clamp(0.0, 1.0);
+        SIDEBAR_MEDIUM_WIDTH + (SIDEBAR_WIDE_WIDTH - SIDEBAR_MEDIUM_WIDTH) * t
+    } else {
+        SIDEBAR_WIDE_WIDTH
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 圆形头像资料卡（搜索页歌手/用户）
@@ -726,7 +737,7 @@ mod tests {
         assert!(!wide.small);
 
         let medium = layout(1100.0);
-        assert_eq!(medium.sidebar_width, 205.0);
+        assert!((medium.sidebar_width - 210.402).abs() < 0.01);
         assert_eq!(medium.content_padding_x, 34.0);
 
         let compact = layout(900.0);
@@ -743,7 +754,7 @@ mod tests {
         let before_medium = layout(1030.0);
         let after_medium = layout(1031.0);
         assert_eq!(before_medium.sidebar_width, 81.0);
-        assert_eq!(after_medium.sidebar_width, 205.0);
+        assert!((after_medium.sidebar_width - 205.077).abs() < 0.01);
         assert!(before_medium.cover_grid(PAGE_MAX_WIDTH).columns >= 3);
         assert_eq!(
             after_medium.cover_grid(PAGE_MAX_WIDTH).columns,
@@ -752,12 +763,45 @@ mod tests {
 
         let before_wide = layout(1341.0);
         let after_wide = layout(1342.0);
-        assert_eq!(before_wide.sidebar_width, 205.0);
+        assert_eq!(before_wide.sidebar_width, 229.0);
         assert_eq!(after_wide.sidebar_width, 229.0);
         assert_eq!(
             after_wide.cover_grid(PAGE_MAX_WIDTH).columns,
             before_wide.cover_grid(PAGE_MAX_WIDTH).columns
         );
+    }
+
+    #[test]
+    fn sidebar_width_shrinks_linearly_across_medium_range() {
+        assert_eq!(layout(1000.0).sidebar_width, SIDEBAR_COMPACT_WIDTH);
+        assert_eq!(layout(1030.0).sidebar_width, SIDEBAR_COMPACT_WIDTH);
+
+        let at_1031 = layout(1031.0).sidebar_width;
+        assert!((at_1031 - 205.077).abs() < 0.001);
+        assert!(at_1031 > SIDEBAR_MEDIUM_WIDTH);
+
+        let at_1100 = layout(1100.0).sidebar_width;
+        assert!((at_1100 - 210.402).abs() < 0.001);
+
+        assert_eq!(layout(1341.0).sidebar_width, SIDEBAR_WIDE_WIDTH);
+        assert_eq!(layout(1342.0).sidebar_width, SIDEBAR_WIDE_WIDTH);
+
+        // 中档范围内每增加 1px 窗口宽度，侧栏宽度按恒定斜率线性增加。
+        // 1030→1031 是从紧凑档 81px 切入中档的断点跳变，不参与斜率检查。
+        let slope = (SIDEBAR_WIDE_WIDTH - SIDEBAR_MEDIUM_WIDTH)
+            / (BREAKPOINT_MEDIUM_SIDEBAR - BREAKPOINT_COMPACT_SIDEBAR);
+        let mut previous = at_1031;
+        for width in 1032..=(BREAKPOINT_MEDIUM_SIDEBAR as usize) {
+            let current = layout(width as f32).sidebar_width;
+            assert!(current > previous, "sidebar width did not grow at {width}");
+            assert!(
+                ((current - previous) - slope).abs() < 0.005,
+                "non-linear sidebar step at {width}: {} vs {slope}",
+                current - previous
+            );
+            previous = current;
+        }
+        assert_eq!(previous, SIDEBAR_WIDE_WIDTH);
     }
 
     #[test]
@@ -851,16 +895,14 @@ mod tests {
         assert!(((w1500.card_width - w1450.card_width) - 10.0).abs() < 0.01);
         assert!(((w1450.card_width - w1400.card_width) - 10.0).abs() < 0.01);
 
-        // 1200 窗口内容 927：5 列卡片 170.2；1199 恰好 170；1198 降为 4 列并重新均分。
-        let w1200 = layout(1200.0).album_grid(PAGE_MAX_WIDTH);
-        assert_eq!(w1200.columns, 5);
-        assert!((w1200.card_width - 170.2).abs() < 0.01);
-        let w1199 = layout(1199.0).album_grid(PAGE_MAX_WIDTH);
-        assert_eq!(w1199.columns, 5);
-        assert!((w1199.card_width - 170.0).abs() < 0.01);
-        let w1198 = layout(1198.0).album_grid(PAGE_MAX_WIDTH);
-        assert_eq!(w1198.columns, 4);
-        assert!((w1198.card_width - 217.0).abs() < 0.01);
+        // 1214 窗口处于中档线性侧栏（约 219.20px），内容宽约 926.80：
+        // 5 列卡片约 170.16；1213 内容约 925.88，降为 4 列并重新均分。
+        let w1214 = layout(1214.0).album_grid(PAGE_MAX_WIDTH);
+        assert_eq!(w1214.columns, 5);
+        assert!((w1214.card_width - 170.16).abs() < 0.01);
+        let w1213 = layout(1213.0).album_grid(PAGE_MAX_WIDTH);
+        assert_eq!(w1213.columns, 4);
+        assert!((w1213.card_width - 217.22).abs() < 0.01);
 
         // 纯函数边界：内容宽度 926 为 5 列 170，925 降为 4 列 217。
         let five_bottom = album_grid_metrics(926.0);
@@ -1039,9 +1081,15 @@ mod tests {
 
     #[test]
     fn grid_columns_are_monotonic_across_breakpoints() {
+        // 各档位内部随窗口变宽列数单调不减；1030→1031 的紧凑切中档会因
+        // 侧栏 81→205.077 与留白变化而重置内容宽度，允许跨断点回落。
         let mut cover_previous = 0;
         let mut mv_previous = 0;
         for width in 800..=3000 {
+            if width == 1031 {
+                cover_previous = 0;
+                mv_previous = 0;
+            }
             let layout = Layout::from_size(width as f32, 900.0, false);
             let cover = layout.cover_grid(PAGE_MAX_WIDTH).columns;
             let mv = layout.mv_grid(PAGE_MAX_WIDTH).columns;
