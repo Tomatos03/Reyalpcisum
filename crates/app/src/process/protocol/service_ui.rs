@@ -160,7 +160,54 @@ pub(crate) enum ServiceCommand {
 
 #[cfg(test)]
 mod tests {
+    use reyalpcisum_core::library::queue::QueueMoveDirection;
+
     use super::*;
+
+    #[test]
+    fn move_queue_track_round_trips_through_ui_command() {
+        let command = UiCommand::Player(PlayerControllerCommand::MoveQueueTrack {
+            song_id: 42,
+            direction: QueueMoveDirection::Down,
+            expected_current_song: Some(7),
+        });
+        let encoded = serde_json::to_string(&command).unwrap();
+        let decoded: UiCommand = serde_json::from_str(&encoded).unwrap();
+        match decoded {
+            UiCommand::Player(PlayerControllerCommand::MoveQueueTrack {
+                song_id,
+                direction,
+                expected_current_song,
+            }) => {
+                assert_eq!(song_id, 42);
+                assert_eq!(direction, QueueMoveDirection::Down);
+                assert_eq!(expected_current_song, Some(7));
+            }
+            other => panic!("unexpected round-trip result: {other:?}"),
+        }
+
+        // 无当前曲时 `None` 也必须完整保留。
+        let command = UiCommand::Player(PlayerControllerCommand::MoveQueueTrack {
+            song_id: 3,
+            direction: QueueMoveDirection::Up,
+            expected_current_song: None,
+        });
+        let encoded = serde_json::to_string(&command).unwrap();
+        let decoded: UiCommand = serde_json::from_str(&encoded).unwrap();
+        match decoded {
+            UiCommand::Player(PlayerControllerCommand::MoveQueueTrack {
+                song_id,
+                direction,
+                expected_current_song,
+            }) => {
+                assert_eq!(song_id, 3);
+                assert_eq!(direction, QueueMoveDirection::Up);
+                assert_eq!(expected_current_song, None);
+            }
+            other => panic!("unexpected round-trip result: {other:?}"),
+        }
+    }
+
     use crate::state::{CollectionIdentity, CollectionKind};
     use reyalpcisum_core::player::model::PlaybackState;
 

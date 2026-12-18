@@ -15,7 +15,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use crate::library::model::{Lyric, Song};
-use crate::library::queue::{PlaybackQueue, QueueSnapshot, RepeatMode};
+use crate::library::queue::{PlaybackQueue, QueueMoveDirection, QueueSnapshot, RepeatMode};
 use crate::player::engine::{GstreamerPlayer, PlayerEngine};
 use crate::player::model::{
     LyricState, PlaybackFailureKind, PlaybackState, PlayerCommand, PlayerError, PlayerEvent,
@@ -65,6 +65,15 @@ pub enum PlayerControllerCommand {
     /// 按新顺序替换队列；当前曲目继续播放，不重新加载地址。
     ReorderQueue {
         song_ids: Vec<u64>,
+    },
+    /// 在权威队列里把指定歌曲上移或下移一位，不重新加载当前曲目。
+    ///
+    /// `expected_current_song` 是点击时 UI 看到的当前曲目 ID；与控制器当前曲目
+    /// 不一致时说明点击已过期（例如当前曲先自然播完切歌），命令安全丢弃。
+    MoveQueueTrack {
+        song_id: u64,
+        direction: QueueMoveDirection,
+        expected_current_song: Option<u64>,
     },
     Next,
     Previous,
@@ -590,6 +599,25 @@ impl<E: PlayerEngine> PlayerController<E> {
                 let previous_next = next_prefetch_song(&self.queue);
                 // replace_songs 会保留 current_song，因此不需要重新加载当前曲目。
                 self.queue.replace_songs(song_ids);
+                self.emit_queue_changed()?;
+                if was_shuffled {
+                    self.emit(PlayerControllerEvent::ShuffleChanged { enabled: false })?;
+                }
+                self.refresh_prefetch_after_queue_change(previous_next);
+            }
+            PlayerControllerCommand::MoveQueueTrack {
+                song_id,
+                direction,
+                expected_current_song,
+            } => {
+                if self.queue.current() != expected_current_song {
+                    return Ok(());
+                }
+                let was_shuffled = self.queue.is_shuffled();
+                let previous_next = next_prefetch_song(&self.queue);
+                if !self.queue.move_song(song_id, direction) {
+                    return Ok(());
+                }
                 self.emit_queue_changed()?;
                 if was_shuffled {
                     self.emit(PlayerControllerEvent::ShuffleChanged { enabled: false })?;
@@ -1944,6 +1972,242 @@ mod tests {
         let (shuffle, orders) = shuffle_and_queue_events(&events);
         assert_eq!(shuffle, vec![false]);
         assert_eq!(orders, vec![vec![1, 2, 3]]);
+    }
+
+    #[tokio::test]
+    async fn move_queue_track_moves_current_and_earlier_tracks_without_reloading() {
+        let (mut controller, events, _player_events_tx) =
+            controller_with_queue(vec![1, 2, 3, 4], RepeatMode::All);
+        controller.queue.start_at(2);
+        controller.state = PlaybackState::Playing;
+        controller.url_ready = true;
+        let _ = drain_events(&events);
+
+        // 移动当前曲：
+        controller
+            .handle(PlayerControllerCommand::MoveQueueTrack {
+                song_id: 2,
+                direction: QueueMoveDirection::Up,
+                expected_current_song: Some(2),
+            })
+            .await
+            .unwrap();
+        assert_eq!(controller.queue.play_order(), &[2u64, 1, 3, 4]);
+        assert_eq!(controller.queue.current(), Some(2));
+        assert_eq!(controller.state(), &PlaybackState::Playing);
+        assert!(commands(&controller).is_empty());
+        let emitted = drain_events(&events);
+        assert!(!emitted
+            .iter()
+            .any(|event| matches!(event, PlayerControllerEvent::StateChanged { .. })));
+        assert_eq!(
+            emitted
+                .iter()
+                .filter_map(|event| match event {
+                    PlayerControllerEvent::QueueChanged { song_ids } => {
+                        Some(song_ids.as_ref().clone())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            vec![vec![2, 1, 3, 4]]
+        );
+        assert!(!emitted
+            .iter()
+            .any(|event| matches!(event, PlayerControllerEvent::ShuffleChanged { .. })));
+
+        // 移动当前曲之前的歌曲，当前曲身份不变：
+        controller
+            .handle(PlayerControllerCommand::MoveQueueTrack {
+                song_id: 1,
+                direction: QueueMoveDirection::Down,
+                expected_current_song: Some(2),
+            })
+            .await
+            .unwrap();
+        assert_eq!(controller.queue.play_order(), &[2u64, 3, 1, 4]);
+        assert_eq!(controller.queue.current(), Some(2));
+        assert_eq!(controller.state(), &PlaybackState::Playing);
+        assert!(commands(&controller).is_empty());
+        assert_eq!(queue_events(&events), vec![vec![2, 3, 1, 4]]);
+    }
+
+    #[tokio::test]
+    async fn move_queue_track_noops_emit_nothing_and_do_not_send_player_commands() {
+        let (mut controller, events, _player_events_tx) =
+            controller_with_queue(vec![1, 2, 3], RepeatMode::All);
+        controller.queue.start_at(1);
+        controller.state = PlaybackState::Playing;
+        let _ = drain_events(&events);
+
+        for (song_id, direction, expected) in [
+            // 边界：
+            (1, QueueMoveDirection::Up, Some(1)),
+            (3, QueueMoveDirection::Down, Some(1)),
+            // 未知歌曲：
+            (9, QueueMoveDirection::Up, Some(1)),
+            // 过期的当前曲：
+            (3, QueueMoveDirection::Up, Some(2)),
+            (2, QueueMoveDirection::Down, None),
+        ] {
+            controller
+                .handle(PlayerControllerCommand::MoveQueueTrack {
+                    song_id,
+                    direction,
+                    expected_current_song: expected,
+                })
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(controller.queue.play_order(), &[1u64, 2, 3]);
+        assert_eq!(controller.queue.current(), Some(1));
+        assert_eq!(controller.state(), &PlaybackState::Playing);
+        assert!(commands(&controller).is_empty());
+        assert!(drain_events(&events).is_empty());
+    }
+
+    #[tokio::test]
+    async fn move_queue_track_in_shuffle_disables_shuffle_and_emits_event() {
+        let (mut controller, events, _player_events_tx) =
+            controller_with_queue(vec![1, 2, 3, 4], RepeatMode::All);
+        controller.queue.enable_shuffle(vec![4, 3, 2, 1]);
+        controller.queue.start_at(3);
+        controller.state = PlaybackState::Paused;
+        let _ = drain_events(&events);
+
+        controller
+            .handle(PlayerControllerCommand::MoveQueueTrack {
+                song_id: 3,
+                direction: QueueMoveDirection::Up,
+                expected_current_song: Some(3),
+            })
+            .await
+            .unwrap();
+
+        assert!(!controller.queue.is_shuffled());
+        assert_eq!(controller.queue.play_order(), &[3u64, 4, 2, 1]);
+        assert_eq!(controller.queue.song_ids(), &[3u64, 4, 2, 1]);
+        assert_eq!(controller.queue.current(), Some(3));
+        assert_eq!(controller.state(), &PlaybackState::Paused);
+        assert!(commands(&controller).is_empty());
+        let (shuffle, orders) = shuffle_and_queue_events(&events);
+        assert_eq!(shuffle, vec![false]);
+        assert_eq!(orders, vec![vec![3, 4, 2, 1]]);
+    }
+
+    #[tokio::test]
+    async fn move_queue_track_refreshes_prefetch_target() {
+        let (mut controller, events) = test_controller();
+        controller.queue = PlaybackQueue::new(vec![1, 2, 3]);
+        controller.queue.start_at(1);
+        controller.state = PlaybackState::Playing;
+        controller.load_generation = 1;
+        controller.maybe_start_prefetch();
+        assert_eq!(controller.prefetch.active_song_id(), Some(2));
+        let _ = drain_events(&events);
+
+        controller
+            .handle(PlayerControllerCommand::MoveQueueTrack {
+                song_id: 3,
+                direction: QueueMoveDirection::Up,
+                expected_current_song: Some(1),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(controller.queue.play_order(), &[1u64, 3, 2]);
+        assert_eq!(next_prefetch_song(&controller.queue), Some(3));
+        assert_eq!(controller.prefetch.active_song_id(), Some(3));
+    }
+
+    #[tokio::test]
+    async fn move_queue_track_applies_consecutive_rapid_moves_one_step_each() {
+        let (mut controller, events, _player_events_tx) =
+            controller_with_queue(vec![1, 2, 3, 4], RepeatMode::All);
+        controller.queue.start_at(1);
+        controller.state = PlaybackState::Playing;
+        let _ = drain_events(&events);
+
+        for _ in 0..2 {
+            controller
+                .handle(PlayerControllerCommand::MoveQueueTrack {
+                    song_id: 4,
+                    direction: QueueMoveDirection::Up,
+                    expected_current_song: Some(1),
+                })
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(controller.queue.play_order(), &[1u64, 4, 2, 3]);
+        assert_eq!(controller.queue.current(), Some(1));
+        assert!(commands(&controller).is_empty());
+        assert_eq!(
+            queue_events(&events),
+            vec![vec![1, 2, 4, 3], vec![1, 4, 2, 3]]
+        );
+    }
+
+    #[tokio::test]
+    async fn move_before_end_of_stream_uses_the_moved_order_for_next_song() {
+        let (mut controller, events, player_events_tx) =
+            controller_with_queue(vec![1, 2, 3], RepeatMode::None);
+        controller.queue.start_at(1);
+        controller.state = PlaybackState::Playing;
+        let _ = drain_events(&events);
+
+        controller
+            .handle(PlayerControllerCommand::MoveQueueTrack {
+                song_id: 3,
+                direction: QueueMoveDirection::Up,
+                expected_current_song: Some(1),
+            })
+            .await
+            .unwrap();
+        assert_eq!(controller.queue.play_order(), &[1u64, 3, 2]);
+        assert_eq!(controller.queue.current(), Some(1));
+        assert!(commands(&controller).is_empty());
+        let _ = drain_events(&events);
+
+        player_events_tx.send(PlayerEvent::EndOfStream).unwrap();
+        controller.poll_events().await.unwrap();
+
+        assert_eq!(controller.queue.current(), Some(3));
+        assert_eq!(controller.current_song(), Some(3));
+        assert_eq!(controller.state(), &PlaybackState::Loading);
+    }
+
+    #[tokio::test]
+    async fn delayed_move_after_end_of_stream_is_dropped() {
+        let (mut controller, events, player_events_tx) =
+            controller_with_queue(vec![1, 2, 3], RepeatMode::None);
+        controller.queue.start_at(1);
+        controller.state = PlaybackState::Playing;
+        let _ = drain_events(&events);
+
+        player_events_tx.send(PlayerEvent::EndOfStream).unwrap();
+        controller.poll_events().await.unwrap();
+        assert_eq!(controller.queue.current(), Some(2));
+        assert_eq!(controller.state(), &PlaybackState::Loading);
+        let commands_after_eos = commands(&controller);
+        let _ = drain_events(&events);
+
+        controller
+            .handle(PlayerControllerCommand::MoveQueueTrack {
+                song_id: 3,
+                direction: QueueMoveDirection::Up,
+                expected_current_song: Some(1),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(controller.queue.play_order(), &[1u64, 2, 3]);
+        assert_eq!(controller.queue.current(), Some(2));
+        assert_eq!(controller.current_song(), Some(2));
+        assert_eq!(controller.state(), &PlaybackState::Loading);
+        assert_eq!(commands(&controller), commands_after_eos);
+        assert!(drain_events(&events).is_empty());
     }
 
     #[test]

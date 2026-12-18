@@ -18,6 +18,7 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
 };
 use reyalpcisum_core::library::model::Song;
+use reyalpcisum_core::library::queue::QueueMoveDirection;
 use reyalpcisum_core::player::controller::{track_info_from_song, PlayerControllerCommand};
 use reyalpcisum_core::service::dto::ResolvedSongUrl;
 
@@ -95,29 +96,20 @@ fn cover_thumb(
     }
 }
 
-/// 当前曲之后的行可以调整顺序；当前曲及其之前的行只展示，不参与重排。
+/// 队列中每一行都按同一规则判断移动边界：首行不能上移，末行不能下移。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReorderSlot {
-    upcoming_index: usize,
     can_move_up: bool,
     can_move_down: bool,
 }
 
-fn reorder_slot(
-    queue_len: usize,
-    current_index: Option<usize>,
-    row_index: usize,
-) -> Option<ReorderSlot> {
-    let base = current_index.map(|ix| ix + 1).unwrap_or(0);
-    if row_index < base {
+fn reorder_slot(queue_len: usize, row_index: usize) -> Option<ReorderSlot> {
+    if row_index >= queue_len {
         return None;
     }
-    let upcoming_index = row_index - base;
-    let upcoming_len = queue_len.saturating_sub(base);
     Some(ReorderSlot {
-        upcoming_index,
-        can_move_up: upcoming_index > 0,
-        can_move_down: upcoming_index + 1 < upcoming_len,
+        can_move_up: row_index > 0,
+        can_move_down: row_index + 1 < queue_len,
     })
 }
 
@@ -161,44 +153,20 @@ fn queue_visible_range(
     )
 }
 
-/// 当前曲之后第 `index` 首上/下移动一位；`base` 是当前曲目之后的起始位置，
-/// 因此上移不会越过正在播放的曲目。
-fn reorder_indices(
-    len: usize,
-    base: usize,
-    index: usize,
-    direction: isize,
-) -> Option<(usize, usize)> {
-    let from = base.checked_add(index)?;
-    let to = from as isize + direction;
-    if to < base as isize || to >= len as isize {
-        return None;
-    }
-    Some((from, to as usize))
-}
-
-/// 在视图侧交换顺序，并把完整队列交给控制器；控制器不会重新加载当前曲目。
+/// 只把「移动哪首歌、方向、点击时的当前曲」交给控制器，由 service 的权威队列
+/// 原子执行；UI 不做本地交换，等待 `QueueChanged` 回推后再重绘。
 fn move_queue_track(
     this: &mut AppShell,
+    song_id: u64,
     current_id: Option<u64>,
-    upcoming_index: usize,
-    direction: isize,
+    direction: QueueMoveDirection,
     cx: &mut Context<AppShell>,
 ) {
-    let mut song_ids = this.shared.read(cx).player().queue_ids().to_vec();
-    let base = current_id
-        .and_then(|id| song_ids.iter().position(|&song_id| song_id == id))
-        .map(|ix| ix + 1)
-        .unwrap_or(0);
-    let Some((from, to)) = reorder_indices(song_ids.len(), base, upcoming_index, direction) else {
-        return;
-    };
-    song_ids.swap(from, to);
-    // 整条队列被重新提交；service 会同步清除，UI 先本地清掉避免等待回推。
-    this.shared.update(cx, |shared, _| {
-        shared.set_playing_collection(None);
+    this.send_command(PlayerControllerCommand::MoveQueueTrack {
+        song_id,
+        direction,
+        expected_current_song: current_id,
     });
-    this.send_command(PlayerControllerCommand::ReorderQueue { song_ids });
     cx.notify();
 }
 
@@ -399,8 +367,6 @@ impl AppShell {
         let playing = player.state().is_playing();
         let queue_ids = player.queue_ids().to_vec();
         let total = queue_ids.len();
-        let current_index =
-            current_id.and_then(|id| queue_ids.iter().position(|&song_id| song_id == id));
         // 队列可能包含整张歌单或全部搜索结果：只为当前可见窗口补详情。
         let row_height = queue_row_height(small);
         let geometry = RowGeometry::uniform(px(row_height), total);
@@ -445,7 +411,7 @@ impl AppShell {
                         range
                             .filter_map(|offset| {
                                 let song_id = *queue_ids.get(offset)?;
-                                let reorder = reorder_slot(total, current_index, offset);
+                                let reorder = reorder_slot(total, offset);
                                 Some(queue_row(
                                     cx,
                                     window,
@@ -792,8 +758,8 @@ fn queue_row(
                 .rounded(m::radius_sm())
                 .disabled(!can_move_up)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(slot) = reorder {
-                        move_queue_track(this, current_id, slot.upcoming_index, -1, cx);
+                    if reorder.is_some_and(|slot| slot.can_move_up) {
+                        move_queue_track(this, song_id, current_id, QueueMoveDirection::Up, cx);
                     }
                 })),
         );
@@ -814,8 +780,8 @@ fn queue_row(
                 .rounded(m::radius_sm())
                 .disabled(!can_move_down)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(slot) = reorder {
-                        move_queue_track(this, current_id, slot.upcoming_index, 1, cx);
+                    if reorder.is_some_and(|slot| slot.can_move_down) {
+                        move_queue_track(this, song_id, current_id, QueueMoveDirection::Down, cx);
                     }
                 })),
         );
@@ -850,58 +816,78 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reorder_slot_only_exposes_tracks_after_current() {
-        assert_eq!(reorder_slot(5, Some(2), 0), None);
-        assert_eq!(reorder_slot(5, Some(2), 2), None);
+    fn reorder_slot_enables_every_row_by_queue_boundaries_only() {
+        // 首行仅禁用上移，末行仅禁用下移，中间行（包括当前曲之前、当前曲本身、
+        // 当前曲之后）行为完全一致。
         assert_eq!(
-            reorder_slot(5, Some(2), 3),
+            reorder_slot(5, 0),
             Some(ReorderSlot {
-                upcoming_index: 0,
                 can_move_up: false,
                 can_move_down: true,
             })
         );
+        for row in 1..4 {
+            assert_eq!(
+                reorder_slot(5, row),
+                Some(ReorderSlot {
+                    can_move_up: true,
+                    can_move_down: true,
+                }),
+                "row {row} should allow both directions"
+            );
+        }
         assert_eq!(
-            reorder_slot(5, Some(2), 4),
+            reorder_slot(5, 4),
             Some(ReorderSlot {
-                upcoming_index: 1,
                 can_move_up: true,
                 can_move_down: false,
             })
         );
+        assert_eq!(reorder_slot(5, 5), None);
     }
 
     #[test]
-    fn reorder_slot_without_current_exposes_the_whole_queue() {
+    fn reorder_slot_disables_both_directions_for_single_track_and_empty_queue() {
         assert_eq!(
-            reorder_slot(2, None, 0),
+            reorder_slot(1, 0),
             Some(ReorderSlot {
-                upcoming_index: 0,
+                can_move_up: false,
+                can_move_down: false,
+            })
+        );
+        assert_eq!(reorder_slot(0, 0), None);
+    }
+
+    #[test]
+    fn reorder_slot_does_not_depend_on_current_song() {
+        // 没有当前曲（恢复队列但尚未播放）时，所有行都按队列边界可重排；
+        // 同一队列有当前曲时结果完全相同。
+        let rows = |len: usize| -> Vec<Option<ReorderSlot>> {
+            (0..len).map(|row| reorder_slot(len, row)).collect()
+        };
+        let expected = vec![
+            Some(ReorderSlot {
                 can_move_up: false,
                 can_move_down: true,
-            })
-        );
-        assert_eq!(
-            reorder_slot(2, None, 1),
+            }),
             Some(ReorderSlot {
-                upcoming_index: 1,
+                can_move_up: true,
+                can_move_down: true,
+            }),
+            Some(ReorderSlot {
                 can_move_up: true,
                 can_move_down: false,
-            })
-        );
-    }
-
-    #[test]
-    fn moving_up_twice_does_not_cross_the_current_track() {
-        assert_eq!(reorder_indices(4, 1, 0, -1), None);
-        assert_eq!(reorder_indices(4, 1, 1, -1), Some((2, 1)));
-        assert_eq!(reorder_indices(4, 1, 2, 1), None);
-    }
-
-    #[test]
-    fn reorder_respects_the_queue_bounds() {
-        assert_eq!(reorder_indices(3, 0, 2, 1), None);
-        assert_eq!(reorder_indices(3, 0, 0, 1), Some((0, 1)));
+            }),
+        ];
+        assert_eq!(rows(3), expected);
+        // 当前曲位于首行、中间或末行时，所有行仍由同一 `reorder_slot` 决定。
+        for current in 0..3 {
+            let per_row: Vec<_> = (0..3).map(|row| reorder_slot(3, row)).collect();
+            assert_eq!(
+                per_row, expected,
+                "current row {current} must not change slots"
+            );
+        }
     }
 
     fn locate_target(

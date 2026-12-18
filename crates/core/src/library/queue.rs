@@ -15,6 +15,13 @@ pub enum RepeatMode {
     One,
 }
 
+/// 队列内单曲移动方向。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QueueMoveDirection {
+    Up,
+    Down,
+}
+
 /// 可持久化的完整队列状态：原始顺序、实际播放顺序、当前曲目与两种模式。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueueSnapshot {
@@ -150,6 +157,35 @@ impl PlaybackQueue {
     pub fn disable_shuffle(&mut self) {
         self.play_order = self.song_ids.clone();
         self.shuffle = false;
+    }
+
+    /// 把 `song_id` 在播放顺序中上移或下移一位。
+    ///
+    /// 目标不存在、队列为空或已在边界时返回 `false` 且不修改队列。
+    /// 移动以当前 `play_order` 为准，`current_song` 身份保持不变；
+    /// 随机模式下移动后关闭随机播放，并让 `song_ids` 与 `play_order`
+    /// 同步为移动后的顺序。非随机模式下两者同样保持一致。
+    pub fn move_song(&mut self, song_id: u64, direction: QueueMoveDirection) -> bool {
+        let Some(index) = self.play_order.iter().position(|&id| id == song_id) else {
+            return false;
+        };
+        let target = match direction {
+            QueueMoveDirection::Up => match index.checked_sub(1) {
+                Some(target) => target,
+                None => return false,
+            },
+            QueueMoveDirection::Down => {
+                let target = index + 1;
+                if target >= self.play_order.len() {
+                    return false;
+                }
+                target
+            }
+        };
+        self.play_order.swap(index, target);
+        self.shuffle = false;
+        self.song_ids = self.play_order.clone();
+        true
     }
 
     /// 当前歌曲在播放顺序中的位置；当前歌曲不在队列里时返回 `None`。
@@ -544,6 +580,80 @@ mod tests {
         assert_eq!(restored.play_order(), &[2u64, 1]);
         assert_eq!(restored.repeat(), RepeatMode::One);
         assert!(!restored.is_shuffled());
+    }
+
+    #[test]
+    fn move_song_swaps_adjacent_tracks_in_normal_order() {
+        let mut queue = PlaybackQueue::new(vec![1, 2, 3, 4]);
+        assert_eq!(queue.start_at(3), Some(3));
+
+        assert!(queue.move_song(4, QueueMoveDirection::Up));
+        assert_eq!(queue.play_order(), &[1u64, 2, 4, 3]);
+        assert_eq!(queue.song_ids(), &[1u64, 2, 4, 3]);
+        assert_eq!(queue.current(), Some(3));
+        assert!(!queue.is_shuffled());
+
+        assert!(queue.move_song(4, QueueMoveDirection::Down));
+        assert_eq!(queue.play_order(), &[1u64, 2, 3, 4]);
+        assert_eq!(queue.song_ids(), &[1u64, 2, 3, 4]);
+    }
+
+    #[test]
+    fn move_song_keeps_current_song_identity_when_moving_it() {
+        let mut queue = PlaybackQueue::new(vec![1, 2, 3]);
+        assert_eq!(queue.start_at(2), Some(2));
+
+        assert!(queue.move_song(2, QueueMoveDirection::Up));
+        assert_eq!(queue.current(), Some(2));
+        assert_eq!(queue.cursor(), Some(0));
+        assert_eq!(queue.play_order(), &[2u64, 1, 3]);
+        assert_eq!(queue.next(), Some(1));
+
+        let mut queue = PlaybackQueue::new(vec![1, 2, 3]);
+        assert_eq!(queue.start_at(2), Some(2));
+        assert!(queue.move_song(2, QueueMoveDirection::Down));
+        assert_eq!(queue.current(), Some(2));
+        assert_eq!(queue.cursor(), Some(2));
+        assert_eq!(queue.play_order(), &[1u64, 3, 2]);
+    }
+
+    #[test]
+    fn move_song_ignores_boundaries_unknown_songs_empty_and_single() {
+        let mut queue = PlaybackQueue::new(vec![1, 2, 3]);
+        queue.enable_shuffle(vec![2, 3, 1]);
+        let before = queue.clone();
+
+        // 随机播放顺序为 [2, 3, 1]：首项 2 不能上移，末项 1 不能下移。
+        assert!(!queue.move_song(2, QueueMoveDirection::Up));
+        assert!(!queue.move_song(1, QueueMoveDirection::Down));
+        assert!(!queue.move_song(9, QueueMoveDirection::Up));
+        assert!(!queue.move_song(9, QueueMoveDirection::Down));
+        assert_eq!(queue, before);
+
+        let mut single = PlaybackQueue::new(vec![7]);
+        single.start();
+        let before = single.clone();
+        assert!(!single.move_song(7, QueueMoveDirection::Up));
+        assert!(!single.move_song(7, QueueMoveDirection::Down));
+        assert_eq!(single, before);
+
+        let mut empty = PlaybackQueue::new(Vec::new());
+        assert!(!empty.move_song(1, QueueMoveDirection::Up));
+        assert_eq!(empty.play_order(), &[] as &[u64]);
+    }
+
+    #[test]
+    fn move_song_uses_play_order_and_disables_shuffle() {
+        let mut queue = PlaybackQueue::new(vec![1, 2, 3, 4]);
+        queue.enable_shuffle(vec![4, 2, 3, 1]);
+        assert_eq!(queue.start_at(2), Some(2));
+
+        assert!(queue.move_song(2, QueueMoveDirection::Up));
+        assert!(!queue.is_shuffled());
+        assert_eq!(queue.current(), Some(2));
+        assert_eq!(queue.play_order(), &[2u64, 4, 3, 1]);
+        assert_eq!(queue.song_ids(), &[2u64, 4, 3, 1]);
+        assert_eq!(queue.next(), Some(4));
     }
 
     #[test]

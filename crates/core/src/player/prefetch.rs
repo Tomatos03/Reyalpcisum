@@ -191,6 +191,12 @@ impl PrefetchCache {
         self.detail
     }
 
+    /// 当前活跃预取目标对应的歌曲 ID（仅测试使用）。
+    #[cfg(test)]
+    pub(crate) fn active_song_id(&self) -> Option<u64> {
+        self.active.as_ref().map(|active| active.target.song_id)
+    }
+
     /// 指定歌曲的详情已被正常加载消费，不再按预取结果失效它。
     pub(crate) fn clear_detail_marker(&mut self, song_id: u64) {
         if self.detail.is_some_and(|target| target.song_id == song_id) {

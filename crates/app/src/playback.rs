@@ -1474,6 +1474,11 @@ mod tests {
                 start_source: None,
                 start_track: None,
             },
+            PlayerControllerCommand::MoveQueueTrack {
+                song_id: 2,
+                direction: reyalpcisum_core::library::queue::QueueMoveDirection::Up,
+                expected_current_song: Some(1),
+            },
             PlayerControllerCommand::SetShuffle { enabled: true },
             PlayerControllerCommand::SetRepeat {
                 mode: RepeatMode::None,
