@@ -26,12 +26,19 @@ use super::super::image_cache::BoundedImageCache;
 use super::super::metrics as m;
 use super::super::motion::motion;
 use super::super::presentation::{cover_color, cover_mark, SongRowCache};
-use super::super::state::{ArtistRef, View};
+use super::super::state::{ArtistRef, NavPage, View};
 use super::super::AppShell;
+use crate::app_shell::RESIZE_EDGE;
 use crate::component::*;
-use gpui::px;
+use gpui::{point, px};
 
 const COVER_SIZE: f32 = 40.0;
+/// 队列页右上角悬浮定位按钮的边长与图标尺寸（固定逻辑像素）。
+const LOCATE_BUTTON_SIZE: f32 = 32.0;
+const LOCATE_ICON_SIZE: f32 = 16.0;
+/// 内容区滚动条占位（4px 两侧留白 + 8px 滑块）与按钮的安全间距。
+const CONTENT_SCROLLBAR_WIDTH: f32 = 16.0;
+const LOCATE_SCROLLBAR_GAP: f32 = 4.0;
 /// 列表按固定行高窗口化。
 /// 行高 = 内容高度（紧凑 52 / 常规 62）+ 上下 7px 留白 + 2px 行间距离。
 const QUEUE_ROW_HEIGHT: f32 = 76.0;
@@ -195,7 +202,191 @@ fn move_queue_track(
     cx.notify();
 }
 
+/// 计算把队列第 `index` 行中心对齐到窗口垂直中央所需的目标滚动偏移。
+///
+/// `list_top` 是列表锚点在当前窗口中的顶部坐标（已含标题区偏移），
+/// `current_offset` 必须来自与锚点相同的布局帧。结果夹取到
+/// `[-max_offset, 0]`；输入无效、索引越界或与当前偏移相差不足 0.5px
+/// 时返回 `None`，表示无需滚动。
+fn queue_locate_scroll_target(
+    geometry: &RowGeometry,
+    index: usize,
+    list_top: f32,
+    viewport_height: f32,
+    current_offset: f32,
+    max_offset: f32,
+) -> Option<f32> {
+    let rows = geometry.rows();
+    if rows == 0
+        || index >= rows
+        || !list_top.is_finite()
+        || !viewport_height.is_finite()
+        || viewport_height <= 0.0
+        || !current_offset.is_finite()
+        || !max_offset.is_finite()
+    {
+        return None;
+    }
+    let row_center =
+        list_top + geometry.offset(index).as_f32() + geometry.height(index).as_f32() / 2.0;
+    if !row_center.is_finite() {
+        return None;
+    }
+    let target_y = viewport_height / 2.0;
+    let desired = current_offset + (target_y - row_center);
+    if !desired.is_finite() {
+        return None;
+    }
+    let clamped = desired.clamp(-max_offset.max(0.0), 0.0);
+    if !clamped.is_finite() || (clamped - current_offset).abs() < 0.5 {
+        return None;
+    }
+    Some(clamped)
+}
+
+/// 悬浮按钮右边缘距离内容区右边缘的缩进：对齐页面内容右边缘，
+/// 同时避开右侧滚动条与缩放手柄命中区，窄窗口下也不越出内容区。
+fn queue_locate_right_inset(layout: &m::Layout) -> f32 {
+    let column_width = (layout.viewport_width - layout.sidebar_width).max(0.0);
+    let available = (column_width - 2.0 * layout.content_padding_x).max(0.0);
+    let page_width = available.min(m::PAGE_MAX_WIDTH);
+    let content_inset = layout.content_padding_x + (available - page_width) / 2.0;
+    let scrollbar_safe = RESIZE_EDGE + CONTENT_SCROLLBAR_WIDTH + LOCATE_SCROLLBAR_GAP;
+    let inset = content_inset.max(scrollbar_safe);
+    inset.min((column_width - LOCATE_BUTTON_SIZE).max(0.0))
+}
+
 impl AppShell {
+    /// 为队列页渲染固定在内容区右下角的“定位当前播放歌曲”按钮。
+    /// 只读取渲染时的播放快照决定禁用状态；点击时再读取最新队列与当前曲目。
+    pub(crate) fn render_queue_locate_button(
+        &mut self,
+        layout: &m::Layout,
+        page_layout: &m::Layout,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let small = page_layout.small;
+        let enabled = {
+            let shared = self.shared.read(cx);
+            let player = shared.player();
+            let has_queue = !player.queue_ids().is_empty();
+            let current_in_queue = player
+                .song_id()
+                .is_some_and(|id| player.queue_id_set().contains(&id));
+            has_queue && current_in_queue
+        };
+        let label = t!("queue.locate_current").to_string();
+        let variant = ButtonCustomVariant::new(cx)
+            .color(m::surface_raised())
+            .hover(m::button_neutral_hover())
+            .active(m::button_neutral_active())
+            .foreground(m::button_neutral_foreground_hover())
+            .shadow(false);
+        div()
+            .absolute()
+            .bottom(px(layout.content_padding_bottom))
+            .right(px(queue_locate_right_inset(layout)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                Button::new("queue-locate-current")
+                    .custom(variant)
+                    .icon(
+                        Icon::new(IconName::Crosshair)
+                            .w(px(LOCATE_ICON_SIZE))
+                            .h(px(LOCATE_ICON_SIZE)),
+                    )
+                    .tooltip(label.clone())
+                    .accessibility_label(label)
+                    .w(px(LOCATE_BUTTON_SIZE))
+                    .h(px(LOCATE_BUTTON_SIZE))
+                    .min_w(px(LOCATE_BUTTON_SIZE))
+                    .p(px(0.0))
+                    .rounded(m::radius_lg())
+                    .disabled(!enabled)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.locate_queue_current_track(small, false, window, cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// 把当前播放曲目平滑滚动到窗口客户区垂直中央。
+    /// 首帧锚点尚未完成布局时延迟一帧重试，重试仍无有效锚点则安全无操作。
+    fn locate_queue_current_track(
+        &mut self,
+        small: bool,
+        retry: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.router.page() != NavPage::Queue {
+            return;
+        }
+        let (index, total) = {
+            let shared = self.shared.read(cx);
+            let player = shared.player();
+            let Some(current_id) = player.song_id() else {
+                return;
+            };
+            let queue_ids = player.queue_ids();
+            let Some(index) = queue_ids.iter().position(|&id| id == current_id) else {
+                return;
+            };
+            (index, queue_ids.len())
+        };
+        let anchor = self.scroll.queue_song_scroll.base_handle().bounds();
+        let anchor_height = anchor.size.height.as_f32();
+        if !anchor_height.is_finite() || anchor_height <= 0.0 {
+            if !retry {
+                let view = cx.entity().downgrade();
+                window.on_next_frame(move |window, cx| {
+                    if let Some(view) = view.upgrade() {
+                        view.update(cx, |this, cx| {
+                            this.locate_queue_current_track(small, true, window, cx);
+                        });
+                    }
+                });
+            }
+            return;
+        }
+        let geometry = RowGeometry::uniform(px(queue_row_height(small)), total);
+        let viewport_height = window.viewport_size().height.as_f32();
+        let current_offset = self.smooth_scroll.read(cx).frame_page_scroll_y().as_f32();
+        let max_offset = self.scroll.content_scroll.max_offset().y.as_f32();
+        let Some(target) = queue_locate_scroll_target(
+            &geometry,
+            index,
+            anchor.top().as_f32(),
+            viewport_height,
+            current_offset,
+            max_offset,
+        ) else {
+            return;
+        };
+        let smooth_enabled = self.setting_enabled("settings-smooth-scroll") && !cx.reduce_motion();
+        if smooth_enabled {
+            let handle = self.scroll.content_scroll.clone();
+            self.smooth_scroll.update(cx, |smooth, smooth_cx| {
+                smooth.animate_to(
+                    "app-content",
+                    handle,
+                    point(px(0.0), px(target)),
+                    window,
+                    smooth_cx,
+                );
+            });
+        } else {
+            self.scroll
+                .content_scroll
+                .set_offset(point(px(0.0), px(target)));
+            self.smooth_scroll.update(cx, |smooth, _| {
+                smooth.snap_to("app-content", px(target));
+            });
+            cx.notify();
+        }
+    }
+
     pub(super) fn render_queue_page(
         &mut self,
         layout: &m::Layout,
@@ -427,7 +618,6 @@ fn queue_row(
         )
         .to_string()
     };
-    let title_clone = title.clone();
     let cover = match row.as_ref() {
         Some(v) => cover_thumb(
             images,
@@ -565,8 +755,8 @@ fn queue_row(
     let down_t = page_hover_t(&down_key, window, cx, 220);
     let can_move_up = reorder.is_some_and(|slot| slot.can_move_up);
     let can_move_down = reorder.is_some_and(|slot| slot.can_move_down);
-    let up_label = t!("queue.move_up", title = title_clone).to_string();
-    let down_label = t!("queue.move_down", title = title_clone).to_string();
+    let up_label = t!("queue.move_up").to_string();
+    let down_label = t!("queue.move_down").to_string();
     let up_variant = ButtonCustomVariant::new(cx)
         .color(cx.theme().transparent)
         .hover(cx.theme().transparent)
@@ -713,5 +903,90 @@ mod tests {
     fn reorder_respects_the_queue_bounds() {
         assert_eq!(reorder_indices(3, 0, 2, 1), None);
         assert_eq!(reorder_indices(3, 0, 0, 1), Some((0, 1)));
+    }
+
+    fn locate_target(
+        geometry: &RowGeometry,
+        index: usize,
+        list_top: f32,
+        current_offset: f32,
+        max_offset: f32,
+    ) -> Option<f32> {
+        queue_locate_scroll_target(geometry, index, list_top, 800.0, current_offset, max_offset)
+    }
+
+    #[test]
+    fn locate_middle_track_centers_on_window_middle() {
+        let geometry = RowGeometry::uniform(px(queue_row_height(false)), 100);
+        // 行中心在 120 + 10 * 76 + 38 = 918；窗口中心 400；当前偏移 -500。
+        let target = locate_target(&geometry, 10, 120.0, -500.0, 5_000.0);
+        assert_eq!(target, Some(-1018.0));
+    }
+
+    #[test]
+    fn locate_first_track_clamps_to_top() {
+        let geometry = RowGeometry::uniform(px(queue_row_height(false)), 5);
+        // 行中心在 -262，窗口中心 400；朝正向滚动被夹到 0。
+        let target = locate_target(&geometry, 0, -300.0, -500.0, 5_000.0);
+        assert_eq!(target, Some(0.0));
+    }
+
+    #[test]
+    fn locate_last_track_clamps_to_max_offset() {
+        let geometry = RowGeometry::uniform(px(queue_row_height(false)), 100);
+        // 末行行中心 7262；目标 -7362 被夹到最大负偏移 -2000。
+        let target = locate_target(&geometry, 99, -300.0, -500.0, 2_000.0);
+        assert_eq!(target, Some(-2000.0));
+    }
+
+    #[test]
+    fn locate_uses_compact_and_regular_row_heights() {
+        let regular = RowGeometry::uniform(px(queue_row_height(false)), 100);
+        let compact = RowGeometry::uniform(px(queue_row_height(true)), 100);
+        assert_eq!(
+            locate_target(&regular, 10, 120.0, -500.0, 5_000.0),
+            Some(-1018.0)
+        );
+        assert_eq!(
+            locate_target(&compact, 10, 120.0, -500.0, 5_000.0),
+            Some(-913.0)
+        );
+    }
+
+    #[test]
+    fn locate_skips_when_already_centered() {
+        let geometry = RowGeometry::uniform(px(queue_row_height(false)), 10);
+        // 第 5 行中心在 418；列表顶部 -18 时正好对齐窗口中心 400。
+        assert_eq!(locate_target(&geometry, 5, -18.0, -500.0, 5_000.0), None);
+        // 相差不足 0.5px 也视为已居中。
+        assert_eq!(locate_target(&geometry, 5, -18.3, -500.0, 5_000.0), None);
+    }
+
+    #[test]
+    fn locate_handles_non_finite_and_invalid_inputs_safely() {
+        let geometry = RowGeometry::uniform(px(queue_row_height(false)), 10);
+        assert_eq!(locate_target(&geometry, 10, 0.0, 0.0, 100.0), None);
+        assert_eq!(
+            queue_locate_scroll_target(&geometry, 3, f32::NAN, 800.0, 0.0, 100.0),
+            None
+        );
+        assert_eq!(
+            queue_locate_scroll_target(&geometry, 3, 0.0, f32::INFINITY, 0.0, 100.0),
+            None
+        );
+        assert_eq!(
+            queue_locate_scroll_target(&geometry, 3, 0.0, 800.0, f32::NAN, 100.0),
+            None
+        );
+        assert_eq!(
+            queue_locate_scroll_target(&geometry, 3, 0.0, 800.0, 0.0, f32::INFINITY),
+            None
+        );
+        assert_eq!(
+            queue_locate_scroll_target(&geometry, 3, 0.0, 0.0, 0.0, 100.0),
+            None
+        );
+        let empty = RowGeometry::uniform(px(queue_row_height(false)), 0);
+        assert_eq!(locate_target(&empty, 0, 0.0, 0.0, 100.0), None);
     }
 }

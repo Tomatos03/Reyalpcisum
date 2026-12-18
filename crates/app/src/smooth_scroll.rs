@@ -71,6 +71,8 @@ struct WheelAnimation {
     y: SpringAxis,
     last_frame: Instant,
     last_written: Point<Pixels>,
+    /// 程序化滚动（如队列定位）还没有被用户输入接管。
+    programmatic: bool,
 }
 
 impl WheelAnimation {
@@ -81,6 +83,7 @@ impl WheelAnimation {
             y: SpringAxis::new(offset.y.as_f32()),
             last_frame: now,
             last_written: offset,
+            programmatic: false,
         }
     }
 
@@ -99,12 +102,22 @@ impl WheelAnimation {
             self.y.target = current.y.as_f32();
             self.x.velocity = 0.0;
             self.y.velocity = 0.0;
+            self.programmatic = false;
         } else if dx.abs() > 0.5 || dy.abs() > 0.5 {
             // 拖动滑块或分页布局的小幅偏移：整体平移目标，避免和输入打架。
             self.x.position = current.x.as_f32();
             self.y.position = current.y.as_f32();
-            self.x.target += dx;
-            self.y.target += dy;
+            if self.programmatic {
+                // 程序化目标距离较远：任何外部拖动都必须优先，直接停在用户位置。
+                self.x.target = current.x.as_f32();
+                self.y.target = current.y.as_f32();
+                self.x.velocity = 0.0;
+                self.y.velocity = 0.0;
+                self.programmatic = false;
+            } else {
+                self.x.target += dx;
+                self.y.target += dy;
+            }
         }
 
         let max = self.handle.max_offset();
@@ -323,6 +336,46 @@ impl SmoothScroll {
         self.previous_page_scroll_y = offset;
     }
 
+    /// 最近一帧布局对应的页面滚动偏移；与虚拟列表锚点 bounds 来自同一布局帧。
+    pub(super) fn frame_page_scroll_y(&self) -> Pixels {
+        self.last_page_scroll_y
+    }
+
+    /// 程序化滚动入口：复用滚轮弹簧把区域平滑滚到目标偏移。
+    /// 同区域已有动画时只改目标，不叠加第二个动画。
+    pub(super) fn animate_to(
+        &mut self,
+        key: &'static str,
+        handle: ScrollHandle,
+        target: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Instant::now();
+        if let Some(animation) = self.animations.get_mut(&key) {
+            animation.x.target = animation.x.position;
+            animation.y.target = target.y.as_f32();
+            animation.last_frame = now;
+            animation.programmatic = true;
+        } else {
+            let offset = handle.offset();
+            let mut animation = WheelAnimation::new(handle, offset, now);
+            animation.y.target = target.y.as_f32();
+            animation.programmatic = true;
+            self.animations.insert(key, animation);
+        }
+        if !self.ticker_running {
+            self.ticker_running = true;
+            schedule_tick(window, cx.weak_entity());
+        }
+    }
+
+    /// 立即停止该区域的动画并把增量基准对齐到程序化跳转后的偏移。
+    pub(super) fn snap_to(&mut self, key: &'static str, offset: Pixels) {
+        self.cancel_animation(key);
+        self.anchor_page_scroll(offset);
+    }
+
     pub(super) fn clear_areas(&mut self) {
         self.areas.clear();
     }
@@ -416,6 +469,7 @@ impl SmoothScroll {
             animation.x.target = to.x.as_f32();
             animation.y.target = to.y.as_f32();
             animation.last_frame = now;
+            animation.programmatic = false;
             if !self.ticker_running {
                 self.ticker_running = true;
                 schedule_tick(window, cx.weak_entity());

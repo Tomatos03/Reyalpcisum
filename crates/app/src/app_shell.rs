@@ -336,7 +336,7 @@ const SEARCH_QUEUE_BACKFILL_INTERVAL: Duration = Duration::from_millis(1200);
 const PLAYLIST_EDIT_DIALOG_WIDTH: f32 = 460.0;
 const PLAYLIST_EDIT_DESCRIPTION_HEIGHT: f32 = 96.0;
 /// 主窗口边缘缩放的命中带厚度（参考稿像素，随窗口缩放）。
-const RESIZE_EDGE: f32 = 8.0;
+pub(super) const RESIZE_EDGE: f32 = 8.0;
 /// 四角缩放命中区的边长；角落优先于相邻的边。
 const RESIZE_CORNER: f32 = 16.0;
 /// 心动队列：当前歌曲固定在队首，推荐按原顺序去重并排除当前歌曲。
@@ -2944,6 +2944,10 @@ impl AppShell {
     fn enter_view(&mut self, view: &View, cx: &mut Context<Self>) {
         self.reset_load_more_notices();
         self.clear_scroll_restore();
+        // 页面切换后旧页面的程序化滚动不能继续作用到新页面。
+        self.smooth_scroll.update(cx, |smooth, _| {
+            smooth.cancel_animation("app-content");
+        });
         let next_key = detail_key_for_view(view);
         if let Some(active) = self.active_detail {
             if Some(active) != next_key {
@@ -5213,6 +5217,9 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        // 队列定位按钮固定在内容区右下角，不随页面滚动；沉浸页打开时不渲染。
+        let queue_locate = (!immersive && self.router.page() == NavPage::Queue)
+            .then(|| self.render_queue_locate_button(layout, page_layout, cx));
         div()
             .relative()
             .flex_1()
@@ -5270,6 +5277,7 @@ impl AppShell {
                             .viewport_from_layout(),
                     ),
             )
+            .when_some(queue_locate, |el, button| el.child(button))
     }
 }
 

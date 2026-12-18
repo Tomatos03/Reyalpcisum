@@ -1304,6 +1304,9 @@ queue.empty_hint:
 queue.all_tracks:
   en: All tracks
   zh-CN: 全部歌曲
+queue.locate_current:
+  en: Locate current track
+  zh-CN: 定位到正在播放的歌曲
 
 queue.playing_selected:
   en: Playing selected track
@@ -1489,11 +1492,11 @@ playlist.sign_in_create:
   en: Sign in to create playlists
   zh-CN: 登录后创建歌单
 queue.move_up:
-  en: "Move %{title} up"
-  zh-CN: "将 %{title} 上移"
+  en: Move current track up
+  zh-CN: 上移当前歌曲
 queue.move_down:
-  en: "Move %{title} down"
-  zh-CN: "将 %{title} 下移"
+  en: Move current track down
+  zh-CN: 下移当前歌曲
 queue.track_number:
   en: "Track %{id}"
   zh-CN: "第 %{id} 首"
