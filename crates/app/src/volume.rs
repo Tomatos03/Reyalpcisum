@@ -10,6 +10,8 @@ use gpui::{Context, Task};
 use reyalpcisum_core::player::controller::PlayerControllerCommand;
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::playback::PlaybackCommand;
+
 /// 拖动中的提交间隔：约 42Hz，既跟手又不会把命令数绑到鼠标事件数。
 const COMMIT_INTERVAL: Duration = Duration::from_millis(24);
 /// 等待内核回传最新值的窗口；窗口内不匹配的回传视为过期中间值。
@@ -39,11 +41,11 @@ pub struct VolumeState {
     awaiting_until: Option<Instant>,
     flush_scheduled: bool,
     flush_task: Option<Task<()>>,
-    commands: UnboundedSender<PlayerControllerCommand>,
+    commands: UnboundedSender<PlaybackCommand>,
 }
 
 impl VolumeState {
-    pub fn new(commands: UnboundedSender<PlayerControllerCommand>) -> Self {
+    pub(crate) fn new(commands: UnboundedSender<PlaybackCommand>) -> Self {
         // UI 初次显示沿用旧 `SharedState` 的 72%；控制器默认音量是 100，
         // 这样快照到达前第一次拖动不会被误判为“已提交”。
         Self {
@@ -196,9 +198,9 @@ impl VolumeState {
         self.committed = volume;
         self.awaiting = Some(volume);
         self.awaiting_until = Some(now + RETURN_GRACE);
-        let _ = self
-            .commands
-            .send(PlayerControllerCommand::SetVolume { volume });
+        let _ = self.commands.send(PlaybackCommand::Player(
+            PlayerControllerCommand::SetVolume { volume },
+        ));
         true
     }
 
@@ -244,21 +246,25 @@ mod tests {
     use reyalpcisum_core::player::controller::PlayerControllerCommand;
     use tokio::sync::mpsc::{self, UnboundedReceiver};
 
+    use crate::playback::PlaybackCommand;
+
     use super::{ratio_from_y, VolumeDragSource, VolumeState};
 
     const BAR: VolumeDragSource = VolumeDragSource::PlayerBar;
     const IMMERSIVE: VolumeDragSource = VolumeDragSource::Immersive;
 
-    fn state() -> (VolumeState, UnboundedReceiver<PlayerControllerCommand>) {
+    fn state() -> (VolumeState, UnboundedReceiver<PlaybackCommand>) {
         let (sender, receiver) = mpsc::unbounded_channel();
         (VolumeState::new(sender), receiver)
     }
 
-    fn sent_volumes(receiver: &mut UnboundedReceiver<PlayerControllerCommand>) -> Vec<u32> {
+    fn sent_volumes(receiver: &mut UnboundedReceiver<PlaybackCommand>) -> Vec<u32> {
         let mut volumes = Vec::new();
         while let Ok(command) = receiver.try_recv() {
             match command {
-                PlayerControllerCommand::SetVolume { volume } => volumes.push(volume),
+                PlaybackCommand::Player(PlayerControllerCommand::SetVolume { volume }) => {
+                    volumes.push(volume)
+                }
                 other => panic!("unexpected command: {other:?}"),
             }
         }

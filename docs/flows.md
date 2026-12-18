@@ -494,7 +494,7 @@ sequenceDiagram
 | `VolumeChanged` | `SetVolume` 命令成功后发出 |
 | `RepeatModeChanged` | `SetRepeat` 命令成功后发出 |
 | `ShuffleChanged` | `Shuffle` / `SetShuffle` 命令成功后发出 |
-| `EndOfQueue` | 队列结束且不可继续 |
+| `EndOfQueue` | 队列结束且不可继续；`reason` 区分自然播完与手动边界 |
 | `Failed` | 服务错误或播放错误；携带 `PlaybackFailureKind` 供 UI 本地化提示 |
 
 ### 底层命令与事件

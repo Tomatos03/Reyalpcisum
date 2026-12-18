@@ -622,7 +622,7 @@ impl PlayerSnapshot {
                 self.queue_ids = song_ids;
             }
             // 队列末尾只是通知播放循环是否切歌，本身不改变展示状态。
-            PlayerControllerEvent::EndOfQueue => return false,
+            PlayerControllerEvent::EndOfQueue { .. } => return false,
             PlayerControllerEvent::Failed { message, kind } => {
                 if self
                     .failure

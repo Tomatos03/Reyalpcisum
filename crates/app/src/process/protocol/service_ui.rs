@@ -37,6 +37,10 @@ pub(crate) enum UiCommand {
     SetMvActive(bool),
     /// UI 的桌面歌词外观已写入本地配置；service 以这份快照为准。
     SetLyricsConfig(LyricsConfigIpc),
+    /// 同步心动模式续拉状态：`Some(playlist_id)` 为开启，`None` 为关闭/清理。
+    SetHeartbeat {
+        playlist_id: Option<u64>,
+    },
     /// UI 登录/登出/刷新后写入了 cookie，service 需要重新加载会话。
     SyncSession,
     /// 设置页请求检查更新；网络请求只能由 service 发起。
@@ -55,6 +59,19 @@ pub(crate) struct LyricsConfigIpc {
     pub font_size: u8,
     pub transparent_guide: bool,
     pub transparent_guide_color: u8,
+}
+
+/// 心动续拉失败类别；UI 据此复用现有本地化文案与鉴权分支。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum HeartbeatFailureKind {
+    /// 返回为空，或过滤重复后没有新歌。
+    Empty,
+    /// 需要登录或登录已失效。
+    AuthRequired,
+    /// 接口返回 301。
+    Api301,
+    /// 其余请求错误。
+    Other,
 }
 
 /// 当前播放状态的完整投影；`revision` 用于 UI 丢弃重复快照。
@@ -98,6 +115,15 @@ pub(crate) enum ServiceCommand {
         manual: bool,
         status: UpdateStatus,
     },
+    /// 心动续拉成功：同步追加后的完整队列 ID，供 UI 更新 `heartbeat.queue`。
+    HeartbeatQueue {
+        song_ids: Vec<u64>,
+    },
+    /// 心动续拉失败：service 已关闭续拉状态，UI 据此关闭心动模式并提示。
+    HeartbeatFailed {
+        kind: HeartbeatFailureKind,
+        message: String,
+    },
     /// service 正在退出，UI 应清理窗口并结束。
     Shutdown,
 }
@@ -136,6 +162,43 @@ mod tests {
                 UiCommand::SetTrayTheme(decoded) => assert_eq!(decoded, choice),
                 other => panic!("unexpected command: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn heartbeat_commands_round_trip() {
+        for playlist_id in [Some(42), None] {
+            let bytes = serde_json::to_vec(&UiCommand::SetHeartbeat { playlist_id }).unwrap();
+            match serde_json::from_slice::<UiCommand>(&bytes).unwrap() {
+                UiCommand::SetHeartbeat {
+                    playlist_id: decoded,
+                } => {
+                    assert_eq!(decoded, playlist_id)
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+
+        let bytes = serde_json::to_vec(&ServiceCommand::HeartbeatQueue {
+            song_ids: vec![1, 2, 3],
+        })
+        .unwrap();
+        match serde_json::from_slice::<ServiceCommand>(&bytes).unwrap() {
+            ServiceCommand::HeartbeatQueue { song_ids } => assert_eq!(song_ids, vec![1, 2, 3]),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let bytes = serde_json::to_vec(&ServiceCommand::HeartbeatFailed {
+            kind: HeartbeatFailureKind::Api301,
+            message: "301".to_string(),
+        })
+        .unwrap();
+        match serde_json::from_slice::<ServiceCommand>(&bytes).unwrap() {
+            ServiceCommand::HeartbeatFailed { kind, message } => {
+                assert_eq!(kind, HeartbeatFailureKind::Api301);
+                assert_eq!(message, "301");
+            }
+            other => panic!("unexpected command: {other:?}"),
         }
     }
 

@@ -86,7 +86,7 @@ impl MprisBridge {
             | PlayerControllerEvent::TrialChanged { .. }
             | PlayerControllerEvent::LyricChanged { .. }
             | PlayerControllerEvent::QueueChanged { .. }
-            | PlayerControllerEvent::EndOfQueue
+            | PlayerControllerEvent::EndOfQueue { .. }
             | PlayerControllerEvent::Failed { .. } => Ok(()),
         }
     }

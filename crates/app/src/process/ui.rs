@@ -265,6 +265,24 @@ fn apply_event(host: &AppHost, event: ServiceCommand, cx: &mut gpui::AsyncApp) -
                 });
             }
         }
+        ServiceCommand::HeartbeatQueue { song_ids } => {
+            let view = host.active_view.lock().ok().and_then(|guard| guard.clone());
+            if let Some(view) = view {
+                let _ = cx.update(|cx| {
+                    view.update(cx, |view, cx| view.apply_heartbeat_queue(song_ids, cx))
+                });
+            }
+        }
+        ServiceCommand::HeartbeatFailed { kind, message } => {
+            let view = host.active_view.lock().ok().and_then(|guard| guard.clone());
+            if let Some(view) = view {
+                let _ = cx.update(|cx| {
+                    view.update(cx, |view, cx| {
+                        view.apply_heartbeat_failed(kind, message, cx)
+                    })
+                });
+            }
+        }
         ServiceCommand::Shutdown => return false,
     }
     true

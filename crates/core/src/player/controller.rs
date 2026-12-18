@@ -21,9 +21,7 @@ use crate::player::model::{
     LyricState, PlaybackFailureKind, PlaybackState, PlayerCommand, PlayerError, PlayerEvent,
     TrackInfo,
 };
-use crate::player::prefetch::{
-    next_prefetch_song, PrefetchCache, PrefetchContext, PrefetchTarget,
-};
+use crate::player::prefetch::{next_prefetch_song, PrefetchCache, PrefetchContext, PrefetchTarget};
 use crate::player::trace_enabled;
 use crate::service::dto::{
     LyricRequest, ResolvedSongUrl, SearchSong, SongDetailRequest, SongUrlRequest,
@@ -97,6 +95,17 @@ pub enum PlayerControllerCommand {
     },
 }
 
+/// 队列到达末尾的原因；只有自然播完可以触发心动续拉。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EndOfQueueReason {
+    /// 最后一首自然播放完成（EndOfStream）。
+    Finished,
+    /// 手动 Next 在最后一首处到达边界。
+    ManualNext,
+    /// 手动 Previous 在第一首处到达边界。
+    ManualPrevious,
+}
+
 /// 播放控制器向 UI 报告的变化。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlayerControllerEvent {
@@ -122,8 +131,8 @@ pub enum PlayerControllerEvent {
     ShuffleChanged { enabled: bool },
     /// 当前实际播放顺序；随机模式下是洗牌后的顺序。
     QueueChanged { song_ids: Arc<Vec<u64>> },
-    /// 队列已播放到末尾；是否继续由 `RepeatMode` 决定。
-    EndOfQueue,
+    /// 队列已到达末尾；`reason` 区分自然播完与手动边界。
+    EndOfQueue { reason: EndOfQueueReason },
     /// 可显示的错误；`message` 只用于日志与调试，`kind` 供 UI 本地化提示。
     Failed {
         message: String,
@@ -579,7 +588,9 @@ impl<E: PlayerEngine> PlayerController<E> {
                 if self.queue.next().is_some() {
                     self.begin_load(None, None)?;
                 } else {
-                    self.emit(PlayerControllerEvent::EndOfQueue)?;
+                    self.emit(PlayerControllerEvent::EndOfQueue {
+                        reason: EndOfQueueReason::ManualNext,
+                    })?;
                     self.emit_command_state(PlaybackState::Ended)?;
                 }
             }
@@ -588,7 +599,9 @@ impl<E: PlayerEngine> PlayerController<E> {
                 if self.queue.previous().is_some() {
                     self.begin_load(None, None)?;
                 } else {
-                    self.emit(PlayerControllerEvent::EndOfQueue)?;
+                    self.emit(PlayerControllerEvent::EndOfQueue {
+                        reason: EndOfQueueReason::ManualPrevious,
+                    })?;
                 }
             }
             PlayerControllerCommand::Pause => self.pause()?,
@@ -693,7 +706,9 @@ impl<E: PlayerEngine> PlayerController<E> {
                     if self.queue.next().is_some() {
                         self.begin_load(None, None)?;
                     } else {
-                        self.emit(PlayerControllerEvent::EndOfQueue)?;
+                        self.emit(PlayerControllerEvent::EndOfQueue {
+                            reason: EndOfQueueReason::Finished,
+                        })?;
                     }
                 }
                 PlayerEvent::PositionChanged { position } => {
@@ -1089,9 +1104,7 @@ impl<E: PlayerEngine> PlayerController<E> {
     fn refresh_prefetch_after_queue_change(&mut self, previous_next: Option<u64>) {
         let next = next_prefetch_song(&self.queue);
         if previous_next == next {
-            if next.is_some()
-                && self.prefetch.started_generation != Some(self.load_generation)
-            {
+            if next.is_some() && self.prefetch.started_generation != Some(self.load_generation) {
                 self.maybe_start_prefetch();
             }
             return;
@@ -1156,9 +1169,7 @@ impl<E: PlayerEngine> PlayerController<E> {
 
     /// 预取结果是否仍属于当前目标：token、加载代际、上下文与队列下一首都要匹配。
     fn prefetch_result_target(&self, token: u64) -> Option<PrefetchTarget> {
-        let target = self
-            .prefetch
-            .active_matches(token, self.load_generation)?;
+        let target = self.prefetch.active_matches(token, self.load_generation)?;
         if target.context != self.current_prefetch_context() {
             return None;
         }
@@ -2521,6 +2532,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn natural_end_of_stream_reports_finished_end_of_queue() {
+        let (player_events_tx, player_events) = mpsc::channel();
+        let (mut controller, events) = PlayerController::with_engine(
+            MusicService::new(None),
+            MockEngine::default(),
+            player_events,
+        );
+        controller.queue = PlaybackQueue::new(vec![7, 8]);
+        controller.queue.set_repeat(RepeatMode::None);
+        controller.queue.start_at(8);
+
+        player_events_tx.send(PlayerEvent::EndOfStream).unwrap();
+        controller.poll_events().await.unwrap();
+
+        let emitted = drain_events(&events);
+        assert!(emitted.iter().any(|event| matches!(
+            event,
+            PlayerControllerEvent::EndOfQueue {
+                reason: EndOfQueueReason::Finished
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn manual_next_at_last_song_reports_manual_boundary() {
+        let (mut controller, events, _player_events_tx) =
+            controller_with_queue(vec![7, 8], RepeatMode::None);
+        controller.queue.start_at(8);
+
+        controller
+            .handle(PlayerControllerCommand::Next)
+            .await
+            .unwrap();
+
+        let emitted = drain_events(&events);
+        assert!(emitted.iter().any(|event| matches!(
+            event,
+            PlayerControllerEvent::EndOfQueue {
+                reason: EndOfQueueReason::ManualNext
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn manual_previous_boundary_reports_manual_previous() {
+        let (mut controller, events, _player_events_tx) =
+            controller_with_queue(Vec::new(), RepeatMode::None);
+
+        controller
+            .handle(PlayerControllerCommand::Previous)
+            .await
+            .unwrap();
+
+        let emitted = drain_events(&events);
+        assert!(emitted.iter().any(|event| matches!(
+            event,
+            PlayerControllerEvent::EndOfQueue {
+                reason: EndOfQueueReason::ManualPrevious
+            }
+        )));
+    }
+
+    #[tokio::test]
     async fn end_of_stream_clears_trial_when_queue_ends() {
         let (player_events_tx, player_events) = mpsc::channel();
         let (mut controller, events) = PlayerController::with_engine(
@@ -3435,7 +3509,10 @@ mod tests {
             })
             .unwrap();
         controller.poll_load().unwrap();
-        assert!(drain_events(&events).is_empty(), "预取结果本身不产生 UI 事件");
+        assert!(
+            drain_events(&events).is_empty(),
+            "预取结果本身不产生 UI 事件"
+        );
 
         controller
             .handle(PlayerControllerCommand::PlaySong { song_id: 2 })
@@ -3554,14 +3631,15 @@ mod tests {
         let _ = drain_events(&events);
         let target = controller.prefetch_target(2);
         let token = controller.prefetch.start(target, 1, 3);
-        controller
-            .prefetch
-            .store_url(token, source("https://example.invalid/2-again.mp3", false), now);
+        controller.prefetch.store_url(
+            token,
+            source("https://example.invalid/2-again.mp3", false),
+            now,
+        );
 
         controller.service.set_audio_quality(AudioQuality::Lossless);
         controller.poll_load().unwrap();
         assert!(controller.prefetch.take_url(target, now).is_none());
         assert!(drain_events(&events).is_empty());
     }
-
 }

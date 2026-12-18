@@ -41,6 +41,7 @@ use super::runtime;
 use super::smooth_scroll::SmoothScroll;
 use super::state::format_duration;
 use super::volume::{VolumeDragSource, VolumeState};
+use crate::playback::PlaybackCommand;
 use crate::process::protocol::ui_mv::{MvHelperCommand, MvHelperEvent};
 
 const PAGE_PADDING_X: f32 = 48.0;
@@ -233,7 +234,7 @@ pub(super) struct MvPlayerView {
     images: Entity<BoundedImageCache>,
     smooth_scroll: Entity<SmoothScroll>,
     volume: Entity<VolumeState>,
-    music_commands: UnboundedSender<PlayerControllerCommand>,
+    music_commands: UnboundedSender<PlaybackCommand>,
     output_device: Option<String>,
     commands: UnboundedSender<MvCommand>,
     request_generation: u64,
@@ -268,7 +269,7 @@ impl MvPlayerView {
         images: Entity<BoundedImageCache>,
         volume: Entity<VolumeState>,
         smooth_scroll: Entity<SmoothScroll>,
-        music_commands: UnboundedSender<PlayerControllerCommand>,
+        music_commands: UnboundedSender<PlaybackCommand>,
         output_device: Option<String>,
     ) -> Self {
         let (commands, command_rx) = mpsc::unbounded_channel();
@@ -314,7 +315,9 @@ impl MvPlayerView {
 
     pub(super) fn open(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         // 双保险：即使调用方漏发 Stop，也不让音乐继续发声。
-        let _ = self.music_commands.send(PlayerControllerCommand::Stop);
+        let _ = self
+            .music_commands
+            .send(PlaybackCommand::Player(PlayerControllerCommand::Stop));
         let first_open = matches!(self.phase, MvPhase::Closed);
         if first_open {
             self.quality = None;

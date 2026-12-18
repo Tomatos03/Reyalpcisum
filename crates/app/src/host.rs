@@ -18,9 +18,10 @@ use reyalpcisum_core::player::controller::{PlayerControllerCommand, PlayerContro
 
 use super::close_action::CloseAction;
 use super::close_dialog::{self, CloseDialogRequest};
+use super::playback::{self, PlaybackCommand};
 use super::state::{osd_frame, NavPage, ProgressState, SharedState, ThemeChoice};
 use super::volume::VolumeState;
-use super::{playback, runtime, tray, AppShell};
+use super::{runtime, tray, AppShell};
 use crate::instance::{self, ShowRequest};
 use crate::process::protocol::service_ui::{LyricsConfigIpc, UiCommand};
 use crate::process::service::UiSupervisor;
@@ -32,7 +33,7 @@ pub type ActiveView = Arc<Mutex<Option<WeakEntity<AppShell>>>>;
 #[derive(Clone)]
 pub struct AppHost {
     pub active_view: ActiveView,
-    pub commands: UnboundedSender<PlayerControllerCommand>,
+    pub(crate) commands: UnboundedSender<PlaybackCommand>,
     pub service: MusicService,
     pub shared: Entity<SharedState>,
     /// 高频播放进度与低频共享状态分开，避免进度更新重绘整个主窗口。
@@ -107,6 +108,7 @@ impl AppHost {
             tray_commands.clone(),
             super::settings_store::tray_theme(),
         )));
+        let playback_ui = Arc::clone(&ui);
         let host = Self {
             active_view: active_view.clone(),
             commands,
@@ -138,6 +140,7 @@ impl AppHost {
             osd_wakeup,
             osd_epoch,
             Arc::clone(&host.mv_active),
+            playback_ui,
             cx,
         );
         spawn_tray(host.clone(), tray_rx, cx);
@@ -207,7 +210,13 @@ impl AppHost {
         let outbound = Arc::clone(&ipc);
         let task = cx.spawn(async move |_| {
             while let Some(command) = runtime::scope(command_rx.recv()).await {
-                outbound.send(UiCommand::Player(command));
+                let command = match command {
+                    PlaybackCommand::Player(command) => UiCommand::Player(command),
+                    PlaybackCommand::Heartbeat { playlist_id } => {
+                        UiCommand::SetHeartbeat { playlist_id }
+                    }
+                };
+                outbound.send(command);
             }
         });
         keep_alive(task);
@@ -377,6 +386,18 @@ impl AppHost {
         self.osd_wakeup.notify_one();
     }
 
+    /// 播放命令统一走同一有序通道；service 进程直接交给播放循环，UI 进程转发给 service。
+    pub fn send_command(&self, command: PlayerControllerCommand) {
+        let _ = self.commands.send(PlaybackCommand::Player(command));
+    }
+
+    /// 同步心动续拉状态；与播放命令共用通道，保证 ReorderQueue 之后才开启。
+    pub fn set_heartbeat(&self, playlist_id: Option<u64>) {
+        let _ = self
+            .commands
+            .send(PlaybackCommand::Heartbeat { playlist_id });
+    }
+
     /// 登录/登出/刷新后 cookie 已写入；通知 service 重新加载会话。
     pub fn sync_session(&self) {
         if let Some(ipc) = &self.ipc {
@@ -512,6 +533,7 @@ fn keep_alive(task: Task<()>) {
     std::mem::forget(task);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_playback(
     service: MusicService,
     view: ActiveView,
@@ -519,16 +541,17 @@ fn spawn_playback(
     progress: Entity<ProgressState>,
     volume: Entity<VolumeState>,
     tray: Arc<Mutex<tray::AppTray>>,
-    commands: UnboundedReceiver<PlayerControllerCommand>,
+    commands: UnboundedReceiver<PlaybackCommand>,
     osd_wakeup: Arc<Notify>,
     osd_epoch: Arc<AtomicU64>,
     mv_active: Arc<AtomicBool>,
+    ui: Arc<UiSupervisor>,
     cx: &mut App,
 ) {
     let task = cx.spawn(async move |cx| {
         playback::run(
             service, view, shared, progress, volume, tray, commands, osd_wakeup, osd_epoch,
-            mv_active, cx,
+            mv_active, ui, cx,
         )
         .await;
     });
@@ -551,14 +574,14 @@ fn spawn_tray(host: AppHost, mut commands: UnboundedReceiver<tray::TrayCommand>,
                     let has_song =
                         cx.update(|cx| host.shared.read(cx).player().song_id().is_some());
                     if has_song {
-                        let _ = host.commands.send(PlayerControllerCommand::TogglePlayPause);
+                        host.send_command(PlayerControllerCommand::TogglePlayPause);
                     }
                 }
                 tray::TrayCommand::Previous => {
-                    let _ = host.commands.send(PlayerControllerCommand::Previous);
+                    host.send_command(PlayerControllerCommand::Previous);
                 }
                 tray::TrayCommand::Next => {
-                    let _ = host.commands.send(PlayerControllerCommand::Next);
+                    host.send_command(PlayerControllerCommand::Next);
                 }
                 tray::TrayCommand::ToggleRepeat => {
                     let mode = cx.update(|cx| match host.shared.read(cx).player().repeat() {
@@ -566,9 +589,7 @@ fn spawn_tray(host: AppHost, mut commands: UnboundedReceiver<tray::TrayCommand>,
                         RepeatMode::All => RepeatMode::One,
                         RepeatMode::One => RepeatMode::None,
                     });
-                    let _ = host
-                        .commands
-                        .send(PlayerControllerCommand::SetRepeat { mode });
+                    host.send_command(PlayerControllerCommand::SetRepeat { mode });
                 }
                 tray::TrayCommand::AddFavorite => {
                     host.add_favorite();
@@ -616,13 +637,13 @@ fn spawn_osd_events(
         while let Some(event) = runtime::scope(rx.recv()).await {
             let _ = cx.update(|cx| match event {
                 OsdEvent::Prev => {
-                    let _ = host.commands.send(PlayerControllerCommand::Previous);
+                    host.send_command(PlayerControllerCommand::Previous);
                 }
                 OsdEvent::Next => {
-                    let _ = host.commands.send(PlayerControllerCommand::Next);
+                    host.send_command(PlayerControllerCommand::Next);
                 }
                 OsdEvent::PlayPause => {
-                    let _ = host.commands.send(PlayerControllerCommand::TogglePlayPause);
+                    host.send_command(PlayerControllerCommand::TogglePlayPause);
                 }
                 OsdEvent::ToggleLike => {
                     host.add_favorite();

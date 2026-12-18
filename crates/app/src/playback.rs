@@ -6,6 +6,7 @@
 //! 循环由命令、MPRIS、加载结果、bus 事件与 OSD 状态变化唤醒。只有播放中
 //! 才按 48ms 刷新进度；暂停 / Idle 且 OSD 关闭时不保留任何固定周期任务。
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -14,19 +15,22 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::{AsyncApp, Entity};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::Notify;
 
-use reyalpcisum_core::library::model::Lyric;
-use reyalpcisum_core::library::queue::QueueSnapshot;
+use reyalpcisum_core::library::model::{Lyric, Song};
+use reyalpcisum_core::library::queue::{QueueSnapshot, RepeatMode};
 use reyalpcisum_core::player::controller::{
-    ControllerError, PlayerController, PlayerControllerCommand, PlayerControllerEvent,
+    ControllerError, EndOfQueueReason, PlayerController, PlayerControllerCommand,
+    PlayerControllerEvent,
 };
 use reyalpcisum_core::player::model::{PlaybackFailureKind, PlaybackState};
 use reyalpcisum_core::player::mpris::MprisBridge;
-use reyalpcisum_core::service::music::MusicService;
+use reyalpcisum_core::service::music::{MusicService, ServiceError};
 
 use super::host::ActiveView;
+use super::process::protocol::service_ui::{HeartbeatFailureKind, ServiceCommand};
+use super::process::service::UiSupervisor;
 use super::queue_store;
 use super::runtime as tokio_scope;
 use super::settings_store::autoplay_queue_on_start;
@@ -47,14 +51,80 @@ const MPRIS_VOLUME_INTERVAL: Duration = Duration::from_millis(120);
 /// 播放中写盘进度的最小间隔；切换状态时会立即写。
 const QUEUE_PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 
+/// 宿主发往播放循环的命令：播放控制与心动续拉状态共用同一有序通道。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PlaybackCommand {
+    Player(PlayerControllerCommand),
+    /// 同步心动模式续拉状态；`Some(playlist_id)` 为开启，`None` 为关闭/清理。
+    Heartbeat {
+        playlist_id: Option<u64>,
+    },
+}
+
+/// 一次在途的心动续拉请求；用于结果返回时校验会话、队列与歌曲未变化。
+#[derive(Clone)]
+struct HeartbeatInFlight {
+    request_id: u64,
+    generation: u64,
+    seed_song_id: u64,
+    queue: QueueSnapshot,
+}
+
+/// 后台请求回传的结果与发起时的校验快照。
+struct HeartbeatResult {
+    request: HeartbeatInFlight,
+    result: Result<Vec<u64>, ServiceError>,
+}
+
+/// service 侧的心动续拉会话状态。
+#[derive(Default)]
+struct HeartbeatExtension {
+    playlist_id: Option<u64>,
+    generation: u64,
+    next_request_id: u64,
+    in_flight: Option<HeartbeatInFlight>,
+}
+
+impl HeartbeatExtension {
+    /// 开启或关闭续拉；任何状态同步都会推进代际并丢弃旧请求。
+    fn set(&mut self, playlist_id: Option<u64>) {
+        self.generation = self.generation.wrapping_add(1);
+        self.playlist_id = playlist_id;
+        self.in_flight = None;
+    }
+
+    fn enabled(&self) -> bool {
+        self.playlist_id.is_some()
+    }
+
+    fn begin(&mut self, seed_song_id: u64, queue: QueueSnapshot) -> HeartbeatInFlight {
+        self.next_request_id = self.next_request_id.wrapping_add(1);
+        let request = HeartbeatInFlight {
+            request_id: self.next_request_id,
+            generation: self.generation,
+            seed_song_id,
+            queue,
+        };
+        self.in_flight = Some(request.clone());
+        request
+    }
+}
+
 struct PlaybackRuntime {
     view: ActiveView,
     shared: Entity<SharedState>,
     progress: Entity<ProgressState>,
     volume: Entity<VolumeState>,
     tray: Arc<Mutex<tray::AppTray>>,
-    commands: UnboundedReceiver<PlayerControllerCommand>,
+    commands: UnboundedReceiver<PlaybackCommand>,
     events: Receiver<PlayerControllerEvent>,
+    /// 仅 service 进程持有：向已连接的 UI 推送心动续拉结果。
+    ui: Arc<UiSupervisor>,
+    heartbeat: HeartbeatExtension,
+    heartbeat_service: MusicService,
+    heartbeat_tx: UnboundedSender<HeartbeatResult>,
+    heartbeat_rx: UnboundedReceiver<HeartbeatResult>,
+    heartbeat_wakeup: Arc<Notify>,
     /// OSD 开关代际；变化时强制重推时间轴、模式与时钟。
     osd_epoch: Arc<AtomicU64>,
     /// 待发布到 MPRIS 的 latest 音量；UI 立即刷新，D-Bus 端防抖。
@@ -76,11 +146,12 @@ struct PlaybackRuntime {
 /// 播放循环的唤醒源。命令、MPRIS、加载结果与 bus 事件都是即时唤醒；
 /// `Tick` 只负责播放进度或 OSD 时钟的周期刷新。
 enum Wake {
-    Command(Option<PlayerControllerCommand>),
+    Command(Option<PlaybackCommand>),
     Mpris(Option<PlayerControllerCommand>),
     Osd,
     Load,
     Bus,
+    Heartbeat,
     MprisDone,
     Tick,
 }
@@ -92,12 +163,15 @@ pub(super) async fn run(
     progress: Entity<ProgressState>,
     volume: Entity<VolumeState>,
     tray: Arc<Mutex<tray::AppTray>>,
-    commands: UnboundedReceiver<PlayerControllerCommand>,
+    commands: UnboundedReceiver<PlaybackCommand>,
     osd_wakeup: Arc<Notify>,
     osd_epoch: Arc<AtomicU64>,
     mv_active: Arc<AtomicBool>,
+    ui: Arc<UiSupervisor>,
     cx: &mut AsyncApp,
 ) {
+    // 续拉请求在后台任务里使用独立的 MusicService 克隆；cookie 变化由共享客户端同步。
+    let heartbeat_service = service.clone();
     let (mut controller, events) = match PlayerController::new(service) {
         Ok(pair) => pair,
         Err(error) => {
@@ -149,6 +223,7 @@ pub(super) async fn run(
         }
     };
 
+    let (heartbeat_tx, heartbeat_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut runtime = PlaybackRuntime {
         view,
         shared,
@@ -157,6 +232,12 @@ pub(super) async fn run(
         tray,
         commands,
         events,
+        ui,
+        heartbeat: HeartbeatExtension::default(),
+        heartbeat_service,
+        heartbeat_tx,
+        heartbeat_rx,
+        heartbeat_wakeup: Arc::new(Notify::new()),
         osd_epoch,
         mpris_volume: None,
         mpris_volume_at: None,
@@ -187,6 +268,7 @@ pub(super) async fn run(
     // 所有唤醒源都是事件驱动；暂停 / Idle 且 OSD 关闭时不设置定时器。
     let load_wakeup = controller.load_wakeup();
     let bus_wakeup = controller.event_wakeup();
+    let heartbeat_wakeup = Arc::clone(&runtime.heartbeat_wakeup);
     let mut last_tick = Instant::now();
     let mut resync_at: Option<Instant> = None;
     let mut osd_sync = OsdSyncState::new();
@@ -230,6 +312,7 @@ pub(super) async fn run(
                 _ = wait_notify(Some(osd_wakeup.as_ref())) => Wake::Osd,
                 _ = wait_notify(Some(load_wakeup.as_ref())) => Wake::Load,
                 _ = wait_notify(bus_wakeup.as_deref()) => Wake::Bus,
+                _ = wait_notify(Some(heartbeat_wakeup.as_ref())) => Wake::Heartbeat,
                 _ = wait_mpris(&mut mpris_run) => Wake::MprisDone,
                 _ = async move {
                     match timer {
@@ -242,7 +325,7 @@ pub(super) async fn run(
         .await;
 
         let ticked = matches!(wake, Wake::Tick);
-        let mut batch: Vec<PlayerControllerCommand> = Vec::new();
+        let mut batch: Vec<PlaybackCommand> = Vec::new();
         let mut pending_mpris = None;
         match wake {
             Wake::Command(None) => break,
@@ -255,18 +338,18 @@ pub(super) async fn run(
                 }
             }
             Wake::MprisDone => mpris_run = None,
-            Wake::Osd | Wake::Load | Wake::Bus | Wake::Tick => {}
+            Wake::Osd | Wake::Load | Wake::Bus | Wake::Heartbeat | Wake::Tick => {}
         }
 
         while let Ok(command) = runtime.commands.try_recv() {
             batch.push(command);
         }
         if let Some(command) = pending_mpris {
-            batch.push(command);
+            batch.push(PlaybackCommand::Player(command));
         }
         if let Some(receiver) = mpris_rx.as_mut() {
             while let Ok(command) = receiver.try_recv() {
-                batch.push(command);
+                batch.push(PlaybackCommand::Player(command));
             }
         }
         let handled_command = !batch.is_empty();
@@ -358,13 +441,20 @@ impl PlaybackRuntime {
     /// 一轮排空：`SetVolume` 按 latest-wins 合并成一条，其余命令保持原顺序。
     /// 音量先于本轮其他命令 flush，保证播放 / 切歌 / seek 的顺序语义不变。
     async fn handle_commands(
-        &self,
+        &mut self,
         controller: &mut PlayerController,
-        commands: Vec<PlayerControllerCommand>,
+        commands: Vec<PlaybackCommand>,
         cx: &mut AsyncApp,
     ) {
         for command in coalesce_volume_commands(commands) {
-            self.handle_command(controller, command, cx).await;
+            match command {
+                PlaybackCommand::Player(command) => {
+                    self.handle_command(controller, command, cx).await;
+                }
+                PlaybackCommand::Heartbeat { playlist_id } => {
+                    self.heartbeat.set(playlist_id);
+                }
+            }
         }
     }
 
@@ -384,7 +474,11 @@ impl PlaybackRuntime {
         if let Err(error) = controller.poll_load() {
             self.report_error(error, cx);
         }
-        self.drain_events(mpris, cx).await;
+        self.drain_events(controller, mpris, cx).await;
+        if self.process_heartbeat_results(controller, cx).await {
+            // 续拉成功会追加队列并前进到下一首；这些事件仍需经过同一发布路径。
+            self.drain_events(controller, mpris, cx).await;
+        }
         if let Some(bridge) = mpris {
             self.flush_mpris_volume(bridge).await;
         }
@@ -505,12 +599,25 @@ impl PlaybackRuntime {
         );
     }
 
-    async fn drain_events(&mut self, mpris: Option<&MprisBridge>, cx: &mut AsyncApp) {
+    async fn drain_events(
+        &mut self,
+        controller: &PlayerController,
+        mpris: Option<&MprisBridge>,
+        cx: &mut AsyncApp,
+    ) {
         let mut batch = Vec::new();
         while let Ok(event) = self.events.try_recv() {
             batch.push(event);
         }
         for event in coalesce_volume_events(batch) {
+            if matches!(
+                event,
+                PlayerControllerEvent::EndOfQueue {
+                    reason: EndOfQueueReason::Finished
+                }
+            ) {
+                self.start_heartbeat_request(controller);
+            }
             if let PlayerControllerEvent::VolumeChanged { volume } = event {
                 // 先让 UI 拿到最新值，再做可能阻塞的 D-Bus 发布。
                 publish(
@@ -611,6 +718,112 @@ impl PlaybackRuntime {
         )
     }
 
+    /// 自然播到队尾且心动开启、非循环、无在途请求时，后台续拉下一批推荐。
+    /// 网络请求放到 tokio worker，不阻塞播放循环的进度、命令与 MPRIS。
+    fn start_heartbeat_request(&mut self, controller: &PlayerController) {
+        if !self.heartbeat.enabled() || self.heartbeat.in_flight.is_some() {
+            return;
+        }
+        if self.mv_active.load(Ordering::Relaxed) {
+            return;
+        }
+        if controller.queue().repeat() != RepeatMode::None {
+            return;
+        }
+        let Some(seed_song_id) = controller.current_song() else {
+            return;
+        };
+        let Some(playlist_id) = self.heartbeat.playlist_id else {
+            return;
+        };
+        let request = self
+            .heartbeat
+            .begin(seed_song_id, controller.queue().snapshot());
+        let worker_request = request.clone();
+        let service = self.heartbeat_service.clone();
+        let tx = self.heartbeat_tx.clone();
+        let wakeup = Arc::clone(&self.heartbeat_wakeup);
+        tokio_scope::handle().spawn(async move {
+            let result = service
+                .heartbeat_songs(seed_song_id, playlist_id)
+                .await
+                .map(|songs| songs.iter().map(Song::id).collect());
+            let _ = tx.send(HeartbeatResult {
+                request: worker_request,
+                result,
+            });
+            wakeup.notify_one();
+        });
+    }
+
+    /// 处理后台续拉结果；返回是否需要再次发布控制器事件。
+    async fn process_heartbeat_results(
+        &mut self,
+        controller: &mut PlayerController,
+        cx: &mut AsyncApp,
+    ) -> bool {
+        let mut publishes_events = false;
+        while let Ok(outcome) = self.heartbeat_rx.try_recv() {
+            let matches_in_flight = self
+                .heartbeat
+                .in_flight
+                .as_ref()
+                .is_some_and(|current| current.request_id == outcome.request.request_id);
+            if !matches_in_flight {
+                continue;
+            }
+            self.heartbeat.in_flight = None;
+            let queue = controller.queue().snapshot();
+            if !heartbeat_result_applies(
+                self.heartbeat.enabled(),
+                self.heartbeat.generation,
+                controller.current_song(),
+                &queue,
+                controller.state(),
+                self.mv_active.load(Ordering::Relaxed),
+                &outcome.request,
+            ) {
+                // 结果返回前心动状态、循环模式、播放状态、当前歌曲或队列已变化：
+                // 静默丢弃，避免在 Stop / 重播 / MV 期间自动切歌。
+                continue;
+            }
+            match outcome.result {
+                Err(error) => {
+                    let kind = heartbeat_failure_kind(&error);
+                    let message = error.to_string();
+                    self.fail_heartbeat(kind, message);
+                }
+                Ok(ids) => {
+                    let new_ids = new_heartbeat_song_ids(ids, &queue.song_ids);
+                    if new_ids.is_empty() {
+                        self.fail_heartbeat(HeartbeatFailureKind::Empty, String::new());
+                        continue;
+                    }
+                    self.handle_command(
+                        controller,
+                        PlayerControllerCommand::Enqueue { song_ids: new_ids },
+                        cx,
+                    )
+                    .await;
+                    self.handle_command(controller, PlayerControllerCommand::Next, cx)
+                        .await;
+                    let song_ids = controller.queue().song_ids().to_vec();
+                    self.ui
+                        .send_event(ServiceCommand::HeartbeatQueue { song_ids });
+                    publishes_events = true;
+                }
+            }
+        }
+        publishes_events
+    }
+
+    /// 失败或无新歌：清空续拉状态并通知 UI 关闭心动模式。
+    fn fail_heartbeat(&mut self, kind: HeartbeatFailureKind, message: String) {
+        self.heartbeat.set(None);
+        self.ui
+            .send_event(ServiceCommand::HeartbeatFailed { kind, message });
+    }
+
     fn report_error(&self, error: ControllerError, cx: &mut AsyncApp) {
         let kind = error.failure_kind();
         publish(
@@ -625,6 +838,44 @@ impl PlaybackRuntime {
             },
             cx,
         );
+    }
+}
+
+/// 续拉结果返回时再次校验：心动开启且代际未变、仍停在队尾且未打开 MV、
+/// 循环仍为 None、当前歌曲与队列未变。
+fn heartbeat_result_applies(
+    enabled: bool,
+    generation: u64,
+    current_song: Option<u64>,
+    queue: &QueueSnapshot,
+    state: &PlaybackState,
+    mv_active: bool,
+    request: &HeartbeatInFlight,
+) -> bool {
+    enabled
+        && !mv_active
+        && matches!(state, PlaybackState::Ended)
+        && generation == request.generation
+        && current_song == Some(request.seed_song_id)
+        && queue.repeat == RepeatMode::None
+        && queue == &request.queue
+}
+
+/// 按返回顺序去重，并过滤掉当前队列已存在的歌曲 ID（含种子歌）。
+fn new_heartbeat_song_ids(recommended: Vec<u64>, existing: &[u64]) -> Vec<u64> {
+    let existing: HashSet<u64> = existing.iter().copied().collect();
+    let mut seen = HashSet::new();
+    recommended
+        .into_iter()
+        .filter(|id| !existing.contains(id) && seen.insert(*id))
+        .collect()
+}
+
+fn heartbeat_failure_kind(error: &ServiceError) -> HeartbeatFailureKind {
+    match error {
+        ServiceError::AuthRequired(_) => HeartbeatFailureKind::AuthRequired,
+        ServiceError::Api { code: 301, .. } => HeartbeatFailureKind::Api301,
+        _ => HeartbeatFailureKind::Other,
     }
 }
 
@@ -667,20 +918,22 @@ fn queue_event(event: &PlayerControllerEvent) -> bool {
 ///
 /// 鼠标拖动可能在一轮里排空几十条命令；逐条调用 GStreamer 和 MPRIS
 /// 会让主线程工作量随事件数线性增长。
-fn coalesce_volume_commands(
-    commands: Vec<PlayerControllerCommand>,
-) -> Vec<PlayerControllerCommand> {
+fn coalesce_volume_commands(commands: Vec<PlaybackCommand>) -> Vec<PlaybackCommand> {
     let mut latest_volume = None;
     let mut rest = Vec::with_capacity(commands.len());
     for command in commands {
         match command {
-            PlayerControllerCommand::SetVolume { volume } => latest_volume = Some(volume),
+            PlaybackCommand::Player(PlayerControllerCommand::SetVolume { volume }) => {
+                latest_volume = Some(volume);
+            }
             other => rest.push(other),
         }
     }
     let mut coalesced = Vec::with_capacity(rest.len() + usize::from(latest_volume.is_some()));
     if let Some(volume) = latest_volume {
-        coalesced.push(PlayerControllerCommand::SetVolume { volume });
+        coalesced.push(PlaybackCommand::Player(
+            PlayerControllerCommand::SetVolume { volume },
+        ));
     }
     coalesced.extend(rest);
     coalesced
@@ -1089,23 +1342,23 @@ mod tests {
     #[test]
     fn volume_commands_collapse_to_the_last_value_without_reordering() {
         let commands = vec![
-            PlayerControllerCommand::SetVolume { volume: 10 },
-            PlayerControllerCommand::Next,
-            PlayerControllerCommand::SetVolume { volume: 20 },
-            PlayerControllerCommand::SetVolume { volume: 30 },
-            PlayerControllerCommand::Seek {
+            PlaybackCommand::Player(PlayerControllerCommand::SetVolume { volume: 10 }),
+            PlaybackCommand::Player(PlayerControllerCommand::Next),
+            PlaybackCommand::Player(PlayerControllerCommand::SetVolume { volume: 20 }),
+            PlaybackCommand::Player(PlayerControllerCommand::SetVolume { volume: 30 }),
+            PlaybackCommand::Player(PlayerControllerCommand::Seek {
                 position: Duration::from_secs(5),
-            },
-            PlayerControllerCommand::SetVolume { volume: 40 },
+            }),
+            PlaybackCommand::Player(PlayerControllerCommand::SetVolume { volume: 40 }),
         ];
         assert_eq!(
             coalesce_volume_commands(commands),
             vec![
-                PlayerControllerCommand::SetVolume { volume: 40 },
-                PlayerControllerCommand::Next,
-                PlayerControllerCommand::Seek {
+                PlaybackCommand::Player(PlayerControllerCommand::SetVolume { volume: 40 }),
+                PlaybackCommand::Player(PlayerControllerCommand::Next),
+                PlaybackCommand::Player(PlayerControllerCommand::Seek {
                     position: Duration::from_secs(5),
-                },
+                }),
             ]
         );
     }
@@ -1113,10 +1366,128 @@ mod tests {
     #[test]
     fn no_volume_command_leaves_other_order_intact() {
         let commands = vec![
-            PlayerControllerCommand::Pause,
-            PlayerControllerCommand::Next,
+            PlaybackCommand::Player(PlayerControllerCommand::Pause),
+            PlaybackCommand::Heartbeat {
+                playlist_id: Some(42),
+            },
+            PlaybackCommand::Player(PlayerControllerCommand::Next),
         ];
         assert_eq!(coalesce_volume_commands(commands.clone()), commands);
+    }
+
+    #[test]
+    fn heartbeat_filter_keeps_order_dedups_and_excludes_existing() {
+        assert_eq!(
+            new_heartbeat_song_ids(vec![3, 3, 4, 1, 5, 4, 2], &[1, 2]),
+            vec![3, 4, 5]
+        );
+        assert!(new_heartbeat_song_ids(vec![1, 2], &[1, 2]).is_empty());
+        assert!(new_heartbeat_song_ids(Vec::new(), &[1, 2]).is_empty());
+    }
+
+    #[test]
+    fn heartbeat_result_is_dropped_when_session_state_changed() {
+        let queue = QueueSnapshot {
+            song_ids: vec![1, 2],
+            play_order: vec![1, 2],
+            current_song: Some(2),
+            repeat: RepeatMode::None,
+            shuffle: false,
+        };
+        let mut extension = HeartbeatExtension::default();
+        extension.set(Some(42));
+        let request = extension.begin(2, queue.clone());
+
+        assert!(heartbeat_result_applies(
+            extension.enabled(),
+            extension.generation,
+            Some(2),
+            &queue,
+            &PlaybackState::Ended,
+            false,
+            &request,
+        ));
+
+        // 播放状态、MV 开关、当前歌曲、循环模式、代际或队列任一项变化都必须丢弃结果。
+        assert!(!heartbeat_result_applies(
+            true,
+            extension.generation,
+            Some(2),
+            &queue,
+            &PlaybackState::Idle,
+            false,
+            &request,
+        ));
+        assert!(!heartbeat_result_applies(
+            true,
+            extension.generation,
+            Some(2),
+            &queue,
+            &PlaybackState::Playing,
+            false,
+            &request,
+        ));
+        assert!(!heartbeat_result_applies(
+            true,
+            extension.generation,
+            Some(2),
+            &queue,
+            &PlaybackState::Ended,
+            true,
+            &request,
+        ));
+        assert!(!heartbeat_result_applies(
+            true,
+            extension.generation,
+            Some(1),
+            &queue,
+            &PlaybackState::Ended,
+            false,
+            &request,
+        ));
+        let mut looping = queue.clone();
+        looping.repeat = RepeatMode::All;
+        assert!(!heartbeat_result_applies(
+            true,
+            extension.generation,
+            Some(2),
+            &looping,
+            &PlaybackState::Ended,
+            false,
+            &request,
+        ));
+        assert!(!heartbeat_result_applies(
+            true,
+            extension.generation.wrapping_add(1),
+            Some(2),
+            &queue,
+            &PlaybackState::Ended,
+            false,
+            &request,
+        ));
+        let mut appended = queue.clone();
+        appended.song_ids.push(3);
+        appended.play_order.push(3);
+        assert!(!heartbeat_result_applies(
+            true,
+            extension.generation,
+            Some(2),
+            &appended,
+            &PlaybackState::Ended,
+            false,
+            &request,
+        ));
+        extension.set(None);
+        assert!(!heartbeat_result_applies(
+            extension.enabled(),
+            extension.generation,
+            Some(2),
+            &queue,
+            &PlaybackState::Ended,
+            false,
+            &request,
+        ));
+        assert!(extension.in_flight.is_none());
     }
 
     #[test]

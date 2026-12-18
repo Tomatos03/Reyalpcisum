@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::App;
-use reyalpcisum_core::player::controller::{PlayerControllerCommand, PlayerControllerEvent};
+use reyalpcisum_core::player::controller::PlayerControllerEvent;
 use reyalpcisum_core::service::cookie::CookieStore;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -18,6 +18,7 @@ use tokio::time::timeout;
 use super::ipc::{self, PROTOCOL_VERSION};
 use super::protocol::service_ui::{PlayerStateIpc, ProgressIpc, ServiceCommand, UiCommand};
 use crate::host::AppHost;
+use crate::playback::PlaybackCommand;
 use crate::runtime;
 use crate::state::PlayerSnapshot;
 use crate::update::{self, UpdateStatus};
@@ -232,9 +233,6 @@ fn spawn_control_task(
     let task = cx.spawn(async move |cx| {
         while let Some(command) = runtime::scope(control_rx.recv()).await {
             match command {
-                UiCommand::Player(command) => {
-                    let _ = host.commands.send(command);
-                }
                 UiCommand::SetOsdEnabled(enabled) => {
                     let _ = cx.update(|cx| host.set_desktop_lyrics(cx, enabled));
                 }
@@ -282,7 +280,13 @@ fn spawn_control_task(
                         },
                     );
                 }
-                UiCommand::SyncSession => sync_session(&host),
+                UiCommand::SyncSession => {
+                    sync_session(&host);
+                    // 换号/登录/登出：清空服务端心动续拉状态，避免旧歌单跨账号续拉。
+                    let _ = host
+                        .commands
+                        .send(PlaybackCommand::Heartbeat { playlist_id: None });
+                }
                 UiCommand::CheckUpdate => {
                     // 网络请求在 tokio worker 上完成，结果仍回到 service 的
                     // supervisor；UI 只等 IPC 事件，不被请求阻塞。
@@ -296,7 +300,10 @@ fn spawn_control_task(
                     let _ = cx.update(|cx| host.quit(cx));
                     break;
                 }
-                UiCommand::VersionCheck { .. }
+                // Player 与 SetHeartbeat 由 ui_session 直接送入播放循环，与命令保持同一顺序。
+                UiCommand::Player(_)
+                | UiCommand::SetHeartbeat { .. }
+                | UiCommand::VersionCheck { .. }
                 | UiCommand::Ready
                 | UiCommand::Activated { .. }
                 | UiCommand::Detach => {}
@@ -582,7 +589,7 @@ impl UiSupervisor {
         }
     }
 
-    fn send_event(&self, event: ServiceCommand) -> bool {
+    pub(crate) fn send_event(&self, event: ServiceCommand) -> bool {
         let Ok(events) = self.inner.events.lock() else {
             return false;
         };
@@ -786,12 +793,14 @@ impl UiSupervisor {
         id
     }
 
-    fn detach(&self, id: u64) {
+    fn detach(&self, id: u64) -> bool {
         if let Ok(mut events) = self.inner.events.lock() {
             if events.as_ref().is_some_and(|conn| conn.id == id) {
                 *events = None;
+                return true;
             }
         }
+        false
     }
 
     /// UI 已创建窗口；把等待中的显示请求再留出激活确认时间。
@@ -914,7 +923,7 @@ async fn run(
     mut listener: UnixListener,
     path: PathBuf,
     mut bound: ipc::SocketId,
-    host_commands: mpsc::UnboundedSender<PlayerControllerCommand>,
+    host_commands: mpsc::UnboundedSender<PlaybackCommand>,
     control_tx: mpsc::UnboundedSender<UiCommand>,
     player_tx: watch::Sender<PlayerStateIpc>,
     progress_tx: watch::Sender<ProgressIpc>,
@@ -992,7 +1001,7 @@ fn rebind_socket(listener: &mut UnixListener, path: &Path, bound: &mut ipc::Sock
 
 async fn handle_ui(
     mut stream: UnixStream,
-    host_commands: mpsc::UnboundedSender<PlayerControllerCommand>,
+    host_commands: mpsc::UnboundedSender<PlaybackCommand>,
     control_tx: mpsc::UnboundedSender<UiCommand>,
     player_tx: watch::Sender<PlayerStateIpc>,
     progress_tx: watch::Sender<ProgressIpc>,
@@ -1016,6 +1025,7 @@ async fn handle_ui(
 
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let connection = ui.attach(event_tx);
+    let cleanup_commands = host_commands.clone();
 
     let result = ui_session(
         stream,
@@ -1032,15 +1042,20 @@ async fn handle_ui(
     .await;
 
     // 任何退出路径（含写错误与 EOF）都要清理连接与 MV 门禁。
-    ui.detach(connection);
+    let detached_current = ui.detach(connection);
     let _ = control_tx.send(UiCommand::SetMvActive(false));
+    if detached_current {
+        // UI 进程退出/关闭到托盘后，心动续拉会话随之结束；
+        // 否则重新拉起的 UI 显示心动关闭，而 service 仍在后台续拉。
+        let _ = cleanup_commands.send(PlaybackCommand::Heartbeat { playlist_id: None });
+    }
     result
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn ui_session(
     stream: UnixStream,
-    host_commands: mpsc::UnboundedSender<PlayerControllerCommand>,
+    host_commands: mpsc::UnboundedSender<PlaybackCommand>,
     control_tx: mpsc::UnboundedSender<UiCommand>,
     player_tx: watch::Sender<PlayerStateIpc>,
     progress_tx: watch::Sender<ProgressIpc>,
@@ -1088,7 +1103,18 @@ async fn ui_session(
                     Some(UiCommand::Ready) => ui.ready(connection),
                     Some(UiCommand::Activated { seq }) => ui.activated(connection, seq),
                     Some(UiCommand::Player(command)) => {
-                        if host_commands.send(command).is_err() {
+                        if host_commands
+                            .send(PlaybackCommand::Player(command))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Some(UiCommand::SetHeartbeat { playlist_id }) => {
+                        if host_commands
+                            .send(PlaybackCommand::Heartbeat { playlist_id })
+                            .is_err()
+                        {
                             break;
                         }
                     }

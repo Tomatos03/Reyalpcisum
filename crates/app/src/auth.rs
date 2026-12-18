@@ -145,6 +145,7 @@ impl AppShell {
         self.pending_scroll_restore = None;
         // 红心歌单与心动队列属于上一账号/上一会话。
         self.heartbeat.reset();
+        self.host.set_heartbeat(None);
         self.home.user_state = crate::state::HomeLoadState::Loading;
         self.auth.session_refreshable = refreshable;
         self.auth.auth_state = AuthState::SignedIn;

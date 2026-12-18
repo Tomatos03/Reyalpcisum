@@ -22,7 +22,7 @@ See `docs/architecture.md` for detailed design, rationale, and known limits; see
 ## IPC
 
 - Socket: `$XDG_RUNTIME_DIR/reyalpcisum/ui.sock`.
-- Protocol version 5, max frame size 8 MiB; MV uses NDJSON + shared memory (3 × 1080p slots; frames are dropped when no slot is free).
+- Protocol version 6, max frame size 8 MiB; MV uses NDJSON + shared memory (3 × 1080p slots; frames are dropped when no slot is free).
 - Socket directory permissions `0700`, socket file permissions `0600`.
 - Update checks are initiated by the service; the UI only displays the result and opens the Release page.
 

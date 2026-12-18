@@ -24,6 +24,8 @@ use gpui::{
 };
 use reyalpcisum_core::library::model::{Lyric, LyricLine};
 use reyalpcisum_core::player::controller::PlayerControllerCommand;
+
+use crate::playback::PlaybackCommand;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::host::ActiveView;
@@ -250,7 +252,7 @@ pub(super) struct ImmersiveLyricsView {
     /// 缓存子视图不会因“读取的普通 Entity” notify 而失效，必须显式观察。
     _progress_subscription: Subscription,
     _shared_subscription: Subscription,
-    commands: UnboundedSender<PlayerControllerCommand>,
+    commands: UnboundedSender<PlaybackCommand>,
     scroll: VirtualListScrollHandle,
     /// 与主内容区共享同一个轻量补间状态，不拥有独立副本。
     smooth_scroll: Entity<SmoothScroll>,
@@ -267,7 +269,7 @@ impl ImmersiveLyricsView {
         shared: Entity<SharedState>,
         progress: Entity<ProgressState>,
         smooth_scroll: Entity<SmoothScroll>,
-        commands: UnboundedSender<PlayerControllerCommand>,
+        commands: UnboundedSender<PlaybackCommand>,
     ) -> Self {
         let progress_subscription = cx.observe(&progress, |_, _, cx| cx.notify());
         let shared_subscription = cx.observe(&shared, |_, _, cx| cx.notify());
@@ -550,9 +552,9 @@ impl gpui::Render for ImmersiveLyricsView {
                                             cx.stop_propagation()
                                         })
                                         .on_click(move |_, _, _| {
-                                            let _ = commands.send(PlayerControllerCommand::Seek {
-                                                position: seek,
-                                            });
+                                            let _ = commands.send(PlaybackCommand::Player(
+                                                PlayerControllerCommand::Seek { position: seek },
+                                            ));
                                         })
                                         .child(text_element),
                                 ),

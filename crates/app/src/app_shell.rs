@@ -26,12 +26,12 @@ use gpui::component::slider::{SliderEvent, SliderState};
 use gpui::component::{ActiveTheme, Icon, IndexPath};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, ease_out_quint, point, size, Animation, AnimationExt as _, AnyElement, App, AppContext as _,
-    Bounds, Context, CursorStyle, Decorations, ElementId, Entity, FocusHandle, Focusable as _,
-    FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    Render, ResizeEdge, Rgba, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, Tiling, Window, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowDecorations, WindowOptions,
+    div, ease_out_quint, point, size, Animation, AnimationExt as _, AnyElement, App,
+    AppContext as _, Bounds, Context, CursorStyle, Decorations, ElementId, Entity, FocusHandle,
+    Focusable as _, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Render, ResizeEdge, Rgba, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Tiling, Window,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions,
 };
 use reyalpcisum_core::library::model::{PlaylistMeta, Song};
 
@@ -56,11 +56,12 @@ use self::image_cache::BoundedImageCache;
 use self::presentation::SongRowCache;
 use gpui::px;
 
+use crate::detail_cache;
 use crate::load::{
     near_bottom, offload_request, should_auto_load, LOAD_MORE_THRESHOLD, LOAD_MORE_THROTTLE,
 };
-use crate::detail_cache;
 use crate::navigation::Router;
+use crate::process::protocol::service_ui::HeartbeatFailureKind;
 use close_action::CloseAction;
 use host::AppHost;
 use settings_store::{theme_index, DesktopLyricsStartup, StoredSettings};
@@ -824,11 +825,9 @@ impl AppShell {
 
         // 控制器在播放任务里创建。这里只把保存的设备值排入命令队列；引擎先记录，
         // 首次 Load 时才枚举设备，避免启动阶段扫描 GStreamer device monitor。
-        let _ = host
-            .commands
-            .send(PlayerControllerCommand::SetOutputDevice {
-                device: (!output_device.is_empty()).then(|| output_device.clone()),
-            });
+        host.send_command(PlayerControllerCommand::SetOutputDevice {
+            device: (!output_device.is_empty()).then(|| output_device.clone()),
+        });
 
         let mut view = Self {
             query,
@@ -1280,10 +1279,8 @@ impl AppShell {
                     this.save_settings();
                     this.mv_player
                         .update(cx, |view, _| view.set_output_device(device.clone()));
-                    let _ = this
-                        .host
-                        .commands
-                        .send(PlayerControllerCommand::SetOutputDevice { device });
+                    this.host
+                        .send_command(PlayerControllerCommand::SetOutputDevice { device });
                     cx.notify();
                 }
             },
@@ -1405,7 +1402,7 @@ impl AppShell {
             });
         }
         // MV 与音乐不能同时出声；音乐保持停止，关闭 MV 后也不自动恢复。
-        let _ = self.host.commands.send(PlayerControllerCommand::Stop);
+        self.host.send_command(PlayerControllerCommand::Stop);
         self.host.set_mv_active(true);
         self.mv_open = true;
         self.mv_player
@@ -1835,13 +1832,11 @@ impl AppShell {
                             }
                             FollowTarget::User(uid) => {
                                 this.detail_cache.invalidate_user_relationship(uid);
-                                if let Some(viewer) =
-                                    this.home.user.as_ref().map(|user| user.uid)
-                                {
+                                if let Some(viewer) = this.home.user.as_ref().map(|user| user.uid) {
                                     if viewer != uid {
-                                        this.invalidate_detail_cache(detail_cache::DetailKey::User(
-                                            viewer,
-                                        ));
+                                        this.invalidate_detail_cache(
+                                            detail_cache::DetailKey::User(viewer),
+                                        );
                                     }
                                 }
                             }
@@ -2196,11 +2191,7 @@ impl AppShell {
     /// 喜欢列表「随机播放」：从完整喜欢 ID 列表取起点，整份列表洗牌入队。
     pub(crate) fn play_liked_shuffled(&mut self, cx: &mut Context<Self>) {
         let ids = if self.liked.song_ids.is_empty() {
-            self.liked
-                .songs
-                .iter()
-                .map(Song::id)
-                .collect::<Vec<u64>>()
+            self.liked.songs.iter().map(Song::id).collect::<Vec<u64>>()
         } else {
             self.liked.song_ids.clone()
         };
@@ -2541,16 +2532,19 @@ impl AppShell {
         }
 
         if !self.auth.auth_state.is_signed_in() {
+            self.host.set_heartbeat(None);
             self.show_preview_toast(t!("auth.sign_in_first").to_string(), cx);
             return;
         }
         let Some(uid) = self.home.user.as_ref().map(|user| user.uid) else {
+            self.host.set_heartbeat(None);
             self.show_preview_toast(t!("auth.sign_in_first").to_string(), cx);
             return;
         };
         let (song_id, saved_queue, was_shuffled) = {
             let player = self.shared.read(cx).player();
             let Some(song_id) = player.song_id() else {
+                self.host.set_heartbeat(None);
                 self.show_preview_toast(t!("immersive.no_song").to_string(), cx);
                 return;
             };
@@ -2610,6 +2604,7 @@ impl AppShell {
                 // 请求期间切歌或整条换队列：放弃本次结果，不覆盖用户的新选择。
                 if current_song != Some(song_id) || current_queue != saved_queue {
                     this.heartbeat.state = HeartbeatState::Off;
+                    this.host.set_heartbeat(None);
                     this.show_preview_toast(t!("player.heartbeat_interrupted").to_string(), cx);
                     cx.notify();
                     return;
@@ -2618,6 +2613,7 @@ impl AppShell {
                     Ok((playlist_id, songs)) => {
                         if songs.is_empty() {
                             this.heartbeat.state = HeartbeatState::Off;
+                            this.host.set_heartbeat(None);
                             this.show_preview_toast(t!("player.heartbeat_empty").to_string(), cx);
                             cx.notify();
                             return;
@@ -2639,10 +2635,13 @@ impl AppShell {
                                 enabled: true,
                             });
                         }
+                        // 续拉状态必须在 ReorderQueue 之后同步，service 才能看到新队列。
+                        this.host.set_heartbeat(Some(playlist_id));
                         this.show_preview_toast(t!("player.heartbeat_on").to_string(), cx);
                     }
                     Err(HeartbeatFailure::NoFavoritePlaylist) => {
                         this.heartbeat.state = HeartbeatState::Off;
+                        this.host.set_heartbeat(None);
                         this.show_preview_toast(
                             t!("player.heartbeat_no_favorite_playlist").to_string(),
                             cx,
@@ -2650,15 +2649,18 @@ impl AppShell {
                     }
                     Err(HeartbeatFailure::Service(ServiceError::AuthRequired(_))) => {
                         this.heartbeat.state = HeartbeatState::Off;
+                        this.host.set_heartbeat(None);
                         this.invalidate_session();
                         this.show_preview_toast(t!("auth.sign_in_first").to_string(), cx);
                     }
                     Err(HeartbeatFailure::Service(ServiceError::Api { code: 301, .. })) => {
                         this.heartbeat.state = HeartbeatState::Off;
+                        this.host.set_heartbeat(None);
                         this.show_preview_toast(t!("auth.sign_in_first").to_string(), cx);
                     }
                     Err(HeartbeatFailure::Service(error)) => {
                         this.heartbeat.state = HeartbeatState::Off;
+                        this.host.set_heartbeat(None);
                         eprintln!("Heartbeat mode failed: {error}");
                         this.show_preview_toast(
                             t!("player.heartbeat_failed", error = error).to_string(),
@@ -2671,6 +2673,51 @@ impl AppShell {
         });
     }
 
+    /// service 续拉成功：更新追踪队列，不改动 saved_queue 与开关状态。
+    pub(super) fn apply_heartbeat_queue(&mut self, song_ids: Vec<u64>, cx: &mut Context<Self>) {
+        if self.heartbeat.state != HeartbeatState::On {
+            return;
+        }
+        self.heartbeat.queue = Some(song_ids);
+        cx.notify();
+    }
+
+    /// service 续拉失败：关闭心动模式，复用既有提示与鉴权失效逻辑。
+    pub(super) fn apply_heartbeat_failed(
+        &mut self,
+        kind: HeartbeatFailureKind,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.heartbeat.state != HeartbeatState::On {
+            return;
+        }
+        self.heartbeat.revision = self.heartbeat.revision.wrapping_add(1);
+        self.heartbeat.state = HeartbeatState::Off;
+        self.heartbeat.saved_queue = None;
+        self.heartbeat.queue = None;
+        match kind {
+            HeartbeatFailureKind::Empty => {
+                self.show_preview_toast(t!("player.heartbeat_empty").to_string(), cx);
+            }
+            HeartbeatFailureKind::AuthRequired => {
+                self.invalidate_session();
+                self.show_preview_toast(t!("auth.sign_in_first").to_string(), cx);
+            }
+            HeartbeatFailureKind::Api301 => {
+                self.show_preview_toast(t!("auth.sign_in_first").to_string(), cx);
+            }
+            HeartbeatFailureKind::Other => {
+                eprintln!("Heartbeat extension failed: {message}");
+                self.show_preview_toast(
+                    t!("player.heartbeat_failed", error = message).to_string(),
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+    }
+
     /// 关闭心动模式：队列仍属于本次心动会话时恢复开启前的快照；
     /// 被其他播放操作整条替换过则放弃恢复，避免旧队列覆盖新队列。
     fn disable_heartbeat(&mut self, cx: &mut Context<Self>) {
@@ -2678,6 +2725,7 @@ impl AppShell {
         let saved = self.heartbeat.saved_queue.take();
         self.heartbeat.revision = self.heartbeat.revision.wrapping_add(1);
         self.heartbeat.state = HeartbeatState::Off;
+        self.host.set_heartbeat(None);
 
         let (current_song, current_queue, was_shuffled) = {
             let player = self.shared.read(cx).player();
@@ -2733,6 +2781,7 @@ impl AppShell {
         self.discover.reset();
         self.catalog.reset();
         self.heartbeat.reset();
+        self.host.set_heartbeat(None);
         // 退出账号后不再需要推荐结果，取消仍在飞行的请求。
         self.tasks.playlist_similar_task = Task::ready(());
         self.tasks.album_related_task = Task::ready(());
@@ -2866,9 +2915,7 @@ impl AppShell {
         self.scroll_restore_token = self.scroll_restore_token.wrapping_add(1);
         let token = self.scroll_restore_token;
         self.pending_scroll_restore = Some(PendingScrollRestore { y, token });
-        self.scroll
-            .content_scroll
-            .set_offset(point(px(0.0), px(y)));
+        self.scroll.content_scroll.set_offset(point(px(0.0), px(y)));
         self.smooth_scroll.update(cx, |smooth, _| {
             smooth.cancel_animation("app-content");
             smooth.anchor_page_scroll(px(y));
@@ -2907,16 +2954,14 @@ impl AppShell {
                     self.album_detail.reset();
                     return;
                 }
-                let similar_state =
-                    Self::settled_state(std::mem::replace(
-                        &mut self.playlist_detail.similar_state,
-                        HomeLoadState::Idle,
-                    ));
-                let album_similar_state =
-                    Self::settled_state(std::mem::replace(
-                        &mut self.album_detail.similar_state,
-                        HomeLoadState::Idle,
-                    ));
+                let similar_state = Self::settled_state(std::mem::replace(
+                    &mut self.playlist_detail.similar_state,
+                    HomeLoadState::Idle,
+                ));
+                let album_similar_state = Self::settled_state(std::mem::replace(
+                    &mut self.album_detail.similar_state,
+                    HomeLoadState::Idle,
+                ));
                 let snapshot = detail_cache::CollectionSnapshot {
                     meta: std::mem::take(&mut self.playlist_detail.meta),
                     album_meta: std::mem::take(&mut self.album_detail.meta),
@@ -4819,7 +4864,7 @@ impl AppShell {
     }
 
     pub(crate) fn send_command(&self, command: PlayerControllerCommand) {
-        let _ = self.host.commands.send(command);
+        self.host.send_command(command);
     }
 
     /// 不在 UI 侧判断该发 Pause 还是 Resume；交给控制器按权威状态决定。
@@ -5146,9 +5191,7 @@ impl Render for AppShell {
                     if !y.is_finite() {
                         return;
                     }
-                    this.scroll
-                        .content_scroll
-                        .set_offset(point(px(0.0), px(y)));
+                    this.scroll.content_scroll.set_offset(point(px(0.0), px(y)));
                     this.smooth_scroll.update(cx, |smooth, _| {
                         smooth.cancel_animation("app-content");
                         smooth.anchor_page_scroll(px(y));
