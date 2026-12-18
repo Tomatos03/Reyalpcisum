@@ -37,6 +37,16 @@ use crate::state::HomeLoadState;
 use crate::component::*;
 use gpui::px;
 
+/// 曲风接口返回中文名，展示时按当前语言本地化；未知值回退原文。
+fn localized_style_name(raw: &str) -> String {
+    let key = format!("discover.styles.{raw}");
+    let locale = rust_i18n::locale();
+    let locale: &str = &locale;
+    crate::_rust_i18n_try_translate(locale, key.as_str())
+        .map(|text| text.into_owned())
+        .unwrap_or_else(|| raw.to_string())
+}
+
 /// Discover 网格末尾到下一区块标题之间的留白（逻辑像素）。
 const DISCOVER_GRID_SECTION_GAP: f32 = 14.0;
 
@@ -134,7 +144,7 @@ impl AppShell {
             .shadow(false);
         let label = match &self.discover.tab {
             DiscoverTab::Daily => t!("discover.all").to_string(),
-            DiscoverTab::Style { name, .. } => name.clone(),
+            DiscoverTab::Style { name, .. } => localized_style_name(name),
         };
 
         let view = cx.entity();
@@ -178,16 +188,20 @@ impl AppShell {
                         tag_id,
                         name: name.clone(),
                     };
-                    menu = menu.item(PopupMenuItem::new(name).checked(active).on_click({
-                        let view = view.clone();
-                        move |_, _, cx| {
-                            let next = next.clone();
-                            view.update(cx, move |this, cx| {
-                                this.select_discover_tab(next, cx);
-                                cx.notify();
-                            });
-                        }
-                    }));
+                    menu = menu.item(
+                        PopupMenuItem::new(localized_style_name(&name))
+                            .checked(active)
+                            .on_click({
+                                let view = view.clone();
+                                move |_, _, cx| {
+                                    let next = next.clone();
+                                    view.update(cx, move |this, cx| {
+                                        this.select_discover_tab(next, cx);
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                    );
                 }
                 menu
             })
@@ -224,7 +238,7 @@ impl AppShell {
                 )
             }
             DiscoverTab::Style { name, .. } => (
-                t!("discover.hero_tag_style", name = name).to_string(),
+                t!("discover.hero_tag_style", name = localized_style_name(name)).to_string(),
                 name.clone(),
                 t!("discover.hero_desc_style").to_string(),
             ),

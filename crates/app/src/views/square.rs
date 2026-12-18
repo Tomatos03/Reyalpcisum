@@ -21,6 +21,16 @@ use reyalpcisum_core::service::music::ServiceError;
 
 use crate::component::*;
 
+/// 接口返回的分类与标签是中文原始值，展示时按当前语言本地化；未知值回退原文。
+fn localized_square_name(raw: &str) -> String {
+    let key = format!("square.names.{raw}");
+    let locale = rust_i18n::locale();
+    let locale: &str = &locale;
+    crate::_rust_i18n_try_translate(locale, key.as_str())
+        .map(|text| text.into_owned())
+        .unwrap_or_else(|| raw.to_string())
+}
+
 impl AppShell {
     pub(super) fn render_square_page(
         &self,
@@ -67,7 +77,7 @@ impl AppShell {
             let id = ElementId::Name(format!("square-category-{name}").into());
             let click_name = name.clone();
             primary = primary.child(
-                PillButton::new(id, name)
+                PillButton::new(id, localized_square_name(&name))
                     .active(active)
                     .padding_x(12.0)
                     .text_size(11.0)
@@ -89,7 +99,7 @@ impl AppShell {
                     let id = ElementId::Name(format!("square-tag-{tag}").into());
                     let click_tag = tag.clone();
                     row = row.child(
-                        PillButton::new(id, tag.clone())
+                        PillButton::new(id, localized_square_name(tag))
                             .active(active)
                             .padding_x(10.0)
                             .text_size(10.0)
@@ -350,5 +360,27 @@ impl AppShell {
                 cx.notify();
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::localized_square_name;
+
+    #[test]
+    fn square_names_follow_locale_and_fall_back_to_raw() {
+        let _guard = crate::i18n::locale_test_lock();
+        let previous = rust_i18n::locale().to_string();
+
+        rust_i18n::set_locale("en");
+        assert_eq!(localized_square_name("语种"), "Language");
+        assert_eq!(localized_square_name("华语"), "Chinese");
+        assert_eq!(localized_square_name("R&B/Soul"), "R&B/Soul");
+        assert_eq!(localized_square_name("未知标签"), "未知标签");
+
+        rust_i18n::set_locale("zh-CN");
+        assert_eq!(localized_square_name("华语"), "华语");
+
+        rust_i18n::set_locale(&previous);
     }
 }

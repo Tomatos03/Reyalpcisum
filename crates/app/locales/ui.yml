@@ -725,6 +725,90 @@ discover.tags_note:
 discover.all:
   en: All
   zh-CN: 全部
+"discover.styles.流行":
+  en: "Pop"
+  zh-CN: "流行"
+"discover.styles.嘻哈说唱":
+  en: "Hip-Hop/Rap"
+  zh-CN: "嘻哈说唱"
+"discover.styles.电子":
+  en: "Electronic"
+  zh-CN: "电子"
+"discover.styles.R&B":
+  en: "R&B"
+  zh-CN: "R&B"
+"discover.styles.国风":
+  en: "Chinese Style"
+  zh-CN: "国风"
+"discover.styles.儿童":
+  en: "Children"
+  zh-CN: "儿童"
+"discover.styles.摇滚":
+  en: "Rock"
+  zh-CN: "摇滚"
+"discover.styles.民谣":
+  en: "Folk"
+  zh-CN: "民谣"
+"discover.styles.慢摇DJ":
+  en: "Manyao DJ"
+  zh-CN: "慢摇DJ"
+"discover.styles.原声带":
+  en: "Soundtracks"
+  zh-CN: "原声带"
+"discover.styles.中国传统特色":
+  en: "Chinese Traditional"
+  zh-CN: "中国传统特色"
+"discover.styles.古典":
+  en: "Classical"
+  zh-CN: "古典"
+"discover.styles.爵士":
+  en: "Jazz"
+  zh-CN: "爵士"
+"discover.styles.二次元":
+  en: "ACG"
+  zh-CN: "二次元"
+"discover.styles.轻音乐":
+  en: "Easy Listening"
+  zh-CN: "轻音乐"
+"discover.styles.世界乐器体裁":
+  en: "World Instruments"
+  zh-CN: "世界乐器体裁"
+"discover.styles.纯演奏音乐":
+  en: "Instrumental Music"
+  zh-CN: "纯演奏音乐"
+"discover.styles.乡村":
+  en: "Country"
+  zh-CN: "乡村"
+"discover.styles.新世纪":
+  en: "New Age"
+  zh-CN: "新世纪"
+"discover.styles.朋克":
+  en: "Punk"
+  zh-CN: "朋克"
+"discover.styles.金属":
+  en: "Metal"
+  zh-CN: "金属"
+"discover.styles.蓝调":
+  en: "Blues"
+  zh-CN: "蓝调"
+"discover.styles.另类/独立":
+  en: "Alternative/Indie"
+  zh-CN: "另类/独立"
+"discover.styles.放克":
+  en: "Funk"
+  zh-CN: "放克"
+"discover.styles.雷鬼":
+  en: "Reggae"
+  zh-CN: "雷鬼"
+"discover.styles.拉丁音乐":
+  en: "Latin"
+  zh-CN: "拉丁音乐"
+"discover.styles.世界音乐":
+  en: "World Music"
+  zh-CN: "世界音乐"
+"discover.styles.实验":
+  en: "Experimental"
+  zh-CN: "实验"
 
 discover.no_playlists:
   en: No playlists to show
@@ -755,6 +839,216 @@ square.select_tag_title:
 square.select_tag_hint:
   en: Select a subcategory to browse playlists.
   zh-CN: 选择二级分类后查看歌单。
+"square.names.语种":
+  en: "Language"
+  zh-CN: "语种"
+"square.names.风格":
+  en: "Style"
+  zh-CN: "风格"
+"square.names.场景":
+  en: "Scene"
+  zh-CN: "场景"
+"square.names.情感":
+  en: "Mood"
+  zh-CN: "情感"
+"square.names.主题":
+  en: "Theme"
+  zh-CN: "主题"
+"square.names.华语":
+  en: "Chinese"
+  zh-CN: "华语"
+"square.names.欧美":
+  en: "Western"
+  zh-CN: "欧美"
+"square.names.日语":
+  en: "Japanese"
+  zh-CN: "日语"
+"square.names.韩语":
+  en: "Korean"
+  zh-CN: "韩语"
+"square.names.粤语":
+  en: "Cantonese"
+  zh-CN: "粤语"
+"square.names.流行":
+  en: "Pop"
+  zh-CN: "流行"
+"square.names.摇滚":
+  en: "Rock"
+  zh-CN: "摇滚"
+"square.names.民谣":
+  en: "Folk"
+  zh-CN: "民谣"
+"square.names.电子":
+  en: "Electronic"
+  zh-CN: "电子"
+"square.names.舞曲":
+  en: "Dance"
+  zh-CN: "舞曲"
+"square.names.说唱":
+  en: "Hip-Hop"
+  zh-CN: "说唱"
+"square.names.轻音乐":
+  en: "Easy Listening"
+  zh-CN: "轻音乐"
+"square.names.爵士":
+  en: "Jazz"
+  zh-CN: "爵士"
+"square.names.乡村":
+  en: "Country"
+  zh-CN: "乡村"
+"square.names.古典":
+  en: "Classical"
+  zh-CN: "古典"
+"square.names.民族":
+  en: "Ethnic"
+  zh-CN: "民族"
+"square.names.英伦":
+  en: "Britpop"
+  zh-CN: "英伦"
+"square.names.金属":
+  en: "Metal"
+  zh-CN: "金属"
+"square.names.朋克":
+  en: "Punk"
+  zh-CN: "朋克"
+"square.names.蓝调":
+  en: "Blues"
+  zh-CN: "蓝调"
+"square.names.雷鬼":
+  en: "Reggae"
+  zh-CN: "雷鬼"
+"square.names.世界音乐":
+  en: "World Music"
+  zh-CN: "世界音乐"
+"square.names.拉丁":
+  en: "Latin"
+  zh-CN: "拉丁"
+"square.names.古风":
+  en: "Traditional"
+  zh-CN: "古风"
+"square.names.后摇":
+  en: "Post-Rock"
+  zh-CN: "后摇"
+"square.names.清晨":
+  en: "Morning"
+  zh-CN: "清晨"
+"square.names.夜晚":
+  en: "Night"
+  zh-CN: "夜晚"
+"square.names.学习":
+  en: "Study"
+  zh-CN: "学习"
+"square.names.工作":
+  en: "Work"
+  zh-CN: "工作"
+"square.names.午休":
+  en: "Lunch Break"
+  zh-CN: "午休"
+"square.names.下午茶":
+  en: "Afternoon Tea"
+  zh-CN: "下午茶"
+"square.names.地铁":
+  en: "Subway"
+  zh-CN: "地铁"
+"square.names.驾车":
+  en: "Driving"
+  zh-CN: "驾车"
+"square.names.运动":
+  en: "Workout"
+  zh-CN: "运动"
+"square.names.旅行":
+  en: "Travel"
+  zh-CN: "旅行"
+"square.names.散步":
+  en: "Walking"
+  zh-CN: "散步"
+"square.names.酒吧":
+  en: "Bar"
+  zh-CN: "酒吧"
+"square.names.怀旧":
+  en: "Nostalgic"
+  zh-CN: "怀旧"
+"square.names.清新":
+  en: "Fresh"
+  zh-CN: "清新"
+"square.names.浪漫":
+  en: "Romantic"
+  zh-CN: "浪漫"
+"square.names.伤感":
+  en: "Melancholic"
+  zh-CN: "伤感"
+"square.names.治愈":
+  en: "Healing"
+  zh-CN: "治愈"
+"square.names.放松":
+  en: "Relaxing"
+  zh-CN: "放松"
+"square.names.孤独":
+  en: "Lonely"
+  zh-CN: "孤独"
+"square.names.感动":
+  en: "Touching"
+  zh-CN: "感动"
+"square.names.兴奋":
+  en: "Excited"
+  zh-CN: "兴奋"
+"square.names.快乐":
+  en: "Happy"
+  zh-CN: "快乐"
+"square.names.安静":
+  en: "Quiet"
+  zh-CN: "安静"
+"square.names.思念":
+  en: "Longing"
+  zh-CN: "思念"
+"square.names.综艺":
+  en: "Variety Shows"
+  zh-CN: "综艺"
+"square.names.影视原声":
+  en: "Soundtracks"
+  zh-CN: "影视原声"
+"square.names.儿童":
+  en: "Kids"
+  zh-CN: "儿童"
+"square.names.校园":
+  en: "Campus"
+  zh-CN: "校园"
+"square.names.游戏":
+  en: "Gaming"
+  zh-CN: "游戏"
+"square.names.70后":
+  en: "1970s"
+  zh-CN: "70后"
+"square.names.80后":
+  en: "1980s"
+  zh-CN: "80后"
+"square.names.90后":
+  en: "1990s"
+  zh-CN: "90后"
+"square.names.网络歌曲":
+  en: "Internet Songs"
+  zh-CN: "网络歌曲"
+"square.names.经典":
+  en: "Classics"
+  zh-CN: "经典"
+"square.names.翻唱":
+  en: "Covers"
+  zh-CN: "翻唱"
+"square.names.吉他":
+  en: "Guitar"
+  zh-CN: "吉他"
+"square.names.钢琴":
+  en: "Piano"
+  zh-CN: "钢琴"
+"square.names.器乐":
+  en: "Instrumental"
+  zh-CN: "器乐"
+"square.names.榜单":
+  en: "Charts"
+  zh-CN: "榜单"
+"square.names.00后":
+  en: "2000s"
+  zh-CN: "00后"
 square.no_playlists:
   en: No playlists to show
   zh-CN: 暂无歌单
