@@ -52,7 +52,7 @@ flowchart TB
 - 选择“关闭到托盘”时 UI 进程直接退出，Mesa/LLVM、wgpu、字体映射与全部 GUI 堆由内核回收；托盘再次显示窗口时由 service 重新拉起。
 - 通过 `--settings`、`--token` 等内部参数响应托盘菜单。
 
-IPC 协议版本为 6，单帧上限 8 MiB。socket 目录权限 `0700`、socket 文件权限 `0600`，仅同一用户可连接。
+IPC 协议版本为 7，单帧上限 8 MiB。socket 目录权限 `0700`、socket 文件权限 `0600`，仅同一用户可连接。
 
 ### mv-helper
 
@@ -85,6 +85,7 @@ IPC 协议版本为 6，单帧上限 8 MiB。socket 目录权限 `0700`、socket
 ## 播放与登录流程
 
 - UI 与 service 都直接访问网易云：UI 持有 `MusicService` 负责登录、浏览与搜索，并用自带 HTTP 客户端取封面；service 持有另一个 `MusicService` 负责播放地址与歌词。cookie 由 UI 写入 `cookie.txt`，登录/登出/刷新后经 `UiCommand::SyncSession` 通知 service 重新加载会话。
+- 通过封面卡启动的当前合集身份（`CollectionKind` + id）只在 service 内存中保存，并随 `PlayerStateIpc` 的首帧快照与状态更新同步到 UI；它不写入磁盘，其他播放入口、整条队列替换或清空时会同步清除。UI 仍按当前播放状态判断合集是否处于活跃播放。
 - 更新检查由 service 在启动后与设置页请求时发起，UI 只显示结果并负责打开 Release 页。
 - `PlayerController` 是播放状态、队列与循环模式的唯一拥有者；`GstreamerPlayer` 只执行播放命令并上报底层事件。
 - MPRIS 只把 D-Bus 方法转成控制器命令，并把控制器事件同步回 D-Bus。

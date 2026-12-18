@@ -19,7 +19,9 @@ use reyalpcisum_core::player::controller::{PlayerControllerCommand, PlayerContro
 use super::close_action::CloseAction;
 use super::close_dialog::{self, CloseDialogRequest};
 use super::playback::{self, PlaybackCommand};
-use super::state::{osd_frame, NavPage, ProgressState, SharedState, ThemeChoice};
+use super::state::{
+    osd_frame, CollectionIdentity, NavPage, ProgressState, SharedState, ThemeChoice,
+};
 use super::volume::VolumeState;
 use super::{runtime, tray, AppShell};
 use crate::instance::{self, ShowRequest};
@@ -194,6 +196,7 @@ impl AppHost {
             for event in &events {
                 shared.apply_playback_event(event);
             }
+            shared.set_playing_collection(initial.player.playing_collection);
             shared.set_osd_enabled(initial.osd_enabled);
         });
         progress.update(cx, |progress, cx| {
@@ -212,6 +215,13 @@ impl AppHost {
             while let Some(command) = runtime::scope(command_rx.recv()).await {
                 let command = match command {
                     PlaybackCommand::Player(command) => UiCommand::Player(command),
+                    PlaybackCommand::PlayCollection {
+                        collection,
+                        command,
+                    } => UiCommand::PlayCollection {
+                        collection,
+                        command,
+                    },
                     PlaybackCommand::Heartbeat { playlist_id } => {
                         UiCommand::SetHeartbeat { playlist_id }
                     }
@@ -389,6 +399,18 @@ impl AppHost {
     /// 播放命令统一走同一有序通道；service 进程直接交给播放循环，UI 进程转发给 service。
     pub fn send_command(&self, command: PlayerControllerCommand) {
         let _ = self.commands.send(PlaybackCommand::Player(command));
+    }
+
+    /// 从封面卡启动合集：把合集身份与队列播放命令作为同一有序批次交给 service。
+    pub(crate) fn play_collection(
+        &self,
+        collection: CollectionIdentity,
+        command: PlayerControllerCommand,
+    ) {
+        let _ = self.commands.send(PlaybackCommand::PlayCollection {
+            collection,
+            command,
+        });
     }
 
     /// 同步心动续拉状态；与播放命令共用通道，保证 ReorderQueue 之后才开启。

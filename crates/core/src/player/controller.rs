@@ -2547,6 +2547,8 @@ mod tests {
         controller.poll_events().await.unwrap();
 
         let emitted = drain_events(&events);
+        assert_eq!(controller.state(), &PlaybackState::Ended);
+        assert!(!controller.state().is_playing());
         assert!(emitted.iter().any(|event| matches!(
             event,
             PlayerControllerEvent::EndOfQueue {

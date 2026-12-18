@@ -67,12 +67,12 @@ use host::AppHost;
 use settings_store::{theme_index, DesktopLyricsStartup, StoredSettings};
 use state::{
     favorite_for, AlbumDetailState, ArtistDetailState, ArtistRef, ArtistTab, AuthSession,
-    AuthState, CatalogState, CollectionKind, CollectionRef, DiscoverState, FollowTarget,
-    HeartbeatSession, HeartbeatState, HomeLoadState, HomeState, LazySection, LibraryState,
-    LikedState, LoginInputs, LoginTab, NavPage, PlaylistDetailState, ProgressState, QrStatus,
-    ScrollHandles, SearchFilter, SearchState, SearchStatus, SettingsPageControls, SettingsUiState,
-    SharedState, SquareState, Tasks, ThemeChoice, ToastState, UpdateNotice, UserDetailState,
-    UserRef, UserTab, View, LIBRARY_SONG_LIMIT, LIST_PAGE_STEP,
+    AuthState, CatalogState, CollectionIdentity, CollectionKind, CollectionRef, DiscoverState,
+    FollowTarget, HeartbeatSession, HeartbeatState, HomeLoadState, HomeState, LazySection,
+    LibraryState, LikedState, LoginInputs, LoginTab, NavPage, PlaylistDetailState, ProgressState,
+    QrStatus, ScrollHandles, SearchFilter, SearchState, SearchStatus, SettingsPageControls,
+    SettingsUiState, SharedState, SquareState, Tasks, ThemeChoice, ToastState, UpdateNotice,
+    UserDetailState, UserRef, UserTab, View, LIBRARY_SONG_LIMIT, LIST_PAGE_STEP,
 };
 use update::UpdateStatus;
 
@@ -466,10 +466,8 @@ pub struct AppShell {
     pub(crate) auth: AuthSession,
     /// 从列表开始一次新播放时递增；旧搜索补页任务据此停止。
     pub(crate) playback_generation: u64,
-    /// 从封面卡启动的当前合集；仅在当前歌曲与播放状态仍有效时对外报告。
-    pub(crate) playing_collection: Option<(CollectionKind, u64)>,
     /// 正在加载详情的合集，防止同一合集加载中重复点击。
-    pub(crate) collection_play_pending: Option<(CollectionKind, u64)>,
+    pub(crate) collection_play_pending: Option<CollectionIdentity>,
     /// 合集播放请求序号；过期回调据此丢弃。
     pub(crate) collection_play_request: u64,
     /// 首页最近歌曲点击后等待完整最近列表的请求序号；新点击会让旧请求失效。
@@ -888,7 +886,6 @@ impl AppShell {
                 restore_task: Task::ready(()),
             },
             playback_generation: 0,
-            playing_collection: None,
             collection_play_pending: None,
             collection_play_request: 0,
             home_recent_request: 0,
@@ -1946,22 +1943,15 @@ impl AppShell {
     ///
     /// 详情请求还没返回时优先返回 pending，让用户点击后立刻看到暂停图标；
     /// 加载阶段也保持暂停，避免从旧状态切到新队列时图标闪回三角。
-    pub(super) fn playing_collection(&self, cx: &App) -> Option<(CollectionKind, u64)> {
+    pub(super) fn playing_collection(&self, cx: &App) -> Option<CollectionIdentity> {
         if let Some(pending) = self.collection_play_pending {
             return Some(pending);
         }
-        let player = self.shared.read(cx).player();
-        if player.song_id().is_some()
-            && (player.state().is_playing() || matches!(player.state(), PlaybackState::Loading))
-        {
-            self.playing_collection
-        } else {
-            None
-        }
+        self.shared.read(cx).player().active_playing_collection()
     }
 
     pub(super) fn is_collection_playing(&self, kind: CollectionKind, id: u64, cx: &App) -> bool {
-        self.playing_collection(cx) == Some((kind, id))
+        self.playing_collection(cx) == Some(CollectionIdentity { kind, id })
     }
 
     /// 封面卡播放徽标：载入合集完整曲目，并按详情页的方式从第一首开始播放。
@@ -1971,7 +1961,7 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let (kind, id) = (collection.kind, collection.id);
-        let key = (kind, id);
+        let key = CollectionIdentity { kind, id };
         // 同一合集加载中：忽略重复点击，避免重复请求详情。
         if self.collection_play_pending == Some(key) {
             return;
@@ -1981,7 +1971,7 @@ impl AppShell {
         // 保证专辑播完后再次点击从第一首开始，而不是续播最后一首。
         let same_collection_action = {
             let player = self.shared.read(cx).player();
-            let same = self.playing_collection == Some(key);
+            let same = player.playing_collection() == Some(key);
             if same && player.song_id().is_some() {
                 if player.state().is_playing() || player.state().is_paused() {
                     Some(true)
@@ -2057,9 +2047,15 @@ impl AppShell {
                 match result {
                     Ok(ids) if !ids.is_empty() => {
                         let first_id = ids[0];
-                        // `play_ids_from` 会先清空旧合集，返回后再记录新合集。
-                        this.play_ids_from(ids, first_id, Vec::new(), cx);
-                        this.playing_collection = Some(key);
+                        let shuffle = this.shared.read(cx).player().shuffle();
+                        this.play_ids_from_with_shuffle_and_collection(
+                            ids,
+                            first_id,
+                            Vec::new(),
+                            shuffle,
+                            Some(key),
+                            cx,
+                        );
                     }
                     Ok(_) => {
                         let message = match kind {
@@ -2102,8 +2098,31 @@ impl AppShell {
         shuffle: bool,
         cx: &mut Context<Self>,
     ) {
-        // 任何入口开始新播放都意味着旧封面卡合集已结束。
-        self.playing_collection = None;
+        self.play_ids_from_with_shuffle_and_collection(
+            ids,
+            start_song_id,
+            known,
+            shuffle,
+            None,
+            cx,
+        );
+    }
+
+    /// 从列表开始播放并同步合集身份；`None` 表示其他入口开始新播放，必须清除旧合集。
+    #[allow(clippy::too_many_arguments)]
+    fn play_ids_from_with_shuffle_and_collection(
+        &mut self,
+        ids: Vec<u64>,
+        start_song_id: u64,
+        known: Vec<Song>,
+        shuffle: bool,
+        collection: Option<CollectionIdentity>,
+        cx: &mut Context<Self>,
+    ) {
+        // UI 先本地投影，避免等待 service 回推的一帧内徽标闪回；service 仍是权威来源。
+        self.shared.update(cx, |shared, _| {
+            shared.set_playing_collection(collection);
+        });
         let song_ids = if shuffle {
             if ids.contains(&start_song_id) {
                 ids
@@ -2140,13 +2159,18 @@ impl AppShell {
             .get(&start_song_id)
             .and_then(track_info_from_song);
         self.playback_generation = self.playback_generation.wrapping_add(1);
-        self.send_command(PlayerControllerCommand::PlayQueueAt {
+        let command = PlayerControllerCommand::PlayQueueAt {
             song_ids,
             start_song_id,
             start_source,
             start_track,
             shuffle,
-        });
+        };
+        if let Some(collection) = collection {
+            self.host.play_collection(collection, command);
+        } else {
+            self.send_command(command);
+        }
         cx.notify();
     }
 
@@ -2624,7 +2648,9 @@ impl AppShell {
                         this.heartbeat.queue = Some(queue.clone());
                         this.heartbeat.state = HeartbeatState::On;
                         // 心动模式用红心歌单整条替换队列，原先的封面卡合集已不成立。
-                        this.playing_collection = None;
+                        this.shared.update(cx, |shared, _| {
+                            shared.set_playing_collection(None);
+                        });
                         this.send_command(PlayerControllerCommand::ReorderQueue {
                             song_ids: queue,
                         });
@@ -2726,6 +2752,10 @@ impl AppShell {
         self.heartbeat.revision = self.heartbeat.revision.wrapping_add(1);
         self.heartbeat.state = HeartbeatState::Off;
         self.host.set_heartbeat(None);
+        // 关闭心动模式会恢复或替换整条队列，封面卡合集身份不能跨会话保留。
+        self.shared.update(cx, |shared, _| {
+            shared.set_playing_collection(None);
+        });
 
         let (current_song, current_queue, was_shuffled) = {
             let player = self.shared.read(cx).player();
@@ -2742,8 +2772,6 @@ impl AppShell {
                 match current_song {
                     Some(current) if !saved.is_empty() && !saved.contains(&current) => {
                         // 当前歌不在旧队列里：恢复旧队列并从它的队首继续。
-                        // 整条队列被替换，封面卡合集不再成立。
-                        self.playing_collection = None;
                         self.send_command(PlayerControllerCommand::PlayQueueAt {
                             song_ids: saved,
                             start_song_id: current,

@@ -6,7 +6,7 @@ use reyalpcisum_core::player::controller::{PlayerControllerCommand, PlayerContro
 use reyalpcisum_core::service::dto::AudioQuality;
 use serde::{Deserialize, Serialize};
 
-use crate::state::ThemeChoice;
+use crate::state::{CollectionIdentity, ThemeChoice};
 use crate::update::UpdateStatus;
 
 /// UI 子进程发给 service 的命令。播放命令直接复用领域类型，避免两套协议漂移。
@@ -27,6 +27,11 @@ pub(crate) enum UiCommand {
     /// 退出整个应用。
     Quit,
     Player(PlayerControllerCommand),
+    /// 从封面卡启动合集播放；service 只在命令真正开始播放后记录合集身份。
+    PlayCollection {
+        collection: CollectionIdentity,
+        command: PlayerControllerCommand,
+    },
     SetOsdEnabled(bool),
     SetSystemDark(bool),
     SetLiked(bool),
@@ -79,6 +84,8 @@ pub(crate) enum HeartbeatFailureKind {
 pub(crate) struct PlayerStateIpc {
     pub revision: u64,
     pub events: Vec<PlayerControllerEvent>,
+    /// 当前封面卡合集身份；是否算“正在播放”仍由 UI 按播放状态判断。
+    pub playing_collection: Option<CollectionIdentity>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -131,6 +138,7 @@ pub(crate) enum ServiceCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::{CollectionIdentity, CollectionKind};
     use reyalpcisum_core::player::model::PlaybackState;
 
     #[test]
@@ -210,5 +218,45 @@ mod tests {
         let encoded = serde_json::to_vec(&event).unwrap();
         let decoded: PlayerControllerEvent = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(decoded, event);
+    }
+
+    #[test]
+    fn playing_collection_round_trips_in_player_state_and_play_command() {
+        let collection = CollectionIdentity {
+            kind: CollectionKind::Album,
+            id: 42,
+        };
+        let state = PlayerStateIpc {
+            revision: 9,
+            events: Vec::new(),
+            playing_collection: Some(collection),
+        };
+        let bytes = serde_json::to_vec(&state).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<PlayerStateIpc>(&bytes).unwrap(),
+            state
+        );
+
+        let command = UiCommand::PlayCollection {
+            collection,
+            command: PlayerControllerCommand::PlayQueueAt {
+                song_ids: vec![1, 2],
+                start_song_id: 1,
+                start_source: None,
+                start_track: None,
+                shuffle: false,
+            },
+        };
+        let bytes = serde_json::to_vec(&command).unwrap();
+        match serde_json::from_slice::<UiCommand>(&bytes).unwrap() {
+            UiCommand::PlayCollection {
+                collection: decoded_collection,
+                command: PlayerControllerCommand::PlayQueueAt { song_ids, .. },
+            } => {
+                assert_eq!(decoded_collection, collection);
+                assert_eq!(song_ids, vec![1, 2]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

@@ -330,6 +330,22 @@ fn apply_player(host: &AppHost, player: PlayerStateIpc, cx: &mut gpui::AsyncApp)
             });
         }
     }
+    let collection_changed = cx.update(|cx| {
+        host.shared.update(cx, |shared, cx| {
+            let changed = shared.set_playing_collection(player.playing_collection);
+            if changed {
+                cx.notify();
+            }
+            changed
+        })
+    });
+    notify_shared |= collection_changed;
+    if collection_changed {
+        let view = host.active_view.lock().ok().and_then(|guard| guard.clone());
+        if let Some(view) = view {
+            let _ = cx.update(|cx| view.update(cx, |_, cx| cx.notify()));
+        }
+    }
     if notify_shared {
         let _ = cx.update(|cx| host.shared.update(cx, |_, cx| cx.notify()));
     }

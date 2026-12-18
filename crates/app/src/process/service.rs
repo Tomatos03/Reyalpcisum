@@ -52,9 +52,9 @@ pub(crate) fn start(
 ) {
     // 首帧快照直接用 service 的当前状态：UI 在第一个 50ms tick 之前连接也不会
     // 先显示空队列/错误音量。
-    let initial_player = PlayerStateIpc {
-        revision: host.shared.read(cx).player_revision(),
-        events: player_events(host.shared.read(cx).player()),
+    let initial_player = {
+        let shared = host.shared.read(cx);
+        player_state(shared.player_revision(), shared.player())
     };
     let initial_progress = {
         let progress = host.progress.read(cx);
@@ -190,8 +190,11 @@ fn spawn_state_bridge(
             // 只在版本变化时构造完整事件投影；队列可能很长，不能每 50ms 复制一次。
             if revision != last_revision {
                 last_revision = revision;
-                let events = cx.update(|cx| player_events(shared.read(cx).player()));
-                player_tx.send_replace(PlayerStateIpc { revision, events });
+                let state = cx.update(|cx| {
+                    let shared = shared.read(cx);
+                    player_state(revision, shared.player())
+                });
+                player_tx.send_replace(state);
             }
             progress_tx.send_if_modified(|current| {
                 if *current == progress_value {
@@ -300,8 +303,10 @@ fn spawn_control_task(
                     let _ = cx.update(|cx| host.quit(cx));
                     break;
                 }
-                // Player 与 SetHeartbeat 由 ui_session 直接送入播放循环，与命令保持同一顺序。
+                // Player / PlayCollection / SetHeartbeat 由 ui_session 直接送入播放循环，
+                // 与命令保持同一顺序。
                 UiCommand::Player(_)
+                | UiCommand::PlayCollection { .. }
                 | UiCommand::SetHeartbeat { .. }
                 | UiCommand::VersionCheck { .. }
                 | UiCommand::Ready
@@ -371,6 +376,15 @@ fn player_events(player: &PlayerSnapshot) -> Vec<PlayerControllerEvent> {
         });
     }
     events
+}
+
+/// 把 service 的播放快照投影成 IPC 状态；合集身份不落盘，但随每次快照同步。
+fn player_state(revision: u64, player: &PlayerSnapshot) -> PlayerStateIpc {
+    PlayerStateIpc {
+        revision,
+        events: player_events(player),
+        playing_collection: player.playing_collection(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1110,6 +1124,20 @@ async fn ui_session(
                             break;
                         }
                     }
+                    Some(UiCommand::PlayCollection {
+                        collection,
+                        command,
+                    }) => {
+                        if host_commands
+                            .send(PlaybackCommand::PlayCollection {
+                                collection,
+                                command,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                     Some(UiCommand::SetHeartbeat { playlist_id }) => {
                         if host_commands
                             .send(PlaybackCommand::Heartbeat { playlist_id })
@@ -1166,6 +1194,7 @@ async fn ui_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::{CollectionIdentity, CollectionKind};
     use reyalpcisum_core::player::model::{PlaybackFailureKind, PlaybackState};
 
     fn failures(events: &[PlayerControllerEvent]) -> Vec<(&str, PlaybackFailureKind)> {
@@ -1240,5 +1269,44 @@ mod tests {
 
         let events = player_events(&player);
         assert!(failures(&events).is_empty());
+    }
+
+    #[test]
+    fn player_state_projects_collection_identity_without_bypassing_ended_check() {
+        fn restore(state: &PlayerStateIpc) -> PlayerSnapshot {
+            let mut restored = PlayerSnapshot::new();
+            for event in &state.events {
+                restored.apply(event.clone());
+            }
+            restored.set_playing_collection(state.playing_collection);
+            restored
+        }
+
+        let album = CollectionIdentity {
+            kind: CollectionKind::Album,
+            id: 42,
+        };
+        let mut player = PlayerSnapshot::new();
+        player.apply(PlayerControllerEvent::CurrentSongChanged { song_id: Some(7) });
+        player.apply(PlayerControllerEvent::StateChanged {
+            state: PlaybackState::Playing,
+        });
+        player.set_playing_collection(Some(album));
+
+        let state = player_state(player.revision(), &player);
+        assert_eq!(state.playing_collection, Some(album));
+        assert_eq!(player.active_playing_collection(), Some(album));
+        assert_eq!(restore(&state).active_playing_collection(), Some(album));
+
+        player.apply(PlayerControllerEvent::StateChanged {
+            state: PlaybackState::Ended,
+        });
+        let state = player_state(player.revision(), &player);
+        assert_eq!(state.playing_collection, Some(album));
+        assert_eq!(player.active_playing_collection(), None);
+        let restored = restore(&state);
+        assert_eq!(restored.playing_collection(), Some(album));
+        assert_eq!(restored.active_playing_collection(), None);
+        assert!(!player.state().is_playing());
     }
 }

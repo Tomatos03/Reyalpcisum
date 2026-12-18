@@ -190,6 +190,10 @@ fn move_queue_track(
         return;
     };
     song_ids.swap(from, to);
+    // 整条队列被重新提交；service 会同步清除，UI 先本地清掉避免等待回推。
+    this.shared.update(cx, |shared, _| {
+        shared.set_playing_collection(None);
+    });
     this.send_command(PlayerControllerCommand::ReorderQueue { song_ids });
     cx.notify();
 }

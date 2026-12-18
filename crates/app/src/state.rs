@@ -249,10 +249,17 @@ impl UserTab {
 }
 
 /// 详情页的数据源：歌单与专辑共用同一套曲目视图，只是取详情的接口不同。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CollectionKind {
     Playlist,
     Album,
+}
+
+/// 封面卡触发的当前播放合集身份；只在 service 进程存活期间保存。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollectionIdentity {
+    pub kind: CollectionKind,
+    pub id: u64,
 }
 
 /// 详情页底部按可见性懒加载的区块。
@@ -452,6 +459,8 @@ pub struct PlayerSnapshot {
     shuffle: bool,
     /// 当前播放地址是否为试听片段。
     trial: bool,
+    /// 通过封面卡启动的当前合集；与播放状态分开保存，暂停/结束后仍可用于同一合集交互。
+    playing_collection: Option<CollectionIdentity>,
     /// 控制器的唯一队列顺序（随机播放时为实际播放顺序）。
     queue_ids: Arc<Vec<u64>>,
     /// 与 `queue_ids` 同步的成员集合，供队列详情裁剪复用。
@@ -475,6 +484,7 @@ impl PlayerSnapshot {
             repeat: RepeatMode::All,
             shuffle: false,
             trial: false,
+            playing_collection: None,
             queue_ids: Arc::new(Vec::new()),
             queue_id_set: Arc::new(HashSet::new()),
             lyric: Arc::new(Lyric::default()),
@@ -506,6 +516,31 @@ impl PlayerSnapshot {
 
     pub fn trial(&self) -> bool {
         self.trial
+    }
+
+    /// 最近一次从封面卡启动的合集身份；不判断当前是否仍处于播放态。
+    pub fn playing_collection(&self) -> Option<CollectionIdentity> {
+        self.playing_collection
+    }
+
+    /// 仅当当前歌曲处于播放或加载状态时，才把合集身份报告为“正在播放合集”。
+    pub fn active_playing_collection(&self) -> Option<CollectionIdentity> {
+        let active = self.song_id.is_some()
+            && (self.state.is_playing() || matches!(self.state, PlaybackState::Loading));
+        active.then_some(self.playing_collection).flatten()
+    }
+
+    /// 写入合集身份；返回快照是否真正变化，供 IPC 版本号推进。
+    pub(crate) fn set_playing_collection(
+        &mut self,
+        collection: Option<CollectionIdentity>,
+    ) -> bool {
+        if self.playing_collection == collection {
+            return false;
+        }
+        self.playing_collection = collection;
+        self.revision = self.revision.wrapping_add(1);
+        true
     }
 
     pub fn queue_ids(&self) -> &[u64] {
@@ -1595,6 +1630,14 @@ impl SharedState {
         self.player.revision()
     }
 
+    /// service 侧合集身份的唯一写入口；会推进播放快照 revision，触发状态桥重推。
+    pub(crate) fn set_playing_collection(
+        &mut self,
+        collection: Option<CollectionIdentity>,
+    ) -> bool {
+        self.player.set_playing_collection(collection)
+    }
+
     pub fn show_lyrics(&self) -> bool {
         self.show_lyrics
     }
@@ -1878,6 +1921,66 @@ mod tests {
             state: PlaybackState::Playing,
         }));
         assert_eq!(player.revision(), start + 1);
+    }
+
+    #[test]
+    fn playing_collection_is_only_active_while_playing_or_loading() {
+        let album = CollectionIdentity {
+            kind: CollectionKind::Album,
+            id: 42,
+        };
+        let mut player = PlayerSnapshot::new();
+        player.apply(PlayerControllerEvent::CurrentSongChanged { song_id: Some(7) });
+        assert!(player.set_playing_collection(Some(album)));
+        assert_eq!(player.playing_collection(), Some(album));
+        assert_eq!(player.active_playing_collection(), None);
+
+        for state in [PlaybackState::Loading, PlaybackState::Playing] {
+            player.apply(PlayerControllerEvent::StateChanged {
+                state: state.clone(),
+            });
+            assert_eq!(player.active_playing_collection(), Some(album));
+        }
+
+        for state in [
+            PlaybackState::Paused,
+            PlaybackState::Ended,
+            PlaybackState::Idle,
+            PlaybackState::Failed("boom".to_string()),
+        ] {
+            player.apply(PlayerControllerEvent::StateChanged {
+                state: state.clone(),
+            });
+            assert_eq!(player.playing_collection(), Some(album));
+            assert_eq!(
+                player.active_playing_collection(),
+                None,
+                "state {state:?} must not keep the collection badge active"
+            );
+        }
+
+        player.apply(PlayerControllerEvent::StateChanged {
+            state: PlaybackState::Playing,
+        });
+        player.apply(PlayerControllerEvent::CurrentSongChanged { song_id: None });
+        assert_eq!(player.active_playing_collection(), None);
+    }
+
+    #[test]
+    fn playing_collection_changes_advance_the_snapshot_revision() {
+        let mut player = PlayerSnapshot::new();
+        let start = player.revision();
+        let playlist = CollectionIdentity {
+            kind: CollectionKind::Playlist,
+            id: 9,
+        };
+
+        assert!(player.set_playing_collection(Some(playlist)));
+        assert_eq!(player.revision(), start + 1);
+        assert!(!player.set_playing_collection(Some(playlist)));
+        assert_eq!(player.revision(), start + 1);
+        assert!(player.set_playing_collection(None));
+        assert_eq!(player.revision(), start + 2);
     }
 
     #[test]

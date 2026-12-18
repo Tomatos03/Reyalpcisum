@@ -34,7 +34,7 @@ use super::process::service::UiSupervisor;
 use super::queue_store;
 use super::runtime as tokio_scope;
 use super::settings_store::autoplay_queue_on_start;
-use super::state::{osd_mode, ProgressState, SharedState};
+use super::state::{osd_mode, CollectionIdentity, ProgressState, SharedState};
 use super::tray;
 use super::volume::VolumeState;
 use reyalpcisum_desktop_lyrics::{OsdMode, TimelineChar, TimelineLine};
@@ -55,6 +55,11 @@ const QUEUE_PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PlaybackCommand {
     Player(PlayerControllerCommand),
+    /// 从封面卡启动合集：与播放命令同一批处理，成功后才记录合集身份。
+    PlayCollection {
+        collection: CollectionIdentity,
+        command: PlayerControllerCommand,
+    },
     /// 同步心动模式续拉状态；`Some(playlist_id)` 为开启，`None` 为关闭/清理。
     Heartbeat {
         playlist_id: Option<u64>,
@@ -429,13 +434,26 @@ impl PlaybackRuntime {
         controller: &mut PlayerController,
         command: PlayerControllerCommand,
         cx: &mut AsyncApp,
-    ) {
+    ) -> bool {
         if self.mv_active.load(Ordering::Relaxed) && starts_music_playback(&command) {
-            return;
+            return false;
         }
         if let Err(error) = tokio_scope::scope(controller.handle(command)).await {
             self.report_error(error, cx);
+            return false;
         }
+        true
+    }
+
+    /// 把合集身份写入 service 的共享快照；revision 变化后由状态桥推给 UI。
+    fn set_playing_collection(&self, collection: Option<CollectionIdentity>, cx: &mut AsyncApp) {
+        let _ = cx.update(|cx| {
+            self.shared.update(cx, |shared, cx| {
+                if shared.set_playing_collection(collection) {
+                    cx.notify();
+                }
+            });
+        });
     }
 
     /// 一轮排空：`SetVolume` 按 latest-wins 合并成一条，其余命令保持原顺序。
@@ -449,7 +467,33 @@ impl PlaybackRuntime {
         for command in coalesce_volume_commands(commands) {
             match command {
                 PlaybackCommand::Player(command) => {
-                    self.handle_command(controller, command, cx).await;
+                    if command_replaces_playing_collection(&command) {
+                        self.set_playing_collection(None, cx);
+                    }
+                    let _ = self.handle_command(controller, command, cx).await;
+                    if controller.queue().song_ids().is_empty() {
+                        self.set_playing_collection(None, cx);
+                    }
+                }
+                PlaybackCommand::PlayCollection {
+                    collection,
+                    command,
+                } => {
+                    let starts_queue = matches!(
+                        &command,
+                        PlayerControllerCommand::PlayQueue { .. }
+                            | PlayerControllerCommand::PlayQueueAt { .. }
+                            | PlayerControllerCommand::PlaySong { .. }
+                    );
+                    let handled = self.handle_command(controller, command, cx).await;
+                    let started = handled
+                        && starts_queue
+                        && !controller.queue().song_ids().is_empty()
+                        && matches!(
+                            controller.state(),
+                            PlaybackState::Loading | PlaybackState::Playing
+                        );
+                    self.set_playing_collection(started.then_some(collection), cx);
                 }
                 PlaybackCommand::Heartbeat { playlist_id } => {
                     self.heartbeat.set(playlist_id);
@@ -799,13 +843,15 @@ impl PlaybackRuntime {
                         self.fail_heartbeat(HeartbeatFailureKind::Empty, String::new());
                         continue;
                     }
-                    self.handle_command(
-                        controller,
-                        PlayerControllerCommand::Enqueue { song_ids: new_ids },
-                        cx,
-                    )
-                    .await;
-                    self.handle_command(controller, PlayerControllerCommand::Next, cx)
+                    let _ = self
+                        .handle_command(
+                            controller,
+                            PlayerControllerCommand::Enqueue { song_ids: new_ids },
+                            cx,
+                        )
+                        .await;
+                    let _ = self
+                        .handle_command(controller, PlayerControllerCommand::Next, cx)
                         .await;
                     let song_ids = controller.queue().song_ids().to_vec();
                     self.ui
@@ -901,6 +947,20 @@ fn starts_music_playback(command: &PlayerControllerCommand) -> bool {
             | PlayerControllerCommand::Previous
             | PlayerControllerCommand::Resume
             | PlayerControllerCommand::TogglePlayPause
+    )
+}
+
+/// 替换/开始新队列的命令必须清掉旧封面卡合集身份。
+///
+/// `Next`/`Previous`/`JumpTo`/`Enqueue`/`Shuffle` 仍属于当前队列，
+/// 不改变播放来源；`ReorderQueue` 会整条替换队列（含心动模式切换），需要清除。
+fn command_replaces_playing_collection(command: &PlayerControllerCommand) -> bool {
+    matches!(
+        command,
+        PlayerControllerCommand::PlayQueue { .. }
+            | PlayerControllerCommand::PlayQueueAt { .. }
+            | PlayerControllerCommand::PlaySong { .. }
+            | PlayerControllerCommand::ReorderQueue { .. }
     )
 }
 
@@ -1373,6 +1433,54 @@ mod tests {
             PlaybackCommand::Player(PlayerControllerCommand::Next),
         ];
         assert_eq!(coalesce_volume_commands(commands.clone()), commands);
+    }
+
+    #[test]
+    fn queue_replacement_commands_clear_the_playing_collection() {
+        for command in [
+            PlayerControllerCommand::PlayQueue {
+                song_ids: vec![1, 2],
+            },
+            PlayerControllerCommand::PlayQueueAt {
+                song_ids: vec![1, 2],
+                start_song_id: 1,
+                start_source: None,
+                start_track: None,
+                shuffle: false,
+            },
+            PlayerControllerCommand::PlaySong { song_id: 1 },
+            PlayerControllerCommand::ReorderQueue {
+                song_ids: vec![2, 1],
+            },
+        ] {
+            assert!(
+                command_replaces_playing_collection(&command),
+                "{command:?} must clear the playing collection"
+            );
+        }
+
+        for command in [
+            PlayerControllerCommand::Next,
+            PlayerControllerCommand::Previous,
+            PlayerControllerCommand::Pause,
+            PlayerControllerCommand::Resume,
+            PlayerControllerCommand::Stop,
+            PlayerControllerCommand::Enqueue { song_ids: vec![3] },
+            PlayerControllerCommand::JumpTo {
+                song_id: 2,
+                start_source: None,
+                start_track: None,
+            },
+            PlayerControllerCommand::SetShuffle { enabled: true },
+            PlayerControllerCommand::SetRepeat {
+                mode: RepeatMode::None,
+            },
+        ] {
+            assert!(
+                !command_replaces_playing_collection(&command),
+                "{command:?} must keep the current collection"
+            );
+        }
     }
 
     #[test]
