@@ -739,7 +739,8 @@ impl MusicService {
                 .as_ref()
                 .map(|yrc| parse_yrc(&yrc.lyric))
                 .unwrap_or_default();
-            Ok(Lyric::new(merge_lyrics(yrc_lines, lrc_lines)))
+            let merged = Lyric::new(merge_lyrics(yrc_lines, lrc_lines));
+            Ok(Lyric::new(normalize_lyric_layout(merged.lines())))
         };
         self.lyric_with_loader(request, force, load).await
     }
@@ -1202,6 +1203,298 @@ fn merge_lyrics(yrc: Vec<LyricLine>, lrc: Vec<LyricLine>) -> Vec<LyricLine> {
 /// 忽略空白差异后的歌词文本，兼容 LRC 与 YRC 的空格排版差异。
 fn normalize_lyric_text(text: &str) -> String {
     text.chars().filter(|ch| !ch.is_whitespace()).collect()
+}
+
+/// 连续超长空白通常是上游把多个歌词短句拼进同一行的排版残留。
+///
+/// 单个空格保留（如“我不难过 这不算什么”）；连续 4 个及以上空白，或连续
+/// 2 个及以上全角空格，按分句边界拆成独立歌词行。YRC 行沿用空白后首字符的
+/// 精确时间；只有 LRC 时在相邻行时间之间按可见字符数插值。
+fn normalize_lyric_layout(lines: &[LyricLine]) -> Vec<LyricLine> {
+    let mut normalized = Vec::with_capacity(lines.len());
+
+    for (index, line) in lines.iter().enumerate() {
+        let previous_time = index
+            .checked_sub(1)
+            .and_then(|previous| lines.get(previous))
+            .map(LyricLine::time);
+        let next_time = lines.get(index + 1).map(LyricLine::time);
+        let clauses = split_lyric_clauses(line);
+        if clauses.is_empty() {
+            continue;
+        }
+        if clauses.len() == 1 && clauses[0].text == line.text() {
+            normalized.push(line.clone());
+            continue;
+        }
+
+        let fallback_times = clause_fallback_times(line.time(), previous_time, next_time, &clauses);
+        let mut previous_clause_time = line.time();
+        for (clause_index, (clause, fallback_time)) in
+            clauses.into_iter().zip(fallback_times).enumerate()
+        {
+            let time = if clause_index == 0 {
+                line.time()
+            } else {
+                clause
+                    .chars
+                    .first()
+                    .map(LyricChar::start)
+                    .filter(|time| *time > previous_clause_time)
+                    .unwrap_or(fallback_time)
+            };
+            previous_clause_time = time;
+            if clause.chars.is_empty() {
+                normalized.push(LyricLine::new(time, clause.text));
+            } else {
+                normalized.push(LyricLine::with_chars(time, clause.text, clause.chars));
+            }
+        }
+    }
+
+    normalized
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LyricLayoutAtom {
+    Char {
+        ch: char,
+        byte_start: usize,
+    },
+    Whitespace {
+        byte_start: usize,
+        count: usize,
+        fullwidth: usize,
+        first: char,
+    },
+}
+
+impl LyricLayoutAtom {
+    fn is_long_gap(self) -> bool {
+        matches!(
+            self,
+            Self::Whitespace {
+                count,
+                fullwidth,
+                ..
+            } if count >= 4 || fullwidth >= 2
+        )
+    }
+
+    fn normalized_space(self) -> char {
+        match self {
+            Self::Whitespace {
+                count: 1, first, ..
+            } if first == ' ' || first == '\u{3000}' => first,
+            _ => ' ',
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LyricOutputChar {
+    ch: char,
+    source_byte: usize,
+}
+
+#[derive(Debug)]
+struct LyricClause {
+    text: String,
+    chars: Vec<LyricChar>,
+}
+
+fn split_lyric_clauses(line: &LyricLine) -> Vec<LyricClause> {
+    let atoms = lyric_layout_atoms(line.text());
+    let Some(first_text) = atoms
+        .iter()
+        .position(|atom| matches!(atom, LyricLayoutAtom::Char { .. }))
+    else {
+        return Vec::new();
+    };
+    let Some(last_text) = atoms
+        .iter()
+        .rposition(|atom| matches!(atom, LyricLayoutAtom::Char { .. }))
+    else {
+        return Vec::new();
+    };
+
+    let mut clause_chars: Vec<Vec<LyricOutputChar>> = vec![Vec::new()];
+    for atom in &atoms[first_text..=last_text] {
+        match *atom {
+            LyricLayoutAtom::Char { ch, byte_start } => {
+                clause_chars
+                    .last_mut()
+                    .expect("clause list starts with one entry")
+                    .push(LyricOutputChar {
+                        ch,
+                        source_byte: byte_start,
+                    });
+            }
+            LyricLayoutAtom::Whitespace { .. } if atom.is_long_gap() => {
+                if !clause_chars
+                    .last()
+                    .expect("clause list starts with one entry")
+                    .is_empty()
+                {
+                    clause_chars.push(Vec::new());
+                }
+            }
+            LyricLayoutAtom::Whitespace { byte_start, .. } => {
+                clause_chars
+                    .last_mut()
+                    .expect("clause list starts with one entry")
+                    .push(LyricOutputChar {
+                        ch: atom.normalized_space(),
+                        source_byte: byte_start,
+                    });
+            }
+        }
+    }
+    clause_chars.retain(|chars| !chars.is_empty());
+
+    clause_chars
+        .into_iter()
+        .map(|chars| {
+            let text = chars.iter().map(|ch| ch.ch).collect::<String>();
+            let timed_chars = rebuild_clause_chars(line.chars(), &chars);
+            LyricClause {
+                text,
+                chars: timed_chars,
+            }
+        })
+        .collect()
+}
+
+fn lyric_layout_atoms(text: &str) -> Vec<LyricLayoutAtom> {
+    let mut atoms = Vec::new();
+    let mut chars = text.char_indices().peekable();
+
+    while let Some((byte_start, ch)) = chars.next() {
+        if !ch.is_whitespace() {
+            atoms.push(LyricLayoutAtom::Char { ch, byte_start });
+            continue;
+        }
+
+        let first = ch;
+        let mut count = 1usize;
+        let mut fullwidth = usize::from(ch == '\u{3000}');
+        while let Some(&(_, next)) = chars.peek() {
+            if !next.is_whitespace() {
+                break;
+            }
+            chars.next();
+            count += 1;
+            fullwidth += usize::from(next == '\u{3000}');
+        }
+        atoms.push(LyricLayoutAtom::Whitespace {
+            byte_start,
+            count,
+            fullwidth,
+            first,
+        });
+    }
+
+    atoms
+}
+
+fn rebuild_clause_chars(
+    original_chars: &[LyricChar],
+    clause: &[LyricOutputChar],
+) -> Vec<LyricChar> {
+    if original_chars.is_empty() || clause.is_empty() {
+        return Vec::new();
+    }
+
+    let mut rebuilt = Vec::new();
+    let mut segment_index = 0usize;
+    let mut segment_end = original_chars[0].byte_len();
+    let mut current_segment = None;
+    let mut current_len = 0usize;
+
+    for output in clause {
+        while segment_index + 1 < original_chars.len() && output.source_byte >= segment_end {
+            segment_index += 1;
+            segment_end = segment_end.saturating_add(original_chars[segment_index].byte_len());
+        }
+        if output.source_byte >= segment_end {
+            return Vec::new();
+        }
+
+        let char_len = output.ch.len_utf8();
+        if current_segment == Some(segment_index) {
+            current_len = current_len.saturating_add(char_len);
+        } else {
+            if let Some(previous) = current_segment {
+                let source = &original_chars[previous];
+                rebuilt.push(LyricChar::new(
+                    source.start(),
+                    source.duration(),
+                    current_len,
+                ));
+            }
+            current_segment = Some(segment_index);
+            current_len = char_len;
+        }
+    }
+
+    if let Some(previous) = current_segment {
+        let source = &original_chars[previous];
+        rebuilt.push(LyricChar::new(
+            source.start(),
+            source.duration(),
+            current_len,
+        ));
+    }
+    rebuilt
+}
+
+fn clause_fallback_times(
+    line_time: Duration,
+    previous_time: Option<Duration>,
+    next_time: Option<Duration>,
+    clauses: &[LyricClause],
+) -> Vec<Duration> {
+    if clauses.len() <= 1 {
+        return vec![line_time];
+    }
+
+    let end = next_time
+        .filter(|time| *time > line_time)
+        .or_else(|| {
+            previous_time
+                .filter(|time| *time < line_time)
+                .map(|time| line_time.saturating_add(line_time.saturating_sub(time)))
+        })
+        .unwrap_or_else(|| line_time.saturating_add(Duration::from_secs(2)));
+    let span = end.saturating_sub(line_time);
+    let total_chars = clauses
+        .iter()
+        .map(|clause| clause.text.chars().count())
+        .sum::<usize>()
+        .max(1);
+
+    let mut before = 0usize;
+    clauses
+        .iter()
+        .enumerate()
+        .map(|(index, clause)| {
+            let time = if index == 0 {
+                line_time
+            } else {
+                line_time.saturating_add(scale_duration(span, before, total_chars))
+            };
+            before = before.saturating_add(clause.text.chars().count());
+            time
+        })
+        .collect()
+}
+
+fn scale_duration(span: Duration, numerator: usize, denominator: usize) -> Duration {
+    if numerator == 0 || denominator == 0 {
+        return Duration::ZERO;
+    }
+    let nanos = span.as_nanos().saturating_mul(numerator as u128) / denominator as u128;
+    Duration::from_nanos(nanos.min(u64::MAX as u128) as u64)
 }
 
 /// 解析 `[mm:ss.xx]` 形式的时间戳，返回从歌曲开头算起的时长。
@@ -2264,7 +2557,8 @@ mod tests {
         assert!(yrc.iter().all(|line| !line.chars().is_empty()));
         assert_eq!(yrc[0].time(), Duration::from_millis(13_240));
 
-        let lyric = Lyric::new(merge_lyrics(yrc, lrc));
+        let merged = Lyric::new(merge_lyrics(yrc, lrc));
+        let lyric = Lyric::new(normalize_lyric_layout(merged.lines()));
         assert_eq!(
             lyric.lines().len(),
             43,
@@ -2284,6 +2578,95 @@ mod tests {
             .expect("fixture must keep YRC key time");
         assert_eq!(key_line.text(), "能不能把我的愿望还给我");
         assert_eq!(key_line.chars().len(), 11);
+    }
+
+    #[test]
+    fn normalize_lyric_layout_splits_yrc_long_gap_at_next_char_time() {
+        // 歌曲 287171（孙燕姿《我不难过》）第二次副歌的 YRC 原始行：
+        // “手”后夹了 36 个 ASCII 空格，随后才是“但”的逐字 token。
+        let gap = " ".repeat(36);
+        let source = format!(
+            "[1000,1000](1000,500,0)前(1500,500,0)一句\n\
+             [141670,8010](141670,250,0)虽(141920,140,0)然(142060,230,0)你\
+             (142290,520,0)还(142810,210,0)握(143020,260,0)着(143280,270,0)我\
+             (143550,330,0)的(143880,720,0)手{gap}(145380,310,0)但\
+             (145690,200,0)我(145890,230,0)已(146120,170,0)不(146290,990,0)在\
+             (147560,440,0)你(148000,490,0)心(148490,900,0)中"
+        );
+        let lrc = parse_lrc(&format!(
+            "[00:02.000]前一句\n\
+             [02:22.720]虽然你还握著我的手{gap}但我已不在你心中"
+        ));
+        let merged = Lyric::new(merge_lyrics(parse_yrc(&source), lrc));
+        assert_eq!(
+            merged.lines().len(),
+            2,
+            "合并阶段应先完成去重，拆行必须发生在合并之后"
+        );
+
+        let normalized = normalize_lyric_layout(merged.lines());
+        assert_eq!(normalized.len(), 3);
+        assert_eq!(normalized[0].text(), "前一句");
+        assert_eq!(normalized[1].time(), Duration::from_millis(141_670));
+        assert_eq!(normalized[1].text(), "虽然你还握着我的手");
+        assert_eq!(normalized[2].time(), Duration::from_millis(145_380));
+        assert_eq!(normalized[2].text(), "但我已不在你心中");
+        assert_eq!(
+            normalized[1].chars().last().unwrap().byte_len(),
+            "手".len(),
+            "空白字节必须从上一句的字符段中剔除"
+        );
+        assert_eq!(
+            normalized[2].chars()[0].start(),
+            Duration::from_millis(145_380)
+        );
+        for line in &normalized {
+            assert_eq!(
+                line.chars().iter().map(LyricChar::byte_len).sum::<usize>(),
+                line.text().len()
+            );
+        }
+        assert_eq!(
+            Lyric::new(normalized.clone()).lines(),
+            normalized.as_slice()
+        );
+    }
+
+    #[test]
+    fn normalize_lyric_layout_splits_lrc_only_long_gap_with_interpolated_times() {
+        let gap = " ".repeat(36);
+        let lines = vec![
+            line_at_millis(142_720, &format!("虽然你还握著我的手{gap}但我已不在你心中")),
+            line_at_millis(150_000, "下一句"),
+        ];
+
+        let normalized = normalize_lyric_layout(&lines);
+        assert_eq!(normalized.len(), 3);
+        assert_eq!(normalized[0].time(), Duration::from_millis(142_720));
+        assert_eq!(normalized[0].text(), "虽然你还握著我的手");
+        assert_eq!(normalized[1].text(), "但我已不在你心中");
+        assert!(normalized[1].time() > normalized[0].time());
+        assert!(normalized[1].time() < Duration::from_millis(150_000));
+        assert_eq!(normalized[2].text(), "下一句");
+
+        // 末行没有下一行时间时也要有确定的后移时间，不能 panic 或退化为同一时刻。
+        let last = normalize_lyric_layout(&[line_at_millis(1_000, &format!("甲{gap}乙"))]);
+        assert_eq!(last.len(), 2);
+        assert!(last[1].time() > last[0].time());
+    }
+
+    #[test]
+    fn normalize_lyric_layout_keeps_single_space_and_collapses_short_gaps() {
+        let normal = line_at_millis(1_000, "我不难过 这不算什么");
+        assert_eq!(
+            normalize_lyric_layout(std::slice::from_ref(&normal)),
+            [normal]
+        );
+
+        let short = line_at_millis(2_000, "甲   乙");
+        let normalized = normalize_lyric_layout(&[short]);
+        assert_eq!(normalized.len(), 1);
+        assert_eq!(normalized[0].text(), "甲 乙");
     }
 
     #[test]

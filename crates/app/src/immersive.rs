@@ -501,7 +501,11 @@ impl gpui::Render for ImmersiveLyricsView {
                 .overflow_y_scroll()
                 .track_scroll(self.scroll.base_handle())
                 .when(narrow, |el| el.pt(px(4.0)).pb(px(4.0)))
-                .child(immersive_empty_state(&title, &detail))
+                .child(immersive_empty_state(
+                    &title,
+                    &detail,
+                    display_state != LyricDisplayState::Empty,
+                ))
                 .when_some(retry, |el, retry| el.child(retry))
                 .into_any_element()
         } else {
@@ -592,6 +596,9 @@ impl gpui::Render for ImmersiveLyricsView {
                                         .line_height(px(size * 1.5))
                                         .font_weight(FontWeight(weight))
                                         .text_color(color)
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
                                         .hover(|style| style.text_color(m::alpha(0xFFFFFF9E)))
                                         .active(|style| style.opacity(0.85))
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -805,7 +812,7 @@ fn register_immersive_volume_pointer(
 }
 
 /// 沉浸页统一空状态：曲目或歌词缺失时不填充演示内容，只给一句说明。
-fn immersive_empty_state(title: &str, detail: &str) -> AnyElement {
+fn immersive_empty_state(title: &str, detail: &str, show_icon: bool) -> AnyElement {
     div()
         .w_full()
         .v_flex()
@@ -813,22 +820,24 @@ fn immersive_empty_state(title: &str, detail: &str) -> AnyElement {
         .justify_center()
         .text_center()
         .gap(px(12.0))
-        .child(
-            div()
-                .w(px(68.0))
-                .h(px(68.0))
-                .rounded(m::radius_xl())
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(m::alpha(0xFFFFFF14))
-                .child(
-                    Icon::new(IconName::Music2)
-                        .w(px(30.0))
-                        .h(px(30.0))
-                        .text_color(m::alpha(0xFFFFFFB8)),
-                ),
-        )
+        .when(show_icon, |el| {
+            el.child(
+                div()
+                    .w(px(68.0))
+                    .h(px(68.0))
+                    .rounded(m::radius_xl())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(m::alpha(0xFFFFFF14))
+                    .child(
+                        Icon::new(IconName::Music2)
+                            .w(px(30.0))
+                            .h(px(30.0))
+                            .text_color(m::alpha(0xFFFFFFB8)),
+                    ),
+            )
+        })
         .child(
             div()
                 .text_size(m::text_px(21.0))
@@ -1694,6 +1703,7 @@ impl super::AppShell {
                             .child(immersive_empty_state(
                                 &t!("player.nothing_playing"),
                                 &t!("immersive.choose_song"),
+                                true,
                             ))
                             .into_any_element()
                     }),
