@@ -31,7 +31,11 @@ pub struct Layout {
 impl Layout {
     pub fn from_window(window: &Window) -> Self {
         let viewport = window.viewport_size();
-        Self::from_size(viewport.width.as_f32(), window.is_fullscreen())
+        Self::from_size(
+            viewport.width.as_f32(),
+            viewport.height.as_f32(),
+            window.is_fullscreen(),
+        )
     }
 
     /// 内容区可用宽度（逻辑像素，已扣除侧栏与左右留白）。
@@ -66,7 +70,7 @@ impl Layout {
     }
 
     /// 按窗口尺寸计算版式。抽成纯函数方便验证断点。
-    pub fn from_size(viewport_width: f32, fullscreen: bool) -> Self {
+    pub fn from_size(viewport_width: f32, viewport_height: f32, fullscreen: bool) -> Self {
         let chrome_small = viewport_width <= BREAKPOINT_SMALL;
         let compact_sidebar = viewport_width <= BREAKPOINT_COMPACT_SIDEBAR;
         let medium_sidebar = viewport_width <= BREAKPOINT_MEDIUM_SIDEBAR;
@@ -87,7 +91,7 @@ impl Layout {
             48.0
         };
         let content_width = (viewport_width - sidebar_width - 2.0 * content_padding_x).max(0.0);
-        let player_bar_height = player_bar_height(viewport_width);
+        let player_bar_height = player_bar_height(viewport_height);
 
         Self {
             fullscreen,
@@ -195,13 +199,15 @@ pub fn grid_width(columns: usize, card_width: f32, gap: f32) -> f32 {
     columns as f32 * card_width.max(1.0) + columns.saturating_sub(1) as f32 * gap.max(0.0)
 }
 
-/// 悬浮播放条的高度（逻辑像素）；渲染与内容底部留白共用这一个来源。
-pub fn player_bar_height(viewport_width: f32) -> f32 {
-    if viewport_width <= BREAKPOINT_PLAYER_COMPACT {
-        76.0
-    } else {
-        84.0
-    }
+/// 播放条完整高度与随窗口高度开始收缩的阈值。
+pub const PLAYER_BAR_HEIGHT: f32 = 84.0;
+pub const PLAYER_BAR_SHRINK_MAX_HEIGHT: f32 = 720.0;
+
+/// 悬浮播放条的高度（逻辑像素）；不随窗口宽度变化，
+/// 仅当窗口高度低于阈值时随窗口高度线性缩小。
+pub fn player_bar_height(viewport_height: f32) -> f32 {
+    let scale = (viewport_height / PLAYER_BAR_SHRINK_MAX_HEIGHT).clamp(0.0, 1.0);
+    PLAYER_BAR_HEIGHT * scale
 }
 
 /// 侧栏三档宽度（逻辑像素），比参考稿各宽 5。
@@ -641,7 +647,7 @@ mod tests {
     use super::*;
 
     fn layout(width: f32) -> Layout {
-        Layout::from_size(width, false)
+        Layout::from_size(width, 900.0, false)
     }
 
     #[test]
@@ -755,7 +761,7 @@ mod tests {
         let mut cover_previous = 0;
         let mut mv_previous = 0;
         for width in 800..=3000 {
-            let layout = Layout::from_size(width as f32, false);
+            let layout = Layout::from_size(width as f32, 900.0, false);
             let cover = layout.cover_grid(PAGE_MAX_WIDTH).columns;
             let mv = layout.mv_grid(PAGE_MAX_WIDTH).columns;
             assert!(
@@ -773,19 +779,22 @@ mod tests {
 
     #[test]
     fn content_padding_bottom_tracks_player_bar_height() {
-        // 宽窗口：84 高播放条 + 12 安全间距。
-        assert_eq!(player_bar_height(1480.0), 84.0);
-        let wide = layout(1480.0);
+        // 播放条高度不随窗口宽度变化。
+        assert_eq!(player_bar_height(900.0), 84.0);
+        assert_eq!(player_bar_height(720.0), 84.0);
+        let wide = Layout::from_size(1480.0, 900.0, false);
         assert_eq!(wide.player_bar_height, 84.0);
         assert_eq!(wide.content_padding_bottom, 96.0);
+        let narrow = Layout::from_size(800.0, 900.0, false);
+        assert_eq!(narrow.player_bar_height, 84.0);
+        assert_eq!(narrow.content_padding_bottom, 96.0);
 
-        // 紧凑窗口：76 高播放条 + 12 安全间距。
-        assert_eq!(player_bar_height(640.0), 76.0);
-        assert_eq!(player_bar_height(BREAKPOINT_PLAYER_COMPACT), 76.0);
-        assert_eq!(player_bar_height(BREAKPOINT_PLAYER_COMPACT + 1.0), 84.0);
-        let small = layout(640.0);
-        assert_eq!(small.player_bar_height, 76.0);
-        assert_eq!(small.content_padding_bottom, 88.0);
+        // 窗口高度低于阈值后按高度线性缩小。
+        assert!((player_bar_height(660.0) - 77.0).abs() < 0.01);
+        assert!((player_bar_height(600.0) - 70.0).abs() < 0.01);
+        let short = Layout::from_size(800.0, 600.0, false);
+        assert!((short.player_bar_height - 70.0).abs() < 0.01);
+        assert!((short.content_padding_bottom - 82.0).abs() < 0.01);
     }
 
     #[test]

@@ -12,17 +12,18 @@ use gpui::assets::IconName;
 use gpui::base::{h_flex, transition, Easing, StyledExt as _, Transition};
 use gpui::component::{
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
+    tooltip::Tooltip,
     Icon, Sizable as _,
 };
 use gpui::prelude::FluentBuilder as _;
 
 use gpui::{
     canvas, div, img, point, relative, Animation, AnimationExt as _, AnyElement, Bounds, BoxShadow,
-    Context, DispatchPhase, Entity, FontFeatures, FontWeight, Hitbox, HitboxBehavior, Hsla,
+    Context, DispatchPhase, Entity, Font, FontFeatures, FontWeight, Hitbox, HitboxBehavior, Hsla,
     InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseExitEvent,
     MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _, Path, PathBuilder, Pixels, Point,
     StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledImage as _, Subscription,
-    WeakEntity, Window,
+    TextRun, WeakEntity, Window,
 };
 use reyalpcisum_core::library::queue::RepeatMode;
 use reyalpcisum_core::player::controller::PlayerControllerCommand;
@@ -40,10 +41,124 @@ use super::{
 };
 use gpui::px;
 
-/// 播放条采用紧凑控件（隐藏曲目文字、缩小按钮）的窗口上限。
+/// 播放条采用紧凑控件（仅保留封面、缩小按钮）的窗口上限。
 const PLAYER_COMPACT_MAX_WIDTH: f32 = m::BREAKPOINT_PLAYER_COMPACT;
+/// 按钮被卡片完全遮挡、文本开始收窄的窗口宽度。
+const PLAYER_CARD_FAVORITE_MIN_WIDTH: f32 = 1080.0;
+/// 按钮固定并开始被卡片逐渐遮挡的窗口宽度。
+const PLAYER_CARD_FULL_MIN_WIDTH: f32 = 1200.0;
+/// 歌曲封面固定为 49×49 正方形，紧凑与否保持一致。
+const PLAYER_CARD_ARTWORK_SIZE: f32 = 49.0;
+/// 紧凑档播放条控件的统一高度；歌曲卡片上下边缘与这些容器对齐。
+const PLAYER_COMPACT_CONTROL_HEIGHT: f32 = 58.0;
+/// 紧凑档歌曲卡片为正方形，宽高与紧凑控件同高：49px 封面 + 上下左右各 4.5px 内边距。
+const PLAYER_CARD_COMPACT_WIDTH: f32 = PLAYER_COMPACT_CONTROL_HEIGHT;
+const PLAYER_CARD_COMPACT_PADDING: f32 =
+    (PLAYER_CARD_COMPACT_WIDTH - PLAYER_CARD_ARTWORK_SIZE) / 2.0;
+/// 播放条控件的宽度跟随系数：<=960 保持紧凑档尺寸，>=1240 保持宽档尺寸，
+/// 中间随窗口宽度线性变化，不再依赖时间动画。
+fn player_bar_control_scale(viewport_width: f32) -> f32 {
+    ((viewport_width - PLAYER_COMPACT_MAX_WIDTH)
+        / (PLAYER_WIDE_MIN_WIDTH - PLAYER_COMPACT_MAX_WIDTH))
+        .clamp(0.0, 1.0)
+}
+
+/// 心动/喜欢按钮的固定宽高与间距。
+const PLAYER_CARD_ACTION_SIZE: f32 = 29.0;
+const PLAYER_CARD_ACTION_GAP: f32 = 2.0;
 /// 播放条展示队列等完整控件的最小窗口宽度。
 const PLAYER_WIDE_MIN_WIDTH: f32 = 1240.0;
+
+/// 歌曲信息卡片随窗口宽度收窄的四阶段：
+/// 完整 → 按钮固定并被容器逐渐遮挡 → 仅文本 → 仅封面。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlayerCardStage {
+    Full,
+    ActionsClipped,
+    ArtworkText,
+    Compact,
+}
+
+/// 在紧凑档与展开档之间插值卡片尺寸；目标值仍由四阶段断点决定。
+fn lerp(from: f32, to: f32, t: f32) -> f32 {
+    from + (to - from) * t
+}
+
+/// 歌曲卡片不含心动/喜欢按钮时的目标宽度。
+///
+/// 随窗口收窄单调不增：宽档（>=1240）与原 flex 1:2 分配一致；在按钮仍可能
+/// 显示的区间（1080..1240）保持宽档边缘的文本宽度，优先隐藏按钮而不是先省略
+/// 歌曲名；两个按钮都隐藏后（<1080）才逐步收窄文本。控件隐藏释放的宽度交给
+/// 进度条，卡片不再反向变宽，避免歌曲名从省略号重新变回完整显示。
+fn player_card_base_width(viewport_width: f32) -> f32 {
+    // 宽档固定控件占用：左右内边距 20 + 6 个间距 48 + 传输组 228
+    // + 随机/循环/桌面歌词 172.8 + 右侧音量/队列/展开 188.8。
+    const WIDE_FIXED_WIDTH: f32 = 657.6;
+    const CARD_BASIS: f32 = 31.0;
+    const FULL_ACTIONS_WIDTH: f32 = 2.0 * PLAYER_CARD_ACTION_SIZE + PLAYER_CARD_ACTION_GAP;
+    const CARD_MIN_WIDTH: f32 = 145.0;
+
+    let wide_base = |width: f32| {
+        CARD_BASIS + (width - WIDE_FIXED_WIDTH - CARD_BASIS) / 3.0 - FULL_ACTIONS_WIDTH
+    };
+    // 到达宽档上限后卡片宽度固定，继续拉宽窗口只让进度条增长。
+    let capped_base = wide_base(PLAYER_WIDE_MIN_WIDTH);
+    if viewport_width >= PLAYER_CARD_FAVORITE_MIN_WIDTH {
+        // 宽档及以上卡片保持上限宽度；按钮尚未完全遮挡的区间文本宽度也不变。
+        capped_base
+    } else if viewport_width > PLAYER_COMPACT_MAX_WIDTH {
+        // 两个按钮都隐藏后再随窗口收窄文本宽度。
+        let t = (viewport_width - PLAYER_COMPACT_MAX_WIDTH)
+            / (PLAYER_CARD_FAVORITE_MIN_WIDTH - PLAYER_COMPACT_MAX_WIDTH);
+        lerp(CARD_MIN_WIDTH, capped_base, t.clamp(0.0, 1.0))
+    } else {
+        CARD_MIN_WIDTH
+    }
+}
+
+impl PlayerCardStage {
+    fn from_viewport_width(width: f32) -> Self {
+        if width <= PLAYER_COMPACT_MAX_WIDTH {
+            Self::Compact
+        } else if width < PLAYER_CARD_FAVORITE_MIN_WIDTH {
+            Self::ArtworkText
+        } else if width < PLAYER_CARD_FULL_MIN_WIDTH {
+            Self::ActionsClipped
+        } else {
+            Self::Full
+        }
+    }
+
+    fn shows_text(self) -> bool {
+        !matches!(self, Self::Compact)
+    }
+}
+
+/// 心动/喜欢按钮的完整布局宽度（按钮本身始终按固定尺寸排布，不做缩放动画）。
+fn player_card_actions_natural_width(has_track: bool, has_song: bool) -> f32 {
+    let buttons = (has_track as u8 + has_song as u8) as f32 * PLAYER_CARD_ACTION_SIZE;
+    let gap = if has_track && has_song {
+        PLAYER_CARD_ACTION_GAP
+    } else {
+        0.0
+    };
+    buttons + gap
+}
+
+/// 卡片中按钮可见区域的宽度：>=1240 固定为完整宽度，1080..1240 随窗口收窄线性缩小，
+/// 由卡片 `overflow_hidden` 从右侧逐个遮挡按钮（可出现只露出一半按钮）。
+fn player_card_actions_visible_width(viewport_width: f32, has_track: bool, has_song: bool) -> f32 {
+    let natural = player_card_actions_natural_width(has_track, has_song);
+    if natural <= 0.0 || viewport_width >= PLAYER_WIDE_MIN_WIDTH {
+        natural
+    } else if viewport_width <= PLAYER_CARD_FAVORITE_MIN_WIDTH {
+        0.0
+    } else {
+        let t = (viewport_width - PLAYER_CARD_FAVORITE_MIN_WIDTH)
+            / (PLAYER_WIDE_MIN_WIDTH - PLAYER_CARD_FAVORITE_MIN_WIDTH);
+        natural * t.clamp(0.0, 1.0)
+    }
+}
 
 /// 音量图标四级：0 静音、1..=33 低、34..=66 中、67..=100 高。
 /// 播放条的水杯与沉浸页共用，保证同一个音量在两处显示相同状态。
@@ -676,11 +791,32 @@ fn toggle_button_palette(active: bool) -> ToggleButtonPalette {
     }
 }
 
+/// 按当前窗口字体实测文字宽度，用于判断歌曲名/作者是否已被省略号截断。
+fn text_width(text: &str, font_size: Pixels, weight: FontWeight, window: &Window) -> Pixels {
+    let style = window.text_style();
+    let run = TextRun {
+        len: text.len(),
+        font: Font {
+            family: style.font_family,
+            features: style.font_features,
+            fallbacks: style.font_fallbacks,
+            weight,
+            style: style.font_style,
+        },
+        color: metrics::text(),
+        ..Default::default()
+    };
+    window
+        .text_system()
+        .layout_line(text, font_size, &[run], None)
+        .width
+}
+
 /// 试听文字：不铺容器背景，只用蓝色文字提示当前为试听片段。
-fn trial_badge(compact: bool) -> impl IntoElement {
+fn trial_badge() -> impl IntoElement {
     div()
         .flex_none()
-        .text_size(metrics::text_px(if compact { 8.0 } else { 9.0 }))
+        .text_size(metrics::text_px(9.0))
         .font_weight(FontWeight(600.0))
         .text_color(metrics::blue())
         .child(t!("player.trial"))
@@ -704,10 +840,10 @@ fn hover_variant(
         .active(active)
 }
 
-/// 打开沉浸页时是否自动强制重拉一次歌词。
+/// 打开沉浸页或桌面歌词时是否自动强制重拉一次失败歌词。
 ///
 /// 仅当前歌曲处于 `Failed` 时触发；同一 UI 进程内同一 `song_id` 最多一次。
-/// `Empty`、`Loading`、`Ready` 都不自动重试，避免无条件渲染路径反复发命令。
+/// `Empty` 走按需加载，`Loading`、`Ready` 都不自动重试，避免无条件渲染路径反复发命令。
 fn auto_reload_lyric_on_open(
     song_id: Option<u64>,
     lyric_state: &LyricState,
@@ -720,8 +856,27 @@ fn auto_reload_lyric_on_open(
     attempted.insert(song_id).then_some(song_id)
 }
 
+/// 打开歌词展示入口时的按需加载决策。
+///
+/// `Empty`（应用重启后尚未加载或尚未请求）走普通加载并允许命中缓存；
+/// `Failed` 保持每首歌最多一次强制重试；`Loading` / `Ready` 不重复发送。
+pub(crate) fn auto_load_lyric_on_open(
+    song_id: Option<u64>,
+    lyric_state: &LyricState,
+    attempted: &mut HashSet<u64>,
+) -> Option<(u64, bool)> {
+    let song_id = song_id?;
+    match lyric_state {
+        LyricState::Empty => Some((song_id, false)),
+        LyricState::Failed(_) => {
+            auto_reload_lyric_on_open(Some(song_id), lyric_state, attempted).map(|id| (id, true))
+        }
+        LyricState::Loading | LyricState::Ready(_) => None,
+    }
+}
+
 impl super::AppShell {
-    /// 打开沉浸页：切到歌词覆盖层；若当前歌词失败则按歌曲最多自动重拉一次。
+    /// 打开沉浸页：切到歌词覆盖层；`Empty` 按需加载缓存，失败歌词每首歌最多重拉一次。
     pub(super) fn open_immersive_lyrics(&mut self, cx: &mut Context<Self>) {
         let (song_id, lyric_state) = {
             let shared = self.shared.read(cx);
@@ -732,13 +887,10 @@ impl super::AppShell {
             shared.set_show_lyrics(true);
             cx.notify();
         });
-        if let Some(song_id) =
-            auto_reload_lyric_on_open(song_id, &lyric_state, &mut self.auto_reload_lyric_attempted)
+        if let Some((song_id, force)) =
+            auto_load_lyric_on_open(song_id, &lyric_state, &mut self.auto_reload_lyric_attempted)
         {
-            self.send_command(PlayerControllerCommand::ReloadLyric {
-                song_id,
-                force: true,
-            });
+            self.send_command(PlayerControllerCommand::ReloadLyric { song_id, force });
         }
         cx.notify();
     }
@@ -813,23 +965,33 @@ impl super::AppShell {
             .unwrap_or('?')
             .to_string();
         let player_width = layout.viewport_width;
-        // 三档：窄窗只保留封面、进度、传输与少量开关；中档显示文字与音量；
-        // 宽档再显示队列。阈值按“所有固定控件 + 最小进度条”能放下来定。
-        let compact_player = player_width <= PLAYER_COMPACT_MAX_WIDTH;
-        let wide_player = player_width >= PLAYER_WIDE_MIN_WIDTH;
-        let icon_width = if compact_player { 52.2 } else { 57.6 };
+        // 歌曲卡片四阶段：>=1200 完整（封面/歌曲名/作者/心动/喜欢）；
+        // 1080..1240 两个按钮固定在布局中，随卡片收窄被容器逐渐遮挡；
+        // 960..1080 仅保留封面/文本；<=960 仅保留封面。
+        // 进度、传输与开关的紧凑/宽档仍按原阈值切换，宽档再显示队列。
+        let card_stage = PlayerCardStage::from_viewport_width(player_width);
+        // 卡片文字与卡片宽度在紧凑档切换时走过渡，避免跨断点时瞬间跳变。
+        let card_reveal = transition(
+            ("player-card-reveal", "value"),
+            if card_stage.shows_text() {
+                1.0_f32
+            } else {
+                0.0_f32
+            },
+            motion(240),
+            window,
+            cx,
+        );
+        // 进度条与播放控制器直接跟随窗口宽度缩放（960..1240 区间），不驱动时间动画。
+        let control_scale = player_bar_control_scale(player_width);
+        let icon_width = lerp(52.2, 57.6, control_scale);
         // 三个区域等分播放条剩余空间，进度条只保留最小可读宽度。
-        let progress_min_width = if compact_player {
-            68.0
-        } else if wide_player {
-            140.0
-        } else {
-            80.0
-        };
+        let progress_min_width = lerp(68.0, 140.0, control_scale);
         // 开关按钮宽高比固定 0.9 : 1（58 × 64，紧凑模式 52.2 × 58）。
         let lyrics_switch_width = icon_width;
-        let artwork_width = if compact_player { 42.0 } else { 49.0 };
-        let artwork_height = if compact_player { 48.0 } else { 49.0 };
+        // 封面在紧凑/展开档都保持 49×49 正方形。
+        let artwork_width = PLAYER_CARD_ARTWORK_SIZE;
+        let artwork_height = PLAYER_CARD_ARTWORK_SIZE;
 
         let artwork: AnyElement = match player
             .track()
@@ -838,12 +1000,14 @@ impl super::AppShell {
             Some((id, url)) => img(crate::image_url::row(url))
                 .image_cache(&self.images)
                 .id(("player-artwork", id))
+                .flex_none()
                 .w(px(artwork_width))
                 .h(px(artwork_height))
                 .rounded(m::radius_md())
                 .object_fit(ObjectFit::Cover)
                 .with_fallback(move || {
                     div()
+                        .flex_none()
                         .w(px(artwork_width))
                         .h(px(artwork_height))
                         .rounded(m::radius_md())
@@ -860,6 +1024,7 @@ impl super::AppShell {
                 .into_any_element(),
             // 有歌曲但没有封面时退回首字母；完全没有歌曲时用中性音符占位。
             None if has_track => div()
+                .flex_none()
                 .w(px(artwork_width))
                 .h(px(artwork_height))
                 .rounded(m::radius_md())
@@ -873,6 +1038,7 @@ impl super::AppShell {
                 .child(monogram)
                 .into_any_element(),
             None => div()
+                .flex_none()
                 .w(px(artwork_width))
                 .h(px(artwork_height))
                 .rounded(m::radius_md())
@@ -966,22 +1132,17 @@ impl super::AppShell {
             Icon::new(IconName::Heart)
         };
 
-        // 播放条高度与内容区底部留白共用 `layout.player_bar_height`。
-        let control_height = if compact_player { 58.0 } else { 64.0 };
+        // 播放条高度只随窗口高度变化（低于阈值后线性缩小），不随窗口宽度变化。
+        let bar_height = layout.player_bar_height;
+        let control_height = lerp(PLAYER_COMPACT_CONTROL_HEIGHT, 64.0, control_scale);
+        let bar_py = ((bar_height - control_height) / 2.0).max(0.0);
         // 音量杯的展开动画与指针/键盘监听都在 VolumeControlView 内部；
         // 父视图只同步布局尺寸与低频的沉浸页开关。
         self.volume_control.update(cx, |view, cx| {
             view.set_layout(icon_width, control_height, immersive, cx);
         });
-        // 播放控制组 5 个按钮的宽度比：1 : 2 : 3 : 2 : 1。
-        // 中宽度时收窄基础宽度，避免挤压进度条。
-        let transport_unit = if compact_player {
-            18.0
-        } else if wide_player {
-            24.0
-        } else {
-            20.0
-        };
+        // 播放控制组 5 个按钮的宽度比：1 : 2 : 3 : 2 : 1，基础宽度随窗口线性缩放。
+        let transport_unit = lerp(18.0, 24.0, control_scale);
         let transport_seek_width = transport_unit;
         let transport_side_width = transport_unit * 2.0;
         let transport_play_width = transport_unit * 3.0;
@@ -994,38 +1155,33 @@ impl super::AppShell {
                 .child(button)
                 .into_any_element()
         };
-        let now_playing_height = if compact_player { 62.0 } else { 64.0 };
-        let now_playing_pl = if compact_player { 6.0 } else { 7.0 };
-        let now_playing_pr = if compact_player { 6.0 } else { 9.0 };
-        // 紧凑档只显示封面，固定宽度避免 flex 把空白卡片拉满整条；
-        // 中/宽档仍按 1:2 与进度条分配剩余空间。
-        let now_playing_basis = if compact_player {
-            px(88.0)
-        } else {
-            px(now_playing_pl + now_playing_pr + 15.0)
-        };
-        let now_playing_min_width = if compact_player {
-            88.0
-        } else if wide_player {
-            190.0
-        } else {
-            145.0
-        };
-        let time_width = if compact_player {
-            39.0
-        } else if wide_player {
-            59.0
-        } else {
-            47.0
-        };
-        let time_padding = if compact_player {
-            7.0
-        } else if wide_player {
-            13.0
-        } else {
-            9.0
-        };
-        let time_font_size = if compact_player { 9.0 } else { 10.0 };
+        // 卡片高度与播放条控件保持同一高度，保证上下边缘水平对齐；封面在卡片内垂直居中。
+        let now_playing_height = control_height;
+        let now_playing_pl = lerp(PLAYER_CARD_COMPACT_PADDING, 7.0, card_reveal);
+        let now_playing_pr = lerp(PLAYER_CARD_COMPACT_PADDING, 9.0, card_reveal);
+        let now_playing_py = ((now_playing_height - PLAYER_CARD_ARTWORK_SIZE) / 2.0).max(0.0);
+        // 卡片宽度显式给出：展开态 = 单调文本基宽 + 按钮可见区域宽度；
+        // 按钮区收缩时卡片同步收窄，内部按钮保持固定尺寸，由 overflow_hidden 逐渐遮挡。
+        let actions_visible_width =
+            player_card_actions_visible_width(player_width, has_track, has_song);
+        let expanded_card_width = player_card_base_width(player_width) + actions_visible_width;
+        let card_width = lerp(PLAYER_CARD_COMPACT_WIDTH, expanded_card_width, card_reveal);
+        // 文本区可用宽度 = 卡片内容宽度扣除封面、左右内边距与按钮可见区域。
+        let text_available_width = (card_width
+            - now_playing_pl
+            - now_playing_pr
+            - artwork_width
+            - actions_visible_width
+            - 11.0)
+            .max(0.0);
+        let title_truncated = text_width(&title, metrics::text_px(12.0), FontWeight(670.0), window)
+            > px(text_available_width);
+        let artist_truncated =
+            text_width(&artist, metrics::text_px(10.0), FontWeight::NORMAL, window)
+                > px(text_available_width);
+        let time_width = lerp(39.0, 59.0, control_scale);
+        let time_padding = lerp(7.0, 13.0, control_scale);
+        let time_font_size = lerp(9.0, 10.0, control_scale);
         self.player_progress.update(cx, |view, cx| {
             view.set_metrics(control_height, time_width, time_padding, time_font_size);
             view.set_immersive(immersive, cx);
@@ -1033,7 +1189,7 @@ impl super::AppShell {
 
         div()
             .w_full()
-            .h(px(layout.player_bar_height))
+            .h(px(bar_height))
             .absolute()
             .left_0()
             .right_0()
@@ -1041,9 +1197,9 @@ impl super::AppShell {
             .flex_shrink_0()
             .flex()
             .items_center()
-            .gap(px(if compact_player { 7.0 } else { 8.0 }))
-            .px(px(if compact_player { 6.0 } else { 10.0 }))
-            .py(px(if compact_player { 6.0 } else { 9.0 }))
+            .gap(px(lerp(7.0, 8.0, control_scale)))
+            .px(px(lerp(6.0, 10.0, control_scale)))
+            .py(px(bar_py))
             .bg(metrics::player_surface())
             // 沉浸页完全展开时整体透明：避免覆盖层圆角的抗锯齿叠在浅色播放条上。
             .when(immersive, |el| el.opacity(0.0))
@@ -1070,44 +1226,49 @@ impl super::AppShell {
             // Now playing
             .child(
                 div()
-                    .flex_grow(if compact_player { 0.0 } else { 1.0 })
-                    .flex_shrink(if compact_player { 0.0 } else { 1.0 })
-                    .flex_basis(now_playing_basis)
-                    .min_w(px(now_playing_min_width))
+                    .flex_none()
+                    .w(px(card_width))
                     .h(px(now_playing_height))
                     .flex()
                     .items_center()
+                    .overflow_hidden()
                     .pl(px(now_playing_pl))
                     .pr(px(now_playing_pr))
-                    .py(px(if compact_player { 6.0 } else { 7.0 }))
+                    .py(px(now_playing_py))
                     .rounded(m::radius_lg())
                     .bg(metrics::surface_control())
                     .hover(|style| style.bg(metrics::surface_hover()))
                     .child(artwork)
-                    .when(compact_player && trial, |now_playing| {
-                        now_playing.child(div().flex_none().pl(px(5.0)).child(trial_badge(true)))
-                    })
-                    .when(!compact_player, |now_playing| {
+                    .when(card_reveal > 0.0, |now_playing| {
                         now_playing
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .pl(px(11.0))
+                                    .opacity(card_reveal)
                                     .v_flex()
                                     .items_start()
                                     .child(
                                         div()
+                                            .id("player-title")
                                             .w_full()
                                             .truncate()
                                             .text_size(metrics::text_px(12.0))
                                             .font_weight(FontWeight(670.0))
                                             .text_color(metrics::text())
+                                            .when(title_truncated, |el| {
+                                                let full = title.clone();
+                                                el.tooltip(move |window, cx| {
+                                                    Tooltip::new(full.clone()).build(window, cx)
+                                                })
+                                            })
                                             .child(title),
                                     )
                                     .child(match artist_id {
                                         Some(id) => {
                                             let click_name = artist.clone();
+                                            let artist_tooltip = artist.clone();
                                             div()
                                                 .id("player-artist-link")
                                                 .mt(px(4.0))
@@ -1118,6 +1279,12 @@ impl super::AppShell {
                                                 .cursor_pointer()
                                                 .hover(|style| style.text_color(metrics::blue()))
                                                 .active(|style| style.opacity(0.7))
+                                                .when(artist_truncated, |el| {
+                                                    let full = artist_tooltip.clone();
+                                                    el.tooltip(move |window, cx| {
+                                                        Tooltip::new(full.clone()).build(window, cx)
+                                                    })
+                                                })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.go_to_artist(
                                                         ArtistRef {
@@ -1131,96 +1298,123 @@ impl super::AppShell {
                                                 .child(artist.clone())
                                                 .into_any_element()
                                         }
-                                        None => div()
-                                            .mt(px(4.0))
-                                            .max_w_full()
-                                            .truncate()
-                                            .text_size(metrics::text_px(10.0))
-                                            .text_color(metrics::muted())
-                                            .child(artist)
-                                            .into_any_element(),
+                                        None => {
+                                            let artist_tooltip = artist.clone();
+                                            div()
+                                                .id("player-artist")
+                                                .mt(px(4.0))
+                                                .max_w_full()
+                                                .truncate()
+                                                .text_size(metrics::text_px(10.0))
+                                                .text_color(metrics::muted())
+                                                .when(artist_truncated, |el| {
+                                                    let full = artist_tooltip.clone();
+                                                    el.tooltip(move |window, cx| {
+                                                        Tooltip::new(full.clone()).build(window, cx)
+                                                    })
+                                                })
+                                                .child(artist)
+                                                .into_any_element()
+                                        }
                                     }),
                             )
-                            .when(trial, |now_playing| {
+                            .when(card_reveal > 0.0 && trial, |now_playing| {
                                 now_playing.child(
                                     div()
                                         .flex_none()
                                         .ml(px(7.0))
                                         .mr(px(4.0))
-                                        .child(trial_badge(false)),
+                                        .opacity(card_reveal)
+                                        .child(trial_badge()),
                                 )
                             })
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(2.0))
-                                    .when(has_track, |group| {
-                                        group.child(
-                                            Button::new("player-heartbeat")
-                                                .custom(hover_variant(
-                                                    heartbeat_t,
-                                                    heartbeat_bg,
-                                                    metrics::surface_hover(),
-                                                    heartbeat_fg,
-                                                    metrics::blue(),
-                                                    metrics::active_black(),
-                                                    cx,
-                                                ))
-                                                .child(heartbeat_icon)
-                                                .tooltip(heartbeat_label.clone())
-                                                .accessibility_label(heartbeat_label)
-                                                .with_size(px(20.0))
-                                                .w(px(29.0))
-                                                .h(px(29.0))
-                                                .min_w(px(29.0))
-                                                .p(px(0.0))
-                                                .rounded(m::radius_sm())
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.toggle_heartbeat(cx);
-                                                })),
-                                        )
-                                    })
-                                    .when(has_song, |group| {
-                                        group.child(
-                                            Button::new("player-favorite")
-                                                .custom(hover_variant(
-                                                    favorite_t,
-                                                    metrics::surface_control(),
-                                                    metrics::surface_hover(),
-                                                    favorite_base_fg,
-                                                    metrics::blue(),
-                                                    metrics::active_black(),
-                                                    cx,
-                                                ))
-                                                .icon(
-                                                    favorite_icon
-                                                        .with_size(px(15.0))
-                                                        .text_color(favorite_fg),
-                                                )
-                                                .tooltip(if favorite {
-                                                    t!("player.remove_liked")
-                                                } else {
-                                                    t!("player.add_liked")
+                            .when(actions_visible_width > 0.0, |now_playing| {
+                                let actions_natural_width =
+                                    player_card_actions_natural_width(has_track, has_song);
+                                now_playing.child(
+                                    // 遮挡容器：宽度随窗口收窄，从右侧逐个盖住按钮。
+                                    div()
+                                        .flex_none()
+                                        .w(px(actions_visible_width))
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .w(px(actions_natural_width))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(PLAYER_CARD_ACTION_GAP))
+                                                .when(has_track, |group| {
+                                                    group.child(
+                                                        Button::new("player-heartbeat")
+                                                            .custom(hover_variant(
+                                                                heartbeat_t,
+                                                                heartbeat_bg,
+                                                                metrics::surface_hover(),
+                                                                heartbeat_fg,
+                                                                metrics::blue(),
+                                                                metrics::active_black(),
+                                                                cx,
+                                                            ))
+                                                            .child(heartbeat_icon)
+                                                            .tooltip(heartbeat_label.clone())
+                                                            .accessibility_label(heartbeat_label)
+                                                            .with_size(px(20.0))
+                                                            .w(px(PLAYER_CARD_ACTION_SIZE))
+                                                            .h(px(PLAYER_CARD_ACTION_SIZE))
+                                                            .min_w(px(PLAYER_CARD_ACTION_SIZE))
+                                                            .p(px(0.0))
+                                                            .rounded(m::radius_sm())
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.toggle_heartbeat(cx);
+                                                                },
+                                                            )),
+                                                    )
                                                 })
-                                                .accessibility_label(if favorite {
-                                                    t!("player.remove_liked")
-                                                } else {
-                                                    t!("player.add_liked")
-                                                })
-                                                .with_size(px(20.0))
-                                                .w(px(29.0))
-                                                .h(px(29.0))
-                                                .min_w(px(29.0))
-                                                .p(px(0.0))
-                                                .rounded(m::radius_sm())
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.toggle_like(cx);
-                                                })),
-                                        )
-                                    }),
-                            )
+                                                .when(has_song, |group| {
+                                                    group.child(
+                                                        Button::new("player-favorite")
+                                                            .custom(hover_variant(
+                                                                favorite_t,
+                                                                metrics::surface_control(),
+                                                                metrics::surface_hover(),
+                                                                favorite_base_fg,
+                                                                metrics::blue(),
+                                                                metrics::active_black(),
+                                                                cx,
+                                                            ))
+                                                            .icon(
+                                                                favorite_icon
+                                                                    .with_size(px(15.0))
+                                                                    .text_color(favorite_fg),
+                                                            )
+                                                            .tooltip(if favorite {
+                                                                t!("player.remove_liked")
+                                                            } else {
+                                                                t!("player.add_liked")
+                                                            })
+                                                            .accessibility_label(if favorite {
+                                                                t!("player.remove_liked")
+                                                            } else {
+                                                                t!("player.add_liked")
+                                                            })
+                                                            .with_size(px(20.0))
+                                                            .w(px(PLAYER_CARD_ACTION_SIZE))
+                                                            .h(px(PLAYER_CARD_ACTION_SIZE))
+                                                            .min_w(px(PLAYER_CARD_ACTION_SIZE))
+                                                            .p(px(0.0))
+                                                            .rounded(m::radius_sm())
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.toggle_like(cx);
+                                                                },
+                                                            )),
+                                                    )
+                                                }),
+                                        ),
+                                )
+                            })
                     }),
             )
             // The light base is played; the dark overlay is the remaining track.
@@ -1550,7 +1744,6 @@ impl super::AppShell {
                     .flex_shrink_0()
                     .ml_auto()
                     .items_center()
-                    .gap(px(8.0))
                     .when(player_width > 640.0, |right| {
                         right.child(
                             self.volume_control.clone().cached(
@@ -1561,8 +1754,10 @@ impl super::AppShell {
                             ),
                         )
                     })
-                    .when(wide_player, |right| {
-                        right.child(transport_surface(
+                    .child(
+                        // 队列按钮与其他图标按钮使用相同尺寸、图标大小和高度，
+                        // 始终保留在播放条中，不随窗口变窄缩小或消失。
+                        div().flex_none().ml(px(8.0)).child(transport_surface(
                             icon_width,
                             metrics::surface_control(),
                             Button::new("player-queue")
@@ -1586,33 +1781,35 @@ impl super::AppShell {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.push_view(View::Queue, cx);
                                 })),
-                        ))
-                    })
-                    .child(transport_surface(
-                        icon_width,
-                        metrics::surface_control(),
-                        Button::new("player-expand")
-                            .custom(hover_variant(
-                                expand_t,
-                                transparent,
-                                metrics::surface_hover(),
-                                metrics::player_control(),
-                                metrics::text(),
-                                metrics::active_black(),
-                                cx,
-                            ))
-                            .icon(Icon::new(IconName::ChevronUp).with_size(px(16.0)))
-                            .tooltip(t!("player.expand"))
-                            .accessibility_label(t!("player.expand"))
-                            .w(px(icon_width))
-                            .h(px(control_height))
-                            .min_w(px(icon_width))
-                            .p(px(0.0))
-                            .rounded(m::radius_lg())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_immersive_lyrics(cx);
-                            })),
-                    )),
+                        )),
+                    )
+                    .child(
+                        div().flex_none().ml(px(8.0)).child(transport_surface(
+                            icon_width,
+                            metrics::surface_control(),
+                            Button::new("player-expand")
+                                .custom(hover_variant(
+                                    expand_t,
+                                    transparent,
+                                    metrics::surface_hover(),
+                                    metrics::player_control(),
+                                    metrics::text(),
+                                    metrics::active_black(),
+                                    cx,
+                                ))
+                                .icon(Icon::new(IconName::ChevronUp).with_size(px(16.0)))
+                                .tooltip(t!("player.expand"))
+                                .accessibility_label(t!("player.expand"))
+                                .w(px(icon_width))
+                                .h(px(control_height))
+                                .min_w(px(icon_width))
+                                .p(px(0.0))
+                                .rounded(m::radius_lg())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_immersive_lyrics(cx);
+                                })),
+                        )),
+                    ),
             )
     }
 }
@@ -2235,9 +2432,13 @@ mod tests {
     use reyalpcisum_core::library::queue::RepeatMode;
 
     use super::{
-        auto_reload_lyric_on_open, cup_water_edges, cycle_loop_command, fill_cup_air_path,
-        fill_cup_water_path, toggle_button_palette, toggle_shuffle_command, volume_icon,
-        CupPathSink, LoopMode,
+        auto_load_lyric_on_open, auto_reload_lyric_on_open, cup_water_edges, cycle_loop_command,
+        fill_cup_air_path, fill_cup_water_path, player_bar_control_scale,
+        player_card_actions_natural_width, player_card_actions_visible_width,
+        player_card_base_width, toggle_button_palette, toggle_shuffle_command, volume_icon,
+        CupPathSink, LoopMode, PlayerCardStage, PLAYER_CARD_ACTION_GAP, PLAYER_CARD_ACTION_SIZE,
+        PLAYER_CARD_ARTWORK_SIZE, PLAYER_CARD_COMPACT_PADDING, PLAYER_CARD_COMPACT_WIDTH,
+        PLAYER_CARD_FAVORITE_MIN_WIDTH, PLAYER_CARD_FULL_MIN_WIDTH, PLAYER_COMPACT_CONTROL_HEIGHT,
     };
     use crate::metrics;
     use crate::volume::ratio_from_y;
@@ -2246,6 +2447,149 @@ mod tests {
     use reyalpcisum_core::player::model::LyricState;
     use std::collections::HashSet;
     use std::sync::Arc;
+
+    #[test]
+    fn player_card_stage_follows_four_tier_breakpoints() {
+        let cases = [
+            (800.0, PlayerCardStage::Compact),
+            (960.0, PlayerCardStage::Compact),
+            (961.0, PlayerCardStage::ArtworkText),
+            (1079.0, PlayerCardStage::ArtworkText),
+            (1080.0, PlayerCardStage::ActionsClipped),
+            (1199.0, PlayerCardStage::ActionsClipped),
+            (1200.0, PlayerCardStage::Full),
+            (1240.0, PlayerCardStage::Full),
+        ];
+        for (width, expected) in cases {
+            assert_eq!(
+                PlayerCardStage::from_viewport_width(width),
+                expected,
+                "width {width}"
+            );
+        }
+
+        // 文本可见性随宽度单调恢复，只在紧凑档隐藏。
+        let stages: Vec<_> = cases
+            .iter()
+            .map(|(width, _)| PlayerCardStage::from_viewport_width(*width))
+            .collect();
+        for pair in stages.windows(2) {
+            let (narrow, wide) = (pair[0], pair[1]);
+            assert!(!(narrow.shows_text() && !wide.shows_text()));
+        }
+        assert!(!PlayerCardStage::Compact.shows_text());
+        assert!(PlayerCardStage::ArtworkText.shows_text());
+        assert!(PlayerCardStage::ActionsClipped.shows_text());
+        assert!(PlayerCardStage::Full.shows_text());
+    }
+
+    #[test]
+    fn player_card_actions_are_clipped_instead_of_animated() {
+        let full = 2.0 * PLAYER_CARD_ACTION_SIZE + PLAYER_CARD_ACTION_GAP;
+        assert_eq!(player_card_actions_natural_width(true, true), full);
+        assert_eq!(
+            player_card_actions_natural_width(true, false),
+            PLAYER_CARD_ACTION_SIZE
+        );
+        assert_eq!(
+            player_card_actions_natural_width(false, true),
+            PLAYER_CARD_ACTION_SIZE
+        );
+        assert_eq!(player_card_actions_natural_width(false, false), 0.0);
+
+        // 到达 1240 时按钮固定为完整宽度，之后随宽度线性被容器遮挡。
+        assert_eq!(player_card_actions_visible_width(1240.0, true, true), full);
+        let clipped = player_card_actions_visible_width(1239.0, true, true);
+        assert!(clipped > 0.0 && clipped < full);
+        // 1160 时恰好遮住一半容器宽度，可见区域会切过按钮。
+        assert!((player_card_actions_visible_width(1160.0, true, true) - full / 2.0).abs() < 0.01);
+        assert_eq!(player_card_actions_visible_width(1080.0, true, true), 0.0);
+        assert_eq!(player_card_actions_visible_width(1000.0, true, true), 0.0);
+
+        // 单按钮情况同样随同一窗口区间逐渐收起。
+        assert_eq!(
+            player_card_actions_visible_width(1240.0, false, true),
+            PLAYER_CARD_ACTION_SIZE
+        );
+        let single_clipped = player_card_actions_visible_width(1160.0, false, true);
+        assert!(single_clipped > 0.0 && single_clipped < PLAYER_CARD_ACTION_SIZE);
+        assert_eq!(player_card_actions_visible_width(1080.0, false, true), 0.0);
+
+        let widths = [1240.0, 1239.0, 1200.0, 1160.0, 1100.0, 1080.0, 961.0];
+        let visible: Vec<_> = widths
+            .iter()
+            .map(|width| player_card_actions_visible_width(*width, true, true))
+            .collect();
+        for pair in visible.windows(2) {
+            assert!(
+                pair[1] <= pair[0],
+                "actions area grew while shrinking: {pair:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn player_bar_controls_follow_window_width_then_clamp() {
+        // <=960 固定紧凑档，960..1240 线性跟随窗口，>=1240 固定宽档。
+        assert_eq!(player_bar_control_scale(800.0), 0.0);
+        assert_eq!(player_bar_control_scale(960.0), 0.0);
+        assert!((player_bar_control_scale(1100.0) - 0.5).abs() < 0.001);
+        assert!((player_bar_control_scale(1240.0) - 1.0).abs() < 0.001);
+        assert_eq!(player_bar_control_scale(1400.0), 1.0);
+        let widths = [800.0, 960.0, 1000.0, 1100.0, 1200.0, 1240.0, 1400.0];
+        let scales: Vec<_> = widths
+            .iter()
+            .map(|width| player_bar_control_scale(*width))
+            .collect();
+        for pair in scales.windows(2) {
+            assert!(pair[1] >= pair[0]);
+        }
+    }
+
+    #[test]
+    fn player_card_base_width_never_grows_when_window_shrinks() {
+        let widths = [
+            1480.0, 1240.0, 1239.0, 1200.0, 1199.0, 1080.0, 1079.0, 961.0, 960.0, 800.0,
+        ];
+        let bases: Vec<_> = widths
+            .iter()
+            .map(|width| player_card_base_width(*width))
+            .collect();
+        for pair in bases.windows(2) {
+            assert!(
+                pair[1] <= pair[0],
+                "card base width grew while shrinking: {pair:?}"
+            );
+        }
+        // 宽档下仍与原来的 1:2 flex 分配一致（含两个 29px 按钮与 2px 间距）。
+        assert!((bases[1] + 60.0 - 214.8).abs() < 0.01);
+        // 超过宽档阈值后卡片宽度固定，不再随窗口继续变长。
+        assert_eq!(bases[0], bases[1]);
+        assert_eq!(player_card_base_width(1600.0), bases[1]);
+        // 按钮尚未全部隐藏时，文本宽度不随窗口收窄而减小。
+        let base_at = |width: f32| player_card_base_width(width);
+        assert!((base_at(1240.0) - base_at(1200.0)).abs() < 0.01);
+        assert!((base_at(1200.0) - base_at(1080.0)).abs() < 0.01);
+        // 两个按钮都隐藏后才开始收窄，且不低于原有最小宽度。
+        assert!(base_at(1080.0) > base_at(961.0));
+        for base in bases {
+            assert!(base >= 145.0);
+        }
+    }
+
+    #[test]
+    fn player_card_breakpoints_and_compact_width_are_consistent() {
+        assert_eq!(PLAYER_CARD_FAVORITE_MIN_WIDTH, 1080.0);
+        assert_eq!(PLAYER_CARD_FULL_MIN_WIDTH, 1200.0);
+        assert_eq!(PLAYER_CARD_COMPACT_WIDTH, 58.0);
+        // 紧凑档卡片与封面都保持正方形，上下边缘与紧凑控件容器同高对齐。
+        assert_eq!(PLAYER_CARD_COMPACT_WIDTH, PLAYER_COMPACT_CONTROL_HEIGHT);
+        assert_eq!(
+            PLAYER_CARD_COMPACT_WIDTH,
+            PLAYER_CARD_ARTWORK_SIZE + PLAYER_CARD_COMPACT_PADDING * 2.0
+        );
+        assert_eq!(PLAYER_CARD_ARTWORK_SIZE, 49.0);
+    }
 
     #[test]
     fn auto_reload_lyric_on_open_only_retries_failed_once_per_song() {
@@ -2287,6 +2631,45 @@ mod tests {
         assert_eq!(
             auto_reload_lyric_on_open(Some(8), &failed, &mut attempted),
             Some(8)
+        );
+    }
+
+    #[test]
+    fn auto_load_lyric_on_open_loads_empty_and_retries_failed_once() {
+        let mut attempted = HashSet::new();
+        let failed = LyricState::Failed("boom".to_string());
+
+        assert_eq!(
+            auto_load_lyric_on_open(Some(7), &LyricState::Empty, &mut attempted),
+            Some((7, false))
+        );
+        assert_eq!(
+            auto_load_lyric_on_open(Some(7), &LyricState::Loading, &mut attempted),
+            None
+        );
+        assert_eq!(
+            auto_load_lyric_on_open(
+                Some(7),
+                &LyricState::Ready(Arc::new(Lyric::default())),
+                &mut attempted
+            ),
+            None
+        );
+        assert_eq!(
+            auto_load_lyric_on_open(None, &LyricState::Empty, &mut attempted),
+            None
+        );
+        assert_eq!(
+            auto_load_lyric_on_open(Some(7), &failed, &mut attempted),
+            Some((7, true))
+        );
+        assert_eq!(
+            auto_load_lyric_on_open(Some(7), &failed, &mut attempted),
+            None
+        );
+        assert_eq!(
+            auto_load_lyric_on_open(Some(8), &failed, &mut attempted),
+            Some((8, true))
         );
     }
 
