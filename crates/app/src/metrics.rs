@@ -60,6 +60,12 @@ impl Layout {
         GridMetrics::fit(content, min_card_width, GRID_MAX_COLUMNS)
     }
 
+    /// 专辑网格（首页「音乐库中的专辑」与专辑列表页共用）：宽屏沿用自然列数，
+    /// 缩窄后按三阶段规则先缩卡片、触底再减列。
+    pub fn album_grid(&self, max_content_width: f32) -> GridMetrics {
+        album_grid_metrics(self.content_width_capped(max_content_width))
+    }
+
     /// MV 网格：16:9 卡片比封面更宽，使用独立最小卡片宽度。
     pub fn mv_grid(&self, max_content_width: f32) -> GridMetrics {
         GridMetrics::fit(
@@ -153,6 +159,17 @@ pub const COVER_MAX_CARD_WIDTH: f32 = 270.0;
 pub const COVER_MIN_CARD_WIDTH_NARROW: f32 = 200.0;
 /// 内容宽度低于该值时改用更小的最小卡片宽度；220px 三列需要 698px。
 pub const COVER_NARROW_MIN_CARD_MAX_WIDTH: f32 = 698.0;
+/// 专辑网格卡片的三阶段缩放下限：卡片宽度缩到该值后才减少一列。
+pub const ALBUM_MIN_CARD_WIDTH: f32 = 170.0;
+/// 专辑网格「保持 5 列继续缩卡片」阶段的列数上限。
+///
+/// 宽屏仍沿用自然列数（6/7/8 列）；窄于自然 5 列后不再回退到自然列数，
+/// 而是冻结在 5 列直到卡片缩到 `ALBUM_MIN_CARD_WIDTH`，再逐列下降。
+const ALBUM_STAGE_MAX_COLUMNS: usize = 5;
+/// 专辑单行不足自然列数时的卡片宽度上限（比 270 更克制，避免一两张铺成巨幅封面）。
+pub const ALBUM_SINGLE_ROW_MAX_CARD_WIDTH: f32 = 220.0;
+/// 专辑单行按 4 列槽位线性缩放：内容区越窄卡片越小，到 170 后停止。
+const ALBUM_SINGLE_ROW_SLOTS: usize = 4;
 /// MV 卡片的最小宽度；列数确定后同样均分剩余宽度。
 pub const MV_MIN_CARD_WIDTH: f32 = 300.0;
 /// 网格最大列数，避免超宽屏无限增列。
@@ -191,6 +208,57 @@ impl GridMetrics {
             width: grid_width(columns, card, GRID_GAP),
         }
     }
+}
+
+/// 专辑网格尺寸（纯函数）：宽屏自然列数 → 5 列缩卡片阶段 → 逐列下降。
+///
+/// - 宽屏阶段：沿用现有自然列数（最小 220px 卡片、最多 8 列）。
+/// - 缩卡片阶段：自然列数不足 5 列后冻结为 5 列，卡片宽度随内容宽度线性缩小；
+///   当卡片缩到 `ALBUM_MIN_CARD_WIDTH` 时减少一列并重新均分整行，4 列及以下同理。
+/// - 极窄内容区：列数不低于 1，卡片宽度不低于 1px，且不超出可用宽度。
+pub fn album_grid_metrics(content_width: f32) -> GridMetrics {
+    let content = content_width.max(0.0);
+    let natural = (((content + GRID_GAP) / (COVER_MIN_CARD_WIDTH + GRID_GAP)).floor() as usize)
+        .clamp(1, GRID_MAX_COLUMNS);
+    // 按 170 下限推导的最大列数，只允许在 5 列及以下阶段生效。
+    let staged = (((content + GRID_GAP) / (ALBUM_MIN_CARD_WIDTH + GRID_GAP)).floor() as usize)
+        .clamp(1, ALBUM_STAGE_MAX_COLUMNS);
+    let columns = natural.max(staged).min(GRID_MAX_COLUMNS);
+    let card = ((content - GRID_GAP * columns.saturating_sub(1) as f32) / columns as f32).max(1.0);
+    GridMetrics {
+        columns,
+        card_width: card,
+        width: grid_width(columns, card, GRID_GAP),
+    }
+}
+
+/// 解析专辑网格单行不足自然列数时的实际列数与卡片宽度。
+///
+/// 只有少量专辑时仍收窄列数组成单行，但卡片不再固定放大到旧上限：
+/// 宽度按 4 列槽位随内容宽度线性缩小，落在 `[ALBUM_MIN_CARD_WIDTH,
+/// ALBUM_SINGLE_ROW_MAX_CARD_WIDTH]` 之间；极窄内容区仍保证不溢出。
+pub fn album_single_row_metrics(
+    grid: GridMetrics,
+    item_count: usize,
+    gap: f32,
+) -> (usize, f32) {
+    let natural_columns = grid.columns.max(1);
+    if item_count == 0 || item_count >= natural_columns {
+        return (natural_columns, grid.card_width);
+    }
+    let content = grid.width.max(0.0);
+    let fill = ((content - gap * item_count.saturating_sub(1) as f32) / item_count as f32).max(1.0);
+    let slot =
+        ((content - gap * ALBUM_SINGLE_ROW_SLOTS.saturating_sub(1) as f32)
+            / ALBUM_SINGLE_ROW_SLOTS as f32)
+            .max(1.0);
+    let min_card = ALBUM_MIN_CARD_WIDTH.min(fill).max(1.0);
+    let card = slot
+        .min(ALBUM_SINGLE_ROW_MAX_CARD_WIDTH)
+        .max(min_card)
+        .min(fill)
+        .max(1.0);
+    (item_count, card)
 }
 
 /// 指定列数下的网格总宽度。
@@ -742,6 +810,219 @@ mod tests {
         let tiny = GridMetrics::fit(120.0, COVER_MIN_CARD_WIDTH, GRID_MAX_COLUMNS);
         assert_eq!(tiny.columns, 1);
         assert!(tiny.width <= 120.0);
+    }
+
+    #[test]
+    fn album_grid_uses_natural_columns_on_wide_windows() {
+        // 1501 是宽屏布局下自然进入 5 列的边界：内容宽 1176，5 列卡片 220。
+        let five_start = layout(1501.0).album_grid(PAGE_MAX_WIDTH);
+        assert_eq!(five_start.columns, 5);
+        assert!((five_start.card_width - 220.0).abs() < 0.01);
+        assert!((five_start.width - layout(1501.0).content_width()).abs() < 0.01);
+
+        // 1920 自然 6 列 250；2560 在页面 cap 2080 内 8 列。
+        let hd = layout(1920.0).album_grid(PAGE_MAX_WIDTH);
+        assert_eq!(hd.columns, 6);
+        assert!((hd.card_width - 250.0).abs() < 0.01);
+        let uhd = layout(2560.0).album_grid(PAGE_MAX_WIDTH);
+        assert_eq!(uhd.columns, 8);
+        assert!((uhd.width - PAGE_MAX_WIDTH).abs() < 0.01);
+
+        // 宽屏自然列数边界：6*220 + 5*19 = 1415，1740 内容 1415 进入 6 列（卡片 220），
+        // 1739 内容 1414 仍是自然 5 列。
+        let six_start = layout(1740.0).album_grid(PAGE_MAX_WIDTH);
+        assert_eq!(six_start.columns, 6);
+        assert!((six_start.card_width - 220.0).abs() < 0.01);
+        let below_six = layout(1739.0).album_grid(PAGE_MAX_WIDTH);
+        assert_eq!(below_six.columns, 5);
+        assert!((below_six.card_width - 267.6).abs() < 0.01);
+    }
+
+    #[test]
+    fn album_grid_shrinks_five_columns_linearly_then_drops_to_four() {
+        // 5 列阶段（宽屏布局）：窗口 1500→1400，内容宽度每减 50，卡片线性减 10。
+        let w1500 = layout(1500.0).album_grid(PAGE_MAX_WIDTH);
+        let w1450 = layout(1450.0).album_grid(PAGE_MAX_WIDTH);
+        let w1400 = layout(1400.0).album_grid(PAGE_MAX_WIDTH);
+        assert_eq!((w1500.columns, w1450.columns, w1400.columns), (5, 5, 5));
+        assert!((w1500.card_width - 219.8).abs() < 0.01);
+        assert!((w1450.card_width - 209.8).abs() < 0.01);
+        assert!((w1400.card_width - 199.8).abs() < 0.01);
+        assert!(((w1500.card_width - w1450.card_width) - 10.0).abs() < 0.01);
+        assert!(((w1450.card_width - w1400.card_width) - 10.0).abs() < 0.01);
+
+        // 1200 窗口内容 927：5 列卡片 170.2；1199 恰好 170；1198 降为 4 列并重新均分。
+        let w1200 = layout(1200.0).album_grid(PAGE_MAX_WIDTH);
+        assert_eq!(w1200.columns, 5);
+        assert!((w1200.card_width - 170.2).abs() < 0.01);
+        let w1199 = layout(1199.0).album_grid(PAGE_MAX_WIDTH);
+        assert_eq!(w1199.columns, 5);
+        assert!((w1199.card_width - 170.0).abs() < 0.01);
+        let w1198 = layout(1198.0).album_grid(PAGE_MAX_WIDTH);
+        assert_eq!(w1198.columns, 4);
+        assert!((w1198.card_width - 217.0).abs() < 0.01);
+
+        // 纯函数边界：内容宽度 926 为 5 列 170，925 降为 4 列 217。
+        let five_bottom = album_grid_metrics(926.0);
+        assert_eq!(five_bottom.columns, 5);
+        assert!((five_bottom.card_width - 170.0).abs() < 0.01);
+        let four_start = album_grid_metrics(925.0);
+        assert_eq!(four_start.columns, 4);
+        assert!((four_start.card_width - 217.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn album_grid_repeats_min_width_drop_for_four_three_two_and_one_columns() {
+        // 4 列缩到 170 后降 3 列：4*170 + 3*19 = 737。
+        let four_bottom = album_grid_metrics(737.0);
+        assert_eq!(four_bottom.columns, 4);
+        assert!((four_bottom.card_width - 170.0).abs() < 0.01);
+        let three_start = album_grid_metrics(736.0);
+        assert_eq!(three_start.columns, 3);
+        assert!((three_start.card_width - 232.6667).abs() < 0.01);
+
+        // 3 列缩到 170 后降 2 列：3*170 + 2*19 = 548。
+        let three_bottom = album_grid_metrics(548.0);
+        assert_eq!(three_bottom.columns, 3);
+        assert!((three_bottom.card_width - 170.0).abs() < 0.01);
+        let two_start = album_grid_metrics(547.0);
+        assert_eq!(two_start.columns, 2);
+        assert!((two_start.card_width - 264.0).abs() < 0.01);
+
+        // 2 列缩到 170 后降 1 列：2*170 + 19 = 359。
+        let two_bottom = album_grid_metrics(359.0);
+        assert_eq!(two_bottom.columns, 2);
+        assert!((two_bottom.card_width - 170.0).abs() < 0.01);
+        let one_start = album_grid_metrics(358.0);
+        assert_eq!(one_start.columns, 1);
+        assert!((one_start.card_width - 358.0).abs() < 0.01);
+
+        // 最小窗口 800：内容 683，3 列卡片 215，未低于 170。
+        let min_window = layout(800.0).album_grid(PAGE_MAX_WIDTH);
+        assert_eq!(min_window.columns, 3);
+        assert!((min_window.card_width - 215.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn album_grid_never_overflows_and_handles_tiny_widths() {
+        // 从宽到窄连续扫描（内容宽度 2600 → 1）：列数只能持平或减少。
+        let mut previous_columns = usize::MAX;
+        for step in (2..=5200).rev() {
+            let content = step as f32 * 0.5;
+            let grid = album_grid_metrics(content);
+            assert!(grid.columns >= 1, "columns must be at least 1 at {content}");
+            assert!(grid.columns <= GRID_MAX_COLUMNS);
+            assert!(grid.card_width >= 1.0, "card width < 1px at {content}");
+            assert!(
+                grid.width <= content + 0.01,
+                "overflow at content {content}: columns={} card={} width={}",
+                grid.columns,
+                grid.card_width,
+                grid.width
+            );
+            assert!(
+                grid.columns <= previous_columns,
+                "columns grew while shrinking at {content}: {previous_columns} -> {}",
+                grid.columns
+            );
+            previous_columns = grid.columns;
+        }
+
+        // 极窄内容区：1 列、卡片收进可用宽度且至少 1px。
+        let narrow = album_grid_metrics(120.0);
+        assert_eq!(narrow.columns, 1);
+        assert!((narrow.card_width - 120.0).abs() < 0.01);
+        let tiny = album_grid_metrics(0.5);
+        assert_eq!(tiny.columns, 1);
+        assert!(tiny.card_width >= 1.0);
+    }
+
+    #[test]
+    fn album_single_row_shrinks_linearly_and_uses_smaller_cap() {
+        // 1 张专辑也随内容宽度线性缩小：737→170、837→195、937→220。
+        let one = |content: f32| {
+            album_single_row_metrics(album_grid_metrics(content), 1, GRID_GAP)
+        };
+        let (c0, w0) = one(737.0);
+        let (c1, w1) = one(837.0);
+        let (c2, w2) = one(937.0);
+        assert_eq!((c0, c1, c2), (1, 1, 1));
+        assert!((w0 - 170.0).abs() < 0.01);
+        assert!((w1 - 195.0).abs() < 0.01);
+        assert!((w2 - 220.0).abs() < 0.01);
+        assert!(((w1 - w0) - 25.0).abs() < 0.01);
+        assert!(((w2 - w1) - 25.0).abs() < 0.01);
+
+        // 最小窗口 800（内容 683）：1 张和 2 张卡片都不低于 170，且明显小于旧 270。
+        let min_grid = layout(800.0).album_grid(PAGE_MAX_WIDTH);
+        assert_eq!(album_single_row_metrics(min_grid, 1, GRID_GAP), (1, 170.0));
+        assert_eq!(album_single_row_metrics(min_grid, 2, GRID_GAP), (2, 170.0));
+
+        // 宽屏单行封顶 220（旧上限 270），封面高度由 aspect_ratio 同步减小。
+        let wide_grid = layout(2560.0).album_grid(PAGE_MAX_WIDTH);
+        let (wide_columns, wide_card) =
+            album_single_row_metrics(wide_grid, 1, GRID_GAP);
+        assert_eq!(wide_columns, 1);
+        assert!((wide_card - ALBUM_SINGLE_ROW_MAX_CARD_WIDTH).abs() < 0.01);
+        assert!(wide_card < COVER_MAX_CARD_WIDTH);
+    }
+
+    #[test]
+    fn album_single_row_never_overflows_narrow_content() {
+        for content in [100.0_f32, 200.0, 359.0, 683.0, 760.0, 1200.0, 2080.0] {
+            let grid = album_grid_metrics(content);
+            for item_count in 1..=grid.columns.saturating_sub(1).min(3) {
+                let (columns, card) = album_single_row_metrics(grid, item_count, GRID_GAP);
+                assert_eq!(columns, item_count);
+                assert!(card >= 1.0);
+                let total = columns as f32 * card + (columns - 1) as f32 * GRID_GAP;
+                assert!(
+                    total <= content + 0.01,
+                    "single row overflow at content {content}, items {item_count}: {total}"
+                );
+            }
+            // 极窄内容区退化为自然单列，仍不溢出。
+            if grid.columns == 1 {
+                let (columns, card) = album_single_row_metrics(grid, 2, GRID_GAP);
+                assert_eq!(columns, 1);
+                assert!(columns as f32 * card <= content + 0.01);
+            }
+        }
+        // 专辑数量达到自然列数时直接沿用常规网格结果。
+        let grid = album_grid_metrics(1200.0);
+        assert_eq!(
+            album_single_row_metrics(grid, grid.columns, GRID_GAP),
+            (grid.columns, grid.card_width)
+        );
+        assert_eq!(album_single_row_metrics(grid, 0, GRID_GAP), (grid.columns, grid.card_width));
+    }
+
+    #[test]
+    fn album_grid_window_width_columns_are_monotonic() {
+        let mut previous = 0;
+        for width in 800..=3000 {
+            let current = Layout::from_size(width as f32, 900.0, false)
+                .album_grid(PAGE_MAX_WIDTH)
+                .columns;
+            assert!(
+                current >= previous,
+                "album columns dropped at width {width}: {previous} -> {current}"
+            );
+            previous = current;
+        }
+
+        // 窗口缩小时列数单调不增，且始终选择同一公式结果。
+        let mut previous_down = usize::MAX;
+        for width in (800..=3000).rev() {
+            let layout = Layout::from_size(width as f32, 900.0, false);
+            let grid = layout.album_grid(PAGE_MAX_WIDTH);
+            assert_eq!(
+                grid,
+                album_grid_metrics(layout.content_width_capped(PAGE_MAX_WIDTH))
+            );
+            assert!(grid.columns <= previous_down);
+            previous_down = grid.columns;
+        }
     }
 
     #[test]

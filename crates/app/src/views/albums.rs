@@ -118,7 +118,12 @@ impl AppShell {
         )
         .into_any_element();
 
-        let grid_metrics = layout.cover_grid(m::PAGE_MAX_WIDTH);
+        let grid_metrics = layout.album_grid(m::PAGE_MAX_WIDTH);
+        let (album_columns, card_width) = m::album_single_row_metrics(
+            grid_metrics,
+            self.library_albums.len(),
+            COVER_GRID_COMPACT_GAP,
+        );
         let grid = virtual_album_grid(
             self,
             cx,
@@ -128,8 +133,8 @@ impl AppShell {
                 id: "library-albums-virtual",
                 id_prefix: "library-albums",
                 source: VirtualAlbumSource::Library,
-                columns: grid_metrics.columns,
-                max_width: grid_metrics.card_width,
+                columns: album_columns,
+                max_width: card_width,
                 scroll: self.scroll.library_album_scroll.clone(),
             },
             self.library_albums.len(),
@@ -161,8 +166,8 @@ impl AppShell {
                 self.library_albums.is_empty(),
                 ContentSkeleton::Grid {
                     cards: 6,
-                    columns: grid_metrics.columns,
-                    card_width: grid_metrics.card_width,
+                    columns: album_columns,
+                    card_width,
                     text_layout: CoverTextLayout::album(),
                 },
                 grid,

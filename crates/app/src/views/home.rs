@@ -444,24 +444,16 @@ impl AppShell {
             recent_grid,
         );
 
-        let album_grid_metrics = layout.cover_grid(m::PAGE_MAX_WIDTH);
+        let album_grid_metrics = layout.album_grid(m::PAGE_MAX_WIDTH);
         let natural_album_columns = album_grid_metrics.columns;
         let album_display = (natural_album_columns * 2).min(self.home.albums.len());
-        // 单行不足自然列数时收窄列数，让这几张卡均分整行（受最大宽度
-        // 限制，避免只有一两张时铺成巨幅封面）；多行网格保持与自然
-        // 列数一致的卡片宽度，最后一行左对齐，不与上一行错位。
-        let album_columns = if album_display > 0 && album_display < natural_album_columns {
-            album_display
-        } else {
-            natural_album_columns
-        };
-        let card_width = if album_columns == natural_album_columns {
-            album_grid_metrics.card_width
-        } else {
-            ((album_grid_metrics.width - COVER_GRID_COMPACT_GAP * (album_columns - 1) as f32)
-                / album_columns as f32)
-                .clamp(1.0, m::COVER_MAX_CARD_WIDTH)
-        };
+        // 单行不足自然列数时收窄列数；卡片宽度走共享的单行规则，
+        // 随内容区宽度线性缩小而不是固定放大，多行网格保持自然列宽。
+        let (album_columns, card_width) = m::album_single_row_metrics(
+            album_grid_metrics,
+            album_display,
+            COVER_GRID_COMPACT_GAP,
+        );
         let album_rows = album_display.div_ceil(album_columns);
         let album_row_height =
             cover_grid_uniform_row_height(card_width, CoverTextLayout::album(), COVER_GRID_ROW_GAP);
