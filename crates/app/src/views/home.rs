@@ -4,9 +4,10 @@ use rust_i18n::t;
 
 use std::ops::Range;
 
-use gpui::base::{h_flex, StyledExt as _};
+use gpui::base::{h_flex, transition, StyledExt as _};
 use gpui::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui::component::ActiveTheme;
+use gpui::prelude::FluentBuilder as _;
 
 use gpui::{
     div, img, AnyElement, Context, ElementId, Entity, FontWeight, InteractiveElement as _,
@@ -19,6 +20,7 @@ use crate::image_cache::BoundedImageCache;
 
 // 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::super::metrics as m;
+use super::super::motion::motion;
 use super::super::presentation::{cover_mark, SongRowCache};
 use gpui::px;
 
@@ -64,12 +66,25 @@ fn recent_song_tile(
     images: &Entity<BoundedImageCache>,
     rows: &SongRowCache,
     song: &Song,
+    current: Option<u64>,
+    playing: bool,
 ) -> Button {
     let song_id = song.id();
     let row = rows.get_or_insert("home-recent", song);
     let key = row.key.clone();
+    let is_current = current == Some(song_id);
     let t = page_hover_t(key.as_ref(), window, cx, 300);
-    let bg = m::mix(m::soft_black(), m::hover_black(), t);
+    let active_t = transition(
+        format!("home-recent-now-playing-{key}"),
+        if is_current { 1.0_f32 } else { 0.0 },
+        motion(240),
+        window,
+        cx,
+    );
+    let hover_bg = m::mix(m::soft_black(), m::hover_black(), t);
+    let current_bg = m::mix(m::blue_soft(), m::blue_soft_active(), t);
+    let bg = m::mix(hover_bg, current_bg, active_t);
+    let title_color = m::mix(m::button_neutral_foreground_hover(), m::blue(), active_t);
     let variant = ButtonCustomVariant::new(cx)
         .color(bg)
         .foreground(m::button_neutral_foreground_hover())
@@ -141,7 +156,7 @@ fn recent_song_tile(
                 .into_any_element()
         }
     };
-    let cover: AnyElement = match row.thumbnail_url.clone() {
+    let cover_inner: AnyElement = match row.thumbnail_url.clone() {
         Some(url) => img(url)
             .image_cache(images)
             .id(("home-recent-cover", song.id()))
@@ -154,10 +169,36 @@ fn recent_song_tile(
             .into_any_element(),
         None => fallback(),
     };
+    let cover = div()
+        .relative()
+        .w(px(42.0))
+        .h(px(42.0))
+        .flex_shrink_0()
+        .child(cover_inner)
+        .when(active_t > NOW_PLAYING_EPSILON, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .right(px(2.0))
+                    .bottom(px(2.0))
+                    .p(px(3.0))
+                    .rounded(m::radius_xs())
+                    .bg(m::alpha(0x1D1D1FB8))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .opacity(active_t)
+                    .child(now_playing_bars(playing, 1.0)),
+            )
+        });
 
     Button::new(ElementId::NamedInteger("home-recent".into(), song.id()))
         .custom(variant)
-        .accessibility_label(t!("common.play_title", title = title.as_ref()))
+        .accessibility_label(if is_current {
+            t!("common.now_playing_title", title = title.as_ref())
+        } else {
+            t!("common.play_title", title = title.as_ref())
+        })
         .flex_1()
         .min_w_0()
         .mt(px(-1.0 * t))
@@ -186,6 +227,7 @@ fn recent_song_tile(
                                 .truncate()
                                 .text_size(m::text_px(11.0))
                                 .font_weight(FontWeight(650.0))
+                                .text_color(title_color)
                                 .child(title),
                         )
                         .child(artist_element),
@@ -339,6 +381,10 @@ impl AppShell {
         let recent_rows = recent_display.div_ceil(recent_columns);
         let recent_row_height = px(64.0 + 14.0);
         let recent_scroll = self.scroll.home_recent_scroll.clone();
+        let (current_song_id, playing) = {
+            let player = self.shared.read(cx).player();
+            (player.song_id(), player.state().is_playing())
+        };
         let recent_grid = virtual_rows(
             cx,
             &self.smooth_scroll,
@@ -363,11 +409,17 @@ impl AppShell {
                         h_flex()
                             .w_full()
                             .gap(px(m::GRID_GAP))
-                            .children(
-                                chunk
-                                    .iter()
-                                    .map(|song| recent_song_tile(cx, window, images, rows, song)),
-                            )
+                            .children(chunk.iter().map(|song| {
+                                recent_song_tile(
+                                    cx,
+                                    window,
+                                    images,
+                                    rows,
+                                    song,
+                                    current_song_id,
+                                    playing,
+                                )
+                            }))
                             .into_any_element()
                     })
                     .collect()

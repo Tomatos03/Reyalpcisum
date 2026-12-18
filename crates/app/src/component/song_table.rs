@@ -48,10 +48,10 @@ const NOW_PLAYING_BARS_HEIGHT: f32 = 12.0;
 /// 暂停时均衡器整体变淡，但仍保留蓝色标识。
 const NOW_PLAYING_BARS_PAUSED_OPACITY: f32 = 0.45;
 /// 低于该值视为过渡起点，不为不可见状态构建子元素。
-const NOW_PLAYING_EPSILON: f32 = 0.001;
+pub(crate) const NOW_PLAYING_EPSILON: f32 = 0.001;
 
 /// 三根静态均衡器条；`opacity` 由外层过渡叠加，暂停时整体降低不透明度。
-fn now_playing_bars(playing: bool, opacity: f32) -> impl IntoElement {
+pub(crate) fn now_playing_bars(playing: bool, opacity: f32) -> impl IntoElement {
     let base_opacity = if playing {
         1.0
     } else {
