@@ -446,6 +446,7 @@ impl AppShell {
                                     "home-albums",
                                     card_width,
                                     playing,
+                                    false,
                                 )
                             }))
                             .into_any_element()

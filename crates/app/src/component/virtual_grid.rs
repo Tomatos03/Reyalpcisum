@@ -134,8 +134,16 @@ pub(crate) fn virtual_album_grid_from(
         CoverTextLayout::album(),
         move |this, album, card_width, _window, cx| {
             let playing = this.is_collection_playing(CollectionKind::Album, album.id, cx);
-            content_album_card(cx, &this.images, album, id_prefix, card_width, playing)
-                .into_any_element()
+            content_album_card(
+                cx,
+                &this.images,
+                album,
+                id_prefix,
+                card_width,
+                playing,
+                false,
+            )
+            .into_any_element()
         },
     )
 }
@@ -329,6 +337,7 @@ pub(crate) fn virtual_album_grid(
     let natural_columns = spec.columns.max(1);
     let natural_width = spec.max_width;
     let (source, id_prefix, scroll, id) = (spec.source, spec.id_prefix, spec.scroll, spec.id);
+    let keep_badge_visible = matches!(source, VirtualAlbumSource::Library);
     // 行高与渲染必须基于同一份截断后的数据，避免按完整列表算容器高度。
     let albums: &[CatalogAlbum] = match source {
         VirtualAlbumSource::Library => &view.library_albums,
@@ -387,6 +396,7 @@ pub(crate) fn virtual_album_grid(
                                 id_prefix,
                                 max_width,
                                 playing,
+                                keep_badge_visible,
                             )
                         }))
                         .into_any_element()

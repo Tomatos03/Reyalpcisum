@@ -140,6 +140,7 @@ struct CoverCard {
     text_layout: CoverTextLayout,
     images: Entity<BoundedImageCache>,
     playing: bool,
+    keep_badge_visible: bool,
     on_click: Option<ClickHandler>,
     on_play_click: Option<ClickHandler>,
     on_detail_click: Option<ClickHandler>,
@@ -173,6 +174,7 @@ impl CoverCard {
             text_layout,
             images,
             playing: false,
+            keep_badge_visible: false,
             on_click: None,
             on_play_click: None,
             on_detail_click: None,
@@ -182,6 +184,12 @@ impl CoverCard {
     /// 当前集合是否正在播放，用于把右下角徽标切换成暂停图标。
     fn playing(mut self, playing: bool) -> Self {
         self.playing = playing;
+        self
+    }
+
+    /// 正在播放时让右下角徽标无需悬停也保持可见（仅专辑页网格开启）。
+    fn keep_playing_badge_visible(mut self, keep: bool) -> Self {
+        self.keep_badge_visible = keep;
         self
     }
 
@@ -225,6 +233,7 @@ impl RenderOnce for CoverCard {
             text_layout,
             images,
             playing,
+            keep_badge_visible,
             on_click,
             on_play_click,
             on_detail_click,
@@ -329,6 +338,8 @@ impl RenderOnce for CoverCard {
                     .child(cover_meta_text(meta)),
             );
         }
+        let badge_pinned = playing && keep_badge_visible;
+        let badge_opacity = if badge_pinned { 1.0 } else { t };
         let play_label: SharedString = if playing {
             t!("player.pause").to_string().into()
         } else {
@@ -346,7 +357,7 @@ impl RenderOnce for CoverCard {
             .flex()
             .items_center()
             .justify_center()
-            .opacity(t)
+            .opacity(badge_opacity)
             .aria_label(play_label.clone())
             // 图标集里的 `Play` 是 2px 描边轮廓，缩到 13px 只剩细线；
             // 这里直接画填充三角/暂停条，保证一眼能读成播放状态。
@@ -367,7 +378,7 @@ impl RenderOnce for CoverCard {
             );
         // 只在徽标可见时挂监听：完全透明时不插入 hitbox，点击会落回卡片
         // 打开详情页，而不是被不可见按钮吞掉。
-        if t > 0.0 {
+        if badge_pinned || t > 0.0 {
             if let Some(on_play_click) = on_play_click {
                 let tooltip = play_label;
                 badge = badge
@@ -575,6 +586,7 @@ pub(crate) fn content_album_card(
     id_prefix: &'static str,
     max_width: f32,
     playing: bool,
+    keep_badge_visible: bool,
 ) -> impl IntoElement {
     let name = album.name.clone();
     let cover_url = album.cover_url.clone();
@@ -609,6 +621,7 @@ pub(crate) fn content_album_card(
         images.clone(),
     )
     .playing(playing)
+    .keep_playing_badge_visible(keep_badge_visible)
     .on_click(cx.listener(move |this, _, _, cx| {
         this.push_view(
             View::Playlist(CollectionRef::album(

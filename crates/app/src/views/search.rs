@@ -963,6 +963,7 @@ fn windowed_search_album_grid(
                                 "search-albums",
                                 max_width,
                                 playing,
+                                false,
                             )
                         }))
                         .into_any_element()
