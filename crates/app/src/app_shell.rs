@@ -565,6 +565,8 @@ pub struct AppShell {
     pub(crate) update_dialog_open: bool,
     /// 同一次 UI 连接内自动提示只出现一次；手动检查仍可再次弹窗。
     pub(crate) update_auto_prompted: bool,
+    /// 本 UI 进程内已自动强制重拉过歌词的歌曲 ID。
+    pub(crate) auto_reload_lyric_attempted: HashSet<u64>,
     pub(crate) images: Entity<BoundedImageCache>,
     /// 长寿命宿主保存播放/托盘命令；窗口重建不中断播放。
     pub(crate) host: AppHost,
@@ -1078,6 +1080,7 @@ impl AppShell {
             update_dialog: None,
             update_dialog_open: false,
             update_auto_prompted: false,
+            auto_reload_lyric_attempted: HashSet::new(),
             _subscriptions: vec![
                 subscription,
                 create_playlist_subscription,

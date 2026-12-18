@@ -363,9 +363,6 @@ fn player_events(player: &PlayerSnapshot) -> Vec<PlayerControllerEvent> {
         PlayerControllerEvent::QueueChanged {
             song_ids: Arc::new(player.queue_ids().to_vec()),
         },
-        PlayerControllerEvent::LyricChanged {
-            state: player.lyric_state().clone(),
-        },
     ];
     // 失败信息在下次播放尝试前保持有效：引擎报错后总线仍可能发 Idle/Loading 等收尾状态，
     // 不能因为当前状态不是 Failed 就丢弃提示。UI 按 (message, kind) 去重，不会重复弹。
@@ -384,6 +381,8 @@ fn player_state(revision: u64, player: &PlayerSnapshot) -> PlayerStateIpc {
         revision,
         events: player_events(player),
         playing_collection: player.playing_collection(),
+        song_id: player.song_id(),
+        lyric_state: player.lyric_state().clone(),
     }
 }
 
@@ -1194,8 +1193,11 @@ async fn ui_session(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{CollectionIdentity, CollectionKind};
-    use reyalpcisum_core::player::model::{PlaybackFailureKind, PlaybackState};
+    use crate::state::{CollectionIdentity, CollectionKind, SharedState};
+    use reyalpcisum_core::library::model::{Lyric, LyricLine};
+    use reyalpcisum_core::player::model::{LyricState, PlaybackFailureKind, PlaybackState};
+    use std::sync::Arc;
+    use std::time::Duration;
 
     fn failures(events: &[PlayerControllerEvent]) -> Vec<(&str, PlaybackFailureKind)> {
         events
@@ -1269,6 +1271,51 @@ mod tests {
 
         let events = player_events(&player);
         assert!(failures(&events).is_empty());
+    }
+
+    #[test]
+    fn ready_lyric_snapshot_round_trips_through_ipc_and_restores_lines() {
+        let lyric = Lyric::new(vec![
+            LyricLine::new(Duration::from_secs(1), "第一行"),
+            LyricLine::new(Duration::from_secs(2), "第二行"),
+        ]);
+        let mut player = PlayerSnapshot::new();
+        player.apply(PlayerControllerEvent::CurrentSongChanged { song_id: Some(7) });
+        player.apply(PlayerControllerEvent::StateChanged {
+            state: PlaybackState::Playing,
+        });
+        player.apply(PlayerControllerEvent::LyricChanged {
+            state: LyricState::Ready(Arc::new(lyric.clone())),
+        });
+
+        let state = player_state(player.revision(), &player);
+        assert_eq!(state.song_id, Some(7));
+        assert_eq!(
+            state.lyric_state,
+            LyricState::Ready(Arc::new(lyric.clone()))
+        );
+        assert!(
+            !state
+                .events
+                .iter()
+                .any(|event| matches!(event, PlayerControllerEvent::LyricChanged { .. })),
+            "歌词只通过显式字段恢复，不能再由事件重放提供"
+        );
+
+        let bytes = serde_json::to_vec(&state).unwrap();
+        let decoded: PlayerStateIpc = serde_json::from_slice(&bytes).unwrap();
+
+        let mut shared = SharedState::new();
+        for event in &decoded.events {
+            shared.apply_playback_event(event);
+        }
+        shared.apply_lyric_snapshot(decoded.song_id, decoded.lyric_state.clone());
+        assert_eq!(shared.player().song_id(), Some(7));
+        assert_eq!(shared.player().lyric().lines(), lyric.lines());
+        assert_eq!(
+            shared.player().lyric_state(),
+            &LyricState::Ready(Arc::new(lyric))
+        );
     }
 
     #[test]

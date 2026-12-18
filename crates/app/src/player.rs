@@ -2,6 +2,7 @@
 //!
 //! 视觉 token 全部来自 `metrics`，交互只读取共享状态并向播放控制器发送命令。
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,6 +26,7 @@ use gpui::{
 };
 use reyalpcisum_core::library::queue::RepeatMode;
 use reyalpcisum_core::player::controller::PlayerControllerCommand;
+use reyalpcisum_core::player::model::LyricState;
 
 use super::metrics as m;
 use super::motion::motion;
@@ -702,7 +704,45 @@ fn hover_variant(
         .active(active)
 }
 
+/// 打开沉浸页时是否自动强制重拉一次歌词。
+///
+/// 仅当前歌曲处于 `Failed` 时触发；同一 UI 进程内同一 `song_id` 最多一次。
+/// `Empty`、`Loading`、`Ready` 都不自动重试，避免无条件渲染路径反复发命令。
+fn auto_reload_lyric_on_open(
+    song_id: Option<u64>,
+    lyric_state: &LyricState,
+    attempted: &mut HashSet<u64>,
+) -> Option<u64> {
+    if !matches!(lyric_state, LyricState::Failed(_)) {
+        return None;
+    }
+    let song_id = song_id?;
+    attempted.insert(song_id).then_some(song_id)
+}
+
 impl super::AppShell {
+    /// 打开沉浸页：切到歌词覆盖层；若当前歌词失败则按歌曲最多自动重拉一次。
+    pub(super) fn open_immersive_lyrics(&mut self, cx: &mut Context<Self>) {
+        let (song_id, lyric_state) = {
+            let shared = self.shared.read(cx);
+            let player = shared.player();
+            (player.song_id(), player.lyric_state().clone())
+        };
+        self.shared.update(cx, |shared, cx| {
+            shared.set_show_lyrics(true);
+            cx.notify();
+        });
+        if let Some(song_id) =
+            auto_reload_lyric_on_open(song_id, &lyric_state, &mut self.auto_reload_lyric_attempted)
+        {
+            self.send_command(PlayerControllerCommand::ReloadLyric {
+                song_id,
+                force: true,
+            });
+        }
+        cx.notify();
+    }
+
     /// 进度条按下/拖动：只更新预览，不改播放位置。
     pub(super) fn update_scrub(&self, fraction: f32, cx: &mut Context<Self>) {
         let duration = self.progress.read(cx).duration();
@@ -1570,10 +1610,7 @@ impl super::AppShell {
                             .p(px(0.0))
                             .rounded(m::radius_lg())
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.shared.update(cx, |shared, cx| {
-                                    shared.set_show_lyrics(true);
-                                    cx.notify();
-                                });
+                                this.open_immersive_lyrics(cx);
                             })),
                     )),
             )
@@ -2198,12 +2235,60 @@ mod tests {
     use reyalpcisum_core::library::queue::RepeatMode;
 
     use super::{
-        cup_water_edges, cycle_loop_command, fill_cup_air_path, fill_cup_water_path,
-        toggle_button_palette, toggle_shuffle_command, volume_icon, CupPathSink, LoopMode,
+        auto_reload_lyric_on_open, cup_water_edges, cycle_loop_command, fill_cup_air_path,
+        fill_cup_water_path, toggle_button_palette, toggle_shuffle_command, volume_icon,
+        CupPathSink, LoopMode,
     };
     use crate::metrics;
     use crate::volume::ratio_from_y;
+    use reyalpcisum_core::library::model::Lyric;
     use reyalpcisum_core::player::controller::PlayerControllerCommand;
+    use reyalpcisum_core::player::model::LyricState;
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    #[test]
+    fn auto_reload_lyric_on_open_only_retries_failed_once_per_song() {
+        let mut attempted = HashSet::new();
+        let failed = LyricState::Failed("boom".to_string());
+
+        assert_eq!(
+            auto_reload_lyric_on_open(Some(7), &LyricState::Loading, &mut attempted),
+            None
+        );
+        assert_eq!(
+            auto_reload_lyric_on_open(Some(7), &LyricState::Empty, &mut attempted),
+            None
+        );
+        assert_eq!(
+            auto_reload_lyric_on_open(
+                Some(7),
+                &LyricState::Ready(Arc::new(Lyric::default())),
+                &mut attempted
+            ),
+            None
+        );
+        assert_eq!(
+            auto_reload_lyric_on_open(None, &failed, &mut attempted),
+            None
+        );
+        assert!(attempted.is_empty());
+
+        assert_eq!(
+            auto_reload_lyric_on_open(Some(7), &failed, &mut attempted),
+            Some(7)
+        );
+        // 同一 UI 进程内同一歌曲最多自动重试一次。
+        assert_eq!(
+            auto_reload_lyric_on_open(Some(7), &failed, &mut attempted),
+            None
+        );
+        // 换歌后允许再次自动重试。
+        assert_eq!(
+            auto_reload_lyric_on_open(Some(8), &failed, &mut attempted),
+            Some(8)
+        );
+    }
 
     #[test]
     fn volume_icon_reflects_the_level() {

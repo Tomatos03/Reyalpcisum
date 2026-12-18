@@ -296,10 +296,14 @@ fn apply_event(host: &AppHost, event: ServiceCommand, cx: &mut gpui::AsyncApp) -
     true
 }
 
+/// revision 单调递增；重复或旧快照丢弃，0 作为未编号快照始终接受。
+fn should_accept_player_revision(current: u64, incoming: u64) -> bool {
+    incoming == 0 || incoming > current
+}
+
 fn apply_player(host: &AppHost, player: PlayerStateIpc, cx: &mut gpui::AsyncApp) {
-    // revision 单调递增；重复或旧快照直接丢弃。
     let current = host.player_revision.load(Ordering::Acquire);
-    if player.revision != 0 && player.revision <= current {
+    if !should_accept_player_revision(current, player.revision) {
         return;
     }
     host.player_revision
@@ -338,6 +342,18 @@ fn apply_player(host: &AppHost, player: PlayerStateIpc, cx: &mut gpui::AsyncApp)
             });
         }
     }
+    // 事件重放完成后，以显式歌曲/歌词字段作为最终真值写入共享状态。
+    let lyric_changed = cx.update(|cx| {
+        host.shared.update(cx, |shared, cx| {
+            let changed = shared.apply_lyric_snapshot(player.song_id, player.lyric_state);
+            if changed {
+                cx.notify();
+            }
+            changed
+        })
+    });
+    notify_shared |= lyric_changed;
+
     let collection_changed = cx.update(|cx| {
         host.shared.update(cx, |shared, cx| {
             let changed = shared.set_playing_collection(player.playing_collection);
@@ -348,7 +364,7 @@ fn apply_player(host: &AppHost, player: PlayerStateIpc, cx: &mut gpui::AsyncApp)
         })
     });
     notify_shared |= collection_changed;
-    if collection_changed {
+    if lyric_changed || collection_changed {
         let view = host.active_view.lock().ok().and_then(|guard| guard.clone());
         if let Some(view) = view {
             let _ = cx.update(|cx| view.update(cx, |_, cx| cx.notify()));
@@ -408,6 +424,59 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn reconnect_loading_snapshot_then_ready_update_replaces_lyric() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use reyalpcisum_core::library::model::{Lyric, LyricLine};
+        use reyalpcisum_core::player::model::LyricState;
+
+        use crate::state::SharedState;
+
+        fn restore_shared(shared: &mut SharedState, snapshot: &PlayerStateIpc) {
+            for event in &snapshot.events {
+                shared.apply_playback_event(event);
+            }
+            shared.apply_lyric_snapshot(snapshot.song_id, snapshot.lyric_state.clone());
+        }
+
+        let mut shared = SharedState::new();
+        let loading = PlayerStateIpc {
+            revision: 2,
+            events: vec![PlayerControllerEvent::CurrentSongChanged { song_id: Some(7) }],
+            playing_collection: None,
+            song_id: Some(7),
+            lyric_state: LyricState::Loading,
+        };
+        assert!(should_accept_player_revision(1, loading.revision));
+        restore_shared(&mut shared, &loading);
+        assert_eq!(shared.player().song_id(), Some(7));
+        assert_eq!(shared.player().lyric_state(), &LyricState::Loading);
+        assert!(shared.player().lyric().lines().is_empty());
+
+        let lyric = Lyric::new(vec![LyricLine::new(Duration::from_secs(1), "重连后的歌词")]);
+        let ready = PlayerStateIpc {
+            revision: 3,
+            events: Vec::new(),
+            playing_collection: None,
+            song_id: Some(7),
+            lyric_state: LyricState::Ready(Arc::new(lyric.clone())),
+        };
+        assert!(should_accept_player_revision(
+            loading.revision,
+            ready.revision
+        ));
+        restore_shared(&mut shared, &ready);
+        assert_eq!(shared.player().lyric_state(), &ready.lyric_state);
+        assert_eq!(shared.player().lyric().lines(), lyric.lines());
+
+        // 重复或旧 revision 必须被丢弃。
+        assert!(!should_accept_player_revision(3, 3));
+        assert!(!should_accept_player_revision(3, 2));
+        assert!(should_accept_player_revision(3, 0));
     }
 
     #[test]

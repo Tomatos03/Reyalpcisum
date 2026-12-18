@@ -569,6 +569,30 @@ impl PlayerSnapshot {
         self.lyric.clone()
     }
 
+    /// 应用 IPC 快照里的显式歌词状态，作为事件重放之后的最终真值。
+    pub(crate) fn apply_lyric_snapshot(
+        &mut self,
+        song_id: Option<u64>,
+        lyric_state: LyricState,
+    ) -> bool {
+        if self.song_id == song_id && self.lyric_state == lyric_state {
+            return false;
+        }
+        self.song_id = song_id;
+        self.lyric = match &lyric_state {
+            LyricState::Ready(lyric) => lyric.clone(),
+            LyricState::Loading | LyricState::Empty | LyricState::Failed(_) => {
+                Arc::new(Lyric::default())
+            }
+        };
+        self.lyric_state = lyric_state;
+        if song_id.is_none() {
+            self.trial = false;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
     /// 低频状态的单调版本号；只在 `apply` 真正改动快照时自增。
     pub fn revision(&self) -> u64 {
         self.revision
@@ -1667,6 +1691,15 @@ impl SharedState {
         collection: Option<CollectionIdentity>,
     ) -> bool {
         self.player.set_playing_collection(collection)
+    }
+
+    /// 统一入口：在事件重放之后写入快照的显式歌曲与歌词状态。
+    pub(crate) fn apply_lyric_snapshot(
+        &mut self,
+        song_id: Option<u64>,
+        lyric_state: LyricState,
+    ) -> bool {
+        self.player.apply_lyric_snapshot(song_id, lyric_state)
     }
 
     pub fn show_lyrics(&self) -> bool {

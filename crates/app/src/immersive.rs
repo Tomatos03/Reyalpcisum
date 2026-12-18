@@ -24,6 +24,7 @@ use gpui::{
 };
 use reyalpcisum_core::library::model::{Lyric, LyricLine};
 use reyalpcisum_core::player::controller::PlayerControllerCommand;
+use reyalpcisum_core::player::model::LyricState;
 
 use crate::playback::PlaybackCommand;
 use tokio::sync::mpsc::UnboundedSender;
@@ -109,6 +110,24 @@ impl LyricsRowMetrics {
         (0..self.line_count)
             .map(|ix| size(px(0.0), px(self.item_height(ix))))
             .collect()
+    }
+}
+
+/// 沉浸页歌词区域的展示分支；把生命周期状态与是否已有可展示行合并成纯逻辑。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LyricDisplayState {
+    Loading,
+    Lyrics,
+    Empty,
+    Failed,
+}
+
+fn lyric_display_state(state: &LyricState) -> LyricDisplayState {
+    match state {
+        LyricState::Loading => LyricDisplayState::Loading,
+        LyricState::Ready(lyric) if !lyric.lines().is_empty() => LyricDisplayState::Lyrics,
+        LyricState::Ready(_) | LyricState::Empty => LyricDisplayState::Empty,
+        LyricState::Failed(_) => LyricDisplayState::Failed,
     }
 }
 
@@ -334,7 +353,15 @@ impl gpui::Render for ImmersiveLyricsView {
         let narrow = window.viewport_size().width.as_f32() <= m::BREAKPOINT_IMMERSIVE_NARROW;
         let position = self.progress.read(cx).position();
         // 借用的 guard 必须在这里释放，后面 transition 需要可变 cx。
-        let lyric = self.shared.read(cx).player().lyric_arc();
+        let (lyric, display_state, song_id) = {
+            let shared = self.shared.read(cx);
+            let player = shared.player();
+            (
+                player.lyric_arc(),
+                lyric_display_state(player.lyric_state()),
+                player.song_id(),
+            )
+        };
         let line_texts = self.cached_line_texts(&lyric);
 
         let active_index = lyric.line_index_at(position);
@@ -441,7 +468,28 @@ impl gpui::Render for ImmersiveLyricsView {
                 previous,
             }
         });
-        let content: AnyElement = if line_count == 0 {
+        let content: AnyElement = if display_state != LyricDisplayState::Lyrics {
+            let (title, detail, can_retry) = match display_state {
+                LyricDisplayState::Loading => (
+                    t!("immersive.lyrics_loading").to_string(),
+                    t!("immersive.lyrics_loading_hint").to_string(),
+                    false,
+                ),
+                LyricDisplayState::Empty => (
+                    t!("immersive.no_lyrics").to_string(),
+                    t!("immersive.no_lyrics_hint").to_string(),
+                    true,
+                ),
+                LyricDisplayState::Failed => (
+                    t!("immersive.lyrics_failed").to_string(),
+                    t!("immersive.lyrics_failed_hint").to_string(),
+                    true,
+                ),
+                LyricDisplayState::Lyrics => unreachable!("handled above"),
+            };
+            let retry = song_id
+                .filter(|_| can_retry)
+                .map(|song_id| immersive_retry_button(song_id, self.commands.clone()));
             div()
                 .id("immersive-lyrics-empty")
                 .w_full()
@@ -453,10 +501,8 @@ impl gpui::Render for ImmersiveLyricsView {
                 .overflow_y_scroll()
                 .track_scroll(self.scroll.base_handle())
                 .when(narrow, |el| el.pt(px(4.0)).pb(px(4.0)))
-                .child(immersive_empty_state(
-                    &t!("immersive.no_lyrics"),
-                    &t!("immersive.no_lyrics_hint"),
-                ))
+                .child(immersive_empty_state(&title, &detail))
+                .when_some(retry, |el, retry| el.child(retry))
                 .into_any_element()
         } else {
             // 留白不用 VirtualList 自带的 padding（它会从可见高度里扣除），
@@ -796,6 +842,38 @@ fn immersive_empty_state(title: &str, detail: &str) -> AnyElement {
                 .text_color(m::alpha(0xFFFFFF9E))
                 .child(detail.to_string()),
         )
+        .into_any_element()
+}
+
+/// 歌词加载失败 / 无歌词时的手动重试按钮：强制跳过服务层歌词缓存重新请求。
+fn immersive_retry_button(song_id: u64, commands: UnboundedSender<PlaybackCommand>) -> AnyElement {
+    let label = t!("immersive.lyrics_retry").to_string();
+    div()
+        .id("immersive-lyrics-retry")
+        .h(px(36.0))
+        .px(px(18.0))
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(m::alpha(0xFFFFFF1A))
+        .text_color(m::immersive_text())
+        .text_size(m::text_px(13.0))
+        .font_weight(FontWeight(600.0))
+        .cursor_pointer()
+        .hover(|style| style.bg(m::alpha(0xFFFFFF2E)))
+        .active(|style| style.opacity(0.86))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, _, _| {
+            let _ = commands.send(PlaybackCommand::Player(
+                PlayerControllerCommand::ReloadLyric {
+                    song_id,
+                    force: true,
+                },
+            ));
+        })
+        .child(label)
         .into_any_element()
 }
 
@@ -1627,8 +1705,13 @@ impl super::AppShell {
 
 #[cfg(test)]
 mod tests {
-    use super::{lyric_row_role, split_lyric_line, LyricRowRole, LyricsRowMetrics};
-    use reyalpcisum_core::library::model::{LyricChar, LyricLine};
+    use super::{
+        lyric_display_state, lyric_row_role, split_lyric_line, LyricDisplayState, LyricRowRole,
+        LyricsRowMetrics,
+    };
+    use reyalpcisum_core::library::model::{Lyric, LyricChar, LyricLine};
+    use reyalpcisum_core::player::model::LyricState;
+    use std::sync::Arc;
     use std::time::Duration;
 
     fn metrics(active_index: Option<usize>, line_count: usize) -> LyricsRowMetrics {
@@ -1648,6 +1731,31 @@ mod tests {
             padding: 4.0,
             ..metrics(active_index, line_count)
         }
+    }
+
+    #[test]
+    fn lyric_display_state_covers_all_lifecycle_branches() {
+        let lyrics = Lyric::new(vec![LyricLine::new(Duration::ZERO, "歌词")]);
+        assert_eq!(
+            lyric_display_state(&LyricState::Loading),
+            LyricDisplayState::Loading
+        );
+        assert_eq!(
+            lyric_display_state(&LyricState::Ready(Arc::new(lyrics))),
+            LyricDisplayState::Lyrics
+        );
+        assert_eq!(
+            lyric_display_state(&LyricState::Ready(Arc::new(Lyric::default()))),
+            LyricDisplayState::Empty
+        );
+        assert_eq!(
+            lyric_display_state(&LyricState::Empty),
+            LyricDisplayState::Empty
+        );
+        assert_eq!(
+            lyric_display_state(&LyricState::Failed("boom".to_string())),
+            LyricDisplayState::Failed
+        );
     }
 
     #[test]

@@ -75,6 +75,11 @@ pub enum PlayerControllerCommand {
     Stop,
     /// 清空仅属于当前账号的详情 / 歌词缓存。
     ClearAccountCaches,
+    /// 重新拉取指定歌曲的歌词；`force` 为真时跳过服务层歌词缓存。
+    ReloadLyric {
+        song_id: u64,
+        force: bool,
+    },
     Seek {
         position: Duration,
     },
@@ -211,6 +216,7 @@ enum LoadProgress {
     },
     Lyric {
         generation: u64,
+        song_id: u64,
         result: Result<Lyric, ServiceError>,
     },
 }
@@ -268,6 +274,8 @@ pub struct PlayerController<E: PlayerEngine = GstreamerPlayer> {
     last_duration: Option<Duration>,
     /// 加载代际号：每次开始加载自增，用于丢弃旧请求的结果。
     load_generation: u64,
+    /// 歌词代际号：独立于 URL/详情加载，强制重拉不会取消音频地址或详情请求。
+    lyric_generation: u64,
     load_tx: UnboundedSender<LoadProgress>,
     load_rx: UnboundedReceiver<LoadProgress>,
     /// 后台加载结果到达时唤醒播放循环，避免固定频率轮询 `poll_load`。
@@ -322,6 +330,7 @@ impl<E: PlayerEngine> PlayerController<E> {
                 last_position: None,
                 last_duration: None,
                 load_generation: 0,
+                lyric_generation: 0,
                 load_tx,
                 load_rx,
                 load_notify,
@@ -408,6 +417,7 @@ impl<E: PlayerEngine> PlayerController<E> {
     ) {
         self.queue = PlaybackQueue::restore(snapshot);
         self.load_generation = self.load_generation.wrapping_add(1);
+        self.lyric_generation = self.lyric_generation.wrapping_add(1);
         self.abort_load_tasks();
         self.reset_prefetch();
         self.failed_songs.clear();
@@ -617,6 +627,7 @@ impl<E: PlayerEngine> PlayerController<E> {
                 self.abort_load_tasks();
                 self.reset_prefetch();
                 self.load_generation = self.load_generation.wrapping_add(1);
+                self.lyric_generation = self.lyric_generation.wrapping_add(1);
                 self.url_ready = false;
                 self.set_trial(false)?;
                 self.player.handle(&PlayerCommand::Stop)?;
@@ -631,6 +642,30 @@ impl<E: PlayerEngine> PlayerController<E> {
                 self.detail_cache.clear();
                 self.service.clear_caches();
                 self.reset_prefetch();
+            }
+            PlayerControllerCommand::ReloadLyric { song_id, force } => {
+                if self.queue.current() != Some(song_id) {
+                    return Ok(());
+                }
+                self.lyric_generation = self.lyric_generation.wrapping_add(1);
+                self.emit(PlayerControllerEvent::LyricChanged {
+                    state: LyricState::Loading,
+                })?;
+                let generation = self.lyric_generation;
+                let service = self.service.clone();
+                let tx = self.load_tx.clone();
+                let notify = Arc::clone(&self.load_notify);
+                self.load_tasks.push(tokio::spawn(async move {
+                    let result = service
+                        .lyric_with_force(&LyricRequest::new(song_id), force)
+                        .await;
+                    let _ = tx.send(LoadProgress::Lyric {
+                        generation,
+                        song_id,
+                        result,
+                    });
+                    notify.notify_one();
+                }));
             }
             PlayerControllerCommand::Seek { position } => {
                 self.player.handle(&PlayerCommand::Seek { position })?;
@@ -787,6 +822,7 @@ impl<E: PlayerEngine> PlayerController<E> {
     ) -> Result<(), ControllerError> {
         // 新的代际：旧任务全部取消，旧结果即使晚到也会因代际不符被丢弃。
         self.load_generation = self.load_generation.wrapping_add(1);
+        self.lyric_generation = self.lyric_generation.wrapping_add(1);
         self.abort_load_tasks();
         self.url_ready = false;
         self.pending_state = None;
@@ -890,12 +926,17 @@ impl<E: PlayerEngine> PlayerController<E> {
             };
             self.emit(PlayerControllerEvent::LyricChanged { state })?;
         } else {
+            let lyric_generation = self.lyric_generation;
             let service = self.service.clone();
             let tx = self.load_tx.clone();
             let notify = Arc::clone(&self.load_notify);
             self.load_tasks.push(tokio::spawn(async move {
                 let result = service.lyric(&LyricRequest::new(song_id)).await;
-                let _ = tx.send(LoadProgress::Lyric { generation, result });
+                let _ = tx.send(LoadProgress::Lyric {
+                    generation: lyric_generation,
+                    song_id,
+                    result,
+                });
                 notify.notify_one();
             }));
         }
@@ -938,6 +979,7 @@ impl<E: PlayerEngine> PlayerController<E> {
             // 本轮所有歌曲都失败：保持失败态，不再发起新的加载；同时作废并
             // 取消仍在途的详情 / 歌词任务，避免失败后继续回写旧歌曲信息。
             self.load_generation = self.load_generation.wrapping_add(1);
+            self.lyric_generation = self.lyric_generation.wrapping_add(1);
             self.abort_load_tasks();
             self.reset_prefetch();
             self.force_state(PlaybackState::Failed(message))
@@ -1030,8 +1072,13 @@ impl<E: PlayerEngine> PlayerController<E> {
                         }
                     }
                 }
-                LoadProgress::Lyric { generation, result } => {
-                    if generation != self.load_generation {
+                LoadProgress::Lyric {
+                    generation,
+                    song_id,
+                    result,
+                } => {
+                    if generation != self.lyric_generation || self.queue.current() != Some(song_id)
+                    {
                         continue;
                     }
                     let state = match result {
@@ -2425,23 +2472,38 @@ mod tests {
     async fn stale_generation_results_are_dropped() {
         let (mut controller, events) = test_controller();
         controller.load_generation = 2;
+        controller.lyric_generation = 2;
 
         // 代际 1 的结果晚到：必须丢弃，不能回写旧歌词。
         controller
             .load_tx
             .send(LoadProgress::Lyric {
                 generation: 1,
+                song_id: 7,
                 result: Ok(lyric_with_lines(&["旧歌词"])),
             })
             .unwrap();
         controller.poll_load().unwrap();
         assert!(lyric_states(&events).is_empty());
 
-        // 当前代际的结果正常应用。
+        // 代际匹配但歌曲不匹配的结果同样丢弃。
         controller
             .load_tx
             .send(LoadProgress::Lyric {
                 generation: 2,
+                song_id: 8,
+                result: Ok(lyric_with_lines(&["别的歌"])),
+            })
+            .unwrap();
+        controller.poll_load().unwrap();
+        assert!(lyric_states(&events).is_empty());
+
+        // 当前代际与当前歌曲的结果正常应用。
+        controller
+            .load_tx
+            .send(LoadProgress::Lyric {
+                generation: 2,
+                song_id: 7,
                 result: Ok(lyric_with_lines(&["新歌词"])),
             })
             .unwrap();
@@ -2964,11 +3026,13 @@ mod tests {
     async fn lyric_results_map_to_empty_failed_and_ready() {
         let (mut controller, events) = test_controller();
         controller.load_generation = 1;
+        controller.lyric_generation = 1;
 
         controller
             .load_tx
             .send(LoadProgress::Lyric {
                 generation: 1,
+                song_id: 7,
                 result: Ok(Lyric::default()),
             })
             .unwrap();
@@ -2982,6 +3046,7 @@ mod tests {
             .load_tx
             .send(LoadProgress::Lyric {
                 generation: 1,
+                song_id: 7,
                 result: Err(ServiceError::Request("lyric down".to_string())),
             })
             .unwrap();
@@ -2995,6 +3060,7 @@ mod tests {
             .load_tx
             .send(LoadProgress::Lyric {
                 generation: 1,
+                song_id: 7,
                 result: Ok(lyric_with_lines(&["第一行"])),
             })
             .unwrap();
@@ -3002,6 +3068,189 @@ mod tests {
         assert!(matches!(
             lyric_states(&events).as_slice(),
             [LyricState::Ready(_)]
+        ));
+    }
+
+    #[tokio::test]
+    async fn reload_lyric_current_song_emits_loading_then_ready() {
+        let (mut controller, events) = test_controller();
+        controller.state = PlaybackState::Playing;
+
+        controller
+            .handle(PlayerControllerCommand::ReloadLyric {
+                song_id: 7,
+                force: true,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            lyric_states(&events).as_slice(),
+            [LyricState::Loading]
+        ));
+
+        let generation = controller.lyric_generation;
+        controller
+            .load_tx
+            .send(LoadProgress::Lyric {
+                generation,
+                song_id: 7,
+                result: Ok(lyric_with_lines(&["重拉歌词"])),
+            })
+            .unwrap();
+        controller.poll_load().unwrap();
+        assert!(matches!(
+            lyric_states(&events).as_slice(),
+            [LyricState::Ready(lyric)] if **lyric == lyric_with_lines(&["重拉歌词"])
+        ));
+    }
+
+    #[tokio::test]
+    async fn reload_lyric_ignores_other_songs() {
+        let (mut controller, events) = test_controller();
+        let generation = controller.lyric_generation;
+
+        controller
+            .handle(PlayerControllerCommand::ReloadLyric {
+                song_id: 99,
+                force: true,
+            })
+            .await
+            .unwrap();
+
+        assert!(drain_events(&events).is_empty());
+        assert_eq!(controller.lyric_generation, generation);
+    }
+
+    #[tokio::test]
+    async fn reload_lyric_drops_results_after_song_switch_or_second_reload() {
+        let (mut controller, events, _player_events_tx) =
+            controller_with_queue(vec![7, 8], RepeatMode::All);
+        controller.state = PlaybackState::Playing;
+
+        controller
+            .handle(PlayerControllerCommand::ReloadLyric {
+                song_id: 7,
+                force: true,
+            })
+            .await
+            .unwrap();
+        let old_generation = controller.lyric_generation;
+        let _ = lyric_states(&events);
+
+        // 第二次重拉同一首歌：前一次的结果被代际过滤。
+        controller
+            .handle(PlayerControllerCommand::ReloadLyric {
+                song_id: 7,
+                force: true,
+            })
+            .await
+            .unwrap();
+        let latest_generation = controller.lyric_generation;
+        assert_ne!(latest_generation, old_generation);
+        let _ = lyric_states(&events);
+
+        controller
+            .load_tx
+            .send(LoadProgress::Lyric {
+                generation: old_generation,
+                song_id: 7,
+                result: Ok(lyric_with_lines(&["旧结果"])),
+            })
+            .unwrap();
+        controller.poll_load().unwrap();
+        assert!(lyric_states(&events).is_empty());
+
+        controller
+            .load_tx
+            .send(LoadProgress::Lyric {
+                generation: latest_generation,
+                song_id: 7,
+                result: Ok(lyric_with_lines(&["新结果"])),
+            })
+            .unwrap();
+        controller.poll_load().unwrap();
+        assert!(matches!(
+            lyric_states(&events).as_slice(),
+            [LyricState::Ready(lyric)] if lyric.lines()[0].text() == "新结果"
+        ));
+
+        // 切歌后旧歌曲的重拉结果同样丢弃。
+        controller
+            .handle(PlayerControllerCommand::ReloadLyric {
+                song_id: 7,
+                force: true,
+            })
+            .await
+            .unwrap();
+        let old_song_generation = controller.lyric_generation;
+        let _ = lyric_states(&events);
+        controller
+            .handle(PlayerControllerCommand::Next)
+            .await
+            .unwrap();
+        assert_eq!(controller.current_song(), Some(8));
+        let _ = lyric_states(&events);
+
+        controller
+            .load_tx
+            .send(LoadProgress::Lyric {
+                generation: old_song_generation,
+                song_id: 7,
+                result: Ok(lyric_with_lines(&["上一首"])),
+            })
+            .unwrap();
+        controller.poll_load().unwrap();
+        assert!(lyric_states(&events).is_empty());
+    }
+
+    #[tokio::test]
+    async fn reload_lyric_failure_and_empty_are_terminal_states() {
+        let (mut controller, events) = test_controller();
+
+        controller
+            .handle(PlayerControllerCommand::ReloadLyric {
+                song_id: 7,
+                force: true,
+            })
+            .await
+            .unwrap();
+        let _ = lyric_states(&events);
+        let generation = controller.lyric_generation;
+        controller
+            .load_tx
+            .send(LoadProgress::Lyric {
+                generation,
+                song_id: 7,
+                result: Err(ServiceError::Request("lyric down".to_string())),
+            })
+            .unwrap();
+        controller.poll_load().unwrap();
+        assert!(matches!(
+            lyric_states(&events).as_slice(),
+            [LyricState::Failed(_)]
+        ));
+
+        controller
+            .handle(PlayerControllerCommand::ReloadLyric {
+                song_id: 7,
+                force: true,
+            })
+            .await
+            .unwrap();
+        let _ = lyric_states(&events);
+        let generation = controller.lyric_generation;
+        controller
+            .load_tx
+            .send(LoadProgress::Lyric {
+                generation,
+                song_id: 7,
+                result: Ok(Lyric::default()),
+            })
+            .unwrap();
+        controller.poll_load().unwrap();
+        assert!(matches!(
+            lyric_states(&events).as_slice(),
+            [LyricState::Empty]
         ));
     }
 
@@ -3139,6 +3388,7 @@ mod tests {
             .load_tx
             .send(LoadProgress::Lyric {
                 generation: old_generation,
+                song_id: 1,
                 result: Ok(lyric_with_lines(&["旧歌词"])),
             })
             .unwrap();
@@ -3438,6 +3688,7 @@ mod tests {
             controller_with_queue(vec![1, 2], RepeatMode::All);
         controller.state = PlaybackState::Loading;
         controller.load_generation = 5;
+        controller.lyric_generation = 5;
 
         controller
             .load_tx
@@ -3450,6 +3701,7 @@ mod tests {
             .load_tx
             .send(LoadProgress::Lyric {
                 generation: 5,
+                song_id: 1,
                 result: Err(ServiceError::Request("lyric down".to_string())),
             })
             .unwrap();
@@ -3585,6 +3837,7 @@ mod tests {
             .load_tx
             .send(LoadProgress::Lyric {
                 generation: 4,
+                song_id: 1,
                 result: Ok(lyric_with_lines(&["旧歌词"])),
             })
             .unwrap();
@@ -3641,6 +3894,7 @@ mod tests {
             .load_tx
             .send(LoadProgress::Lyric {
                 generation: 3,
+                song_id: 7,
                 result: Ok(lyric_with_lines(&["旧歌词"])),
             })
             .unwrap();

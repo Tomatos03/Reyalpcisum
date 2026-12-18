@@ -536,6 +536,21 @@ immersive.no_lyrics:
 immersive.no_lyrics_hint:
   en: Lyrics for this song aren't available yet.
   zh-CN: 这首歌曲的歌词尚未提供。
+immersive.lyrics_loading:
+  en: Loading lyrics…
+  zh-CN: 正在加载歌词…
+immersive.lyrics_loading_hint:
+  en: Fetching lyrics for this song.
+  zh-CN: 正在获取这首歌曲的歌词。
+immersive.lyrics_failed:
+  en: Failed to load lyrics
+  zh-CN: 歌词加载失败
+immersive.lyrics_failed_hint:
+  en: Check your connection and try again.
+  zh-CN: 请检查网络连接后重试。
+immersive.lyrics_retry:
+  en: Retry
+  zh-CN: 重试
 immersive.no_song:
   en: No song is playing
   zh-CN: 当前没有播放歌曲

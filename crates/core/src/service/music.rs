@@ -715,25 +715,53 @@ impl MusicService {
     /// YRC 缺少的时间点；没有可用字符级 YRC 时整体回退到行级 LRC。
     /// 命中共享歌词缓存时直接返回克隆；失败结果不写缓存。
     pub async fn lyric(&self, request: &LyricRequest) -> Result<Lyric, ServiceError> {
+        self.lyric_with_force(request, false).await
+    }
+
+    /// 获取歌词；`force` 为真时跳过该歌曲的歌词缓存读取，重新请求并覆盖缓存。
+    ///
+    /// 只替换这一首歌的歌词缓存键，不会清空其他歌曲的歌词或详情缓存。
+    pub async fn lyric_with_force(
+        &self,
+        request: &LyricRequest,
+        force: bool,
+    ) -> Result<Lyric, ServiceError> {
+        let load = async {
+            let response = self
+                .request(self.api().lyric_new(&query_from(request)))
+                .await?;
+            check_response(&response.status, &response.body)?;
+
+            let payload: LyricResponse = decode(response.body)?;
+            let lrc_lines = parse_lrc(&payload.lrc.lyric);
+            let yrc_lines = payload
+                .yrc
+                .as_ref()
+                .map(|yrc| parse_yrc(&yrc.lyric))
+                .unwrap_or_default();
+            Ok(Lyric::new(merge_lyrics(yrc_lines, lrc_lines)))
+        };
+        self.lyric_with_loader(request, force, load).await
+    }
+
+    /// 歌词缓存与请求的统一入口；把实际请求抽象成 future 以便独立测试缓存语义。
+    async fn lyric_with_loader<F>(
+        &self,
+        request: &LyricRequest,
+        force: bool,
+        load: F,
+    ) -> Result<Lyric, ServiceError>
+    where
+        F: Future<Output = Result<Lyric, ServiceError>>,
+    {
         let key = self.cache_key(request.id());
-        let now = Instant::now();
-        if let Some(lyric) = self.caches.cached_lyric(key, now) {
-            return Ok(lyric);
+        if !force {
+            if let Some(lyric) = self.caches.cached_lyric(key, Instant::now()) {
+                return Ok(lyric);
+            }
         }
 
-        let response = self
-            .request(self.api().lyric_new(&query_from(request)))
-            .await?;
-        check_response(&response.status, &response.body)?;
-
-        let payload: LyricResponse = decode(response.body)?;
-        let lrc_lines = parse_lrc(&payload.lrc.lyric);
-        let yrc_lines = payload
-            .yrc
-            .as_ref()
-            .map(|yrc| parse_yrc(&yrc.lyric))
-            .unwrap_or_default();
-        let lyric = Lyric::new(merge_lyrics(yrc_lines, lrc_lines));
+        let lyric = load.await?;
         self.caches.store_lyric(key, &lyric, Instant::now());
         Ok(lyric)
     }
@@ -1680,6 +1708,57 @@ mod tests {
         service.caches.store_lyric(key, &lyric, now);
         let cached_lyric = service.lyric(&LyricRequest::new(7)).await.unwrap();
         assert_eq!(cached_lyric, lyric);
+    }
+
+    #[tokio::test]
+    async fn force_lyric_refresh_bypasses_only_the_target_cache_entry() {
+        let service = MusicService::new(None);
+        let now = Instant::now();
+        let lyric = |text: &str| Lyric::new(vec![LyricLine::new(Duration::ZERO, text)]);
+        let old_target = lyric("旧歌词");
+        let refreshed_target = lyric("新歌词");
+        let other_song = lyric("其它歌曲");
+
+        let target_key = service.cache_key(7);
+        let other_key = service.cache_key(8);
+        service.caches.store_lyric(target_key, &old_target, now);
+        service.caches.store_lyric(other_key, &other_song, now);
+        put_detail(&service.caches, target_key, &test_song(7), now);
+
+        // force = false 保持普通缓存行为，不触发加载。
+        let cached = service
+            .lyric_with_loader(&LyricRequest::new(7), false, async { unreachable!() })
+            .await
+            .unwrap();
+        assert_eq!(cached, old_target);
+
+        // force = true 跳过旧缓存读取，返回新结果并覆盖该歌曲的缓存条目。
+        let refreshed = service
+            .lyric_with_loader(&LyricRequest::new(7), true, async {
+                Ok(refreshed_target.clone())
+            })
+            .await
+            .unwrap();
+        assert_eq!(refreshed, refreshed_target);
+        assert_eq!(
+            service
+                .caches
+                .cached_lyric(target_key, Instant::now())
+                .unwrap(),
+            refreshed_target
+        );
+        // 其它歌曲歌词与歌曲详情缓存不受影响。
+        assert_eq!(
+            service
+                .caches
+                .cached_lyric(other_key, Instant::now())
+                .unwrap(),
+            other_song
+        );
+        assert_eq!(
+            get_detail(&service.caches, target_key, Instant::now()).map(|song| song.id),
+            Some(7)
+        );
     }
 
     #[test]

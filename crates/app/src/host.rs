@@ -191,11 +191,15 @@ impl AppHost {
         };
 
         // 首帧快照只写一次实体，窗口创建时立即是 service 的实时状态。
+        // 事件先恢复 UI 本地副作用，歌词状态最后以显式字段为最终真值。
         let events = initial.player.events.clone();
+        let song_id = initial.player.song_id;
+        let lyric_state = initial.player.lyric_state.clone();
         shared.update(cx, |shared, _| {
             for event in &events {
                 shared.apply_playback_event(event);
             }
+            shared.apply_lyric_snapshot(song_id, lyric_state);
             shared.set_playing_collection(initial.player.playing_collection);
             shared.set_osd_enabled(initial.osd_enabled);
         });

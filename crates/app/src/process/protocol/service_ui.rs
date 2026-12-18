@@ -5,6 +5,7 @@
 use reyalpcisum_core::player::controller::{
     EndOfQueueReason, PlayerControllerCommand, PlayerControllerEvent,
 };
+use reyalpcisum_core::player::model::LyricState;
 use reyalpcisum_core::service::dto::AudioQuality;
 use serde::{Deserialize, Serialize};
 
@@ -82,12 +83,28 @@ pub(crate) enum HeartbeatFailureKind {
 }
 
 /// 当前播放状态的完整投影；`revision` 用于 UI 丢弃重复快照。
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct PlayerStateIpc {
     pub revision: u64,
     pub events: Vec<PlayerControllerEvent>,
     /// 当前封面卡合集身份；是否算“正在播放”仍由 UI 按播放状态判断。
     pub playing_collection: Option<CollectionIdentity>,
+    /// 当前歌曲 ID；与 `lyric_state` 一起作为 UI 恢复歌词状态的显式真值。
+    pub song_id: Option<u64>,
+    /// 当前歌词生命周期；事件重放完成后以该字段写入共享状态。
+    pub lyric_state: LyricState,
+}
+
+impl Default for PlayerStateIpc {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            events: Vec::new(),
+            playing_collection: None,
+            song_id: None,
+            lyric_state: LyricState::Empty,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -241,6 +258,49 @@ mod tests {
     }
 
     #[test]
+    fn explicit_lyric_fields_round_trip_and_win_over_event_replay() {
+        use crate::state::SharedState;
+        use reyalpcisum_core::library::model::{Lyric, LyricLine};
+        use reyalpcisum_core::player::model::LyricState;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let lyric = Lyric::new(vec![LyricLine::new(Duration::from_secs(1), "显式歌词")]);
+        let state = PlayerStateIpc {
+            revision: 4,
+            events: vec![
+                PlayerControllerEvent::CurrentSongChanged { song_id: Some(7) },
+                // 即使事件里残留旧的歌词载荷，也不能覆盖显式字段。
+                PlayerControllerEvent::LyricChanged {
+                    state: LyricState::Loading,
+                },
+            ],
+            playing_collection: None,
+            song_id: Some(7),
+            lyric_state: LyricState::Ready(Arc::new(lyric.clone())),
+        };
+        let bytes = serde_json::to_vec(&state).unwrap();
+        let decoded: PlayerStateIpc = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded.song_id, Some(7));
+        assert_eq!(
+            decoded.lyric_state,
+            LyricState::Ready(Arc::new(lyric.clone()))
+        );
+
+        let mut shared = SharedState::new();
+        for event in &decoded.events {
+            shared.apply_playback_event(event);
+        }
+        shared.apply_lyric_snapshot(decoded.song_id, decoded.lyric_state.clone());
+        assert_eq!(shared.player().song_id(), Some(7));
+        assert_eq!(
+            shared.player().lyric_state(),
+            &LyricState::Ready(Arc::new(lyric.clone()))
+        );
+        assert_eq!(shared.player().lyric().lines(), lyric.lines());
+    }
+
+    #[test]
     fn playing_collection_round_trips_in_player_state_and_play_command() {
         let collection = CollectionIdentity {
             kind: CollectionKind::Album,
@@ -250,6 +310,8 @@ mod tests {
             revision: 9,
             events: Vec::new(),
             playing_collection: Some(collection),
+            song_id: Some(42),
+            lyric_state: reyalpcisum_core::player::model::LyricState::Loading,
         };
         let bytes = serde_json::to_vec(&state).unwrap();
         assert_eq!(
