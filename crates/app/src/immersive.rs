@@ -44,6 +44,66 @@ use super::volume::{ratio_from_y, VolumeDragSource, VolumeState};
 const VOLUME_TRACK_HEIGHT: f32 = 92.0;
 /// 低于该高度时沉浸页收紧留白并允许滚动。
 const IMMERSIVE_SHORT_MAX_HEIGHT: f32 = 720.0;
+/// 沉浸页留白从紧凑恢复到完整的高度上限；720..800 之间随高度线性变化。
+const IMMERSIVE_SHORT_TRANSITION_HEIGHT: f32 = 800.0;
+/// 窄档尺寸过渡到中档的窗口宽度上限；900..1020 之间随宽度线性变化。
+const IMMERSIVE_NARROW_TRANSITION_WIDTH: f32 = 1020.0;
+/// 沉浸页宽档布局尺寸达到完全展开的窗口宽度；1120..1240 之间随宽度线性变化。
+const IMMERSIVE_WIDE_MIN_WIDTH: f32 = 1240.0;
+
+/// 沉浸页按窗口宽度在三档之间连续插值的权重，避免跨断点突然跳变。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ImmersiveWidthBlend {
+    narrow: f32,
+    medium: f32,
+    wide: f32,
+}
+
+impl ImmersiveWidthBlend {
+    fn mix(self, narrow: f32, medium: f32, wide: f32) -> f32 {
+        self.narrow * narrow + self.medium * medium + self.wide * wide
+    }
+}
+
+fn lerp_scalar(from: f32, to: f32, t: f32) -> f32 {
+    from + (to - from) * t
+}
+
+fn unit_clamp(value: f32, start: f32, end: f32) -> f32 {
+    ((value - start) / (end - start)).clamp(0.0, 1.0)
+}
+
+/// <=900 完全窄档；900..1020 平滑过渡到中档；1020..1120 中档；
+/// 1120..1240 平滑过渡到宽档；>=1240 完全宽档。
+/// 布局方向仍以 900 为界，但尺寸不再在断点处突变。
+fn immersive_width_blend(viewport_width: f32) -> ImmersiveWidthBlend {
+    let narrow = 1.0
+        - unit_clamp(
+            viewport_width,
+            m::BREAKPOINT_IMMERSIVE_NARROW,
+            IMMERSIVE_NARROW_TRANSITION_WIDTH,
+        );
+    let wide = unit_clamp(
+        viewport_width,
+        m::BREAKPOINT_IMMERSIVE_MEDIUM,
+        IMMERSIVE_WIDE_MIN_WIDTH,
+    );
+    let medium = (1.0 - narrow - wide).max(0.0);
+    ImmersiveWidthBlend {
+        narrow,
+        medium,
+        wide,
+    }
+}
+
+/// <=720 完全紧凑；720..800 随高度平滑过渡；>=800 完全展开留白。
+fn immersive_short_weight(viewport_height: f32) -> f32 {
+    1.0 - unit_clamp(
+        viewport_height,
+        IMMERSIVE_SHORT_MAX_HEIGHT,
+        IMMERSIVE_SHORT_TRANSITION_HEIGHT,
+    )
+}
 
 /// 活跃歌词换行时的一次平滑重定位；状态归 ImmersiveLyricsView 所有。
 #[derive(Clone, Copy)]
@@ -350,7 +410,8 @@ impl gpui::Render for ImmersiveLyricsView {
         self.smooth_scroll.update(cx, |smooth, _| {
             smooth.register_area("immersive-lyrics-lines", scroll);
         });
-        let narrow = window.viewport_size().width.as_f32() <= m::BREAKPOINT_IMMERSIVE_NARROW;
+        let viewport = window.viewport_size();
+        let narrow_blend = immersive_width_blend(viewport.width.as_f32()).narrow;
         let position = self.progress.read(cx).position();
         // 借用的 guard 必须在这里释放，后面 transition 需要可变 cx。
         let (lyric, display_state, song_id) = {
@@ -367,17 +428,15 @@ impl gpui::Render for ImmersiveLyricsView {
         let active_index = lyric.line_index_at(position);
         let active_font = 24.0;
         let lyric_font = 21.0;
-        let lyrics_max_height = if narrow {
-            (window.viewport_size().height.as_f32() * 0.5).clamp(260.0, 480.0)
-        } else {
-            (window.viewport_size().height.as_f32() * 0.68).min(570.0)
-        };
+        let narrow_max_height = (viewport.height.as_f32() * 0.5).clamp(260.0, 480.0);
+        let full_max_height = (viewport.height.as_f32() * 0.68).min(570.0);
+        let lyrics_max_height = lerp_scalar(full_max_height, narrow_max_height, narrow_blend);
         let line_count = lyric.lines().len();
         let metrics = LyricsRowMetrics {
             inactive_height: lyric_font * 1.5 + 4.0,
             active_height: active_font * 1.5 + 4.0,
-            gap: if narrow { 17.0 } else { 19.0 },
-            padding: if narrow { 4.0 } else { 280.0 },
+            gap: lerp_scalar(19.0, 17.0, narrow_blend),
+            padding: lerp_scalar(280.0, 4.0, narrow_blend),
             active_index,
             line_count,
         };
@@ -392,7 +451,7 @@ impl gpui::Render for ImmersiveLyricsView {
                 self.centered_lyric = Some(index);
                 // 与优化前完全一致的居中目标：窄布局的 line_base 仍取 0，
                 // 行间仍按 19 计算，避免改变既有滚动位置。
-                let line_base = if narrow { 0.0 } else { 280.0 };
+                let line_base = lerp_scalar(280.0, 0.0, narrow_blend);
                 let line_center = line_base
                     + index as f32 * (metrics.inactive_height + metrics.gap)
                     + metrics.active_height / 2.0;
@@ -500,7 +559,9 @@ impl gpui::Render for ImmersiveLyricsView {
                 .pr(px(8.0))
                 .overflow_y_scroll()
                 .track_scroll(self.scroll.base_handle())
-                .when(narrow, |el| el.pt(px(4.0)).pb(px(4.0)))
+                .when(narrow_blend > 0.0, |el| {
+                    el.pt(px(4.0 * narrow_blend)).pb(px(4.0 * narrow_blend))
+                })
                 .child(immersive_empty_state(
                     &title,
                     &detail,
@@ -1152,12 +1213,15 @@ impl super::AppShell {
         background: Hsla,
     ) -> impl IntoElement {
         let text = |value: f32| m::text_px(value);
-        let viewport_width = window.viewport_size().width.as_f32();
-        // 沉浸页三档：≤900 上下堆叠，901–1120 左右双栏紧凑版，更宽走完整版。
+        let viewport = window.viewport_size();
+        let viewport_width = viewport.width.as_f32();
+        let viewport_height = viewport.height.as_f32();
+        // 布局方向仍以 900 为界：窄窗上下堆叠，其余左右双栏；数值尺寸在三档间连续插值。
         let narrow = viewport_width <= m::BREAKPOINT_IMMERSIVE_NARROW;
-        let medium = !narrow && viewport_width <= m::BREAKPOINT_IMMERSIVE_MEDIUM;
-        // 窗口高度不足时收紧留白并允许滚动，避免宽屏布局被裁切。
-        let short = window.viewport_size().height.as_f32() < IMMERSIVE_SHORT_MAX_HEIGHT;
+        let width_blend = immersive_width_blend(viewport_width);
+        // 高度不足时收紧留白并允许滚动；720..800 之间随高度连续过渡。
+        let short_weight = immersive_short_weight(viewport_height);
+        let scrollable = narrow || short_weight > 0.0;
         let fullscreen_tooltip = if window.is_fullscreen() {
             t!("immersive.exit_fullscreen").to_string()
         } else {
@@ -1190,16 +1254,13 @@ impl super::AppShell {
             .map(|c| c.to_string())
             .unwrap_or_default();
 
-        // 封面：窄屏固定 400，中档收到 320，宽屏按高度在 240–400 之间适配。
-        let art_side = px(if narrow {
-            400.0
-        } else if medium {
-            320.0
-        } else {
-            (window.viewport_size().height.as_f32() * 0.56).clamp(240.0, 400.0)
-        });
-        // 左栏宽 minmax(330, 440)；中档收窄到 360，给歌词列留出空间。
-        let column_width = px((art_side.as_f32() + 40.0).min(if medium { 360.0 } else { 440.0 }));
+        // 封面：窄档 400、中档 320、宽档按高度 240..400，三档间连续插值。
+        let wide_art_side = (viewport_height * 0.56).clamp(240.0, 400.0);
+        let art_side_value = width_blend.mix(400.0, 320.0, wide_art_side);
+        let art_side = px(art_side_value);
+        // 左栏宽 minmax(330, 440)；中档上限 360，宽档回到 440。
+        let column_cap = width_blend.mix(440.0, 360.0, 440.0);
+        let column_width = px((art_side_value + 40.0).min(column_cap));
         let ring = |fraction: f32, opacity: u32| -> AnyElement {
             div()
                 .absolute()
@@ -1296,7 +1357,7 @@ impl super::AppShell {
         };
 
         let top_bar = div()
-            .h(px(if narrow { 62.0 } else { 68.0 }))
+            .h(px(lerp_scalar(68.0, 62.0, width_blend.narrow)))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -1337,11 +1398,8 @@ impl super::AppShell {
                 cx,
             ));
 
-        let gap = px(if narrow || medium || short {
-            48.0
-        } else {
-            64.0
-        });
+        let width_gap = lerp_scalar(48.0, 64.0, width_blend.wide);
+        let gap = px(lerp_scalar(width_gap, 48.0, short_weight));
         let left = div()
             .flex_shrink_0()
             // 对齐 HTML 网格第一列 minmax(330px, 440px)：封面/信息 400 居中。
@@ -1629,30 +1687,26 @@ impl super::AppShell {
         // 外层负责把限宽的内容块水平居中（相当于 HTML `margin: 0 auto`）。
         let mut content = div()
             .w_full()
-            .max_w(px(if narrow {
-                430.0
-            } else if medium {
-                1000.0
-            } else {
-                1160.0
-            }))
+            .max_w(px(width_blend.mix(430.0, 1000.0, 1160.0)))
             .flex();
+        let content_pt = lerp_scalar(20.0, 18.0, width_blend.narrow);
+        let content_pb = lerp_scalar(34.0, 30.0, width_blend.narrow);
         content = if narrow {
             content
                 .flex_col()
                 .items_center()
                 .justify_start()
                 .gap(gap)
-                .pt(px(18.0))
-                .pb(px(30.0))
+                .pt(px(content_pt))
+                .pb(px(content_pb))
         } else {
             content
                 .h_full()
                 .items_center()
                 .justify_center()
                 .gap(gap)
-                .pt(px(20.0))
-                .pb(px(34.0))
+                .pt(px(content_pt))
+                .pb(px(content_pb))
         };
 
         let overlay = div()
@@ -1667,19 +1721,13 @@ impl super::AppShell {
             .flex()
             .flex_col()
             // 窄窗口或低高度时整页可滚动（对齐参考稿 `overflow: auto`）。
-            .when(narrow || short, |el| {
+            .when(scrollable, |el| {
                 el.overflow_y_scroll()
                     .track_scroll(&self.scroll.fullscreen_overlay_scroll)
             })
-            .when(!(narrow || short), |el| el.overflow_hidden())
+            .when(!scrollable, |el| el.overflow_hidden())
             // 对齐 HTML `.now-playing-overlay` 的水平内边距；里面的 1160 区块自己居中。
-            .px(px(if narrow {
-                20.0
-            } else if medium {
-                40.0
-            } else {
-                48.0
-            }))
+            .px(px(width_blend.mix(20.0, 40.0, 48.0)))
             .bg(background)
             .text_color(m::immersive_text())
             // 遮住标题栏/侧边栏/内容/播放条，避免点击穿透到背后。
@@ -1716,8 +1764,8 @@ impl super::AppShell {
 #[cfg(test)]
 mod tests {
     use super::{
-        lyric_display_state, lyric_row_role, split_lyric_line, LyricDisplayState, LyricRowRole,
-        LyricsRowMetrics,
+        immersive_short_weight, immersive_width_blend, lyric_display_state, lyric_row_role,
+        split_lyric_line, LyricDisplayState, LyricRowRole, LyricsRowMetrics,
     };
     use reyalpcisum_core::library::model::{Lyric, LyricChar, LyricLine};
     use reyalpcisum_core::player::model::LyricState;
@@ -1741,6 +1789,55 @@ mod tests {
             padding: 4.0,
             ..metrics(active_index, line_count)
         }
+    }
+
+    #[test]
+    fn immersive_sizes_follow_window_in_ranges_and_clamp() {
+        let narrow = immersive_width_blend(800.0);
+        assert_eq!((narrow.narrow, narrow.medium, narrow.wide), (1.0, 0.0, 0.0));
+        let narrow_edge = immersive_width_blend(900.0);
+        assert_eq!(
+            (narrow_edge.narrow, narrow_edge.medium, narrow_edge.wide),
+            (1.0, 0.0, 0.0)
+        );
+        // 900..1020 随宽度线性过渡到中档。
+        let blend = immersive_width_blend(960.0);
+        assert!((blend.narrow - 0.5).abs() < 0.001);
+        assert!((blend.medium - 0.5).abs() < 0.001);
+        assert_eq!(blend.wide, 0.0);
+        // 1020..1120 固定中档。
+        for width in [1020.0, 1080.0, 1120.0] {
+            let blend = immersive_width_blend(width);
+            assert!((blend.medium - 1.0).abs() < 0.001, "width {width}");
+        }
+        // 1120..1240 随宽度线性过渡到宽档。
+        let blend = immersive_width_blend(1180.0);
+        assert!((blend.medium - 0.5).abs() < 0.001);
+        assert!((blend.wide - 0.5).abs() < 0.001);
+        assert_eq!(blend.narrow, 0.0);
+        // >=1240 固定宽档。
+        for width in [1240.0, 1400.0] {
+            let blend = immersive_width_blend(width);
+            assert_eq!((blend.narrow, blend.medium, blend.wide), (0.0, 0.0, 1.0));
+        }
+        // 尺寸连续变化，无跨断点跳变。
+        let mut previous: Option<f32> = None;
+        for width in (800..=1400).step_by(10) {
+            let blend = immersive_width_blend(width as f32);
+            let sum = blend.narrow + blend.medium + blend.wide;
+            assert!((sum - 1.0).abs() < 0.001);
+            let art = blend.mix(400.0, 320.0, 360.0);
+            if let Some(prev) = previous {
+                assert!((art - prev).abs() <= 7.0, "art jumped at {width}");
+            }
+            previous = Some(art);
+        }
+
+        assert_eq!(immersive_short_weight(720.0), 1.0);
+        assert_eq!(immersive_short_weight(700.0), 1.0);
+        assert!((immersive_short_weight(760.0) - 0.5).abs() < 0.001);
+        assert_eq!(immersive_short_weight(800.0), 0.0);
+        assert_eq!(immersive_short_weight(900.0), 0.0);
     }
 
     #[test]
