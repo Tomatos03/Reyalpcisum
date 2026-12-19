@@ -275,6 +275,8 @@ pub struct PlayerController<E: PlayerEngine = GstreamerPlayer> {
     url_ready: bool,
     /// 启动恢复的播放进度；只对 `song_id` 生效，并首次加载后消耗。
     resume: Option<ResumePoint>,
+    /// 引擎尚未进入可 seek 状态时收到的用户 Seek 目标；管线就绪后应用一次。
+    pending_seek: Option<Duration>,
     /// 当前连续失败链中已经失败过的歌曲 ID；成功进入播放或显式操作后清空。
     failed_songs: HashSet<u64>,
 }
@@ -321,6 +323,7 @@ impl<E: PlayerEngine> PlayerController<E> {
                 load_tasks: Vec::new(),
                 url_ready: false,
                 resume: None,
+                pending_seek: None,
                 failed_songs: HashSet::new(),
             },
             receiver,
@@ -406,6 +409,7 @@ impl<E: PlayerEngine> PlayerController<E> {
         self.current_trial = false;
         self.last_position = None;
         self.last_duration = None;
+        self.pending_seek = None;
         self.resume = self
             .queue
             .current()
@@ -436,6 +440,9 @@ impl<E: PlayerEngine> PlayerController<E> {
     /// 用 `last_position` 而不是直接查引擎：加载新曲时引擎可能短暂报 0，
     /// 会把刚恢复的进度误写成 0；`last_position` 由进度事件维护，更稳定。
     pub fn playback_position(&self) -> Duration {
+        if let Some(position) = self.pending_seek {
+            return position;
+        }
         if let Some(resume) = &self.resume {
             return resume.position;
         }
@@ -490,6 +497,7 @@ impl<E: PlayerEngine> PlayerController<E> {
                 | PlayerControllerCommand::Stop
         ) {
             self.resume = None;
+            self.pending_seek = None;
             // 显式播放 / 切歌 / 停止都代表新的一轮尝试，允许重新播放失败过的歌曲。
             self.failed_songs.clear();
         }
@@ -658,9 +666,7 @@ impl<E: PlayerEngine> PlayerController<E> {
                     notify.notify_one();
                 }));
             }
-            PlayerControllerCommand::Seek { position } => {
-                self.player.handle(&PlayerCommand::Seek { position })?;
-            }
+            PlayerControllerCommand::Seek { position } => self.seek(position)?,
             PlayerControllerCommand::SetVolume { volume } => {
                 let volume = volume.clamp(0, 100);
                 // 拖动节流后仍可能收到重复值；相同音量不再回传，
@@ -710,6 +716,10 @@ impl<E: PlayerEngine> PlayerController<E> {
                     // 以控制器的权威状态为准：bus 会先报 Idle / Paused 等中间态，
                     // 直接用原始事件判断会误触发 seek。
                     if matches!(self.state, PlaybackState::Paused | PlaybackState::Playing) {
+                        if !self.apply_pending_seek()? {
+                            // seek 失败已进入统一失败链；本批剩余事件来自旧管线。
+                            break;
+                        }
                         self.apply_resume_point()?;
                     }
                 }
@@ -763,6 +773,50 @@ impl<E: PlayerEngine> PlayerController<E> {
         self.emit(PlayerControllerEvent::PositionChanged { position })
     }
 
+    /// 处理用户 Seek：引擎可 seek 时立即执行；Idle / Loading 时先加载并记录目标。
+    fn seek(&mut self, position: Duration) -> Result<(), ControllerError> {
+        if self.queue.current().is_none() {
+            return Err(ControllerError::Player("当前没有可播放的歌曲".to_string()));
+        }
+        // 用户主动 seek 始终覆盖启动恢复进度。
+        self.resume = None;
+        match self.state {
+            PlaybackState::Idle => {
+                // 恢复缓存后尚未加载：开始加载当前歌曲，管线可 seek 后应用目标并自动播放。
+                self.begin_load(None, None)?;
+                self.pending_seek = Some(position);
+                Ok(())
+            }
+            PlaybackState::Loading => {
+                // URL 尚未返回或管线尚未就绪：记录最新目标，等可 seek 后应用一次。
+                self.pending_seek = Some(position);
+                Ok(())
+            }
+            _ => {
+                self.pending_seek = None;
+                self.player.handle(&PlayerCommand::Seek { position })?;
+                Ok(())
+            }
+        }
+    }
+
+    /// 应用引擎就绪前收到的用户 Seek 目标；只在可 seek 后调用一次。
+    ///
+    /// 返回 `false` 表示 seek 失败并已走 `fail_current_song` 失败收敛链。
+    fn apply_pending_seek(&mut self) -> Result<bool, ControllerError> {
+        let Some(position) = self.pending_seek.take() else {
+            return Ok(true);
+        };
+        // 用户目标优先于启动恢复点。
+        self.resume = None;
+        if let Err(error) = self.player.handle(&PlayerCommand::Seek { position }) {
+            self.fail_current_song(error.to_string(), PlaybackFailureKind::Player, false)?;
+            return Ok(false);
+        }
+        self.emit_position(position)?;
+        Ok(true)
+    }
+
     /// 应用启动恢复的播放进度；只在当前曲目与记录一致时 seek 一次。
     ///
     /// 调用方需保证引擎已可 seek（bus 状态为 Paused / Playing）。
@@ -807,6 +861,7 @@ impl<E: PlayerEngine> PlayerController<E> {
         self.abort_load_tasks();
         self.url_ready = false;
         self.pending_state = None;
+        self.pending_seek = None;
         self.last_position = None;
         self.last_duration = None;
         // 先清掉上一首的试听状态，URL 结果到达后再设置当前曲目的标记。
@@ -915,6 +970,7 @@ impl<E: PlayerEngine> PlayerController<E> {
     ) -> Result<(), ControllerError> {
         self.url_ready = false;
         self.resume = None;
+        self.pending_seek = None;
         self.set_trial(false)?;
         if clear_lyric {
             self.emit(PlayerControllerEvent::LyricChanged {
@@ -1353,6 +1409,7 @@ mod tests {
     struct MockEngine {
         commands: RefCell<Vec<PlayerCommand>>,
         fail_load: bool,
+        fail_seek: bool,
         position: Option<Duration>,
     }
 
@@ -1361,6 +1418,9 @@ mod tests {
             self.commands.borrow_mut().push(command.clone());
             if self.fail_load && matches!(command, PlayerCommand::Load { .. }) {
                 return Err(PlayerError::State("load failed".to_string()));
+            }
+            if self.fail_seek && matches!(command, PlayerCommand::Seek { .. }) {
+                return Err(PlayerError::Seek("seek failed".to_string()));
             }
             Ok(())
         }
@@ -2187,6 +2247,283 @@ mod tests {
         assert!(!commands(&controller).iter().any(|command| matches!(
             command,
             PlayerCommand::Seek { position } if *position == Duration::from_secs(42)
+        )));
+    }
+
+    #[tokio::test]
+    async fn seek_while_restored_idle_loads_then_seeks_target_and_plays() {
+        let (mut controller, events, player_events_tx) = test_controller_with_player_events();
+        controller.restore_queue(
+            QueueSnapshot {
+                song_ids: vec![1, 2],
+                play_order: vec![1, 2],
+                current_song: Some(2),
+                repeat: RepeatMode::All,
+                shuffle: false,
+            },
+            Duration::from_secs(42),
+            Duration::from_secs(215),
+        );
+        let _ = drain_events(&events);
+
+        controller
+            .handle(PlayerControllerCommand::Seek {
+                position: Duration::from_secs(90),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(controller.state(), &PlaybackState::Loading);
+        assert_eq!(controller.playback_position(), Duration::from_secs(90));
+        assert!(controller.resume.is_none());
+        // 先停止旧管线并等待 URL，不提前 seek，也不应用旧的恢复进度。
+        assert_eq!(commands(&controller), vec![PlayerCommand::Stop]);
+
+        let generation = controller.load_generation;
+        controller
+            .load_tx
+            .send(LoadProgress::Url {
+                generation,
+                result: Ok(source("https://example.test/song.mp3", false)),
+            })
+            .unwrap();
+        controller.poll_load().unwrap();
+        assert!(!commands(&controller)
+            .iter()
+            .any(|command| matches!(command, PlayerCommand::Seek { .. })));
+
+        player_events_tx
+            .send(PlayerEvent::StateChanged {
+                state: PlaybackState::Playing,
+            })
+            .unwrap();
+        controller.poll_events().await.unwrap();
+
+        assert_eq!(controller.state(), &PlaybackState::Playing);
+        assert_eq!(
+            commands(&controller),
+            vec![
+                PlayerCommand::Stop,
+                PlayerCommand::Load {
+                    url: "https://example.test/song.mp3".to_string()
+                },
+                PlayerCommand::Seek {
+                    position: Duration::from_secs(90)
+                },
+            ]
+        );
+        assert_eq!(controller.playback_position(), Duration::from_secs(90));
+        let emitted = drain_events(&events);
+        assert!(emitted.iter().any(|event| matches!(
+            event,
+            PlayerControllerEvent::PositionChanged { position }
+                if *position == Duration::from_secs(90)
+        )));
+        assert!(!commands(&controller).iter().any(|command| matches!(
+            command,
+            PlayerCommand::Seek { position } if *position == Duration::from_secs(42)
+        )));
+
+        // 后续状态切换只保留用户目标，不会重复应用恢复点。
+        player_events_tx
+            .send(PlayerEvent::StateChanged {
+                state: PlaybackState::Paused,
+            })
+            .unwrap();
+        controller.poll_events().await.unwrap();
+        player_events_tx
+            .send(PlayerEvent::StateChanged {
+                state: PlaybackState::Playing,
+            })
+            .unwrap();
+        controller.poll_events().await.unwrap();
+        let seeks = commands(&controller)
+            .into_iter()
+            .filter(|command| matches!(command, PlayerCommand::Seek { .. }))
+            .count();
+        assert_eq!(seeks, 1);
+    }
+
+    #[tokio::test]
+    async fn seek_during_loading_applies_only_the_latest_target() {
+        let (mut controller, events, player_events_tx) = test_controller_with_player_events();
+        controller.restore_queue(
+            QueueSnapshot {
+                song_ids: vec![1, 2],
+                play_order: vec![1, 2],
+                current_song: Some(2),
+                repeat: RepeatMode::All,
+                shuffle: false,
+            },
+            Duration::from_secs(42),
+            Duration::from_secs(215),
+        );
+        let _ = drain_events(&events);
+
+        for seconds in [30u64, 60, 45] {
+            controller
+                .handle(PlayerControllerCommand::Seek {
+                    position: Duration::from_secs(seconds),
+                })
+                .await
+                .unwrap();
+            assert_eq!(controller.state(), &PlaybackState::Loading);
+        }
+        assert_eq!(controller.playback_position(), Duration::from_secs(45));
+
+        let generation = controller.load_generation;
+        controller
+            .load_tx
+            .send(LoadProgress::Url {
+                generation,
+                result: Ok(source("https://example.test/song.mp3", false)),
+            })
+            .unwrap();
+        controller.poll_load().unwrap();
+        assert!(!commands(&controller)
+            .iter()
+            .any(|command| matches!(command, PlayerCommand::Seek { .. })));
+
+        player_events_tx
+            .send(PlayerEvent::StateChanged {
+                state: PlaybackState::Playing,
+            })
+            .unwrap();
+        controller.poll_events().await.unwrap();
+
+        let seeks: Vec<Duration> = commands(&controller)
+            .into_iter()
+            .filter_map(|command| match command {
+                PlayerCommand::Seek { position } => Some(position),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seeks, vec![Duration::from_secs(45)]);
+        assert_ne!(controller.state(), &PlaybackState::Loading);
+        assert_eq!(controller.playback_position(), Duration::from_secs(45));
+    }
+
+    #[tokio::test]
+    async fn seek_while_playing_or_paused_keeps_existing_behavior() {
+        let (mut controller, events, _player_events_tx) =
+            controller_with_queue(vec![7], RepeatMode::All);
+        controller.url_ready = true;
+        controller.state = PlaybackState::Playing;
+        let _ = drain_events(&events);
+
+        controller
+            .handle(PlayerControllerCommand::Seek {
+                position: Duration::from_secs(30),
+            })
+            .await
+            .unwrap();
+        assert_eq!(controller.state(), &PlaybackState::Playing);
+        assert_eq!(
+            commands(&controller),
+            vec![PlayerCommand::Seek {
+                position: Duration::from_secs(30)
+            }]
+        );
+
+        controller.state = PlaybackState::Paused;
+        controller
+            .handle(PlayerControllerCommand::Seek {
+                position: Duration::from_secs(40),
+            })
+            .await
+            .unwrap();
+        assert_eq!(controller.state(), &PlaybackState::Paused);
+        assert_eq!(
+            commands(&controller),
+            vec![
+                PlayerCommand::Seek {
+                    position: Duration::from_secs(30)
+                },
+                PlayerCommand::Seek {
+                    position: Duration::from_secs(40)
+                },
+            ]
+        );
+        assert!(!commands(&controller)
+            .iter()
+            .any(|command| matches!(command, PlayerCommand::Play)));
+    }
+
+    #[tokio::test]
+    async fn seek_without_a_current_song_returns_an_explicit_error() {
+        for state in [
+            PlaybackState::Idle,
+            PlaybackState::Playing,
+            PlaybackState::Paused,
+        ] {
+            let (mut controller, _events) = test_controller();
+            controller.queue = PlaybackQueue::new(Vec::new());
+            controller.state = state;
+
+            let error = controller
+                .handle(PlayerControllerCommand::Seek {
+                    position: Duration::from_secs(12),
+                })
+                .await
+                .unwrap_err();
+            assert!(matches!(error, ControllerError::Player(_)));
+            assert!(commands(&controller).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_pending_seek_converges_through_failure_path() {
+        let engine = MockEngine {
+            fail_seek: true,
+            ..MockEngine::default()
+        };
+        let (mut controller, events, player_events_tx) =
+            controller_with_engine_and_queue(engine, vec![2], RepeatMode::None);
+        controller.queue.start_at(2);
+        controller.restore_queue(
+            QueueSnapshot {
+                song_ids: vec![2],
+                play_order: vec![2],
+                current_song: Some(2),
+                repeat: RepeatMode::None,
+                shuffle: false,
+            },
+            Duration::from_secs(42),
+            Duration::from_secs(215),
+        );
+        let _ = drain_events(&events);
+
+        controller
+            .handle(PlayerControllerCommand::Seek {
+                position: Duration::from_secs(90),
+            })
+            .await
+            .unwrap();
+        let generation = controller.load_generation;
+        controller
+            .load_tx
+            .send(LoadProgress::Url {
+                generation,
+                result: Ok(source("https://example.test/song.mp3", false)),
+            })
+            .unwrap();
+        controller.poll_load().unwrap();
+        player_events_tx
+            .send(PlayerEvent::StateChanged {
+                state: PlaybackState::Playing,
+            })
+            .unwrap();
+        controller.poll_events().await.unwrap();
+
+        assert!(matches!(controller.state(), PlaybackState::Failed(_)));
+        assert!(controller.pending_seek.is_none());
+        let emitted = drain_events(&events);
+        assert!(emitted.iter().any(|event| matches!(
+            event,
+            PlayerControllerEvent::Failed {
+                kind: PlaybackFailureKind::Player,
+                ..
+            }
         )));
     }
 
