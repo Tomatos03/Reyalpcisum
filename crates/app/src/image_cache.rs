@@ -60,6 +60,13 @@ impl Entry {
     }
 }
 
+/// 封面主色提取状态：区分未请求、仍在加载与已确认结果。
+pub(crate) enum CoverTintState {
+    Missing,
+    Pending,
+    Ready(Option<Hsla>),
+}
+
 /// 有界 LRU 图片缓存，可作为 `img().image_cache(&entity)` 的后端。
 pub(crate) struct BoundedImageCache {
     entries: HashMap<u64, Entry>,
@@ -106,16 +113,21 @@ impl BoundedImageCache {
         }
     }
 
-    /// 已解码封面的主色。图片尚未加载完成时返回 `None`；提取结果按资源
-    /// 记忆，同一封面只遍历一次像素。
-    pub(crate) fn cover_tint(&mut self, url: &str) -> Option<Hsla> {
+    /// 已解码封面的主色。`Ready(None)` 表示已确认没有可用的彩色主色
+    /// （例如灰度封面）；提取结果按资源记忆，同一封面只遍历一次像素。
+    pub(crate) fn cover_tint_state(&mut self, url: &str) -> CoverTintState {
         let resource = Resource::Uri(url.to_owned().into());
-        let entry = self.entries.get_mut(&hash(&resource))?;
+        let Some(entry) = self.entries.get_mut(&hash(&resource)) else {
+            return CoverTintState::Missing;
+        };
         if entry.tint.is_none() {
-            let image = entry.item.get()?.ok()?;
+            let image = match entry.item.get() {
+                Some(Ok(image)) => image,
+                _ => return CoverTintState::Pending,
+            };
             entry.tint = Some(super::presentation::dominant_color(&image));
         }
-        entry.tint.flatten()
+        CoverTintState::Ready(entry.tint.flatten())
     }
 
     /// 超限时淘汰「已完成、已离开视口、且不在失败退避中」的最旧条目。

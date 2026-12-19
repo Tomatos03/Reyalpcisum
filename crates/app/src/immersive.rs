@@ -3,6 +3,7 @@
 //! 返回值是绝对定位的不透明覆盖层；调用方应把它作为根视图的最后一个 child，
 //! 以盖住导航栏和底部播放条。
 
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,7 +12,8 @@ use rust_i18n::t;
 
 use gpui::assets::IconName;
 use gpui::base::{
-    h_flex, transition, v_virtual_list, Easing, StyledExt as _, Transition, VirtualListScrollHandle,
+    h_flex, transition, v_virtual_list, Easing, Interpolate, StyledExt as _, Transition,
+    TransitionState, VirtualListScrollHandle,
 };
 use gpui::component::{tooltip::Tooltip, Icon};
 use gpui::prelude::FluentBuilder as _;
@@ -20,7 +22,7 @@ use gpui::{
     Entity, FontWeight, Hitbox, HitboxBehavior, Hsla, InteractiveElement as _, IntoElement,
     MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
     ParentElement as _, SharedString, Size, StatefulInteractiveElement as _, StyleRefinement,
-    Styled as _, StyledImage as _, Subscription, Window,
+    Styled as _, StyledImage as _, Subscription, WeakEntity, Window,
 };
 use reyalpcisum_core::library::model::Lyric;
 use reyalpcisum_core::player::controller::PlayerControllerCommand;
@@ -844,6 +846,105 @@ impl LyricsRowMetrics {
     }
 }
 
+/// 歌词虚拟列表行高缓存键；生产几何中活跃/非活跃行高相同，
+/// 换活跃行只需改样式，不应重建 item_sizes。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LyricsRowMetricsKey {
+    inactive_height: f32,
+    active_height: f32,
+    gap: f32,
+    padding_top: f32,
+    padding_bottom: f32,
+    line_count: usize,
+}
+
+impl From<LyricsRowMetrics> for LyricsRowMetricsKey {
+    fn from(metrics: LyricsRowMetrics) -> Self {
+        Self {
+            inactive_height: metrics.inactive_height,
+            active_height: metrics.active_height,
+            gap: metrics.gap,
+            padding_top: metrics.padding_top,
+            padding_bottom: metrics.padding_bottom,
+            line_count: metrics.line_count,
+        }
+    }
+}
+
+/// 沉浸页每帧文案缓存：静态翻译按 locale 复用，曲目相关文本按来源值复用。
+#[derive(Default)]
+pub(crate) struct ImmersiveCopyCache {
+    locale: SharedString,
+    texts: HashMap<&'static str, SharedString>,
+    track_id: Option<u64>,
+    title: SharedString,
+    artist: SharedString,
+    /// 曲目首字母；封面兜底 monogram 复用同一份字符串。
+    initial: SharedString,
+    art_url: SharedString,
+    hero_url: SharedString,
+}
+
+impl ImmersiveCopyCache {
+    fn sync_locale(&mut self, locale: &str) {
+        if self.locale.as_ref() != locale {
+            self.locale = SharedString::from(locale.to_owned());
+            self.texts.clear();
+        }
+    }
+
+    fn text(&mut self, key: &'static str) -> SharedString {
+        if let Some(text) = self.texts.get(key) {
+            return text.clone();
+        }
+        let text = SharedString::from(t!(key));
+        self.texts.insert(key, text.clone());
+        text
+    }
+
+    fn sync_track(
+        &mut self,
+        song_id: Option<u64>,
+        title: &str,
+        artist: &str,
+        art_url: Option<&str>,
+    ) {
+        let art_url = art_url.unwrap_or_default();
+        if self.track_id == song_id
+            && self.title.as_ref() == title
+            && self.artist.as_ref() == artist
+            && self.art_url.as_ref() == art_url
+        {
+            return;
+        }
+        self.track_id = song_id;
+        self.title = SharedString::from(title.to_owned());
+        self.artist = SharedString::from(artist.to_owned());
+        self.initial = SharedString::from(
+            title
+                .chars()
+                .next()
+                .map(|c| c.to_string())
+                .unwrap_or_default(),
+        );
+        self.art_url = SharedString::from(art_url.to_owned());
+        self.hero_url = if art_url.is_empty() {
+            SharedString::default()
+        } else {
+            SharedString::from(crate::image_url::hero(art_url))
+        };
+    }
+
+    fn loop_mode_tooltip(&mut self, mode: LoopMode) -> SharedString {
+        let key = match mode {
+            LoopMode::All => "player.mode_repeat_all",
+            LoopMode::One => "player.mode_repeat_one",
+            LoopMode::Sequential => "player.mode_sequential",
+        };
+        self.text(key)
+    }
+}
+
 /// 沉浸页歌词区域的展示分支；把生命周期状态与是否已有可展示行合并成纯逻辑。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LyricDisplayState {
@@ -909,12 +1010,23 @@ fn lyric_row_role(index: usize, active_index: Option<usize>) -> LyricRowRole {
 }
 
 /// 单行某一帧的过渡快照；在视图 render 主体中采样，虚拟列表闭包只读取。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct LyricRowStyle {
     color: Hsla,
     shift: f32,
     size: f32,
     weight: f32,
+}
+
+impl Interpolate for LyricRowStyle {
+    fn interpolate(&self, target: &Self, progress: f32) -> Self {
+        Self {
+            color: self.color.interpolate(&target.color, progress),
+            shift: self.shift.interpolate(&target.shift, progress),
+            size: self.size.interpolate(&target.size, progress),
+            weight: self.weight.interpolate(&target.weight, progress),
+        }
+    }
 }
 
 /// 活跃行及其前后行的本帧过渡快照。
@@ -937,21 +1049,10 @@ impl LyricsMotion {
     }
 }
 
-/// 在视图 render 中推进活跃/前后行的过渡，每帧固定 12 次采样。
-///
-/// 过渡状态不能放在虚拟列表闭包里：那里只会采样可见行，行离开可见区后
-/// keyed state 会被丢弃，重新进入时直接采用目标值，表现为没有动画。
-fn transition_lyric_row(
-    index: usize,
-    role: LyricRowRole,
-    active_font: f32,
-    lyric_font: f32,
-    policy: &Transition,
-    window: &mut Window,
-    cx: &mut gpui::App,
-) -> LyricRowStyle {
+/// 某行角色的目标样式；过渡由视图持有的 `TransitionState` 采样。
+fn lyric_row_target(role: LyricRowRole, active_font: f32, lyric_font: f32) -> LyricRowStyle {
     let active = role == LyricRowRole::Active;
-    let target_color = if active {
+    let color = if active {
         m::immersive_text()
     } else if role == LyricRowRole::Next {
         m::alpha(0xFFFFFF70)
@@ -959,51 +1060,56 @@ fn transition_lyric_row(
         m::alpha(0xFFFFFF38)
     };
     LyricRowStyle {
-        color: transition(
-            (
-                ElementId::named_usize("immersive-lyric-color", index),
-                "value",
-            ),
-            target_color,
-            policy.clone(),
-            window,
-            cx,
-        ),
-        shift: transition(
-            (
-                ElementId::named_usize("immersive-lyric-shift", index),
-                "value",
-            ),
-            if active { 4.0 } else { 0.0 },
-            policy.clone(),
-            window,
-            cx,
-        ),
-        size: transition(
-            (
-                ElementId::named_usize("immersive-lyric-size", index),
-                "value",
-            ),
-            if active { active_font } else { lyric_font },
-            policy.clone(),
-            window,
-            cx,
-        ),
-        weight: transition(
-            (
-                ElementId::named_usize("immersive-lyric-weight", index),
-                "value",
-            ),
-            if active {
-                IMMERSIVE_LYRIC_ACTIVE_WEIGHT
-            } else {
-                580.0
-            },
-            policy.clone(),
-            window,
-            cx,
-        ),
+        color,
+        shift: if active { 4.0 } else { 0.0 },
+        size: if active { active_font } else { lyric_font },
+        weight: if active {
+            IMMERSIVE_LYRIC_ACTIVE_WEIGHT
+        } else {
+            580.0
+        },
     }
+}
+
+/// 进度观察过滤键：歌曲、歌词展示态、活跃行与歌词实例。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LyricsProgressKey {
+    song_id: Option<u64>,
+    display_state: LyricDisplayState,
+    active_index: Option<usize>,
+    lyric_ptr: usize,
+}
+
+fn lyrics_progress_key(shared: &SharedState, progress: &ProgressState) -> LyricsProgressKey {
+    let player = shared.player();
+    let lyric = player.lyric_arc();
+    LyricsProgressKey {
+        song_id: player.song_id(),
+        display_state: lyric_display_state(player.lyric_state()),
+        active_index: lyric.line_index_at(progress.position()),
+        lyric_ptr: Arc::as_ptr(&lyric) as usize,
+    }
+}
+
+/// 父视图同步的实时渲染环境；其中任一项变化都需让 cached 歌词视图重渲染。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LyricsRenderEnv {
+    viewport_width: f32,
+    viewport_height: f32,
+    scale_factor: f32,
+    transition_active: bool,
+    transition_height: f32,
+    transition_align_progress: f32,
+}
+
+fn build_line_texts(lyric: &Arc<Lyric>) -> Rc<Vec<SharedString>> {
+    Rc::new(
+        lyric
+            .lines()
+            .iter()
+            .map(|line| SharedString::from(line.text().to_owned()))
+            .collect::<Vec<_>>(),
+    )
 }
 
 /// 沉浸页歌词列：唯一每帧读取进度的 UI 块。
@@ -1037,8 +1143,14 @@ pub(super) struct ImmersiveLyricsView {
     /// 像素滚轮/触控板累计的未满一行滚动量（单位：行）及最近方向。
     wheel_accum_rows: f32,
     wheel_direction: f32,
-    row_metrics_cache: Option<(LyricsRowMetrics, Rc<Vec<Size<gpui::Pixels>>>)>,
+    row_metrics_cache: Option<(LyricsRowMetricsKey, Rc<Vec<Size<gpui::Pixels>>>)>,
     line_texts_cache: Option<(Arc<Lyric>, Rc<Vec<SharedString>>)>,
+    /// 最近一次响应/渲染的进度过滤键，避免同活跃行的 20Hz 进度触发重绘。
+    last_lyrics_progress_key: Option<LyricsProgressKey>,
+    /// 父视图同步的实时视口/过渡参数。
+    render_env: Option<LyricsRenderEnv>,
+    /// 活跃行及前后行的 caller-owned 过渡状态，按绝对行索引最多保留 3 条。
+    lyric_row_transitions: HashMap<usize, TransitionState<LyricRowStyle>>,
 }
 
 impl ImmersiveLyricsView {
@@ -1049,8 +1161,23 @@ impl ImmersiveLyricsView {
         smooth_scroll: Entity<SmoothScroll>,
         commands: UnboundedSender<PlaybackCommand>,
     ) -> Self {
-        let progress_subscription = cx.observe(&progress, |_, _, cx| cx.notify());
-        let shared_subscription = cx.observe(&shared, |_, _, cx| cx.notify());
+        let progress_subscription = cx.observe(&progress, |this, _, cx| {
+            let key = {
+                let shared = this.shared.read(cx);
+                let progress = this.progress.read(cx);
+                lyrics_progress_key(shared, progress)
+            };
+            if this.last_lyrics_progress_key != Some(key) {
+                this.last_lyrics_progress_key = Some(key);
+                cx.notify();
+            }
+        });
+        let shared_subscription = cx.observe(&shared, |this, _, cx| {
+            if !this.shared.read(cx).show_lyrics() {
+                this.line_texts_cache = None;
+            }
+            cx.notify();
+        });
         let smooth_scroll_subscription = cx.observe(&smooth_scroll, |_, _, cx| cx.notify());
         Self {
             shared,
@@ -1074,17 +1201,47 @@ impl ImmersiveLyricsView {
             wheel_direction: 0.0,
             row_metrics_cache: None,
             line_texts_cache: None,
+            last_lyrics_progress_key: None,
+            render_env: None,
+            lyric_row_transitions: HashMap::new(),
+        }
+    }
+
+    /// 父视图每次渲染时同步实时渲染环境；cached 视图在 bounds 未变时
+    /// 也要因视口/过渡参数变化而失效。
+    pub(super) fn sync_render_env(
+        &mut self,
+        viewport_width: f32,
+        viewport_height: f32,
+        scale_factor: f32,
+        transition_active: bool,
+        transition_height: f32,
+        transition_align_progress: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let env = LyricsRenderEnv {
+            viewport_width,
+            viewport_height,
+            scale_factor,
+            transition_active,
+            transition_height,
+            transition_align_progress,
+        };
+        if self.render_env != Some(env) {
+            self.render_env = Some(env);
+            cx.notify();
         }
     }
 
     fn cached_item_sizes(&mut self, metrics: LyricsRowMetrics) -> Rc<Vec<Size<gpui::Pixels>>> {
+        let key = LyricsRowMetricsKey::from(metrics);
         if let Some((cached, sizes)) = &self.row_metrics_cache {
-            if *cached == metrics {
+            if *cached == key {
                 return Rc::clone(sizes);
             }
         }
         let sizes = Rc::new(metrics.item_sizes());
-        self.row_metrics_cache = Some((metrics, Rc::clone(&sizes)));
+        self.row_metrics_cache = Some((key, Rc::clone(&sizes)));
         sizes
     }
 
@@ -1094,13 +1251,7 @@ impl ImmersiveLyricsView {
                 return Rc::clone(texts);
             }
         }
-        let texts = Rc::new(
-            lyric
-                .lines()
-                .iter()
-                .map(|line| SharedString::from(line.text().to_owned()))
-                .collect::<Vec<_>>(),
-        );
+        let texts = build_line_texts(lyric);
         self.line_texts_cache = Some((Arc::clone(lyric), Rc::clone(&texts)));
         texts
     }
@@ -1184,18 +1335,29 @@ impl gpui::Render for ImmersiveLyricsView {
             self.shared.read(cx).lyrics_transition();
         let position = self.progress.read(cx).position();
         // 借用的 guard 必须在这里释放，后面 transition 需要可变 cx。
-        let (lyric, display_state, song_id) = {
+        let (lyric, display_state, song_id, show_lyrics) = {
             let shared = self.shared.read(cx);
             let player = shared.player();
             (
                 player.lyric_arc(),
                 lyric_display_state(player.lyric_state()),
                 player.song_id(),
+                shared.show_lyrics(),
             )
         };
-        let line_texts = self.cached_line_texts(&lyric);
+        let song_changed = self.lyric_song_id != song_id;
+        if song_changed || display_state != LyricDisplayState::Lyrics || !show_lyrics {
+            self.line_texts_cache = None;
+        }
 
         let active_index = lyric.line_index_at(position);
+        // 与进度 observer 使用同一过滤键，render 主动更新防止误判。
+        self.last_lyrics_progress_key = Some(LyricsProgressKey {
+            song_id,
+            display_state,
+            active_index,
+            lyric_ptr: Arc::as_ptr(&lyric) as usize,
+        });
         let font_scale =
             immersive_lyric_font_scale(viewport.width.as_f32(), viewport.height.as_f32());
         let active_font = IMMERSIVE_LYRIC_ACTIVE_FONT * font_scale;
@@ -1250,7 +1412,6 @@ impl gpui::Render for ImmersiveLyricsView {
         let geometry_changed = self.last_scroll_layout != layout_key;
         self.last_scroll_layout = layout_key;
         self.active_lyric_index = active_index;
-        let song_changed = self.lyric_song_id != song_id;
         self.lyric_song_id = song_id;
         if song_changed || display_state != LyricDisplayState::Lyrics {
             self.centered_lyric = None;
@@ -1349,40 +1510,26 @@ impl gpui::Render for ImmersiveLyricsView {
             y2: 1.0,
         };
         let lyric_transition = Transition::new(Duration::from_millis(180)).easing(ease.clone());
-        // 过渡在这里按绝对行索引推进，虚拟列表闭包只读取本帧快照；
-        // 这样动画不再依赖行的可见范围，每帧采样数固定为 O(1)。
+        // 行过渡状态归视图所有，避免 cached 视图跳过渲染时 keyed 状态被回收；
+        // 虚拟列表闭包只读取本帧快照，每帧采样固定 3 行。
         let motion = active_index.map(|index| {
-            let active = transition_lyric_row(
-                index,
-                LyricRowRole::Active,
-                active_font,
-                lyric_font,
-                &lyric_transition,
-                window,
-                cx,
-            );
-            let next = (index + 1 < line_count).then(|| {
-                transition_lyric_row(
-                    index + 1,
-                    LyricRowRole::Next,
-                    active_font,
-                    lyric_font,
-                    &lyric_transition,
-                    window,
-                    cx,
-                )
-            });
-            let previous = index.checked_sub(1).map(|previous| {
-                transition_lyric_row(
-                    previous,
-                    LyricRowRole::Previous,
-                    active_font,
-                    lyric_font,
-                    &lyric_transition,
-                    window,
-                    cx,
-                )
-            });
+            let mut sample_row = |row_index: usize, role: LyricRowRole| {
+                let target = lyric_row_target(role, active_font, lyric_font);
+                self.lyric_row_transitions
+                    .entry(row_index)
+                    .or_default()
+                    .sample(target, lyric_transition.clone(), window, cx)
+                    .value
+            };
+            let active = sample_row(index, LyricRowRole::Active);
+            let next = (index + 1 < line_count).then(|| sample_row(index + 1, LyricRowRole::Next));
+            let previous = index
+                .checked_sub(1)
+                .map(|previous| sample_row(previous, LyricRowRole::Previous));
+            drop(sample_row);
+            // 只保留活跃行与前后行的状态，最多 3 条。
+            self.lyric_row_transitions
+                .retain(|row_index, _| row_index.abs_diff(index) <= 1);
             LyricsMotion {
                 active_index: index,
                 active,
@@ -1390,6 +1537,9 @@ impl gpui::Render for ImmersiveLyricsView {
                 previous,
             }
         });
+        if active_index.is_none() {
+            self.lyric_row_transitions.clear();
+        }
         let content: AnyElement = if display_state != LyricDisplayState::Lyrics {
             let (title, detail, can_retry) = lyric_status_copy(display_state);
             let retry = song_id
@@ -1419,6 +1569,12 @@ impl gpui::Render for ImmersiveLyricsView {
             // 留白不用 VirtualList 自带的 padding（它会从可见高度里扣除），
             // 也不用独立 spacer（list gap 会在 spacer 和首/末行之间多插一道间距），
             // 而是并入首/末行 item 高度，让留白随内容一起滚动。
+            let line_texts = if show_lyrics {
+                self.cached_line_texts(&lyric)
+            } else {
+                // 关闭过渡期间不再保留上一首的文本缓存。
+                build_line_texts(&lyric)
+            };
             let list_height = content_height.min(lyrics_max_height);
             let item_sizes = self.cached_item_sizes(metrics);
             v_virtual_list(
@@ -1548,6 +1704,19 @@ impl gpui::Render for ImmersiveLyricsView {
     }
 }
 
+/// 按显示秒数缓存 `MM:SS` 文本；秒数未变时复用同一份 SharedString。
+fn cached_clock_text(cache: &mut Option<(u64, SharedString)>, value: Duration) -> SharedString {
+    let secs = value.as_secs();
+    if let Some((cached_secs, text)) = cache {
+        if *cached_secs == secs {
+            return text.clone();
+        }
+    }
+    let text = SharedString::from(super::player::clock(Duration::from_secs(secs)));
+    *cache = Some((secs, text.clone()));
+    text
+}
+
 /// 沉浸页进度条与时间：同样只依赖高频进度，独立渲染。
 pub(super) struct ImmersiveProgressView {
     shared: Entity<SharedState>,
@@ -1555,7 +1724,13 @@ pub(super) struct ImmersiveProgressView {
     /// 缓存子视图不会因“读取的普通 Entity” notify 而失效，必须显式观察。
     _progress_subscription: Subscription,
     _shared_subscription: Subscription,
-    active_view: ActiveView,
+    /// 构造时解析一次，渲染帧内不再加锁读取 ActiveView。
+    active_view: Option<WeakEntity<super::AppShell>>,
+    /// 最近一次读取的拖动预览与缩放，用于过滤 shared 通知。
+    last_scrub_preview: Option<(f32, Duration)>,
+    last_details_scale: f32,
+    shown_clock: Option<(u64, SharedString)>,
+    duration_clock: Option<(u64, SharedString)>,
 }
 
 impl ImmersiveProgressView {
@@ -1566,13 +1741,33 @@ impl ImmersiveProgressView {
         active_view: ActiveView,
     ) -> Self {
         let progress_subscription = cx.observe(&progress, |_, _, cx| cx.notify());
-        let shared_subscription = cx.observe(&shared, |_, _, cx| cx.notify());
+        let shared_subscription = cx.observe(&shared, |this, _, cx| {
+            let (scrub_preview, details_scale) = {
+                let shared = this.shared.read(cx);
+                (shared.scrub_preview(), shared.immersive_details_scale())
+            };
+            if this.last_scrub_preview != scrub_preview || this.last_details_scale != details_scale
+            {
+                this.last_scrub_preview = scrub_preview;
+                this.last_details_scale = details_scale;
+                cx.notify();
+            }
+        });
+        let (last_scrub_preview, last_details_scale) = {
+            let shared = shared.read(cx);
+            (shared.scrub_preview(), shared.immersive_details_scale())
+        };
+        let active_view = active_view.lock().ok().and_then(|guard| guard.clone());
         Self {
             shared,
             progress,
             _progress_subscription: progress_subscription,
             _shared_subscription: shared_subscription,
             active_view,
+            last_scrub_preview,
+            last_details_scale,
+            shown_clock: None,
+            duration_clock: None,
         }
     }
 }
@@ -1590,12 +1785,17 @@ impl gpui::Render for ImmersiveProgressView {
                 shared.immersive_details_scale(),
             )
         };
+        // 父视图同步缩放后再渲染本视图，更新基线避免后续 shared 通知重复刷新。
+        self.last_scrub_preview = scrub;
+        self.last_details_scale = scale;
         let progress_ratio = match scrub {
             Some((fraction, _)) => fraction,
             None if duration.is_zero() => 0.0,
             None => (position.as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0) as f32,
         };
         let shown_position = scrub.map(|(_, target)| target).unwrap_or(position);
+        let shown_text = cached_clock_text(&mut self.shown_clock, shown_position);
+        let duration_text = cached_clock_text(&mut self.duration_clock, duration);
 
         div()
             .w_full()
@@ -1623,14 +1823,14 @@ impl gpui::Render for ImmersiveProgressView {
                             ),
                     )
                     .child({
-                        let view = self.active_view.lock().ok().and_then(|guard| guard.clone());
+                        let view = self.active_view.clone();
                         canvas(
                             move |bounds, window, _| {
                                 window.insert_hitbox(bounds, HitboxBehavior::Normal)
                             },
                             move |_, hitbox, window, _| {
-                                if let Some(view) = view.clone() {
-                                    super::player::register_scrub_pointer(window, &view, &hitbox);
+                                if let Some(view) = view.as_ref() {
+                                    super::player::register_scrub_pointer(window, view, &hitbox);
                                 }
                             },
                         )
@@ -1647,8 +1847,8 @@ impl gpui::Render for ImmersiveProgressView {
                     .justify_between()
                     .text_size(px(text(11.0).as_f32() * scale))
                     .text_color(m::alpha(0xFFFFFF9E))
-                    .child(super::player::clock(shown_position))
-                    .child(super::player::clock(duration)),
+                    .child(shown_text)
+                    .child(duration_text),
             )
     }
 }
@@ -1805,7 +2005,7 @@ fn immersive_icon_button<V, F>(
     side: f32,
     color: Hsla,
     dim: bool,
-    tooltip: String,
+    tooltip: SharedString,
     action: F,
     window: &mut Window,
     cx: &mut Context<V>,
@@ -1816,8 +2016,9 @@ where
 {
     let pressed_opacity = if dim { 0.38 } else { 0.92 };
     let hovered = crate::motion::hovered_page(id);
+    // 静态元组 key 避免每个按钮每帧格式化 String。
     let hover_t = transition(
-        format!("immersive-icon-{id}-hover"),
+        (id, "hover"),
         if hovered { 1.0_f32 } else { 0.0 },
         motion(ICON_MOTION_MS),
         window,
@@ -1914,7 +2115,7 @@ impl gpui::Render for ImmersiveVolumeView {
             36.0 * scale,
             m::alpha(0xFFFFFFC2),
             false,
-            t!("player.volume", volume = percent).to_string(),
+            SharedString::from(t!("player.volume", volume = percent)),
             |this: &mut ImmersiveVolumeView, _, cx| {
                 let open = !this.shared.read(cx).immersive_volume_open();
                 this.shared.update(cx, |shared, cx| {
@@ -2027,44 +2228,82 @@ impl super::AppShell {
     /// 当前曲目封面主色。优先使用播放条/卡片已经解码的缩略图，避免沉浸页
     /// 大图尚未加载时背景退回纯中性色；大图作为最后的兜底。
     pub(super) fn cover_tint(&mut self, cx: &mut Context<Self>) -> Option<Hsla> {
+        let dark = m::is_dark();
         let art_url = {
             let shared = self.shared.read(cx);
-            shared
-                .player()
-                .track()
-                .and_then(|track| track.art_url())
-                .map(str::to_owned)
-        }?;
-        let candidates: [SharedString; 3] = {
+            let Some(url) = shared.player().track().and_then(|track| track.art_url()) else {
+                return None;
+            };
+            if let Some((cached_url, cached_dark, tint)) = self.cover_tint_cache.borrow().as_ref()
+            {
+                if cached_url == url && *cached_dark == dark {
+                    return *tint;
+                }
+            }
+            url.to_owned()
+        };
+        {
             let mut cached = self.cover_tint_urls.borrow_mut();
-            match cached.as_ref() {
-                Some((url, candidates)) if url == &art_url => candidates.clone(),
-                _ => {
-                    let candidates = [
+            if !matches!(cached.as_ref(), Some((url, _)) if url == &art_url) {
+                *cached = Some((
+                    art_url.clone(),
+                    [
                         SharedString::from(super::image_url::row(&art_url)),
                         SharedString::from(super::image_url::card(&art_url)),
                         SharedString::from(super::image_url::hero(&art_url)),
-                    ];
-                    *cached = Some((art_url.clone(), candidates.clone()));
-                    candidates
-                }
+                    ],
+                ));
             }
+        }
+        let tint = {
+            let cached = self.cover_tint_urls.borrow();
+            let (_, candidates) = cached.as_ref().expect("cover tint candidates");
+            self.images.update(cx, |cache, _| {
+                let mut resolved = false;
+                let mut pending = false;
+                let mut tint = None;
+                for url in candidates {
+                    match cache.cover_tint_state(url.as_ref()) {
+                        super::image_cache::CoverTintState::Ready(Some(color)) => {
+                            resolved = true;
+                            tint = Some(color);
+                            break;
+                        }
+                        super::image_cache::CoverTintState::Ready(None) => resolved = true,
+                        super::image_cache::CoverTintState::Pending => pending = true,
+                        super::image_cache::CoverTintState::Missing => {}
+                    }
+                }
+                (tint.is_some() || (resolved && !pending)).then_some(tint)
+            })
         };
-        self.images.update(cx, |cache, _| {
-            candidates
-                .iter()
-                .find_map(|url| cache.cover_tint(url.as_ref()))
-        })
+        if let Some(tint) = tint {
+            *self.cover_tint_cache.borrow_mut() = Some((art_url, dark, tint));
+            tint
+        } else {
+            // 候选缩略图尚未解码完成：不缓存未决结果，等图片加载通知后重查。
+            None
+        }
     }
 
     fn immersive_transport_controls(
+        &mut self,
         has_song: bool,
         play_icon: IconName,
-        play_tooltip: String,
+        play_tooltip: SharedString,
         scale: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let (seek_back_tooltip, previous_tooltip, next_tooltip, seek_forward_tooltip) = {
+            let mut copy = self.immersive_copy.borrow_mut();
+            (
+                copy.text("player.seek_back"),
+                copy.text("player.previous"),
+                copy.text("player.next"),
+                copy.text("player.seek_forward"),
+            )
+        };
         h_flex()
             .w_full()
             .items_center()
@@ -2077,7 +2316,7 @@ impl super::AppShell {
                 36.0 * scale,
                 m::alpha(0xFFFFFFA3),
                 !has_song,
-                t!("player.seek_back").to_string(),
+                seek_back_tooltip,
                 move |this, _, cx| {
                     if has_song {
                         let target = {
@@ -2097,7 +2336,7 @@ impl super::AppShell {
                 36.0 * scale,
                 m::alpha(0xFFFFFFA3),
                 !has_song,
-                t!("player.previous").to_string(),
+                previous_tooltip,
                 move |this, _, _| {
                     if has_song {
                         this.send_command(PlayerControllerCommand::Previous);
@@ -2129,7 +2368,7 @@ impl super::AppShell {
                 36.0 * scale,
                 m::alpha(0xFFFFFFA3),
                 !has_song,
-                t!("player.next").to_string(),
+                next_tooltip,
                 move |this, _, _| {
                     if has_song {
                         this.send_command(PlayerControllerCommand::Next);
@@ -2145,7 +2384,7 @@ impl super::AppShell {
                 36.0 * scale,
                 m::alpha(0xFFFFFFA3),
                 !has_song,
-                t!("player.seek_forward").to_string(),
+                seek_forward_tooltip,
                 move |this, _, cx| {
                     if has_song {
                         let target = {
@@ -2179,11 +2418,6 @@ impl super::AppShell {
         let viewport = window.viewport_size();
         let viewport_width = viewport.width.as_f32();
         let viewport_height = viewport.height.as_f32();
-        let fullscreen_tooltip = if window.is_fullscreen() {
-            t!("immersive.exit_fullscreen").to_string()
-        } else {
-            t!("immersive.enter_fullscreen").to_string()
-        };
         let layout = immersive_layout(viewport_width, viewport_height);
         // 布局方向仍以 900 为界：窄窗有歌曲时进入紧凑模式，其余保持双栏/空态。
         let narrow = layout.narrow;
@@ -2191,6 +2425,40 @@ impl super::AppShell {
         let player = {
             let shared = self.shared.read(cx);
             shared.player().clone()
+        };
+        let locale = rust_i18n::locale();
+        let (
+            title,
+            artist,
+            initial,
+            hero_url,
+            fullscreen_tooltip,
+            add_to_playlist_tooltip,
+            collapse_tooltip,
+        ) = {
+            let mut copy = self.immersive_copy.borrow_mut();
+            copy.sync_locale(&locale);
+            let track = player.track();
+            copy.sync_track(
+                player.song_id(),
+                track.map(|track| track.title()).unwrap_or_default(),
+                track.map(|track| track.artist()).unwrap_or_default(),
+                track.and_then(|track| track.art_url()),
+            );
+            let fullscreen_key = if window.is_fullscreen() {
+                "immersive.exit_fullscreen"
+            } else {
+                "immersive.enter_fullscreen"
+            };
+            (
+                copy.title.clone(),
+                copy.artist.clone(),
+                copy.initial.clone(),
+                copy.hero_url.clone(),
+                copy.text(fullscreen_key),
+                copy.text("immersive.add_to_playlist"),
+                copy.text("immersive.collapse"),
+            )
         };
         let has_song = player.song_id().is_some();
         let compact = immersive_compact_active(viewport_width, has_song);
@@ -2260,6 +2528,19 @@ impl super::AppShell {
             transition_lyrics_height,
             transition_lyrics_align_progress,
         );
+        // 同步实时渲染环境；cached 歌词视图在 bounds 不变时也要因视口/过渡变化重绘。
+        let scale_factor = window.scale_factor();
+        self.immersive_lyrics.update(cx, |view, cx| {
+            view.sync_render_env(
+                viewport_width,
+                viewport_height,
+                scale_factor,
+                transition_lyrics_rect.is_some(),
+                transition_lyrics_height,
+                transition_lyrics_align_progress,
+                cx,
+            );
+        });
         let (overlay_padding_x, top_bar_height) =
             if let (Some(wide), Some(compact)) = (&wide_transition, &compact_transition) {
                 (
@@ -2283,22 +2564,11 @@ impl super::AppShell {
         let playing = player.state().is_playing();
         // 循环模式复用底部条的状态映射。
         let loop_mode = LoopMode::from_repeat(player.repeat());
-        let loop_mode_tooltip = loop_mode.label();
-
-        let title = player
-            .track()
-            .map(|track| track.title().to_string())
-            .unwrap_or_default();
-        let artist = player
-            .track()
-            .map(|track| track.artist().to_string())
-            .unwrap_or_default();
+        let loop_mode_tooltip = self
+            .immersive_copy
+            .borrow_mut()
+            .loop_mode_tooltip(loop_mode);
         let artist_id = player.track().and_then(|track| track.artist_id());
-        let initial = title
-            .chars()
-            .next()
-            .map(|c| c.to_string())
-            .unwrap_or_default();
 
         // 左栏内容与内部独立子视图（进度、音量）共用同一缩放系数。
         let details_scale =
@@ -2356,13 +2626,13 @@ impl super::AppShell {
 
         let artwork: AnyElement = match player
             .track()
-            .and_then(|track| track.art_url().map(|url| (track.id(), url.to_string())))
+            .and_then(|track| track.art_url().map(|_| track.id()))
         {
-            Some((id, url)) => artwork_frame()
+            Some(id) => artwork_frame()
                 // 有封面时不再把圆环/首字母兜底垫在图片下面，
                 // 避免过渡动画的半透明让兜底图案透过封面显示。
                 .child(
-                    img(crate::image_url::hero(url))
+                    img(hero_url)
                         .image_cache(&self.images)
                         .id(("immersive-cover", id))
                         .absolute()
@@ -2387,15 +2657,20 @@ impl super::AppShell {
         } else {
             IconName::Play
         };
-        let play_tooltip = if playing {
-            t!("player.pause").to_string()
-        } else {
-            t!("player.play").to_string()
-        };
-        let favorite_tooltip = if favorite {
-            t!("player.remove_liked").to_string()
-        } else {
-            t!("player.add_liked").to_string()
+        let (play_tooltip, favorite_tooltip) = {
+            let mut copy = self.immersive_copy.borrow_mut();
+            (
+                copy.text(if playing {
+                    "player.pause"
+                } else {
+                    "player.play"
+                }),
+                copy.text(if favorite {
+                    "player.remove_liked"
+                } else {
+                    "player.add_liked"
+                }),
+            )
         };
 
         let toggle_opacity = if transition_active {
@@ -2404,16 +2679,16 @@ impl super::AppShell {
             1.0
         };
         let compact_toggle = (compact || leave_active).then(|| {
-            let (icon, tooltip) = match compact_view {
+            let (icon, tooltip_key) = match compact_view {
                 ImmersiveCompactView::Lyrics => (
                     IconName::GalleryVerticalEnd,
-                    t!("immersive.show_now_playing").to_string(),
+                    "immersive.show_now_playing",
                 ),
-                ImmersiveCompactView::Details => (
-                    IconName::ScrollText,
-                    t!("immersive.show_lyrics").to_string(),
-                ),
+                ImmersiveCompactView::Details => {
+                    (IconName::ScrollText, "immersive.show_lyrics")
+                }
             };
+            let tooltip = self.immersive_copy.borrow_mut().text(tooltip_key);
             div().opacity(toggle_opacity).child(immersive_icon_button(
                 "immersive-compact-toggle",
                 Icon::new(icon),
@@ -2470,7 +2745,7 @@ impl super::AppShell {
                         38.0,
                         m::alpha(0xFFFFFFB8),
                         false,
-                        t!("immersive.collapse").to_string(),
+                        collapse_tooltip,
                         |this, _, cx| {
                             this.shared.update(cx, |shared, cx| {
                                 shared.set_show_lyrics(false);
@@ -2558,7 +2833,7 @@ impl super::AppShell {
                                                     this.go_to_artist(
                                                         ArtistRef {
                                                             id,
-                                                            name: click_name.clone(),
+                                                            name: click_name.to_string(),
                                                             avatar_url: String::new(),
                                                         },
                                                         cx,
@@ -2636,7 +2911,7 @@ impl super::AppShell {
                                         36.0 * left_scale,
                                         m::alpha(0xFFFFFFC2),
                                         !has_song,
-                                        t!("immersive.add_to_playlist").to_string(),
+                                        add_to_playlist_tooltip,
                                         |this, _, cx| {
                                             this.open_add_to_playlist_dialog(cx);
                                         },
@@ -2654,7 +2929,7 @@ impl super::AppShell {
                     )
                     // 播放控制始终属于左栏信息，紧凑 Details 页面也完整展示。
                     .child(div().mt(scaled_px(transport_gap)).child(
-                        Self::immersive_transport_controls(
+                        self.immersive_transport_controls(
                             has_song,
                             play_icon,
                             play_tooltip,
@@ -2673,6 +2948,9 @@ impl super::AppShell {
         let content: AnyElement = if transition_active {
             div().into_any_element()
         } else if compact {
+            // cached 子视图按固定高度布局，与子视图内部 shell 使用同一紧凑歌词高度公式。
+            let compact_lyrics_height =
+                immersive_compact_lyrics_height(viewport_width, viewport_height);
             let mut stack = div()
                 .id("immersive-compact-stage")
                 .grid()
@@ -2692,7 +2970,12 @@ impl super::AppShell {
                                 .relative()
                                 .left(px(lyrics_layer_shift))
                                 .w_full()
-                                .child(self.immersive_lyrics.clone()),
+                                .h(px(compact_lyrics_height))
+                                .child(
+                                    self.immersive_lyrics
+                                        .clone()
+                                        .cached(StyleRefinement::default().size_full()),
+                                ),
                         ),
                 );
             }
@@ -2731,7 +3014,34 @@ impl super::AppShell {
                 // 与左栏按 1:1 平分去掉固定 padding 与 gap 后的剩余宽度。
                 right.flex_1().h_full().pl(px(IMMERSIVE_RIGHT_PAD_LEFT))
             };
-            let right = right.child(lyrics_list);
+            // cached 歌词视图需要确定 bounds：宽窗铺满右栏，窄窗空态用显式高度公式。
+            let right = if narrow {
+                let narrow_lyrics_height = immersive_lyrics_viewport_height(
+                    viewport_width,
+                    viewport_height,
+                    immersive_lyrics_line_blend(
+                        immersive_width_blend(viewport_width).narrow,
+                        false,
+                    ),
+                    false,
+                );
+                right.child(
+                    div()
+                        .w_full()
+                        .h(px(narrow_lyrics_height))
+                        .child(
+                            lyrics_list.cached(StyleRefinement::default().size_full()),
+                        ),
+                )
+            } else {
+                right.child(
+                    div()
+                        .size_full()
+                        .child(
+                            lyrics_list.cached(StyleRefinement::default().size_full()),
+                        ),
+                )
+            };
 
             // content：固定宽高并随窗口线性变化；内部左右等分，剩余空间由子项铺满。
             let content = div()
@@ -2865,7 +3175,13 @@ impl super::AppShell {
                     .top(px(y))
                     .w(px(width))
                     .h(px(height))
-                    .child(self.immersive_lyrics.clone()),
+                    .child(
+                        div().size_full().child(
+                            self.immersive_lyrics
+                                .clone()
+                                .cached(StyleRefinement::default().size_full()),
+                        ),
+                    ),
             );
         }
         layer.into_any_element()

@@ -515,6 +515,10 @@ pub struct AppShell {
     pub(crate) song_row_cache: SongRowCache,
     /// 沉浸页封面主色的候选缩略图 URL；按原图 URL 缓存，避免每帧重新解析。
     pub(crate) cover_tint_urls: RefCell<Option<(String, [SharedString; 3])>>,
+    /// 沉浸页封面主色结果；键为原图 URL 与当前明暗主题。
+    pub(crate) cover_tint_cache: RefCell<Option<(String, bool, Option<Hsla>)>>,
+    /// 沉浸页曲目信息与按钮文案缓存，避免每帧重建 String。
+    pub(crate) immersive_copy: RefCell<immersive::ImmersiveCopyCache>,
     /// 导航位置、历史栈与详情页身份。
     /// 列表里当前选中的歌曲；只影响行高亮，不属于导航路由。
     pub(crate) selected_song_id: Option<u64>,
@@ -1049,6 +1053,8 @@ impl AppShell {
             user: UserDetailState::new(),
             song_row_cache: SongRowCache::default(),
             cover_tint_urls: RefCell::new(None),
+            cover_tint_cache: RefCell::new(None),
+            immersive_copy: RefCell::new(immersive::ImmersiveCopyCache::default()),
             selected_song_id: None,
             router: Router::new(),
             detail_cache: detail_cache::DetailCache::new(),
@@ -6036,21 +6042,28 @@ impl Render for AppShell {
         } else {
             metrics::surface()
         };
-        let root = self
-            .root_surface(root_background, cx)
-            // 左列：brand + 侧栏，贯穿整个窗口高度。
-            .child(self.render_sidebar(&layout, sidebar_expanded, immersive_open, window, cx))
-            // 右列：标题栏只覆盖这一列，内容区在其下方。
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .v_flex()
-                    .child(self.render_titlebar(&layout, immersive_open, window, cx))
-                    .child(self.render_content(&layout, &page_layout, immersive_open, window, cx)),
-            )
-            .child(self.render_player_bar(&layout, immersive_open, window, cx))
+        let root = self.root_surface(root_background, cx);
+        // 沉浸页完全铺满时跳过被遮挡的主界面，避免进度更新驱动整棵子树重建；
+        // 过渡期间 lyrics_open < 0.999，仍需正常渲染底层界面。
+        let root = if immersive_open {
+            root
+        } else {
+            root
+                // 左列：brand + 侧栏，贯穿整个窗口高度。
+                .child(self.render_sidebar(&layout, sidebar_expanded, immersive_open, window, cx))
+                // 右列：标题栏只覆盖这一列，内容区在其下方。
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .v_flex()
+                        .child(self.render_titlebar(&layout, immersive_open, window, cx))
+                        .child(self.render_content(&layout, &page_layout, immersive_open, window, cx)),
+                )
+                .child(self.render_player_bar(&layout, immersive_open, window, cx))
+        };
+        let root = root
             // 菜单放在内容之后渲染，避免被滚动内容/播放条盖住。
             .when(self.auth.user_menu_open, |el| {
                 el.child(self.render_user_menu(&layout, cx))
