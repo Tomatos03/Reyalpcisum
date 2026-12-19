@@ -2800,13 +2800,23 @@ impl super::AppShell {
             stage.child(content)
         };
 
+        // 背景单独铺在当前可见的底部区域并始终贴合窗口底边圆角：内容整体上滑时，
+        // 背景不会因平移而把方角画到窗口圆角上（GPUI 的溢出裁剪只支持矩形）。
+        let backdrop = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .h(relative(open_progress))
+            .bg(background);
+        let backdrop = super::window_rounding::round_untiled(backdrop, window);
         let overlay = div()
             .id("immersive-overlay-scroll")
             .absolute()
             .left_0()
             .right_0()
             // 从底部滑入：进度 0 时整体位于父容器下缘之外。用百分比位移
-            // 而不是窗口高度，展开完成后正好与根视图同尺寸，圆角才能对齐。
+            // 而不是窗口高度，展开完成后正好与根视图同尺寸。
             .top(relative(1.0 - open_progress))
             .h_full()
             .flex()
@@ -2814,15 +2824,16 @@ impl super::AppShell {
             .overflow_hidden()
             // 对齐 HTML `.now-playing-overlay` 的水平内边距；里面的 1100 区块自己居中。
             .px(px(overlay_padding_x))
-            .bg(background)
             .text_color(m::immersive_text())
             // 遮住标题栏/侧边栏/内容/播放条，避免点击穿透到背后。
             .occlude()
             .child(top_bar)
             .child(stage);
-        // 覆盖层也要与窗口圆角一致（对应 HTML 桌面容器的 overflow: hidden）。
-        let overlay = super::window_rounding::round_untiled(overlay, window);
-        let mut layer = div().absolute().inset_0().child(overlay);
+        let mut layer = div()
+            .absolute()
+            .inset_0()
+            .child(backdrop)
+            .child(overlay);
         // 过渡叠加层：信息块在实时宽窗左栏与实时紧凑信息块矩形之间连续插值并淡出/淡入，
         // 封面与文本缩放随窗口尺寸线性变化，结束后与紧凑信息模式尺寸一致。
         if let (Some(wide), Some(compact), Some(left_block)) = (
