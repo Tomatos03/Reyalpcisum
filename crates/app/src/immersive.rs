@@ -1023,6 +1023,8 @@ pub(super) struct ImmersiveLyricsView {
     _smooth_scroll_subscription: Subscription,
     centered_lyric: Option<usize>,
     active_lyric_index: Option<usize>,
+    /// 上一帧的歌曲 ID，用于在切歌时重置滚动交互状态。
+    lyric_song_id: Option<u64>,
     follow_anim: Option<LyricsFollowAnim>,
     /// 手动滚动后等待吸附；自动跟随时为 false。
     user_scrolled: bool,
@@ -1061,6 +1063,7 @@ impl ImmersiveLyricsView {
             _smooth_scroll_subscription: smooth_scroll_subscription,
             centered_lyric: None,
             active_lyric_index: None,
+            lyric_song_id: None,
             follow_anim: None,
             user_scrolled: false,
             last_scroll_layout: None,
@@ -1100,6 +1103,11 @@ impl ImmersiveLyricsView {
         );
         self.line_texts_cache = Some((Arc::clone(lyric), Rc::clone(&texts)));
         texts
+    }
+
+    /// 供 AppShell 每帧统一注册可滚动区域，共享同一 `ScrollHandle` 状态与最新 bounds。
+    pub(super) fn scroll_handle(&self) -> gpui::ScrollHandle {
+        self.scroll.base_handle().clone()
     }
 
     /// 用户滚动/按下歌词时中断自动居中；程序化 set_offset 不会产生 ScrollEvent。
@@ -1170,10 +1178,6 @@ impl ImmersiveLyricsView {
 
 impl gpui::Render for ImmersiveLyricsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let scroll = self.scroll.base_handle().clone();
-        self.smooth_scroll.update(cx, |smooth, _| {
-            smooth.register_area("immersive-lyrics-lines", scroll);
-        });
         let viewport = window.viewport_size();
         let base_narrow_blend = immersive_width_blend(viewport.width.as_f32()).narrow;
         let (lyrics_transition_active, transition_height, transition_align_progress) =
@@ -1246,10 +1250,22 @@ impl gpui::Render for ImmersiveLyricsView {
         let geometry_changed = self.last_scroll_layout != layout_key;
         self.last_scroll_layout = layout_key;
         self.active_lyric_index = active_index;
-        if active_index.is_none() {
+        let song_changed = self.lyric_song_id != song_id;
+        self.lyric_song_id = song_id;
+        if song_changed || display_state != LyricDisplayState::Lyrics {
             self.centered_lyric = None;
             self.follow_anim = None;
             self.user_scrolled = false;
+            self.wheel_accum_rows = 0.0;
+            self.wheel_direction = 0.0;
+        }
+        if active_index.is_none() {
+            // 前奏阶段（第一句之前）保留手动滚动与吸附动画；
+            // 无手动滚动时清除残留的自动居中动画，避免 seek 回前奏后继续驱动偏移。
+            self.centered_lyric = None;
+            if !self.user_scrolled {
+                self.follow_anim = None;
+            }
         } else if let Some(index) = active_index {
             let active_changed = self.centered_lyric != Some(index);
             if active_changed {

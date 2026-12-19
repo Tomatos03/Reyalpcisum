@@ -5645,16 +5645,24 @@ impl AppShell {
             .into_any_element()
     }
 
-    /// 每帧重建当前可滚动区域列表；虚拟列表在各自渲染时补充注册。
+    /// 每帧重建当前可滚动区域列表。
     fn register_scroll_areas(&self, cx: &mut Context<Self>) {
         let content = self.scroll.content_scroll.clone();
         let dialog = self.scroll.description_scroll.clone();
         let overlay = self.scroll.fullscreen_overlay_scroll.clone();
+        let lyrics = self
+            .shared
+            .read(cx)
+            .show_lyrics()
+            .then(|| self.immersive_lyrics.read(cx).scroll_handle());
         self.smooth_scroll.update(cx, |smooth, _| {
             smooth.clear_areas();
             smooth.register_area("app-content", content);
             smooth.register_area("description", dialog);
             smooth.register_area("immersive-overlay", overlay);
+            if let Some(lyrics) = lyrics {
+                smooth.register_area("immersive-lyrics-lines", lyrics);
+            }
         });
     }
 
