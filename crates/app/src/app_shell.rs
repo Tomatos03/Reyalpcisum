@@ -553,7 +553,8 @@ pub struct AppShell {
     /// 托盘“显示主面板”需要把焦点交回根视图。
     pub(crate) focus_handle: FocusHandle,
 
-    /// 沉浸页实时区（歌词列与进度条）独立渲染，避免 20Hz 进度重绘整棵树。
+    /// 沉浸页紧凑过渡由父子视图共享采样；歌词列与进度条独立渲染。
+    pub(crate) immersive_transition: Entity<immersive::ImmersiveTransition>,
     pub(crate) immersive_lyrics: Entity<immersive::ImmersiveLyricsView>,
     pub(crate) immersive_progress: Entity<immersive::ImmersiveProgressView>,
     /// 沉浸页音量浮层：音量变化只重绘这一小块。
@@ -721,12 +722,15 @@ impl AppShell {
             cx.new(|cx| player::VolumeControlView::new(cx, shared.clone(), host.volume.clone()));
         let immersive_volume = cx
             .new(|cx| immersive::ImmersiveVolumeView::new(cx, shared.clone(), host.volume.clone()));
+        let immersive_transition = cx.new(|_| immersive::ImmersiveTransition::default());
         let immersive_lyrics = cx.new(|cx| {
             immersive::ImmersiveLyricsView::new(
+                window,
                 cx,
                 shared.clone(),
                 progress.clone(),
                 smooth_scroll.clone(),
+                immersive_transition.clone(),
                 host.commands.clone(),
             )
         });
@@ -1092,6 +1096,7 @@ impl AppShell {
             progress,
             player_progress,
             volume_control,
+            immersive_transition,
             immersive_lyrics,
             immersive_progress,
             immersive_volume,

@@ -1663,10 +1663,6 @@ pub struct SharedState {
     scrub_dragging: bool,
     /// 沉浸页歌曲信息块当前帧使用的等比缩放系数；仅渲染期读取，不触发状态通知。
     immersive_details_scale: Cell<f32>,
-    /// 沉浸页宽/紧凑过渡期的歌词视口覆盖：是否激活、当前插值高度与离开紧凑的对齐进度。
-    lyrics_transition_active: Cell<bool>,
-    lyrics_transition_height: Cell<f32>,
-    lyrics_transition_align_progress: Cell<f32>,
 }
 
 impl SharedState {
@@ -1680,9 +1676,6 @@ impl SharedState {
             scrub_preview: None,
             scrub_dragging: false,
             immersive_details_scale: Cell::new(1.0),
-            lyrics_transition_active: Cell::new(false),
-            lyrics_transition_height: Cell::new(0.0),
-            lyrics_transition_align_progress: Cell::new(0.0),
         }
     }
 
@@ -1727,22 +1720,6 @@ impl SharedState {
 
     pub(crate) fn set_immersive_details_scale(&self, scale: f32) {
         self.immersive_details_scale.set(scale);
-    }
-
-    /// 沉浸页宽/紧凑过渡期的歌词视口覆盖状态；仅渲染期读取。
-    /// 返回（是否激活、当前插值高度、离开紧凑对齐进度：1 居中、0 左对齐）。
-    pub(crate) fn lyrics_transition(&self) -> (bool, f32, f32) {
-        (
-            self.lyrics_transition_active.get(),
-            self.lyrics_transition_height.get(),
-            self.lyrics_transition_align_progress.get(),
-        )
-    }
-
-    pub(crate) fn set_lyrics_transition(&self, active: bool, height: f32, align_progress: f32) {
-        self.lyrics_transition_active.set(active);
-        self.lyrics_transition_height.set(height);
-        self.lyrics_transition_align_progress.set(align_progress);
     }
 
     pub fn osd_enabled(&self) -> bool {

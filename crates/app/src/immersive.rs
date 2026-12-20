@@ -3,6 +3,7 @@
 //! 返回值是绝对定位的不透明覆盖层；调用方应把它作为根视图的最后一个 child，
 //! 以盖住导航栏和底部播放条。
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -18,7 +19,7 @@ use gpui::base::{
 use gpui::component::{tooltip::Tooltip, Icon};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    canvas, div, img, point, px, relative, size, AnyElement, Context, DispatchPhase, ElementId,
+    canvas, div, img, point, px, relative, size, AnyElement, App, Context, DispatchPhase, ElementId,
     Entity, FontWeight, Hitbox, HitboxBehavior, Hsla, InteractiveElement as _, IntoElement,
     MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
     ParentElement as _, SharedString, Size, StatefulInteractiveElement as _, StyleRefinement,
@@ -428,6 +429,33 @@ fn lyrics_alignment_progress(
         return p;
     }
     (compact_width * p / transition_width).clamp(0.0, 1.0)
+}
+
+/// 由实时视口与紧凑进入进度推导歌词过渡环境：
+/// 返回（是否处于过渡、过渡歌词视口高度、离开紧凑时的对齐进度）。
+fn lyrics_transition_env(
+    viewport_width: f32,
+    viewport_height: f32,
+    has_song: bool,
+    compact_enter_progress: f32,
+    enter_allowed: bool,
+) -> (bool, f32, f32) {
+    let compact = immersive_compact_active(viewport_width, has_song);
+    let narrow = immersive_layout(viewport_width, viewport_height).narrow;
+    let enter_active = compact
+        && enter_allowed
+        && compact_enter_progress < 1.0 - IMMERSIVE_COMPACT_EDGE_EPSILON;
+    let leave_active = compact_leave_active(compact, narrow, has_song, compact_enter_progress);
+    if !enter_active && !leave_active {
+        return (false, 0.0, 0.0);
+    }
+    let enter_clamped = compact_enter_progress.clamp(0.0, 1.0);
+    let wide = immersive_wide_layout(viewport_width, viewport_height);
+    let compact_layout = immersive_compact_layout(viewport_width, viewport_height);
+    let rect = lyrics_transition_rect(&wide, &compact_layout, viewport_height, enter_clamped);
+    let align_progress =
+        lyrics_alignment_progress(enter_clamped, compact_layout.stage_width, rect.2);
+    (true, rect.3, align_progress)
 }
 
 /// 歌词行实际渲染字号/字重：活跃行 24+3、700，其余行 21+3、580。
@@ -1091,15 +1119,52 @@ fn lyrics_progress_key(shared: &SharedState, progress: &ProgressState) -> Lyrics
     }
 }
 
-/// 父视图同步的实时渲染环境；其中任一项变化都需让 cached 歌词视图重渲染。
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct LyricsRenderEnv {
-    viewport_width: f32,
-    viewport_height: f32,
-    scale_factor: f32,
-    transition_active: bool,
-    transition_height: f32,
-    transition_align_progress: f32,
+/// 父子视图共享的紧凑进入过渡状态；各自渲染期采样同一实例与目标。
+pub(crate) struct ImmersiveTransition {
+    compact_enter: TransitionState<f32>,
+    /// 进入叠加过渡只在紧凑歌词页启用；紧凑信息页走 epoch keyed 过渡。
+    enter_allowed: Cell<bool>,
+}
+
+impl Default for ImmersiveTransition {
+    fn default() -> Self {
+        Self {
+            compact_enter: TransitionState::default(),
+            enter_allowed: Cell::new(true),
+        }
+    }
+}
+
+impl ImmersiveTransition {
+    pub(crate) fn compact_enter(&self) -> TransitionState<f32> {
+        self.compact_enter.clone()
+    }
+
+    pub(crate) fn set_enter_allowed(&self, allowed: bool) {
+        self.enter_allowed.set(allowed);
+    }
+
+    fn enter_allowed(&self) -> bool {
+        self.enter_allowed.get()
+    }
+}
+
+/// 采样紧凑进入进度：紧凑档目标 1.0，其余 0.0。
+/// 后续动画帧由 `TransitionState::sample` 内部的 request_animation_frame 驱动。
+fn sample_compact_enter(
+    state: &TransitionState<f32>,
+    compact: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> f32 {
+    state
+        .sample(
+            if compact { 1.0 } else { 0.0 },
+            immersive_compact_transition(),
+            window,
+            cx,
+        )
+        .value
 }
 
 fn build_line_texts(lyric: &Arc<Lyric>) -> Rc<Vec<SharedString>> {
@@ -1127,6 +1192,12 @@ pub(super) struct ImmersiveLyricsView {
     /// 与主内容区共享同一个轻量补间状态，不拥有独立副本。
     smooth_scroll: Entity<SmoothScroll>,
     _smooth_scroll_subscription: Subscription,
+    /// 与父视图共享的紧凑进入过渡状态。
+    immersive_transition: Entity<ImmersiveTransition>,
+    /// 缓存的实时视口与缩放；由窗口 bounds observer 更新。
+    viewport_size: Size<gpui::Pixels>,
+    scale_factor: f32,
+    _bounds_subscription: Subscription,
     centered_lyric: Option<usize>,
     active_lyric_index: Option<usize>,
     /// 上一帧的歌曲 ID，用于在切歌时重置滚动交互状态。
@@ -1147,18 +1218,18 @@ pub(super) struct ImmersiveLyricsView {
     line_texts_cache: Option<(Arc<Lyric>, Rc<Vec<SharedString>>)>,
     /// 最近一次响应/渲染的进度过滤键，避免同活跃行的 20Hz 进度触发重绘。
     last_lyrics_progress_key: Option<LyricsProgressKey>,
-    /// 父视图同步的实时视口/过渡参数。
-    render_env: Option<LyricsRenderEnv>,
     /// 活跃行及前后行的 caller-owned 过渡状态，按绝对行索引最多保留 3 条。
     lyric_row_transitions: HashMap<usize, TransitionState<LyricRowStyle>>,
 }
 
 impl ImmersiveLyricsView {
     pub(super) fn new(
+        window: &mut Window,
         cx: &mut Context<Self>,
         shared: Entity<SharedState>,
         progress: Entity<ProgressState>,
         smooth_scroll: Entity<SmoothScroll>,
+        immersive_transition: Entity<ImmersiveTransition>,
         commands: UnboundedSender<PlaybackCommand>,
     ) -> Self {
         let progress_subscription = cx.observe(&progress, |this, _, cx| {
@@ -1179,6 +1250,17 @@ impl ImmersiveLyricsView {
             cx.notify();
         });
         let smooth_scroll_subscription = cx.observe(&smooth_scroll, |_, _, cx| cx.notify());
+        let viewport_size = window.viewport_size();
+        let scale_factor = window.scale_factor();
+        let bounds_subscription = cx.observe_window_bounds(window, |this, window, cx| {
+            let viewport_size = window.viewport_size();
+            let scale_factor = window.scale_factor();
+            if this.viewport_size != viewport_size || this.scale_factor != scale_factor {
+                this.viewport_size = viewport_size;
+                this.scale_factor = scale_factor;
+                cx.notify();
+            }
+        });
         Self {
             shared,
             progress,
@@ -1188,6 +1270,10 @@ impl ImmersiveLyricsView {
             scroll: VirtualListScrollHandle::new(),
             smooth_scroll,
             _smooth_scroll_subscription: smooth_scroll_subscription,
+            immersive_transition,
+            viewport_size,
+            scale_factor,
+            _bounds_subscription: bounds_subscription,
             centered_lyric: None,
             active_lyric_index: None,
             lyric_song_id: None,
@@ -1202,34 +1288,7 @@ impl ImmersiveLyricsView {
             row_metrics_cache: None,
             line_texts_cache: None,
             last_lyrics_progress_key: None,
-            render_env: None,
             lyric_row_transitions: HashMap::new(),
-        }
-    }
-
-    /// 父视图每次渲染时同步实时渲染环境；cached 视图在 bounds 未变时
-    /// 也要因视口/过渡参数变化而失效。
-    pub(super) fn sync_render_env(
-        &mut self,
-        viewport_width: f32,
-        viewport_height: f32,
-        scale_factor: f32,
-        transition_active: bool,
-        transition_height: f32,
-        transition_align_progress: f32,
-        cx: &mut Context<Self>,
-    ) {
-        let env = LyricsRenderEnv {
-            viewport_width,
-            viewport_height,
-            scale_factor,
-            transition_active,
-            transition_height,
-            transition_align_progress,
-        };
-        if self.render_env != Some(env) {
-            self.render_env = Some(env);
-            cx.notify();
         }
     }
 
@@ -1329,10 +1388,10 @@ impl ImmersiveLyricsView {
 
 impl gpui::Render for ImmersiveLyricsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let viewport = window.viewport_size();
-        let base_narrow_blend = immersive_width_blend(viewport.width.as_f32()).narrow;
-        let (lyrics_transition_active, transition_height, transition_align_progress) =
-            self.shared.read(cx).lyrics_transition();
+        let viewport = self.viewport_size;
+        let viewport_width = viewport.width.as_f32();
+        let viewport_height = viewport.height.as_f32();
+        let base_narrow_blend = immersive_width_blend(viewport_width).narrow;
         let position = self.progress.read(cx).position();
         // 借用的 guard 必须在这里释放，后面 transition 需要可变 cx。
         let (lyric, display_state, song_id, show_lyrics) = {
@@ -1358,20 +1417,33 @@ impl gpui::Render for ImmersiveLyricsView {
             active_index,
             lyric_ptr: Arc::as_ptr(&lyric) as usize,
         });
-        let font_scale =
-            immersive_lyric_font_scale(viewport.width.as_f32(), viewport.height.as_f32());
+        let font_scale = immersive_lyric_font_scale(viewport_width, viewport_height);
         let active_font = IMMERSIVE_LYRIC_ACTIVE_FONT * font_scale;
         let lyric_font = IMMERSIVE_LYRIC_FONT * font_scale;
         let font_bump = IMMERSIVE_LYRIC_FONT_SIZE_BUMP * font_scale;
-        let compact = immersive_compact_active(viewport.width.as_f32(), song_id.is_some());
+        let compact = immersive_compact_active(viewport_width, song_id.is_some());
+        let (compact_enter_state, enter_allowed) = {
+            let transition = self.immersive_transition.read(cx);
+            (transition.compact_enter(), transition.enter_allowed())
+        };
+        let compact_enter_progress =
+            sample_compact_enter(&compact_enter_state, compact, window, cx);
+        let (lyrics_transition_active, transition_height, transition_align_progress) =
+            lyrics_transition_env(
+                viewport_width,
+                viewport_height,
+                song_id.is_some(),
+                compact_enter_progress,
+                enter_allowed,
+            );
         // 紧凑纯歌词使用全宽/全高布局：行距、首末留白与居中基准都沿用宽档规则。
         let narrow_blend = immersive_lyrics_line_blend(base_narrow_blend, compact);
         let lyrics_max_height = if lyrics_transition_active {
             transition_height
         } else {
             immersive_lyrics_viewport_height(
-                viewport.width.as_f32(),
-                viewport.height.as_f32(),
+                viewport_width,
+                viewport_height,
                 narrow_blend,
                 compact,
             )
@@ -1390,7 +1462,7 @@ impl gpui::Render for ImmersiveLyricsView {
             lyrics_max_height,
             base_row_height,
             preferred_gap,
-            window.scale_factor(),
+            self.scale_factor,
         );
         let pitch = slots.pitch();
         let max_top = line_count.saturating_sub(slots.visible_rows);
@@ -2483,20 +2555,22 @@ impl super::AppShell {
         } else {
             0.0
         };
-        // 跨 900px 从双栏进入紧凑纯歌词：宽窗时持续把目标维持在 0，
-        // 进入紧凑档后目标变为 1，从 0 平滑过渡到 1。
-        let compact_enter_progress = transition(
-            ElementId::named_usize("immersive-compact-enter", 0),
-            if compact { 1.0 } else { 0.0 },
-            immersive_compact_transition(),
-            window,
-            cx,
-        );
-        let compact_enter_active = compact
-            && compact_view == ImmersiveCompactView::Lyrics
-            && compact_enter_progress < 1.0 - IMMERSIVE_COMPACT_EDGE_EPSILON;
+        // 跨 900px 进入紧凑纯歌词：父子视图共享同一进入进度，各自渲染期采样。
+        let enter_allowed = compact_view == ImmersiveCompactView::Lyrics;
+        self.immersive_transition
+            .read(cx)
+            .set_enter_allowed(enter_allowed);
+        let compact_enter_state = self.immersive_transition.read(cx).compact_enter();
+        let compact_enter_progress =
+            sample_compact_enter(&compact_enter_state, compact, window, cx);
         let leave_active = compact_leave_active(compact, narrow, has_song, compact_enter_progress);
-        let transition_active = compact_enter_active || leave_active;
+        let (transition_active, transition_lyrics_height, _) = lyrics_transition_env(
+            viewport_width,
+            viewport_height,
+            has_song,
+            compact_enter_progress,
+            enter_allowed,
+        );
         let enter_clamped = compact_enter_progress.clamp(0.0, 1.0);
         // 过渡时两端几何都按实时视口计算；窗口继续缩放时容器随窗口线性变化，
         // 不会停留在触发过渡时的画面。宽窗端使用不塌陷的宽/中档线性几何。
@@ -2505,42 +2579,13 @@ impl super::AppShell {
         let compact_transition =
             transition_active.then(|| immersive_compact_layout(viewport_width, viewport_height));
         let transition_lyrics_rect =
-            if let (Some(wide), Some(compact)) = (&wide_transition, &compact_transition) {
-                Some(lyrics_transition_rect(
-                    wide,
-                    compact,
-                    viewport_height,
-                    enter_clamped,
-                ))
+            if let (Some(wide), Some(compact_layout)) = (&wide_transition, &compact_transition) {
+                let (x, y, width, _) =
+                    lyrics_transition_rect(wide, compact_layout, viewport_height, enter_clamped);
+                Some((x, y, width, transition_lyrics_height))
             } else {
                 None
             };
-        let transition_lyrics_height = transition_lyrics_rect.map_or(0.0, |rect| rect.3);
-        let transition_lyrics_align_progress =
-            match (transition_lyrics_rect, compact_transition.as_ref()) {
-                (Some(rect), Some(compact)) => {
-                    lyrics_alignment_progress(enter_clamped, compact.stage_width, rect.2)
-                }
-                _ => 0.0,
-            };
-        self.shared.read(cx).set_lyrics_transition(
-            transition_lyrics_rect.is_some(),
-            transition_lyrics_height,
-            transition_lyrics_align_progress,
-        );
-        // 同步实时渲染环境；cached 歌词视图在 bounds 不变时也要因视口/过渡变化重绘。
-        let scale_factor = window.scale_factor();
-        self.immersive_lyrics.update(cx, |view, cx| {
-            view.sync_render_env(
-                viewport_width,
-                viewport_height,
-                scale_factor,
-                transition_lyrics_rect.is_some(),
-                transition_lyrics_height,
-                transition_lyrics_align_progress,
-                cx,
-            );
-        });
         let (overlay_padding_x, top_bar_height) =
             if let (Some(wide), Some(compact)) = (&wide_transition, &compact_transition) {
                 (
@@ -3175,13 +3220,7 @@ impl super::AppShell {
                     .top(px(y))
                     .w(px(width))
                     .h(px(height))
-                    .child(
-                        div().size_full().child(
-                            self.immersive_lyrics
-                                .clone()
-                                .cached(StyleRefinement::default().size_full()),
-                        ),
-                    ),
+                    .child(div().size_full().child(self.immersive_lyrics.clone())),
             );
         }
         layer.into_any_element()
@@ -3198,8 +3237,8 @@ mod tests {
         immersive_lyrics_viewport_height, immersive_section_gap, immersive_short_weight,
         immersive_wide_layout, immersive_width_blend, lyric_display_state, lyric_row_role,
         lyrics_alignment_progress, lyrics_alignment_spacers, lyrics_follow_target,
-        lyrics_slot_layout, lyrics_snap_offset, lyrics_transition_rect, wheel_row_steps,
-        ImmersiveCompactView, LyricDisplayState, LyricRowRole, LyricsRowMetrics,
+        lyrics_slot_layout, lyrics_snap_offset, lyrics_transition_env, lyrics_transition_rect,
+        wheel_row_steps, ImmersiveCompactView, LyricDisplayState, LyricRowRole, LyricsRowMetrics,
     };
     use reyalpcisum_core::library::model::{Lyric, LyricLine};
     use reyalpcisum_core::player::model::LyricState;
@@ -3815,6 +3854,65 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn lyrics_transition_env_covers_enter_leave_steady_and_narrow_empty() {
+        let viewport_height = 900.0_f32;
+
+        // 进入紧凑：宽窗进入 ≤900 且进度未到 1，高度与对齐进度取自同一过渡矩形。
+        let enter_width = 800.0_f32;
+        let enter_progress = 0.5_f32;
+        let (active, height, align) =
+            lyrics_transition_env(enter_width, viewport_height, true, enter_progress, true);
+        assert!(active);
+        let wide = immersive_wide_layout(enter_width, viewport_height);
+        let compact = immersive_compact_layout(enter_width, viewport_height);
+        let rect = lyrics_transition_rect(&wide, &compact, viewport_height, enter_progress);
+        assert!((height - rect.3).abs() < 0.001);
+        let expected_align =
+            lyrics_alignment_progress(enter_progress, compact.stage_width, rect.2);
+        assert!((align - expected_align).abs() < 0.001);
+        assert!(align > 0.0 && align <= 1.0);
+        // 紧凑信息页不启用歌词进入叠加过渡，父子必须得到同一结果。
+        assert_eq!(
+            lyrics_transition_env(enter_width, viewport_height, true, enter_progress, false),
+            (false, 0.0, 0.0)
+        );
+        assert_eq!(
+            lyrics_transition_env(enter_width, viewport_height, true, 1.0, true),
+            (false, 0.0, 0.0)
+        );
+
+        // 离开紧凑：非紧凑宽窗且进度从 1 回落仍在过渡；归零后结束。
+        let leave_width = 1120.0_f32;
+        let leave_progress = 0.5_f32;
+        let (active, height, align) =
+            lyrics_transition_env(leave_width, viewport_height, true, leave_progress, true);
+        assert!(active);
+        let wide = immersive_wide_layout(leave_width, viewport_height);
+        let compact = immersive_compact_layout(leave_width, viewport_height);
+        let rect = lyrics_transition_rect(&wide, &compact, viewport_height, leave_progress);
+        assert!((height - rect.3).abs() < 0.001);
+        let expected_align =
+            lyrics_alignment_progress(leave_progress, compact.stage_width, rect.2);
+        assert!((align - expected_align).abs() < 0.001);
+        assert_eq!(
+            lyrics_transition_env(leave_width, viewport_height, true, 0.0, true),
+            (false, 0.0, 0.0)
+        );
+
+        // 稳态宽窗：进度停在 0，不进入任何过渡。
+        assert_eq!(
+            lyrics_transition_env(1240.0, viewport_height, true, 0.0, true),
+            (false, 0.0, 0.0)
+        );
+
+        // 窄窗无歌曲：即使进度残留，也不进入过渡。
+        assert_eq!(
+            lyrics_transition_env(800.0, viewport_height, false, 0.5, true),
+            (false, 0.0, 0.0)
+        );
     }
 
     #[test]
