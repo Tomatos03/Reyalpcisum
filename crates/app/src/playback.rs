@@ -276,9 +276,11 @@ pub(super) async fn run(
         }
     }
 
-    // 自动播放已由 begin_load 加载当前歌词；未自动播放时，只有桌面歌词
-    // 按设置开启才在启动阶段为当前歌曲按需恢复歌词，其余情况保持 Empty。
+    // 自动播放已由 begin_load 加载当前歌词与 URL；未自动播放时：
+    // - 启动恢复阶段预取当前歌曲播放地址（只缓存、不播放），首次点击播放直接复用；
+    // - 桌面歌词按设置开启时再在启动阶段为当前歌曲按需恢复歌词，其余情况保持 Empty。
     if !autoplay_started {
+        controller.prefetch_current_url();
         let osd_enabled = cx.update(|cx| runtime.shared.read(cx).osd_enabled());
         let song_id = controller.current_song();
         let (shared_song_id, lyric_state) = cx.update(|cx| {
