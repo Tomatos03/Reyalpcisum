@@ -84,7 +84,9 @@ const MAX_BLOCKING_THREADS: usize = 16;
 const UI_GPUI_WORKERS: usize = 6;
 const SERVICE_GPUI_WORKERS: usize = 2;
 const GPUI_WORKERS_ENV: &str = "REYALPCISUM_GPUI_WORKERS";
-/// 透传给 libpulse，让 WirePlumber 不保存/恢复本应用流的 volume 与 mute。
+/// 透传给 libpulse，让 WirePlumber 不保存/恢复本应用默认/回退 sink 流的
+/// volume 与 mute。PipeWire sink 在 `stream-properties` 上直接声明该属性
+/// （见 `crates/core/src/player/audio.rs`）；保留此环境变量覆盖默认 sink 路径。
 /// 语法来自 PulseAudio 属性命名：`PULSE_PROP_<property>` → `state.restore-props`。
 const PULSE_RESTORE_PROPS_ENV: &str = "PULSE_PROP_state.restore-props";
 
@@ -106,6 +108,8 @@ fn main() {
     // 在流属性上声明 `state.restore-props = false`，WirePlumber 就不再为本
     // 应用保存/恢复 volume 与 mute；水杉的实时静音仍然生效（它走
     // pactl set-sink-input-mute），语音输入结束后新流是干净的未静音状态。
+    // PipeWire sink 在 `stream-properties` 中直接带上该属性，这里的
+    // `PULSE_PROP_*` 环境变量覆盖默认/回退的 libpulse sink 路径。
     // 本应用音量由 playbin 软件音量（PlayerCommand::SetVolume）控制，不依赖
     // 流属性恢复。代价是系统音量面板里对本应用的静音不会跨应用重启保留。
     //

@@ -68,6 +68,32 @@ pub(crate) fn device_matches(device: &AudioDevice, wanted: &str) -> bool {
     device.id == wanted || device.display_name == wanted
 }
 
+/// 音频流属性中的应用名与可执行名（与桌面入口保持一致）。
+/// core 不能依赖 app crate，因此在声明处单独定义。
+const APP_STREAM_NAME: &str = "reyalpcisum";
+
+/// PipeWire / PulseAudio 流的应用属性。
+///
+/// 水杉语音输入依赖 `application.process.id` 读取 `/proc/<pid>/stat` 生成
+/// 静音记录指纹；缺少这些属性会让它跳过对本应用流的静音。
+/// `state.restore-props = "false"` 让 WirePlumber 不保存/恢复本应用的
+/// volume 与 mute，避免语音输入的临时静音被持久化到之后的新流。
+fn stream_properties() -> gst::Structure {
+    gst::Structure::builder("props")
+        .field("application.name", APP_STREAM_NAME)
+        .field("application.process.id", std::process::id().to_string())
+        .field("application.process.binary", APP_STREAM_NAME)
+        .field("state.restore-props", "false")
+        .build()
+}
+
+/// 仅当 sink 支持 `stream-properties` 时配置，兼容 `pipewiresink` 与 `pulsesink`。
+fn apply_stream_properties(sink: &gst::Element) {
+    if sink.has_property("stream-properties") {
+        sink.set_property("stream-properties", stream_properties());
+    }
+}
+
 /// 让设备提供者自己创建 sink 元素，避免假设
 /// `pulsesink device=<id>` 在所有平台上都成立。
 pub(crate) fn create_audio_sink(id: Option<&str>) -> Result<Option<gst::Element>, PlayerError> {
@@ -81,6 +107,7 @@ pub(crate) fn create_audio_sink(id: Option<&str>) -> Result<Option<gst::Element>
     let sink = device
         .create_element(None)
         .map_err(|error| PlayerError::Create(format!("创建音频输出元素失败：{error}")))?;
+    apply_stream_properties(&sink);
     Ok(Some(sink))
 }
 
@@ -116,6 +143,25 @@ mod tests {
             display_name: "USB Headphones".to_string(),
             description: "USB Headphones Analog Stereo".to_string(),
         }
+    }
+
+    #[test]
+    fn stream_properties_carry_application_identity() {
+        let _ = gst::init();
+        let props = stream_properties();
+        assert_eq!(
+            props.get::<String>("application.name").unwrap(),
+            APP_STREAM_NAME
+        );
+        assert_eq!(
+            props.get::<String>("application.process.id").unwrap(),
+            std::process::id().to_string()
+        );
+        assert_eq!(
+            props.get::<String>("application.process.binary").unwrap(),
+            APP_STREAM_NAME
+        );
+        assert_eq!(props.get::<String>("state.restore-props").unwrap(), "false");
     }
 
     #[test]
