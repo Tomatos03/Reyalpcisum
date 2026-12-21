@@ -86,10 +86,11 @@ fn lerp(from: f32, to: f32, t: f32) -> f32 {
 
 /// 歌曲卡片不含心动/喜欢按钮时的目标宽度。
 ///
-/// 随窗口收窄单调不增：宽档（>=1240）与原 flex 1:2 分配一致；在按钮仍可能
-/// 显示的区间（1080..1240）保持宽档边缘的文本宽度，优先隐藏按钮而不是先省略
-/// 歌曲名；两个按钮都隐藏后（<1080）才逐步收窄文本。控件隐藏释放的宽度交给
-/// 进度条，卡片不再反向变宽，避免歌曲名从省略号重新变回完整显示。
+/// 随窗口收窄单调不增：宽档（>=1240）在 1:2 分配基础上将完整卡片宽度上限
+/// 提高 25%；在按钮仍可能显示的区间（1080..1240）保持宽档边缘的文本宽度，
+/// 优先隐藏按钮而不是先省略歌曲名；两个按钮都隐藏后（<1080）才逐步收窄文本。
+/// 控件隐藏释放的宽度交给进度条，卡片不再反向变宽，避免歌曲名从省略号重新
+/// 变回完整显示。
 fn player_card_base_width(viewport_width: f32) -> f32 {
     // 宽档固定控件占用：左右内边距 20 + 6 个间距 48 + 传输组 228
     // + 随机/循环/桌面歌词 172.8 + 右侧音量/队列/展开 188.8。
@@ -97,12 +98,16 @@ fn player_card_base_width(viewport_width: f32) -> f32 {
     const CARD_BASIS: f32 = 31.0;
     const FULL_ACTIONS_WIDTH: f32 = 2.0 * PLAYER_CARD_ACTION_SIZE + PLAYER_CARD_ACTION_GAP;
     const CARD_MIN_WIDTH: f32 = 145.0;
+    const WIDE_CARD_WIDTH_SCALE: f32 = 1.25;
 
     let wide_base = |width: f32| {
         CARD_BASIS + (width - WIDE_FIXED_WIDTH - CARD_BASIS) / 3.0 - FULL_ACTIONS_WIDTH
     };
-    // 到达宽档上限后卡片宽度固定，继续拉宽窗口只让进度条增长。
-    let capped_base = wide_base(PLAYER_WIDE_MIN_WIDTH);
+    // 到达宽档上限后卡片宽度固定，继续拉宽窗口只让进度条增长；
+    // 上限按完整卡片宽度（含按钮区）在 1:2 分配结果上放大 25%。
+    let capped_base = (wide_base(PLAYER_WIDE_MIN_WIDTH) + FULL_ACTIONS_WIDTH)
+        * WIDE_CARD_WIDTH_SCALE
+        - FULL_ACTIONS_WIDTH;
     if viewport_width >= PLAYER_CARD_FAVORITE_MIN_WIDTH {
         // 宽档及以上卡片保持上限宽度；按钮尚未完全遮挡的区间文本宽度也不变。
         capped_base
@@ -1053,6 +1058,28 @@ impl super::AppShell {
                 )
                 .into_any_element(),
         };
+        // 封面热区仅限 49×49 封面本身；有艺人 ID 时与艺人名称跳转同一详情页。
+        let artwork = div()
+            .id("player-artwork-link")
+            .flex_none()
+            .w(px(artwork_width))
+            .h(px(artwork_height))
+            .when_some(artist_id, |el, id| {
+                let click_name = artist.clone();
+                el.cursor_pointer()
+                    .active(|style| style.opacity(0.7))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.go_to_artist(
+                            ArtistRef {
+                                id,
+                                name: click_name.clone(),
+                                avatar_url: String::new(),
+                            },
+                            cx,
+                        );
+                    }))
+            })
+            .child(artwork);
 
         // 参考稿：transport 组 180ms，其余 player-button / expand 260ms，
         // 收藏当前歌曲 220ms；每个按钮按自己的 id 读取独立悬停进度。
@@ -1252,11 +1279,26 @@ impl super::AppShell {
                                     .child(
                                         div()
                                             .id("player-title")
-                                            .w_full()
+                                            .max_w_full()
                                             .truncate()
                                             .text_size(metrics::text_px(12.0))
                                             .font_weight(FontWeight(670.0))
                                             .text_color(metrics::text())
+                                            .when_some(artist_id, |el, id| {
+                                                let click_name = artist.clone();
+                                                el.cursor_pointer()
+                                                    .active(|style| style.opacity(0.7))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.go_to_artist(
+                                                            ArtistRef {
+                                                                id,
+                                                                name: click_name.clone(),
+                                                                avatar_url: String::new(),
+                                                            },
+                                                            cx,
+                                                        );
+                                                    }))
+                                            })
                                             .when(title_truncated, |el| {
                                                 let full = title.clone();
                                                 el.tooltip(move |window, cx| {
@@ -2561,8 +2603,9 @@ mod tests {
                 "card base width grew while shrinking: {pair:?}"
             );
         }
-        // 宽档下仍与原来的 1:2 flex 分配一致（含两个 29px 按钮与 2px 间距）。
-        assert!((bases[1] + 60.0 - 214.8).abs() < 0.01);
+        // 宽档完整卡片宽度上限（含两个 29px 按钮与 2px 间距）在 1:2 分配基础上提高 25%。
+        assert!((bases[1] + 60.0 - 268.5).abs() < 0.01);
+        assert!((bases[1] - 208.5).abs() < 0.01);
         // 超过宽档阈值后卡片宽度固定，不再随窗口继续变长。
         assert_eq!(bases[0], bases[1]);
         assert_eq!(player_card_base_width(1600.0), bases[1]);
