@@ -471,6 +471,9 @@ pub struct PlayerSnapshot {
     lyric_state: LyricState,
     /// 最近一次播放失败；新的非失败 `StateChanged` 会清除它。
     failure: Option<PlaybackFailure>,
+    /// 启动恢复出的桌面歌词播放位置：上次关闭前正在播放且恢复点仍有效时为
+    /// `Some(position)`，仅 service 侧 OSD 使用，不投影到 IPC。
+    restored_progress: Option<Duration>,
     /// 低频状态的单调版本号；IPC 用它跳过重复快照。
     revision: u64,
 }
@@ -490,6 +493,7 @@ impl PlayerSnapshot {
             lyric: Arc::new(Lyric::default()),
             lyric_state: LyricState::Empty,
             failure: None,
+            restored_progress: None,
             revision: 0,
         }
     }
@@ -562,6 +566,11 @@ impl PlayerSnapshot {
     /// 最近一次播放失败；没有失败或已被后续状态清除时为 `None`。
     pub fn failure(&self) -> Option<&PlaybackFailure> {
         self.failure.as_ref()
+    }
+
+    /// 恢复显示用的播放位置；仅在上次关闭前正在播放且恢复点仍有效时为 `Some`。
+    pub fn restored_progress(&self) -> Option<Duration> {
+        self.restored_progress
     }
 
     /// 给渲染子实体一份廉价句柄，避免持有整个 SharedState 的借用跨越动画。
@@ -656,6 +665,12 @@ impl PlayerSnapshot {
                     }
                 };
                 self.lyric_state = state;
+            }
+            PlayerControllerEvent::RestoredProgressChanged { position } => {
+                if self.restored_progress == position {
+                    return false;
+                }
+                self.restored_progress = position;
             }
             // 高频进度由 ProgressState 承载，音量由 VolumeState 承载。
             PlayerControllerEvent::PositionChanged { .. }
@@ -1795,35 +1810,48 @@ impl SharedState {
 ///
 /// `osd_frame` 与播放循环的 `sync_osd` 共用这份计算，避免两处分叉。
 pub(super) fn osd_mode(player: &PlayerSnapshot) -> OsdMode {
-    // 没有歌曲或已停止：Idle。注意这里不再用「歌词为空」推断。
-    if player.song_id().is_none() || matches!(player.state(), PlaybackState::Idle) {
+    // 没有歌曲：Idle。注意这里不再用「歌词为空」推断。
+    if player.song_id().is_none() {
         return OsdMode::Idle;
     }
+    // 恢复显示有效时，未自动播放的 Idle 与刚开始加载的 Loading 都直接按歌词
+    // 状态展示恢复位置，而不是占位文案；失败态仍优先报错。
+    let restored = player.restored_progress().is_some();
     match player.state() {
-        PlaybackState::Loading => OsdMode::Loading,
         PlaybackState::Failed(_) => OsdMode::Error,
-        _ => match player.lyric_state() {
-            LyricState::Loading => OsdMode::LyricsLoading,
-            LyricState::Empty | LyricState::Failed(_) => OsdMode::NoLyrics,
-            LyricState::Ready(lyric) if !lyric.lines().is_empty() => OsdMode::Lyrics,
-            LyricState::Ready(_) => OsdMode::NoLyrics,
-        },
+        PlaybackState::Idle if !restored => OsdMode::Idle,
+        PlaybackState::Loading if !restored => OsdMode::Loading,
+        _ => lyric_osd_mode(player.lyric_state()),
+    }
+}
+
+/// 按歌词生命周期映射 OSD 模式，供播放态与恢复显示共用。
+fn lyric_osd_mode(lyric_state: &LyricState) -> OsdMode {
+    match lyric_state {
+        LyricState::Loading => OsdMode::LyricsLoading,
+        LyricState::Empty | LyricState::Failed(_) => OsdMode::NoLyrics,
+        LyricState::Ready(lyric) if !lyric.lines().is_empty() => OsdMode::Lyrics,
+        LyricState::Ready(_) => OsdMode::NoLyrics,
     }
 }
 
 /// 把共享状态投影成 OSD 的初始快照；与 OSD 线程共用同一份投影函数。
 pub fn osd_frame(shared: &SharedState, progress: &ProgressState) -> OsdFrame {
+    let player = shared.player();
+    let restored = player.restored_progress();
     let position = shared
         .scrub_preview()
         .map(|(_, target)| target)
         .unwrap_or_else(|| {
-            if shared.player().state().is_playing() {
+            if let Some(position) = restored {
+                // 恢复显示优先于加载期间引擎可能上报的 0 进度。
+                position
+            } else if player.state().is_playing() {
                 progress.estimated_position()
             } else {
                 progress.position()
             }
         });
-    let player = shared.player();
     let placeholder = |text: String| OsdFrame::placeholder(text);
 
     match osd_mode(player) {
@@ -1842,7 +1870,7 @@ pub fn osd_frame(shared: &SharedState, progress: &ProgressState) -> OsdFrame {
                 first: projection.first,
                 second: projection.second,
                 active_slot: projection.active_slot,
-                playing: player.state().is_playing(),
+                playing: restored.is_none() && player.state().is_playing(),
                 centered_hint: false,
                 scroll_two_line: projection.scroll_two_line,
             }
@@ -1923,6 +1951,133 @@ mod tests {
             state: LyricState::Ready(lyric_arc("歌词")),
         });
         assert_eq!(osd_mode(&player), OsdMode::Lyrics);
+    }
+
+    fn restored_idle_with_lyric(state: LyricState) -> PlayerSnapshot {
+        let mut player = PlayerSnapshot::new();
+        player.apply(PlayerControllerEvent::CurrentSongChanged { song_id: Some(1) });
+        player.apply(PlayerControllerEvent::RestoredProgressChanged {
+            position: Some(Duration::from_secs(42)),
+        });
+        player.apply(PlayerControllerEvent::LyricChanged { state });
+        player
+    }
+
+    #[test]
+    fn restored_playback_shows_lyric_modes_while_idle_or_loading() {
+        for state in [PlaybackState::Idle, PlaybackState::Loading] {
+            let mut player = restored_idle_with_lyric(LyricState::Loading);
+            player.apply(PlayerControllerEvent::StateChanged {
+                state: state.clone(),
+            });
+            assert_eq!(osd_mode(&player), OsdMode::LyricsLoading);
+
+            player.apply(PlayerControllerEvent::LyricChanged {
+                state: LyricState::Ready(lyric_arc("歌词")),
+            });
+            assert_eq!(osd_mode(&player), OsdMode::Lyrics);
+
+            player.apply(PlayerControllerEvent::LyricChanged {
+                state: LyricState::Empty,
+            });
+            assert_eq!(osd_mode(&player), OsdMode::NoLyrics);
+
+            player.apply(PlayerControllerEvent::LyricChanged {
+                state: LyricState::Failed("lyric".to_string()),
+            });
+            assert_eq!(osd_mode(&player), OsdMode::NoLyrics);
+
+            player.apply(PlayerControllerEvent::LyricChanged {
+                state: LyricState::Ready(Arc::new(Lyric::default())),
+            });
+            assert_eq!(osd_mode(&player), OsdMode::NoLyrics);
+        }
+    }
+
+    #[test]
+    fn restored_playback_still_reports_failure_as_error() {
+        let mut player = restored_idle_with_lyric(LyricState::Ready(lyric_arc("歌词")));
+        player.apply(PlayerControllerEvent::StateChanged {
+            state: PlaybackState::Failed("boom".to_string()),
+        });
+        assert_eq!(osd_mode(&player), OsdMode::Error);
+    }
+
+    #[test]
+    fn invalid_restored_state_keeps_existing_osd_placeholders() {
+        let mut player = PlayerSnapshot::new();
+        player.apply(PlayerControllerEvent::CurrentSongChanged { song_id: Some(1) });
+        player.apply(PlayerControllerEvent::StateChanged {
+            state: PlaybackState::Idle,
+        });
+        assert_eq!(osd_mode(&player), OsdMode::Idle);
+
+        player.apply(PlayerControllerEvent::StateChanged {
+            state: PlaybackState::Loading,
+        });
+        player.apply(PlayerControllerEvent::LyricChanged {
+            state: LyricState::Ready(lyric_arc("歌词")),
+        });
+        assert_eq!(osd_mode(&player), OsdMode::Loading);
+
+        // 恢复显示出现后再清除：Idle 回到占位，Loading 恢复加载占位。
+        player.apply(PlayerControllerEvent::StateChanged {
+            state: PlaybackState::Idle,
+        });
+        player.apply(PlayerControllerEvent::RestoredProgressChanged {
+            position: Some(Duration::from_secs(10)),
+        });
+        assert_eq!(osd_mode(&player), OsdMode::Lyrics);
+        player.apply(PlayerControllerEvent::RestoredProgressChanged { position: None });
+        assert_eq!(osd_mode(&player), OsdMode::Idle);
+
+        player.apply(PlayerControllerEvent::StateChanged {
+            state: PlaybackState::Loading,
+        });
+        assert_eq!(osd_mode(&player), OsdMode::Loading);
+    }
+
+    #[test]
+    fn osd_frame_projects_restored_position_and_pauses_animation() {
+        let mut shared = SharedState::new();
+        shared
+            .apply_playback_event(&PlayerControllerEvent::CurrentSongChanged { song_id: Some(1) });
+        shared.apply_playback_event(&PlayerControllerEvent::StateChanged {
+            state: PlaybackState::Idle,
+        });
+        shared.apply_playback_event(&PlayerControllerEvent::RestoredProgressChanged {
+            position: Some(Duration::from_secs(12)),
+        });
+        let lyric = Lyric::new(vec![
+            LyricLine::new(Duration::ZERO, "first"),
+            LyricLine::new(Duration::from_secs(10), "second"),
+            LyricLine::new(Duration::from_secs(20), "third"),
+        ]);
+        shared.apply_playback_event(&PlayerControllerEvent::LyricChanged {
+            state: LyricState::Ready(Arc::new(lyric)),
+        });
+        assert_eq!(
+            shared.player().restored_progress(),
+            Some(Duration::from_secs(12))
+        );
+
+        // 加载期间引擎可能上报 0 进度，不得覆盖恢复位置。
+        let mut progress = ProgressState::new();
+        progress.apply(&PlayerControllerEvent::PositionChanged {
+            position: Duration::ZERO,
+        });
+        let frame = osd_frame(&shared, &progress);
+        assert!(!frame.playing);
+        assert!(!frame.centered_hint);
+        let active = frame.active_line();
+        assert_eq!(format!("{}{}", active.current, active.pending), "second");
+
+        // scrub 拖动预览仍优先于恢复位置。
+        shared.set_scrub_preview(Some((0.9, Duration::from_secs(22))));
+        let frame = osd_frame(&shared, &progress);
+        assert!(!frame.playing);
+        let active = frame.active_line();
+        assert_eq!(format!("{}{}", active.current, active.pending), "third");
     }
 
     #[test]

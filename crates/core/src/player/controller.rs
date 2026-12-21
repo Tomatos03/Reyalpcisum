@@ -133,6 +133,9 @@ pub enum PlayerControllerEvent {
     PositionChanged { position: Duration },
     /// 当前歌曲总时长。
     DurationChanged { duration: Duration },
+    /// 启动恢复出的「上次关闭前正在播放」状态；仅当恢复点仍对当前歌曲有效时为
+    /// `Some(position)`，清除后为 `None`。仅用于 service 侧桌面歌词。
+    RestoredProgressChanged { position: Option<Duration> },
     /// 当前歌曲展示信息。
     TrackInfoChanged { track: Option<TrackInfo> },
     /// 当前播放地址是否为试听片段。
@@ -243,6 +246,8 @@ struct ResumePoint {
     position: Duration,
     /// 保存时的歌曲总时长；用于启动时先把进度条和总时长展示出来。
     duration: Duration,
+    /// 关闭前是否处于播放态；用于桌面歌词恢复显示与进度落盘。
+    playing: bool,
 }
 
 /// 播放控制器。持有队列、服务层、播放引擎与事件通道。
@@ -397,6 +402,7 @@ impl<E: PlayerEngine> PlayerController<E> {
         snapshot: QueueSnapshot,
         position: Duration,
         duration: Duration,
+        playing: bool,
     ) {
         self.queue = PlaybackQueue::restore(snapshot);
         self.load_generation = self.load_generation.wrapping_add(1);
@@ -410,14 +416,17 @@ impl<E: PlayerEngine> PlayerController<E> {
         self.last_position = None;
         self.last_duration = None;
         self.pending_seek = None;
+        // 位置为 0 但上次正在播放时也必须保留恢复点，才能表达「恢复显示」；
+        // 应用恢复点时位置为 0 不会向引擎发出无意义的 seek。
         self.resume = self
             .queue
             .current()
-            .filter(|_| !position.is_zero())
+            .filter(|_| !position.is_zero() || playing)
             .map(|song_id| ResumePoint {
                 song_id,
                 position,
                 duration,
+                playing,
             });
 
         let Some(song_id) = self.queue.current() else {
@@ -462,6 +471,15 @@ impl<E: PlayerEngine> PlayerController<E> {
             })
             .or_else(|| self.player.duration())
             .unwrap_or_default()
+    }
+
+    /// 上次关闭前正在播放时，返回桌面歌词应恢复展示的播放位置。
+    ///
+    /// 仅对恢复出的当前歌曲有效；显式播放/切歌/停止、Seek、失败收敛或恢复点
+    /// 被应用后都会随之清除。
+    pub fn restored_progress(&self) -> Option<Duration> {
+        let resume = self.resume.as_ref()?;
+        (resume.playing && self.queue.current() == Some(resume.song_id)).then_some(resume.position)
     }
 
     /// 后台加载结果到达时触发；播放循环用它替代 `poll_load` 的定时轮询。
@@ -2046,6 +2064,7 @@ mod tests {
             },
             Duration::ZERO,
             Duration::ZERO,
+            false,
         );
 
         assert_eq!(controller.queue().song_ids(), &[1u64, 2, 3]);
@@ -2064,6 +2083,248 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restore_queue_keeps_playing_display_state_and_zero_position() {
+        let (mut controller, _events, _player_events_tx) = test_controller_with_player_events();
+        let snapshot = || QueueSnapshot {
+            song_ids: vec![1, 2],
+            play_order: vec![1, 2],
+            current_song: Some(2),
+            repeat: RepeatMode::All,
+            shuffle: false,
+        };
+
+        // 关闭前在播放：位置为 0 也要保留恢复显示状态。
+        controller.restore_queue(snapshot(), Duration::ZERO, Duration::from_secs(215), true);
+        assert_eq!(controller.state(), &PlaybackState::Idle);
+        assert_eq!(controller.restored_progress(), Some(Duration::ZERO));
+
+        // 关闭前已暂停：保留位置但不进入恢复显示。
+        controller.restore_queue(
+            snapshot(),
+            Duration::from_secs(42),
+            Duration::from_secs(215),
+            false,
+        );
+        assert_eq!(controller.restored_progress(), None);
+        assert_eq!(controller.playback_position(), Duration::from_secs(42));
+
+        // 关闭前在播放且位置非零。
+        controller.restore_queue(
+            snapshot(),
+            Duration::from_secs(42),
+            Duration::from_secs(215),
+            true,
+        );
+        assert_eq!(
+            controller.restored_progress(),
+            Some(Duration::from_secs(42))
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_queue_playing_state_survives_resume_loading_until_applied() {
+        let (mut controller, _events, player_events_tx) = test_controller_with_player_events();
+        controller.restore_queue(
+            QueueSnapshot {
+                song_ids: vec![1, 2],
+                play_order: vec![1, 2],
+                current_song: Some(2),
+                repeat: RepeatMode::All,
+                shuffle: false,
+            },
+            Duration::from_secs(42),
+            Duration::from_secs(215),
+            true,
+        );
+        assert_eq!(
+            controller.restored_progress(),
+            Some(Duration::from_secs(42))
+        );
+
+        controller
+            .handle(PlayerControllerCommand::Resume)
+            .await
+            .unwrap();
+        assert_eq!(controller.state(), &PlaybackState::Loading);
+        assert_eq!(
+            controller.restored_progress(),
+            Some(Duration::from_secs(42)),
+            "Loading 期间必须保留恢复显示，避免桌面歌词闪回"
+        );
+
+        let generation = controller.load_generation;
+        controller
+            .load_tx
+            .send(LoadProgress::Url {
+                generation,
+                result: Ok(source("https://example.test/song.mp3", false)),
+            })
+            .unwrap();
+        controller.poll_load().unwrap();
+        assert_eq!(
+            controller.restored_progress(),
+            Some(Duration::from_secs(42))
+        );
+
+        player_events_tx
+            .send(PlayerEvent::StateChanged {
+                state: PlaybackState::Playing,
+            })
+            .unwrap();
+        controller.poll_events().await.unwrap();
+
+        assert_eq!(controller.restored_progress(), None);
+        assert!(commands(&controller).iter().any(|command| matches!(
+            command,
+            PlayerCommand::Seek { position } if *position == Duration::from_secs(42)
+        )));
+    }
+
+    #[tokio::test]
+    async fn toggle_play_pause_from_restored_idle_retains_display_during_loading() {
+        let (mut controller, _events, _player_events_tx) = test_controller_with_player_events();
+        controller.restore_queue(
+            QueueSnapshot {
+                song_ids: vec![1, 2],
+                play_order: vec![1, 2],
+                current_song: Some(2),
+                repeat: RepeatMode::All,
+                shuffle: false,
+            },
+            Duration::from_secs(42),
+            Duration::from_secs(215),
+            true,
+        );
+
+        controller
+            .handle(PlayerControllerCommand::TogglePlayPause)
+            .await
+            .unwrap();
+        assert_eq!(controller.state(), &PlaybackState::Loading);
+        assert_eq!(
+            controller.restored_progress(),
+            Some(Duration::from_secs(42))
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_position_restored_playing_state_does_not_seek_when_applied() {
+        let (mut controller, _events, player_events_tx) = test_controller_with_player_events();
+        controller.restore_queue(
+            QueueSnapshot {
+                song_ids: vec![1, 2],
+                play_order: vec![1, 2],
+                current_song: Some(2),
+                repeat: RepeatMode::All,
+                shuffle: false,
+            },
+            Duration::ZERO,
+            Duration::from_secs(215),
+            true,
+        );
+        assert_eq!(controller.restored_progress(), Some(Duration::ZERO));
+
+        controller
+            .handle(PlayerControllerCommand::Resume)
+            .await
+            .unwrap();
+        let generation = controller.load_generation;
+        controller
+            .load_tx
+            .send(LoadProgress::Url {
+                generation,
+                result: Ok(source("https://example.test/song.mp3", false)),
+            })
+            .unwrap();
+        controller.poll_load().unwrap();
+        player_events_tx
+            .send(PlayerEvent::StateChanged {
+                state: PlaybackState::Playing,
+            })
+            .unwrap();
+        controller.poll_events().await.unwrap();
+
+        assert_eq!(controller.state(), &PlaybackState::Playing);
+        assert_eq!(controller.restored_progress(), None);
+        assert!(!commands(&controller)
+            .iter()
+            .any(|command| matches!(command, PlayerCommand::Seek { .. })));
+    }
+
+    #[tokio::test]
+    async fn explicit_commands_seek_and_failure_clear_restored_playback_state() {
+        let snapshot = || QueueSnapshot {
+            song_ids: vec![1, 2],
+            play_order: vec![1, 2],
+            current_song: Some(1),
+            repeat: RepeatMode::All,
+            shuffle: false,
+        };
+
+        for command in [
+            PlayerControllerCommand::Stop,
+            PlayerControllerCommand::Next,
+            PlayerControllerCommand::Seek {
+                position: Duration::from_secs(90),
+            },
+        ] {
+            let (mut controller, _events, _player_events_tx) = test_controller_with_player_events();
+            controller.restore_queue(
+                snapshot(),
+                Duration::from_secs(42),
+                Duration::from_secs(215),
+                true,
+            );
+            assert!(
+                controller.restored_progress().is_some(),
+                "恢复显示应初始有效"
+            );
+            controller.handle(command.clone()).await.unwrap();
+            assert_eq!(
+                controller.restored_progress(),
+                None,
+                "{command:?} 必须清除恢复显示"
+            );
+        }
+
+        // 失败收敛同样清除恢复显示。
+        let engine = MockEngine {
+            fail_load: true,
+            ..MockEngine::default()
+        };
+        let (mut controller, _events, _player_events_tx) =
+            controller_with_engine_and_queue(engine, vec![2], RepeatMode::None);
+        controller.restore_queue(
+            QueueSnapshot {
+                song_ids: vec![2],
+                play_order: vec![2],
+                current_song: Some(2),
+                repeat: RepeatMode::None,
+                shuffle: false,
+            },
+            Duration::from_secs(42),
+            Duration::from_secs(215),
+            true,
+        );
+        controller
+            .handle(PlayerControllerCommand::Resume)
+            .await
+            .unwrap();
+        let generation = controller.load_generation;
+        controller
+            .load_tx
+            .send(LoadProgress::Url {
+                generation,
+                result: Ok(source("https://example.test/fail.mp3", false)),
+            })
+            .unwrap();
+        controller.poll_load().unwrap();
+
+        assert!(matches!(controller.state(), PlaybackState::Failed(_)));
+        assert_eq!(controller.restored_progress(), None);
+    }
+
+    #[tokio::test]
     async fn restored_position_is_seeked_once_the_song_loads() {
         let (mut controller, _events, player_events_tx) = test_controller_with_player_events();
         controller.restore_queue(
@@ -2076,6 +2337,7 @@ mod tests {
             },
             Duration::from_secs(42),
             Duration::from_secs(215),
+            false,
         );
 
         assert_eq!(controller.playback_position(), Duration::from_secs(42));
@@ -2138,6 +2400,7 @@ mod tests {
             },
             Duration::from_secs(42),
             Duration::ZERO,
+            false,
         );
         assert_eq!(controller.playback_duration(), Duration::ZERO);
 
@@ -2174,6 +2437,7 @@ mod tests {
             },
             Duration::from_secs(42),
             Duration::from_secs(215),
+            false,
         );
 
         controller
@@ -2228,6 +2492,7 @@ mod tests {
             },
             Duration::from_secs(42),
             Duration::from_secs(215),
+            false,
         );
 
         controller
@@ -2263,6 +2528,7 @@ mod tests {
             },
             Duration::from_secs(42),
             Duration::from_secs(215),
+            false,
         );
         let _ = drain_events(&events);
 
@@ -2357,6 +2623,7 @@ mod tests {
             },
             Duration::from_secs(42),
             Duration::from_secs(215),
+            false,
         );
         let _ = drain_events(&events);
 
@@ -2490,6 +2757,7 @@ mod tests {
             },
             Duration::from_secs(42),
             Duration::from_secs(215),
+            false,
         );
         let _ = drain_events(&events);
 
@@ -4253,6 +4521,7 @@ mod tests {
             },
             Duration::from_secs(10),
             Duration::from_secs(200),
+            false,
         );
         for _ in 0..100 {
             if observer

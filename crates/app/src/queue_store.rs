@@ -23,6 +23,8 @@ pub(super) struct StoredQueue {
     pub snapshot: QueueSnapshot,
     pub position: Duration,
     pub duration: Duration,
+    /// 关闭前是否处于播放态；读取自 progress 文件，缺失时为 `false`。
+    pub playing: bool,
 }
 
 /// 单独落盘的播放进度。
@@ -34,6 +36,8 @@ pub(super) struct StoredProgress {
     pub song_id: Option<u64>,
     pub position: Duration,
     pub duration: Duration,
+    /// 关闭前是否处于播放态。
+    pub playing: bool,
 }
 
 /// 启动时读取到的完整状态。
@@ -108,9 +112,10 @@ fn load_pair(queue_path: &Path, progress_path: Option<&Path>) -> Option<(StoredQ
         if let Ok(progress_text) = fs::read_to_string(progress_path) {
             if let Some(progress) = parse_progress(&progress_text) {
                 // 两个文件异步落盘，切歌后可能出现「新队列 + 旧进度」的中间态。
-                if progress.song_id == stored.snapshot.current_song {
+                if progress.song_id.is_some() && progress.song_id == stored.snapshot.current_song {
                     stored.position = progress.position;
                     stored.duration = progress.duration;
+                    stored.playing = progress.playing;
                     progress_from_file = true;
                 }
             }
@@ -170,6 +175,7 @@ fn parse_queue(text: &str) -> Option<StoredQueue> {
         },
         position,
         duration,
+        playing: false,
     })
 }
 
@@ -178,6 +184,7 @@ fn parse_progress(text: &str) -> Option<StoredProgress> {
     let mut song_id = None;
     let mut position = Duration::ZERO;
     let mut duration = Duration::ZERO;
+    let mut playing = false;
 
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
@@ -189,6 +196,7 @@ fn parse_progress(text: &str) -> Option<StoredProgress> {
             "song" => song_id = value.parse::<u64>().ok(),
             "position" => position = Duration::from_millis(value.parse().unwrap_or(0)),
             "duration" => duration = Duration::from_millis(value.parse().unwrap_or(0)),
+            "playing" => playing = value == "1",
             _ => {}
         }
     }
@@ -197,6 +205,7 @@ fn parse_progress(text: &str) -> Option<StoredProgress> {
         song_id,
         position,
         duration,
+        playing,
     })
 }
 
@@ -233,6 +242,7 @@ fn save_progress_to(path: &Path, progress: &StoredProgress) {
             format!("song={song_id}"),
             format!("position={position}"),
             format!("duration={duration}"),
+            format!("playing={}", u8::from(progress.playing)),
         ],
     );
 }
@@ -321,6 +331,7 @@ mod tests {
             },
             position: Duration::from_millis(95_500),
             duration: Duration::from_millis(215_000),
+            playing: true,
         }
     }
 
@@ -329,6 +340,7 @@ mod tests {
             song_id: state.snapshot.current_song,
             position: state.position,
             duration: state.duration,
+            playing: state.playing,
         }
     }
 
@@ -406,11 +418,19 @@ mod tests {
         let queue_path = temp_path("mismatch-queue");
         let progress_path = temp_path("mismatch-progress");
         fs::write(&queue_path, "version=1\ncurrent=7\nsongs=7\nposition=1\n").unwrap();
-        fs::write(&progress_path, "version=1\nsong=8\nposition=4200\n").unwrap();
+        fs::write(
+            &progress_path,
+            "version=1\nsong=8\nposition=4200\nplaying=1\n",
+        )
+        .unwrap();
         let loaded = load_from(&queue_path, Some(&progress_path)).expect("queue should load");
         let _ = fs::remove_file(&queue_path);
         let _ = fs::remove_file(&progress_path);
         assert_eq!(loaded.position, Duration::from_millis(1));
+        assert!(
+            !loaded.playing,
+            "song mismatch must drop persisted playing state"
+        );
     }
 
     #[test]
@@ -473,9 +493,53 @@ mod tests {
             song_id: None,
             position: Duration::ZERO,
             duration: Duration::ZERO,
+            playing: false,
         };
         save_progress_to(&path, &idle);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn playing_flag_round_trips_through_progress_file() {
+        for playing in [true, false] {
+            let path = temp_path(&format!("playing-round-trip-{playing}"));
+            let progress = StoredProgress {
+                song_id: Some(7),
+                position: Duration::from_millis(4200),
+                duration: Duration::from_millis(9000),
+                playing,
+            };
+            save_progress_to(&path, &progress);
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(text.contains(&format!("playing={}", u8::from(playing))));
+            assert_eq!(parse_progress(&text), Some(progress));
+            let _ = fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn missing_playing_field_defaults_to_not_playing() {
+        let progress = parse_progress("version=1\nsong=7\nposition=4200\nduration=9000\n").unwrap();
+        assert_eq!(progress.song_id, Some(7));
+        assert_eq!(progress.position, Duration::from_millis(4200));
+        assert!(!progress.playing);
+    }
+
+    #[test]
+    fn matching_progress_file_applies_playing_state() {
+        let queue_path = temp_path("playing-queue");
+        let progress_path = temp_path("playing-progress");
+        fs::write(&queue_path, "version=1\ncurrent=7\nsongs=7\n").unwrap();
+        fs::write(
+            &progress_path,
+            "version=1\nsong=7\nposition=4200\nplaying=1\n",
+        )
+        .unwrap();
+        let loaded = load_from(&queue_path, Some(&progress_path)).expect("queue should load");
+        let _ = fs::remove_file(&queue_path);
+        let _ = fs::remove_file(&progress_path);
+        assert_eq!(loaded.position, Duration::from_millis(4200));
+        assert!(loaded.playing);
     }
 
     #[test]

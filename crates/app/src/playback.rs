@@ -138,6 +138,8 @@ struct PlaybackRuntime {
     /// 最近一次提交落盘的队列与进度；用于跳过无变化的写入。
     saved_queue: QueueSnapshot,
     saved_progress: queue_store::StoredProgress,
+    /// 最近一次发布到共享快照的恢复显示位置；仅变化时发布事件。
+    published_restored_progress: Option<Duration>,
     /// 启动时没有独立的进度文件（升级迁移或首次运行）：第一次 settle 补写一次。
     progress_needs_write: bool,
     /// 播放中进度落盘的限流时间点，避免每个进度 tick 都写文件。
@@ -205,6 +207,7 @@ pub(super) async fn run(
                 loaded.queue.snapshot,
                 loaded.queue.position,
                 loaded.queue.duration,
+                loaded.queue.playing,
             );
         })
         .await;
@@ -248,6 +251,7 @@ pub(super) async fn run(
         mpris_volume_at: None,
         saved_queue: controller.queue().snapshot(),
         saved_progress: stored_progress(&controller),
+        published_restored_progress: None,
         progress_needs_write: !progress_from_file,
         last_progress_save: Instant::now(),
         queue_dirty: false,
@@ -575,6 +579,8 @@ impl PlaybackRuntime {
         if let Some(bridge) = mpris {
             self.flush_mpris_volume(bridge).await;
         }
+        // 恢复显示状态必须在桌面歌词同步前写入共享快照。
+        self.sync_restored_progress(controller, cx);
         sync_osd(&self.shared, &self.progress, &self.osd_epoch, osd_sync, cx);
         self.persist_queue(controller);
         self.persist_progress(controller);
@@ -582,7 +588,7 @@ impl PlaybackRuntime {
     }
 
     async fn publish_snapshot(
-        &self,
+        &mut self,
         controller: &PlayerController,
         mpris: Option<&MprisBridge>,
         cx: &mut AsyncApp,
@@ -690,6 +696,29 @@ impl PlaybackRuntime {
             },
             cx,
         );
+        self.publish_restored_progress(controller.restored_progress(), cx);
+    }
+
+    /// 只在控制器恢复显示状态变化时发布事件，避免每个 tick 重复投影。
+    fn sync_restored_progress(&mut self, controller: &PlayerController, cx: &mut AsyncApp) {
+        let position = controller.restored_progress();
+        if position == self.published_restored_progress {
+            return;
+        }
+        self.publish_restored_progress(position, cx);
+    }
+
+    fn publish_restored_progress(&mut self, position: Option<Duration>, cx: &mut AsyncApp) {
+        self.published_restored_progress = position;
+        publish(
+            &self.shared,
+            &self.progress,
+            &self.volume,
+            &self.view,
+            &self.tray,
+            PlayerControllerEvent::RestoredProgressChanged { position },
+            cx,
+        );
     }
 
     async fn drain_events(
@@ -766,15 +795,19 @@ impl PlaybackRuntime {
         self.saved_queue = snapshot;
     }
 
-    /// 记录播放进度：播放中每 5 秒写一次，暂停 / 结束 / 停止时立即写。
+    /// 记录播放进度：播放中每 5 秒写一次，播放态变化、
+    /// 暂停 / 结束 / 停止 / 失败时立即写。
     fn persist_progress(&mut self, controller: &PlayerController) {
-        if controller.state().is_playing()
-            && self.last_progress_save.elapsed() < QUEUE_PROGRESS_INTERVAL
-            && !self.progress_needs_write
-        {
+        let progress = stored_progress(controller);
+        let playing_changed = progress.playing != self.saved_progress.playing;
+        if !progress_write_allowed(
+            controller.state().is_playing(),
+            playing_changed,
+            self.last_progress_save.elapsed(),
+            self.progress_needs_write,
+        ) {
             return;
         }
-        let progress = stored_progress(controller);
         if progress == self.saved_progress && !self.progress_needs_write {
             return;
         }
@@ -978,11 +1011,45 @@ fn heartbeat_failure_kind(error: &ServiceError) -> HeartbeatFailureKind {
 
 /// 当前需要落盘的播放进度；与队列文件分开写入。
 fn stored_progress(controller: &PlayerController) -> queue_store::StoredProgress {
+    stored_progress_for(
+        controller.current_song(),
+        controller.playback_position(),
+        controller.playback_duration(),
+        controller.state().is_playing(),
+        controller.restored_progress(),
+    )
+}
+
+fn stored_progress_for(
+    song_id: Option<u64>,
+    position: Duration,
+    duration: Duration,
+    state_playing: bool,
+    restored_progress: Option<Duration>,
+) -> queue_store::StoredProgress {
     queue_store::StoredProgress {
-        song_id: controller.current_song(),
-        position: controller.playback_position(),
-        duration: controller.playback_duration(),
+        song_id,
+        position,
+        duration,
+        playing: stored_playing(state_playing, restored_progress),
     }
+}
+
+/// 落盘的「是否正在播放」：恢复出的上次播放态也视为播放意图，
+/// 避免启动后第一次 settle 就把 progress 文件里的 playing 抹成 false。
+fn stored_playing(state_playing: bool, restored_progress: Option<Duration>) -> bool {
+    state_playing || restored_progress.is_some()
+}
+
+/// 播放中进度落盘是否允许：播放态变化（尤其进入 Playing）与首次补写
+/// 不受 5 秒节流限制；非播放态（暂停 / 停止 / 结束 / 失败）立即写。
+fn progress_write_allowed(
+    state_playing: bool,
+    playing_changed: bool,
+    since_last_save: Duration,
+    needs_write: bool,
+) -> bool {
+    !state_playing || playing_changed || needs_write || since_last_save >= QUEUE_PROGRESS_INTERVAL
 }
 
 /// 只有会改变持久化队列状态的事件才需要触发落盘。
@@ -1270,11 +1337,13 @@ fn sync_osd(
         let shared = shared.read(cx);
         let progress = progress.read(cx);
         let player = shared.player();
+        let restored = player.restored_progress();
         (
-            player.state().is_playing(),
+            // 恢复显示期间固定为暂停/静止样式，也不被加载中引擎上报的 0 进度覆盖。
+            player.state().is_playing() && restored.is_none(),
             osd_mode(player),
             player.lyric_arc(),
-            progress.position(),
+            restored.unwrap_or_else(|| progress.position()),
             shared.scrub_preview().map(|(_, target)| target),
         )
     });
@@ -1762,6 +1831,62 @@ mod tests {
             assert!(is_progress_event(event));
             assert!(!view_refresh_needed(event, true, true));
         }
+    }
+
+    #[test]
+    fn playing_state_write_is_not_delayed_by_the_playing_throttle() {
+        // 进入 Playing 的首次落盘不能被 5 秒节流挡住。
+        assert!(progress_write_allowed(true, true, Duration::ZERO, false));
+        // 播放中进度未变仍受最多 5 秒节流。
+        assert!(!progress_write_allowed(
+            true,
+            false,
+            QUEUE_PROGRESS_INTERVAL - Duration::from_millis(1),
+            false
+        ));
+        assert!(progress_write_allowed(
+            true,
+            false,
+            QUEUE_PROGRESS_INTERVAL,
+            false
+        ));
+        // 暂停 / 停止 / 结束 / 失败等非播放态立即写。
+        assert!(progress_write_allowed(false, false, Duration::ZERO, false));
+        // 首次补写也不受节流。
+        assert!(progress_write_allowed(true, false, Duration::ZERO, true));
+    }
+
+    #[test]
+    fn stored_progress_keeps_restored_and_playing_flags() {
+        let restored = stored_progress_for(
+            Some(7),
+            Duration::from_secs(42),
+            Duration::from_secs(215),
+            false,
+            Some(Duration::from_secs(42)),
+        );
+        assert!(restored.playing);
+        assert_eq!(restored.position, Duration::from_secs(42));
+
+        let playing = stored_progress_for(
+            Some(7),
+            Duration::from_secs(43),
+            Duration::from_secs(215),
+            true,
+            None,
+        );
+        assert!(playing.playing);
+
+        let paused = stored_progress_for(
+            Some(7),
+            Duration::from_secs(43),
+            Duration::from_secs(215),
+            false,
+            None,
+        );
+        assert!(!paused.playing);
+        assert!(!stored_playing(false, None));
+        assert!(stored_playing(false, Some(Duration::ZERO)));
     }
 
     #[test]
