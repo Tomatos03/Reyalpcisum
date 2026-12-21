@@ -37,9 +37,9 @@ const BACKDROP_HEIGHT: u32 = 330;
 /// MV 卡片封面：16:9，最大约 330px；600×338 兼顾清晰度与解码内存。
 const MV_COVER_WIDTH: u32 = 600;
 const MV_COVER_HEIGHT: u32 = 338;
-/// MV 播放层加载前的大封面：1280×720，作为视频帧出现前的过渡底图控制内存。
-const MV_HERO_WIDTH: u32 = 1280;
-const MV_HERO_HEIGHT: u32 = 720;
+/// MV 播放层加载前的大封面：960×540（16:9），作为视频帧出现前的过渡底图控制内存。
+const MV_HERO_WIDTH: u32 = 960;
+const MV_HERO_HEIGHT: u32 = 540;
 
 /// 网格卡片每帧重绘，缩略图 URL 只按原图缓存一次，避免逐帧拼接字符串。
 const CARD_URL_CACHE_LIMIT: usize = 512;
@@ -124,7 +124,7 @@ pub(crate) fn mv_cover(url: impl AsRef<str>) -> String {
     thumbnail_size(url, MV_COVER_WIDTH, MV_COVER_HEIGHT)
 }
 
-/// MV 播放层加载前的大封面：16:9，约 1280×720。
+/// MV 播放层加载前的大封面：16:9，约 960×540。
 pub(crate) fn mv_hero(url: impl AsRef<str>) -> String {
     thumbnail_size(url, MV_HERO_WIDTH, MV_HERO_HEIGHT)
 }
@@ -232,7 +232,7 @@ mod tests {
         assert_eq!(hero(COVER), format!("{COVER}?param=640y640"));
         assert_eq!(backdrop(COVER), format!("{COVER}?param=1200y330"));
         assert_eq!(mv_cover(COVER), format!("{COVER}?param=600y338"));
-        assert_eq!(mv_hero(COVER), format!("{COVER}?param=1280y720"));
+        assert_eq!(mv_hero(COVER), format!("{COVER}?param=960y540"));
     }
 
     #[test]

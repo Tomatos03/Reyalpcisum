@@ -58,7 +58,7 @@ IPC 协议版本为 7，单帧上限 8 MiB。socket 目录权限 `0700`、socket
 
 - 仅在打开 MV 时创建，只承载视频管线；音乐播放仍在 service 的音频管线中。
 - 视频分支为 `videoconvert ! videoscale ! capsfilter(BGRA, ≤1920×1080) ! appsink`。
-- 主进程创建 3 个 1080p 共享内存槽位；helper 在没有空闲槽位时丢帧，UI 最多同时持有 current + retiring 两张 `RenderImage`。
+- 主进程创建 2 个 1080p 共享内存槽位；helper 在没有空闲槽位时丢帧，UI 最多同时持有 current + retiring 两张 `RenderImage`。
 - 关闭覆盖层或主窗口时直接终止 helper，GStreamer 插件、解码缓冲与驱动分配由内核一次性回收。视频插件一旦加载就不会在当前进程内卸载，这是必须拆分进程的原因。
 
 ## 线程配置

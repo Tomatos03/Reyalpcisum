@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 /// 协议版本；UI 进程与 helper 必须一致。
 pub(crate) const PROTOCOL_VERSION: u32 = 1;
-/// 共享内存帧槽位数量。3 个槽位允许 helper 在 UI 进程拷贝当前帧时继续写下一帧。
-pub(crate) const SLOT_COUNT: usize = 3;
+/// 共享内存帧槽位数量。2 个槽位支持 UI 进程拷贝当前帧时 helper 写入另一个空闲槽位，无空闲槽位时丢帧。
+pub(crate) const SLOT_COUNT: usize = 2;
 /// 单个槽位的字节数：按 1080p BGRA 预留，清晰度切换不需要重新映射。
 pub(crate) const MAX_FRAME_BYTES: usize = MV_MAX_WIDTH as usize * MV_MAX_HEIGHT as usize * 4;
 
@@ -161,7 +161,7 @@ mod tests {
             autoplay: true,
         });
         roundtrip_command(MvHelperCommand::Stop);
-        roundtrip_command(MvHelperCommand::Ack { slot: 2 });
+        roundtrip_command(MvHelperCommand::Ack { slot: 1 });
         roundtrip_command(MvHelperCommand::Shutdown);
     }
 
