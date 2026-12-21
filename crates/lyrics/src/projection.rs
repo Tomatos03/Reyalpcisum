@@ -85,6 +85,14 @@ fn project_with_mode(
     mode: u8,
     two_line_style: u8,
 ) -> Projection {
+    let Some(first_line) = lines.first() else {
+        return Projection::default();
+    };
+    // 前奏阶段：位置早于第一句时间时，把第一句作为当前行展示，进度固定为 0。
+    if position < first_line.time {
+        return prelude_projection(lines, mode, two_line_style);
+    }
+
     let Some(fallback_active) = lines.iter().rposition(|line| line.time <= position) else {
         return Projection::default();
     };
@@ -137,6 +145,55 @@ fn project_with_mode(
             active_slot: OsdSlot::Second,
             scroll_two_line: None,
         }
+    }
+}
+
+/// 前奏阶段的投影：活跃行固定为第 0 行，且所有槽位进度均为 0。
+///
+/// 不能直接复用 `project_line`：带逐字时间的首句可能存在早于行时间戳的字符
+/// 起点，按绝对位置计算会提前点亮。
+fn prelude_projection(lines: &[TimelineLine], mode: u8, two_line_style: u8) -> Projection {
+    let first = prelude_line(&lines[0]);
+
+    if mode == 1 {
+        return Projection {
+            first,
+            second: None,
+            active_slot: OsdSlot::First,
+            scroll_two_line: None,
+        };
+    }
+
+    if mode == 0 && two_line_style == crate::config::TWO_LINE_STYLE_SCROLL {
+        let view = ScrollTwoLineView {
+            active: first.clone(),
+            next: lines.get(1).map(|line| line.text.clone()),
+            active_index: 0,
+            active_time: lines[0].time,
+        };
+        return Projection {
+            first,
+            second: None,
+            active_slot: OsdSlot::First,
+            scroll_two_line: Some(view),
+        };
+    }
+
+    // 交错双行：活跃下标为 0（偶数），左上为第一句，右下为第二句。
+    Projection {
+        first,
+        second: lines.get(1).map(prelude_line),
+        active_slot: OsdSlot::First,
+        scroll_two_line: None,
+    }
+}
+
+/// 前奏阶段的一行：整行文本保持待唱，进度恒为 0。
+fn prelude_line(line: &TimelineLine) -> OsdLine {
+    OsdLine {
+        current: String::new(),
+        pending: line.text.clone(),
+        partial: 0.0,
     }
 }
 
@@ -968,5 +1025,145 @@ mod tests {
             ],
             "应恰好按 0→1→2→3 依次切换且槽位交替"
         );
+    }
+
+    /// 第一句在 2s 开始的前奏时间轴。
+    fn prelude_timeline() -> Vec<TimelineLine> {
+        vec![
+            TimelineLine {
+                time: Duration::from_secs(2),
+                text: "第一句".to_string(),
+                chars: Vec::new(),
+            },
+            TimelineLine {
+                time: Duration::from_secs(4),
+                text: "第二句".to_string(),
+                chars: Vec::new(),
+            },
+        ]
+    }
+
+    fn assert_zero_progress(line: &OsdLine, text: &str) {
+        assert_eq!(line.current, "", "{line:?}");
+        assert_eq!(line.pending, text, "{line:?}");
+        assert_eq!(line.partial, 0.0, "{line:?}");
+    }
+
+    #[test]
+    fn prelude_shows_first_line_at_zero_progress_for_every_mode() {
+        let lines = prelude_timeline();
+
+        let single = project_with_mode(&lines, Duration::ZERO, 1, 0);
+        assert_eq!(single.active_slot, OsdSlot::First);
+        assert!(single.second.is_none());
+        assert!(single.scroll_two_line.is_none());
+        assert_zero_progress(&single.first, "第一句");
+        assert!(!single.is_empty(), "前奏不得被判为空投影");
+
+        let alternate = project_with_mode(&lines, Duration::ZERO, 0, 0);
+        assert_eq!(alternate.active_slot, OsdSlot::First);
+        assert_zero_progress(&alternate.first, "第一句");
+        let second = alternate.second.as_ref().expect("交错双行应展示第二句");
+        assert_zero_progress(second, "第二句");
+        assert!(alternate.scroll_two_line.is_none());
+        assert!(!alternate.is_empty(), "前奏不得被判为空投影");
+
+        let scroll = project_with_mode(&lines, Duration::ZERO, 0, 1);
+        assert_eq!(scroll.active_slot, OsdSlot::First);
+        assert_zero_progress(&scroll.first, "第一句");
+        assert!(scroll.second.is_none());
+        let view = scroll.scroll_two_line.as_ref().expect("滚动双行应填充视图");
+        assert_zero_progress(&view.active, "第一句");
+        assert_eq!(view.next.as_deref(), Some("第二句"));
+        assert_eq!(view.active_index, 0);
+        assert_eq!(view.active_time, Duration::from_secs(2));
+        assert!(!scroll.is_empty(), "前奏不得被判为空投影");
+
+        // 只有第一句时，第二槽与滚动下一行都留空。
+        let only_first = vec![lines[0].clone()];
+        let alternate = project_with_mode(&only_first, Duration::ZERO, 0, 0);
+        assert!(alternate.second.is_none());
+        let scroll = project_with_mode(&only_first, Duration::ZERO, 0, 1);
+        let view = scroll.scroll_two_line.expect("滚动视图");
+        assert!(view.next.is_none());
+    }
+
+    #[test]
+    fn prelude_ignores_char_timestamps_before_the_line_time() {
+        let lines = vec![
+            TimelineLine {
+                time: Duration::from_secs(5),
+                text: "甲乙".to_string(),
+                chars: vec![
+                    TimelineChar {
+                        start: Duration::from_secs(1),
+                        duration: Duration::from_secs(1),
+                        len: 3,
+                    },
+                    TimelineChar {
+                        start: Duration::from_secs(3),
+                        duration: Duration::from_secs(1),
+                        len: 3,
+                    },
+                ],
+            },
+            TimelineLine {
+                time: Duration::from_secs(6),
+                text: "丙丁".to_string(),
+                chars: vec![TimelineChar {
+                    start: Duration::from_secs(2),
+                    duration: Duration::from_secs(1),
+                    len: 3,
+                }],
+            },
+        ];
+
+        // 位置 4s 早于首句 5s，但逐字时间已经早于当前位置：仍不得提前点亮。
+        for (mode, style) in [(1, 0), (0, 0), (0, 1)] {
+            let projection = project_with_mode(&lines, Duration::from_secs(4), mode, style);
+            assert_zero_progress(&projection.first, "甲乙");
+            match (mode, style) {
+                (0, 0) => {
+                    let second = projection.second.as_ref().expect("交错双行应展示第二句");
+                    assert_zero_progress(second, "丙丁");
+                }
+                (0, 1) => {
+                    let view = projection.scroll_two_line.expect("滚动视图");
+                    assert_zero_progress(&view.active, "甲乙");
+                    assert_eq!(view.next.as_deref(), Some("丙丁"));
+                    assert_eq!(view.active_index, 0);
+                    assert_eq!(view.active_time, Duration::from_secs(5));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn empty_timeline_remains_an_empty_projection() {
+        for (mode, style) in [(1, 0), (0, 0), (0, 1)] {
+            for position in [Duration::ZERO, Duration::from_secs(30)] {
+                let projection = project_with_mode(&[], position, mode, style);
+                assert_eq!(projection, Projection::default());
+                assert!(projection.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn prelude_leaves_at_or_after_first_line_time_unchanged() {
+        // 第一句 time == 0 时仍走原有路径。
+        let at_zero = timeline(&["第一行", "第二行"]);
+        let projection = project_with_mode(&at_zero, Duration::ZERO, 0, 0);
+        assert_eq!(projection.active_slot, OsdSlot::First);
+        assert_zero_progress(&projection.first, "第一行");
+
+        // position == first.time 时按原有线性进度投影。
+        let delayed = prelude_timeline();
+        let boundary = project_with_mode(&delayed, Duration::from_secs(2), 0, 0);
+        assert_zero_progress(&boundary.first, "第一句");
+        let after = project_with_mode(&delayed, Duration::from_secs(3), 0, 0);
+        assert_eq!(after.first.current, "第");
+        assert_eq!(after.first.pending, "一句");
     }
 }
