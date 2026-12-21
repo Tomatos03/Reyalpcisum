@@ -30,8 +30,10 @@ const CARD_PX: u32 = 320;
 const DETAIL_COVER_PX: u32 = 512;
 /// 沉浸式播放页大图：最大 400px；640px 在清晰度与单张大图内存间取平衡。
 const HERO_PX: u32 = 640;
-/// 整卡背景/横幅底图：铺满最宽约 2080px 的网格页；1200px 控制解码内存。
-const BACKDROP_PX: u32 = 1200;
+/// 发现页 Hero 背景图：横卡铺满宽约 2080px，按约 3.64:1 宽高比请求 1200×330，
+/// 避免方形 1200×1200 解码与解码缓存、GPUI atlas 纹理占用。
+const BACKDROP_WIDTH: u32 = 1200;
+const BACKDROP_HEIGHT: u32 = 330;
 /// MV 卡片封面：16:9，最大约 330px；600×338 兼顾清晰度与解码内存。
 const MV_COVER_WIDTH: u32 = 600;
 const MV_COVER_HEIGHT: u32 = 338;
@@ -112,9 +114,9 @@ pub(crate) fn hero(url: impl AsRef<str>) -> String {
     thumbnail(url, HERO_PX)
 }
 
-/// 整卡背景/横幅底图：铺满最宽约 2080px 的网格页；1200px 控制解码内存。
+/// 发现页 Hero 背景图：按 Hero 宽高比请求 1200×330，降低解码缓存与 atlas 纹理占用。
 pub(crate) fn backdrop(url: impl AsRef<str>) -> String {
-    thumbnail(url, BACKDROP_PX)
+    thumbnail_size(url, BACKDROP_WIDTH, BACKDROP_HEIGHT)
 }
 
 /// MV 卡片封面：16:9，约 600×338。
@@ -228,7 +230,7 @@ mod tests {
         assert_eq!(card(COVER), format!("{COVER}?param=320y320"));
         assert_eq!(detail_cover(COVER), format!("{COVER}?param=512y512"));
         assert_eq!(hero(COVER), format!("{COVER}?param=640y640"));
-        assert_eq!(backdrop(COVER), format!("{COVER}?param=1200y1200"));
+        assert_eq!(backdrop(COVER), format!("{COVER}?param=1200y330"));
         assert_eq!(mv_cover(COVER), format!("{COVER}?param=600y338"));
         assert_eq!(mv_hero(COVER), format!("{COVER}?param=1280y720"));
     }
