@@ -434,8 +434,6 @@ impl Reveal {
 }
 
 pub struct ToolbarRenderer {
-    font_system: FontSystem,
-    cache: SwashCache,
     buffer: Buffer,
     /// 静态图层：固定不透明度的胶囊底色与分隔线，始终绘制。
     base: Vec<u8>,
@@ -446,13 +444,11 @@ pub struct ToolbarRenderer {
 }
 
 impl ToolbarRenderer {
-    pub fn new() -> Self {
-        let mut font_system = FontSystem::new();
-        let buffer = Buffer::new(&mut font_system, Metrics::new(11.0, 15.0));
+    /// 复用歌词卡片渲染器的 `FontSystem`，不再单独创建字体数据库。
+    pub fn new(font_system: &mut FontSystem) -> Self {
+        let buffer = Buffer::new(font_system, Metrics::new(11.0, 15.0));
         let size = width() as usize * window_height() as usize * 4;
         let mut renderer = Self {
-            font_system,
-            cache: SwashCache::new(),
             buffer,
             base: vec![0u8; size],
             scratch: vec![0u8; size],
@@ -513,6 +509,8 @@ impl ToolbarRenderer {
     /// 因此动画期间不需要重绘图标，也不需要上传大块像素。
     pub fn render(
         &mut self,
+        font_system: &mut FontSystem,
+        cache: &mut SwashCache,
         frame: &OsdFrame,
         hovered: Option<ToolbarButton>,
         pressed: Option<ToolbarButton>,
@@ -611,7 +609,7 @@ impl ToolbarRenderer {
         // 容器为微圆角矩形，靠近窗口左右边缘时自动向内收敛，不溢出窗口。
         if let Some(button) = hovered {
             let label = button.tooltip(state);
-            let label_width = measure_label(&mut self.font_system, &mut self.buffer, label) as i32;
+            let label_width = measure_label(font_system, &mut self.buffer, label) as i32;
             let box_width = label_width + 2 * TOOLTIP_PAD_X;
             let rect = tooltip_rect(hit_center(button), box_width);
 
@@ -631,8 +629,8 @@ impl ToolbarRenderer {
                 PixelOrder::Rgba,
             );
             draw_label_centered(
-                &mut self.font_system,
-                &mut self.cache,
+                font_system,
+                cache,
                 &mut self.buffer,
                 &mut self.scratch,
                 label,
@@ -837,7 +835,8 @@ mod tests {
 
         for guide in [true, false] {
             config::set_transparent_guide(guide);
-            let renderer = ToolbarRenderer::new();
+            let mut font_system = FontSystem::new();
+            let renderer = ToolbarRenderer::new(&mut font_system);
             let alpha = renderer.base[(y * width() as usize + x) * 4 + 3] as i32;
 
             assert!(

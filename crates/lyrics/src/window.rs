@@ -118,6 +118,8 @@ pub fn run(
         None => Renderer::new(width, HEIGHT),
     };
     let card_height = renderer.card_height();
+    // 工具栏与歌词卡片共用同一套字体数据库。
+    let toolbar_renderer = ToolbarRenderer::new(renderer.font_system_mut());
     let placement = toolbar::choose_placement(
         y,
         card_height,
@@ -224,7 +226,7 @@ pub fn run(
         } else {
             Vec::with_capacity(width as usize * HEIGHT as usize * 4)
         },
-        toolbar_renderer: ToolbarRenderer::new(),
+        toolbar_renderer,
         toolbar_encoded: Vec::with_capacity(
             toolbar::width() as usize * toolbar::window_height() as usize * 4,
         ),
@@ -1741,9 +1743,14 @@ impl WindowState {
         let content_changed = self.toolbar_key.as_ref() != Some(&key);
         if content_changed {
             self.toolbar_key = Some(key);
-            let pixels =
-                self.toolbar_renderer
-                    .render(&self.frame, self.hovered_button, self.pressed_button);
+            let (font_system, cache) = self.renderer.font_system_and_cache();
+            let pixels = self.toolbar_renderer.render(
+                font_system,
+                cache,
+                &self.frame,
+                self.hovered_button,
+                self.pressed_button,
+            );
             self.toolbar_encoded.resize(pixels.len(), 0);
             let fade = if path.is_some() { 1.0 } else { opacity };
             for (pixel, dst) in pixels

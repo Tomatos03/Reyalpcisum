@@ -633,8 +633,9 @@ pub struct Renderer {
     pixel_order: PixelOrder,
     /// 静态图层预先合成，渲染时只做一次 memcpy。
     base_idle: Vec<u8>,
-    /// 虚线辅助层：仅在完全透明 + 辅助开启时有像素，其它组合与 `idle` 相同。
-    base_guide: Vec<u8>,
+    /// 虚线辅助层：仅在完全透明 + 辅助开启且指针悬停时按需生成；
+    /// 其它场景保持 `None`，避免常驻整窗缓冲。
+    base_guide: Option<Vec<u8>>,
     base_key: CardBaseKey,
     /// 复用缓冲：每行 `full_text` 只拼接一次，避免逐帧分配。
     line_text: String,
@@ -650,6 +651,7 @@ pub struct Renderer {
     canvas: Vec<u8>,
     /// cross-fade 的 `from` 帧缓存：转场期间旧帧通常完全静态，
     /// 键未变化时只渲染一次，之后每帧只复制 / 混合。
+    /// 首次缓存 miss 时才按整窗尺寸分配。
     crossfade_from: Vec<u8>,
     /// `crossfade_from` 的像素指纹（含文本、字号、颜色、主题等全部输入）。
     crossfade_from_key: Option<PaintKey>,
@@ -775,7 +777,7 @@ impl Renderer {
             height,
             pixel_order,
             base_idle: Vec::new(),
-            base_guide: Vec::new(),
+            base_guide: None,
             base_key: (u8::MAX, false, false, 0, false, 0),
             line_text: String::new(),
             metrics_cache: Vec::new(),
@@ -783,7 +785,7 @@ impl Renderer {
             layout_cache: Vec::new(),
             layout_seq: 0,
             canvas: vec![0; width as usize * height as usize * 4],
-            crossfade_from: vec![0; width as usize * height as usize * 4],
+            crossfade_from: Vec::new(),
             crossfade_from_key: None,
             #[cfg(test)]
             crossfade_from_renders: 0,
@@ -798,6 +800,16 @@ impl Renderer {
     /// 穿透模式把手是否绘制在卡片底部（工具栏切到卡片下方时）。
     pub fn set_grip_at_bottom(&mut self, value: bool) {
         self.grip_at_bottom = value;
+    }
+
+    /// 工具栏渲染共用同一套字体数据库。
+    pub(crate) fn font_system_mut(&mut self) -> &mut FontSystem {
+        &mut self.font_system
+    }
+
+    /// 工具栏渲染共用同一套字体数据库与字形缓存。
+    pub(crate) fn font_system_and_cache(&mut self) -> (&mut FontSystem, &mut SwashCache) {
+        (&mut self.font_system, &mut self.cache)
     }
 
     /// 当前显示模式下的卡片高度：双行 / 单行固定 140；滚动双行按字号自适应。
@@ -822,10 +834,30 @@ impl Renderer {
     fn rebuild_bases(&mut self) {
         let card_height = self.card_height();
         let key = card_base_key(card_height);
-        let (idle, guide) = card_bases(self.width, self.height, key, self.pixel_order);
-        self.base_idle = idle;
-        self.base_guide = guide;
+        self.base_idle = card_idle_base(self.width, self.height, key, self.pixel_order);
+        // 键变化后旧虚线层可能对应不同透明度 / 颜色 / 高度，必须重新生成。
+        self.base_guide = None;
         self.base_key = key;
+    }
+
+    /// 确保虚线辅助层按当前 `base_key` 生成；调用方保证此时确实使用 guide。
+    fn ensure_guide_base(&mut self, key: CardBaseKey) {
+        if self.base_guide.is_none() {
+            self.base_guide = Some(card_guide_base(
+                self.width,
+                self.height,
+                key,
+                self.pixel_order,
+            ));
+        }
+    }
+
+    #[cfg(test)]
+    fn ensure_crossfade_from_buffer(&mut self) {
+        let size = self.width as usize * self.height as usize * 4;
+        if self.crossfade_from.len() != size {
+            self.crossfade_from.resize(size, 0);
+        }
     }
 
     pub fn render(&mut self, frame: &super::OsdFrame, guide_hover: bool) -> &[u8] {
@@ -895,6 +927,10 @@ impl Renderer {
         let from_key = self.paint_key(from, guide_hover);
         if self.crossfade_from_key.as_ref() != Some(&from_key) {
             let mut pixels = std::mem::take(&mut self.crossfade_from);
+            let size = self.width as usize * self.height as usize * 4;
+            if pixels.len() != size {
+                pixels.resize(size, 0);
+            }
             self.render_into(&mut pixels, from, guide_hover, 0.0, None, 1.0, None);
             self.crossfade_from = pixels;
             self.crossfade_from_key = Some(from_key);
@@ -1312,10 +1348,15 @@ impl Renderer {
             }
         }
         // 背景永远使用静态 idle 层；只有完全透明 + 辅助开启 + 指针位于
-        // 歌词 UI 上时才切换为虚线层。hover 本身不再改变底色或描边。
+        // 歌词 UI 上时才按需生成 / 使用虚线层。hover 本身不再改变底色或描边。
         let base = if use_guide_layer(guide_hover, key) {
-            &self.base_guide
+            self.ensure_guide_base(key);
+            self.base_guide
+                .as_ref()
+                .expect("guide base was just ensured")
         } else {
+            // 非辅助场景不保留 guide 缓冲，避免常驻整窗内存。
+            self.base_guide = None;
             &self.base_idle
         };
         debug_assert_eq!(pixels.len(), base.len());
@@ -2785,46 +2826,33 @@ fn stroke_dashed_rounded_rect_aa_impl<const BGRA: bool>(
 ///   （不透明背景时为同一份填充，完全透明但辅助关闭时同为全 0）。
 ///
 /// hover 不再产生独立底色或实线外框；是否叠加虚线由 [`use_guide_layer`] 决定。
+#[cfg(test)]
 fn card_bases(
     width: u16,
     height: u16,
     key: CardBaseKey,
     pixel_order: PixelOrder,
 ) -> (Vec<u8>, Vec<u8>) {
+    let idle = card_idle_base(width, height, key, pixel_order);
+    let guide = if key.1 {
+        card_guide_base(width, height, key, pixel_order)
+    } else {
+        idle.clone()
+    };
+    (idle, guide)
+}
+
+fn card_idle_base(width: u16, height: u16, key: CardBaseKey, pixel_order: PixelOrder) -> Vec<u8> {
     match pixel_order {
-        PixelOrder::Rgba => card_bases_impl::<false>(width, height, key),
-        PixelOrder::Bgra => card_bases_impl::<true>(width, height, key),
+        PixelOrder::Rgba => card_idle_base_impl::<false>(width, height, key),
+        PixelOrder::Bgra => card_idle_base_impl::<true>(width, height, key),
     }
 }
 
-fn card_bases_impl<const BGRA: bool>(
-    width: u16,
-    height: u16,
-    key: CardBaseKey,
-) -> (Vec<u8>, Vec<u8>) {
-    let (opacity, fully_transparent, transparent_guide, guide_color, _dark, card_height) = key;
-    let size = width as usize * height as usize * 4;
-    let mut idle = vec![0u8; size];
-    let mut guide = vec![0u8; size];
-
-    if fully_transparent {
-        if transparent_guide {
-            stroke_dashed_rounded_rect_aa(
-                &mut guide,
-                width,
-                height,
-                PADDING,
-                CARD_Y,
-                width as i32 - 2 * PADDING,
-                card_height,
-                CARD_RADIUS,
-                DASH_LEN,
-                DASH_GAP,
-                guide_outline_color(guide_color, DASH_ALPHA),
-                order_from_bgra::<BGRA>(),
-            );
-        }
-    } else {
+fn card_idle_base_impl<const BGRA: bool>(width: u16, height: u16, key: CardBaseKey) -> Vec<u8> {
+    let (opacity, fully_transparent, _transparent_guide, _guide_color, _dark, card_height) = key;
+    let mut idle = vec![0u8; width as usize * height as usize * 4];
+    if !fully_transparent {
         fill_card_background(
             &mut idle,
             width,
@@ -2833,10 +2861,38 @@ fn card_bases_impl<const BGRA: bool>(
             card_height,
             order_from_bgra::<BGRA>(),
         );
-        guide.copy_from_slice(&idle);
     }
+    idle
+}
 
-    (idle, guide)
+/// 完全透明时的虚线辅助层：仅 `transparent_guide` 开启时绘制虚线边框。
+fn card_guide_base(width: u16, height: u16, key: CardBaseKey, pixel_order: PixelOrder) -> Vec<u8> {
+    match pixel_order {
+        PixelOrder::Rgba => card_guide_base_impl::<false>(width, height, key),
+        PixelOrder::Bgra => card_guide_base_impl::<true>(width, height, key),
+    }
+}
+
+fn card_guide_base_impl<const BGRA: bool>(width: u16, height: u16, key: CardBaseKey) -> Vec<u8> {
+    let (_opacity, _fully_transparent, transparent_guide, guide_color, _dark, card_height) = key;
+    let mut guide = vec![0u8; width as usize * height as usize * 4];
+    if transparent_guide {
+        stroke_dashed_rounded_rect_aa(
+            &mut guide,
+            width,
+            height,
+            PADDING,
+            CARD_Y,
+            width as i32 - 2 * PADDING,
+            card_height,
+            CARD_RADIUS,
+            DASH_LEN,
+            DASH_GAP,
+            guide_outline_color(guide_color, DASH_ALPHA),
+            order_from_bgra::<BGRA>(),
+        );
+    }
+    guide
 }
 
 /// 把直通 alpha 的源色合成到 **预乘 alpha** 的 ARGB 缓冲区。
@@ -3438,6 +3494,91 @@ mod tests {
         .1;
         assert_eq!(gray_light, gray_dark, "灰黑虚线同样不受主题影响");
         assert_ne!(light, gray_light, "两种颜色选项应产生不同像素");
+    }
+
+    #[test]
+    fn lazy_guide_base_matches_card_bases_and_invalidates_on_key_change() {
+        let _lock = lock_display_mode();
+        let _guard = DisplayModeGuard::set(1);
+        let _config = BenchConfigGuard::new(28, 0);
+        let _guide = TransparentGuideGuard::set(true);
+        let _passthrough = PassthroughGuard::set(false);
+        let frame = crate::OsdFrame::default();
+        let mut renderer = Renderer::new(WIDTH, HEIGHT);
+        assert!(
+            renderer.base_guide.is_none(),
+            "构造时不得预分配 guide 整窗缓冲"
+        );
+        let card_height = renderer.card_height();
+        let key = card_base_key(card_height);
+        let (_, expected_guide) = card_bases(WIDTH, HEIGHT, key, renderer.pixel_order);
+
+        let idle_pixels = renderer.render(&frame, false).to_vec();
+        assert!(renderer.base_guide.is_none(), "未悬停时不得分配 guide 缓冲");
+        assert_eq!(idle_pixels, renderer.base_idle);
+
+        let hovered_pixels = renderer.render(&frame, true).to_vec();
+        assert_eq!(
+            renderer.base_guide.as_deref(),
+            Some(expected_guide.as_slice()),
+            "hover 虚线层必须与 card_bases 的 guide 输出逐字节一致"
+        );
+        assert_eq!(hovered_pixels, expected_guide);
+
+        renderer.render(&frame, true);
+        assert_eq!(
+            renderer.base_guide.as_deref(),
+            Some(expected_guide.as_slice()),
+            "同一 base_key 下缓存的 guide 应复用"
+        );
+
+        let idle_again = renderer.render(&frame, false).to_vec();
+        assert!(
+            renderer.base_guide.is_none(),
+            "离开辅助场景后不得保留 guide 缓冲"
+        );
+        assert_eq!(idle_again, idle_pixels);
+
+        // 虚线颜色参与 base_key：变化后必须重建，不得复用旧颜色像素。
+        let _color = GuideColorGuard::set(crate::config::GUIDE_COLOR_GRAY_BLACK);
+        let changed_pixels = renderer.render(&frame, true).to_vec();
+        let (_, changed_expected) = card_bases(
+            WIDTH,
+            HEIGHT,
+            card_base_key(card_height),
+            renderer.pixel_order,
+        );
+        assert_eq!(
+            renderer.base_guide.as_deref(),
+            Some(changed_expected.as_slice())
+        );
+        assert_eq!(changed_pixels, changed_expected);
+        assert_ne!(changed_expected, expected_guide);
+    }
+
+    #[test]
+    fn non_transparent_mode_never_allocates_guide_base() {
+        let _lock = lock_display_mode();
+        let _guard = DisplayModeGuard::set(1);
+        let _config = BenchConfigGuard::new(28, 85);
+        let _guide = TransparentGuideGuard::set(true);
+        let _passthrough = PassthroughGuard::set(false);
+        let frame = crate::OsdFrame::default();
+        let mut renderer = Renderer::new(WIDTH, HEIGHT);
+        let card_height = renderer.card_height();
+        let (expected_idle, _) = card_bases(
+            WIDTH,
+            HEIGHT,
+            card_base_key(card_height),
+            renderer.pixel_order,
+        );
+
+        let pixels = renderer.render(&frame, true).to_vec();
+        assert!(
+            renderer.base_guide.is_none(),
+            "非完全透明模式即使 hover 也不得分配 guide 缓冲"
+        );
+        assert_eq!(pixels, expected_idle);
     }
 
     #[test]
@@ -4437,6 +4578,7 @@ mod tests {
         // 直接填充 `from` 缓存，模拟旧画面在更高卡片内留下的像素；
         // 缓存键保持真实帧的指纹，确保 cross-fade 不会重绘它。
         let from_key = renderer.paint_key(&from, false);
+        renderer.ensure_crossfade_from_buffer();
         let (from_pixels, _) = renderer.crossfade_from.as_chunks_mut::<4>();
         for (index, pixel) in from_pixels.iter_mut().enumerate() {
             let value = (index as u8).wrapping_mul(37).wrapping_add(11);
@@ -4464,6 +4606,47 @@ mod tests {
             mid[extension].iter().any(|&byte| byte != 0),
             "扩展条带没有参与混合"
         );
+    }
+
+    #[test]
+    fn crossfade_from_buffer_is_allocated_lazily_and_reused() {
+        let _lock = lock_display_mode();
+        let _guard = DisplayModeGuard::set(0);
+        let mut renderer = Renderer::new(WIDTH, HEIGHT);
+        assert!(
+            renderer.crossfade_from.is_empty(),
+            "构造时不得预分配 crossfade_from 整窗像素"
+        );
+        let from = crate::OsdFrame::placeholder("加载中");
+        let to = crate::OsdFrame::placeholder("暂无歌词");
+        let card_height = renderer.card_height();
+
+        renderer.render_crossfade(&from, &to, false, 0.2, card_height);
+        assert_eq!(
+            renderer.crossfade_from.len(),
+            WIDTH as usize * HEIGHT as usize * 4
+        );
+        assert_eq!(renderer.crossfade_from_renders(), 1);
+        let ptr = renderer.crossfade_from.as_ptr();
+
+        // 缓存命中：复用同一块整窗缓冲，不重新渲染 from。
+        renderer.render_crossfade(&from, &to, false, 0.7, card_height);
+        assert_eq!(
+            renderer.crossfade_from.len(),
+            WIDTH as usize * HEIGHT as usize * 4
+        );
+        assert_eq!(renderer.crossfade_from.as_ptr(), ptr);
+        assert_eq!(renderer.crossfade_from_renders(), 1);
+
+        // from 变化：失效重绘，缓冲继续复用同一容量。
+        let other = crate::OsdFrame::placeholder("正在播放");
+        renderer.render_crossfade(&other, &to, false, 0.7, card_height);
+        assert_eq!(
+            renderer.crossfade_from.len(),
+            WIDTH as usize * HEIGHT as usize * 4
+        );
+        assert_eq!(renderer.crossfade_from.as_ptr(), ptr);
+        assert_eq!(renderer.crossfade_from_renders(), 2);
     }
 
     #[test]
@@ -5235,6 +5418,23 @@ mod tests {
     impl Drop for TransparentGuideGuard {
         fn drop(&mut self) {
             config::set_transparent_guide(self.0);
+        }
+    }
+
+    /// 虚线辅助颜色同为全局配置：测试串行修改并在退出时恢复。
+    struct GuideColorGuard(u8);
+
+    impl GuideColorGuard {
+        fn set(value: u8) -> Self {
+            let original = config::transparent_guide_color();
+            config::set_transparent_guide_color(value);
+            Self(original)
+        }
+    }
+
+    impl Drop for GuideColorGuard {
+        fn drop(&mut self) {
+            config::set_transparent_guide_color(self.0);
         }
     }
 
