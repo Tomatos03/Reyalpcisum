@@ -2,9 +2,8 @@ use anyhow::{Context as _, Result};
 use etagere::{AtlasAllocator, size2};
 use gpui::{
     AtlasBackend, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind,
-    AtlasTextureList, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size, TileId,
+    AtlasTextureList, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size,
 };
-use gpui_util::collections::FxHashMap;
 use parking_lot::Mutex;
 use std::{borrow::Cow, ops, sync::Arc};
 #[cfg(not(target_family = "wasm"))]
@@ -58,18 +57,12 @@ impl Drop for WgpuAtlas {
     }
 }
 
-struct PendingUpload {
-    bounds: Bounds<DevicePixels>,
-    data: Vec<u8>,
-}
-
 struct WgpuAtlasTextures {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     max_texture_size: u32,
     color_texture_format: wgpu::TextureFormat,
     storage: WgpuAtlasStorage,
-    pending_uploads: FxHashMap<(AtlasTextureId, u32), PendingUpload>,
     next_texture_generation: u64,
     dropped_textures: bool,
     dropped_texture_count: u64,
@@ -96,7 +89,6 @@ impl WgpuAtlas {
             max_texture_size,
             color_texture_format,
             storage: WgpuAtlasStorage::default(),
-            pending_uploads: FxHashMap::default(),
             next_texture_generation: 0,
             dropped_textures: false,
             dropped_texture_count: 0,
@@ -116,10 +108,6 @@ impl WgpuAtlas {
             context.queue.clone(),
             context.color_texture_format(),
         )
-    }
-
-    pub fn before_frame(&self) {
-        self.state.lock().backend.flush_uploads();
     }
 
     pub fn take_dropped_textures(&self) -> bool {
@@ -248,7 +236,6 @@ impl WgpuAtlas {
         self.state.lock().clear(|textures| {
             textures.dropped_textures |= textures.storage.has_live_textures();
             textures.storage = WgpuAtlasStorage::default();
-            textures.pending_uploads.clear();
         });
     }
 
@@ -260,7 +247,6 @@ impl WgpuAtlas {
             textures.queue = context.queue.clone();
             textures.color_texture_format = context.color_texture_format();
             textures.storage = WgpuAtlasStorage::default();
-            textures.pending_uploads.clear();
             textures.dropped_textures = false;
             #[cfg(not(target_family = "wasm"))]
             {
@@ -352,7 +338,7 @@ impl AtlasBackend for WgpuAtlasTextures {
         let tile = self
             .allocate(size, kind, is_image)
             .context("failed to allocate")?;
-        self.upload_texture(tile.texture_id, tile.tile_id, tile.bounds, bytes);
+        self.upload_texture(tile.texture_id, tile.bounds, bytes);
         Ok(tile)
     }
 
@@ -363,7 +349,6 @@ impl AtlasBackend for WgpuAtlasTextures {
         };
 
         if let Some(mut texture) = texture_slot.take() {
-            self.pending_uploads.remove(&(id, tile.tile_id.0));
             texture.allocator.deallocate(tile.tile_id.into());
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
@@ -504,54 +489,36 @@ impl WgpuAtlasTextures {
         }
     }
 
-    fn upload_texture(
-        &mut self,
-        id: AtlasTextureId,
-        tile_id: TileId,
-        bounds: Bounds<DevicePixels>,
-        bytes: &[u8],
-    ) {
-        let data = self
-            .storage
-            .get(id)
-            .map(|texture| swizzle_upload_data(bytes, texture.format).into_owned())
-            .unwrap_or_else(|| bytes.to_vec());
+    fn upload_texture(&mut self, id: AtlasTextureId, bounds: Bounds<DevicePixels>, bytes: &[u8]) {
+        let Some(texture) = self.storage.get(id) else {
+            return;
+        };
+        let bytes_per_pixel = texture.bytes_per_pixel();
+        let data = swizzle_upload_data(bytes, texture.format);
 
-        self.pending_uploads
-            .insert((id, tile_id.0), PendingUpload { bounds, data });
-    }
-
-    fn flush_uploads(&mut self) {
-        for ((id, _), upload) in self.pending_uploads.drain() {
-            let Some(texture) = self.storage.get(id) else {
-                continue;
-            };
-            let bytes_per_pixel = texture.bytes_per_pixel();
-
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture.texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d {
-                        x: upload.bounds.origin.x.0 as u32,
-                        y: upload.bounds.origin.y.0 as u32,
-                        z: 0,
-                    },
-                    aspect: wgpu::TextureAspect::All,
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: bounds.origin.x.0 as u32,
+                    y: bounds.origin.y.0 as u32,
+                    z: 0,
                 },
-                &upload.data,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(upload.bounds.size.width.0 as u32 * bytes_per_pixel as u32),
-                    rows_per_image: None,
-                },
-                wgpu::Extent3d {
-                    width: upload.bounds.size.width.0 as u32,
-                    height: upload.bounds.size.height.0 as u32,
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
+                aspect: wgpu::TextureAspect::All,
+            },
+            &data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bounds.size.width.0 as u32 * bytes_per_pixel as u32),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width: bounds.size.width.0 as u32,
+                height: bounds.size.height.0 as u32,
+                depth_or_array_layers: 1,
+            },
+        );
     }
 }
 
@@ -711,26 +678,33 @@ mod tests {
     }
 
     #[test]
-    fn before_frame_skips_uploads_for_removed_texture() -> anyhow::Result<()> {
+    fn immediate_upload_removes_cleanly_for_bgra_and_rgba() -> anyhow::Result<()> {
         let (device, queue) = test_device_and_queue()?;
 
-        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
-        let key = AtlasKey::Image(RenderImageParams {
-            image_id: ImageId(1),
-            frame_index: 0,
-        });
-        let size = Size {
-            width: DevicePixels(1),
-            height: DevicePixels(1),
-        };
-        let mut build = || Ok(Some((size, Cow::Owned(vec![0, 0, 0, 255]))));
+        for format in [
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Rgba8Unorm,
+        ] {
+            let atlas = WgpuAtlas::new(Arc::clone(&device), Arc::clone(&queue), format);
+            let key = AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(1),
+                frame_index: 0,
+            });
+            let size = Size {
+                width: DevicePixels(4),
+                height: DevicePixels(4),
+            };
+            let bytes = [0u8, 0, 0, 255].repeat(16);
+            let mut build = || Ok(Some((size, Cow::Borrowed(bytes.as_slice()))));
 
-        // Regression test: before the fix, this panicked in flush_uploads
-        atlas
-            .get_or_insert_with(key.clone(), &mut build)?
-            .expect("tile should be created");
-        atlas.remove(&key);
-        atlas.before_frame();
+            let tile = atlas
+                .get_or_insert_with(key.clone(), &mut build)?
+                .expect("tile should be created");
+            assert!(atlas.get_texture_info(tile.texture_id).is_some());
+            atlas.remove(&key);
+            assert!(atlas.get_texture_info(tile.texture_id).is_none());
+            assert!(atlas.take_dropped_textures());
+        }
         Ok(())
     }
 
@@ -950,43 +924,6 @@ mod tests {
             .filter(|slot| slot.is_some())
             .count();
         assert_eq!(live_polychrome_textures, 1);
-        Ok(())
-    }
-
-    #[test]
-    fn remove_cancels_pending_upload_on_shared_packed_texture() -> anyhow::Result<()> {
-        let (device, queue) = test_device_and_queue()?;
-        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
-
-        let keeper_key = AtlasKey::Image(RenderImageParams {
-            image_id: ImageId(1),
-            frame_index: 0,
-        });
-        let transient_key = AtlasKey::Image(RenderImageParams {
-            image_id: ImageId(2),
-            frame_index: 0,
-        });
-        let small = Size {
-            width: DevicePixels(32),
-            height: DevicePixels(32),
-        };
-
-        let keeper_tile = atlas
-            .get_or_insert_with(keeper_key, &mut || {
-                Ok(Some((small, Cow::Owned(vec![0u8; 32 * 32 * 4]))))
-            })?
-            .context("keeper tile should be allocated")?;
-        let transient_tile = atlas
-            .get_or_insert_with(transient_key.clone(), &mut || {
-                Ok(Some((small, Cow::Owned(vec![1u8; 32 * 32 * 4]))))
-            })?
-            .context("transient tile should be allocated")?;
-        assert_eq!(keeper_tile.texture_id, transient_tile.texture_id);
-
-        atlas.remove(&transient_key);
-        let pending_uploads = &atlas.state.lock().backend.pending_uploads;
-        assert_eq!(pending_uploads.len(), 1);
-        assert!(pending_uploads.contains_key(&(keeper_tile.texture_id, keeper_tile.tile_id.0)));
         Ok(())
     }
 
