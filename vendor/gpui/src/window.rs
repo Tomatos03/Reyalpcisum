@@ -1065,6 +1065,7 @@ pub(crate) struct Frame {
     pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
     pub(crate) cursor_styles: Vec<CursorStyleRequest>,
     pub(crate) painted_images: Vec<RenderImageParams>,
+    pub(crate) painted_glyphs: Vec<RenderGlyphParams>,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -1098,6 +1099,7 @@ pub(crate) struct PaintIndex {
     tab_handle_index: usize,
     line_layout_index: LineLayoutIndex,
     painted_images_index: usize,
+    painted_glyphs_index: usize,
 }
 
 impl Frame {
@@ -1123,6 +1125,7 @@ impl Frame {
             tooltip_requests: Vec::new(),
             cursor_styles: Vec::new(),
             painted_images: Vec::new(),
+            painted_glyphs: Vec::new(),
 
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds: FxHashMap::default(),
@@ -1148,6 +1151,7 @@ impl Frame {
         self.tooltip_requests.clear();
         self.cursor_styles.clear();
         self.painted_images.clear();
+        self.painted_glyphs.clear();
         self.hitboxes.clear();
         self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
@@ -1445,26 +1449,32 @@ enum InputModality {
 }
 
 const MAX_GLYPH_CACHE_ENTRIES: usize = 16_384;
+const GLYPH_CACHE_EVICTION_BATCH: usize = 256;
 
 #[derive(Clone, Copy)]
 struct CachedGlyph {
     raster_bounds: Bounds<DevicePixels>,
     tile: Option<AtlasTile>,
+    last_used_frame: u64,
 }
 
 /// Foreground-only cache for glyph raster bounds and atlas tiles.
 ///
 /// Every entry in the cache is valid; the window clears it on scale-factor
 /// changes or when [`PlatformAtlas::take_glyphs_invalidated`] reports that the
-/// atlas was cleared or glyph tiles were removed.
+/// atlas was cleared or glyph tiles were removed. Otherwise entries are
+/// evicted least-recently-used by frame, protecting glyphs used by the current
+/// and previous frames because cached paint may still reference them.
 struct WindowGlyphCache {
     entries: FxHashMap<RenderGlyphParams, CachedGlyph>,
+    frame: u64,
 }
 
 impl WindowGlyphCache {
     fn new() -> Self {
         Self {
             entries: FxHashMap::default(),
+            frame: 0,
         }
     }
 
@@ -1472,38 +1482,81 @@ impl WindowGlyphCache {
         self.entries.clear();
     }
 
+    fn begin_frame(&mut self, sprite_atlas: &dyn PlatformAtlas) {
+        self.frame = self.frame.wrapping_add(1);
+        self.evict_to_limit(sprite_atlas, MAX_GLYPH_CACHE_ENTRIES);
+    }
+
+    fn mark_painted(&mut self, painted_glyphs: &[RenderGlyphParams]) {
+        for params in painted_glyphs {
+            if let Some(entry) = self.entries.get_mut(params) {
+                entry.last_used_frame = self.frame;
+            }
+        }
+    }
+
+    fn evict_to_limit(&mut self, sprite_atlas: &dyn PlatformAtlas, target_len: usize) {
+        if self.entries.len() <= target_len {
+            return;
+        }
+        let frame = self.frame;
+        let mut candidates: Vec<(u64, RenderGlyphParams)> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.last_used_frame.saturating_add(1) < frame)
+            .map(|(params, entry)| (entry.last_used_frame, params.clone()))
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        candidates.sort_unstable_by_key(|(last_used_frame, _)| *last_used_frame);
+        let to_evict = self.entries.len() - target_len;
+        for (_, params) in candidates.into_iter().take(to_evict) {
+            if let Some(entry) = self.entries.remove(&params) {
+                if entry.tile.is_some() {
+                    sprite_atlas.remove_glyph(&params);
+                }
+            }
+        }
+    }
+
     fn resolve_glyph(
         &mut self,
-        params: RenderGlyphParams,
+        params: &RenderGlyphParams,
         text_system: &WindowTextSystem,
         sprite_atlas: &Arc<dyn PlatformAtlas>,
     ) -> Result<(Bounds<DevicePixels>, Option<AtlasTile>)> {
-        if let Some(&entry) = self.entries.get(&params) {
+        if let Some(entry) = self.entries.get_mut(params) {
+            entry.last_used_frame = self.frame;
             return Ok((entry.raster_bounds, entry.tile));
         }
 
-        let raster_bounds = text_system.raster_bounds(&params)?;
+        let raster_bounds = text_system.raster_bounds(params)?;
+        if self.entries.len() >= MAX_GLYPH_CACHE_ENTRIES {
+            self.evict_to_limit(
+                sprite_atlas.as_ref(),
+                MAX_GLYPH_CACHE_ENTRIES.saturating_sub(GLYPH_CACHE_EVICTION_BATCH),
+            );
+        }
         let tile = if raster_bounds.is_zero() {
             None
         } else {
             let tile = sprite_atlas
                 .get_or_insert_with(params.clone().into(), &mut || {
                     let (size, bytes) =
-                        text_system.rasterize_glyph_with_bounds(&params, raster_bounds)?;
+                        text_system.rasterize_glyph_with_bounds(params, raster_bounds)?;
                     Ok(Some((size, Cow::Owned(bytes))))
                 })?
                 .context("missing atlas tile for glyph")?;
             Some(tile)
         };
 
-        if self.entries.len() >= MAX_GLYPH_CACHE_ENTRIES {
-            self.entries.clear();
-        }
         self.entries.insert(
-            params,
+            params.clone(),
             CachedGlyph {
                 raster_bounds,
                 tile,
+                last_used_frame: self.frame,
             },
         );
         Ok((raster_bounds, tile))
@@ -4239,6 +4292,7 @@ impl Window {
             } else if self.sprite_atlas.take_glyphs_invalidated() {
                 self.glyph_cache.clear();
             }
+            self.glyph_cache.begin_frame(self.sprite_atlas.as_ref());
             self.draw_roots(cx);
             #[cfg(feature = "profiler")]
             {
@@ -4291,6 +4345,8 @@ impl Window {
         let previous_focus_path = self.rendered_frame.focus_path();
         let previous_window_active = self.rendered_frame.window_active;
         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
+        self.glyph_cache
+            .mark_painted(&self.rendered_frame.painted_glyphs);
         self.scene_animation_interval
             .set(self.rendered_frame.scene.animation_frame_interval());
         self.next_frame.clear();
@@ -4860,6 +4916,7 @@ impl Window {
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
             line_layout_index: self.text_system.layout_index(),
             painted_images_index: self.next_frame.painted_images.len(),
+            painted_glyphs_index: self.next_frame.painted_glyphs.len(),
         }
     }
 
@@ -4910,6 +4967,10 @@ impl Window {
         self.next_frame.painted_images.extend_from_slice(
             &self.rendered_frame.painted_images
                 [range.start.painted_images_index..range.end.painted_images_index],
+        );
+        self.next_frame.painted_glyphs.extend_from_slice(
+            &self.rendered_frame.painted_glyphs
+                [range.start.painted_glyphs_index..range.end.painted_glyphs_index],
         );
     }
 
@@ -5709,7 +5770,8 @@ impl Window {
 
         let (raster_bounds, tile) =
             self.glyph_cache
-                .resolve_glyph(params, &self.text_system, &self.sprite_atlas)?;
+                .resolve_glyph(&params, &self.text_system, &self.sprite_atlas)?;
+        self.next_frame.painted_glyphs.push(params);
         if let Some(tile) = tile {
             let bounds = Bounds {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),
@@ -5796,7 +5858,8 @@ impl Window {
 
         let (raster_bounds, tile) =
             self.glyph_cache
-                .resolve_glyph(params, &self.text_system, &self.sprite_atlas)?;
+                .resolve_glyph(&params, &self.text_system, &self.sprite_atlas)?;
+        self.next_frame.painted_glyphs.push(params);
         if let Some(tile) = tile {
             let bounds = Bounds {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),
@@ -9738,66 +9801,76 @@ mod tests {
         );
     }
 
+    struct CountingAtlas {
+        inner: crate::HeadlessAtlas,
+        lookup_calls: std::sync::atomic::AtomicUsize,
+        glyph_removals: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingAtlas {
+        fn new() -> Self {
+            Self {
+                inner: crate::HeadlessAtlas::default(),
+                lookup_calls: std::sync::atomic::AtomicUsize::new(0),
+                glyph_removals: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn clear(&self) {
+            self.inner.remove_where(&mut |_| true);
+        }
+    }
+
+    impl crate::PlatformAtlas for CountingAtlas {
+        fn get_or_insert_with<'a>(
+            &self,
+            key: AtlasKey,
+            build: &mut dyn FnMut() -> crate::Result<Option<(crate::Size<DevicePixels>, Cow<'a, [u8]>)>>,
+        ) -> crate::Result<Option<crate::AtlasTile>> {
+            self.lookup_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.get_or_insert_with(key, build)
+        }
+
+        fn remove(&self, key: &AtlasKey) {
+            self.inner.remove(key);
+        }
+
+        fn remove_glyph(&self, params: &RenderGlyphParams) {
+            self.glyph_removals
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.remove_glyph(params);
+        }
+
+        fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
+            self.inner.remove_where(predicate);
+        }
+
+        fn texture_bytes(&self, texture_id: crate::AtlasTextureId) -> usize {
+            self.inner.texture_bytes(texture_id)
+        }
+
+        fn take_glyphs_invalidated(&self) -> bool {
+            self.inner.take_glyphs_invalidated()
+        }
+
+        fn contains(&self, key: &AtlasKey) -> bool {
+            self.inner.contains(key)
+        }
+    }
+
     #[test]
     fn glyph_cache_reuses_tiles_until_cleared() {
         use crate::{
-            AtlasKey, AtlasTextureId, AtlasTile, DevicePixels, FontId, GlyphId, HeadlessAtlas,
-            IsZero as _, PlatformAtlas, RenderGlyphParams, Result, Size, TextSystem,
-            WindowTextSystem, text_system::font_resolution_tests::CountingTextSystem,
+            IsZero as _, TextSystem, WindowTextSystem,
+            text_system::font_resolution_tests::CountingTextSystem,
         };
-        use std::{
-            borrow::Cow,
-            sync::{
-                Arc,
-                atomic::{AtomicUsize, Ordering},
-            },
-        };
-
-        struct CountingAtlas {
-            inner: HeadlessAtlas,
-            lookup_calls: AtomicUsize,
-        }
-
-        impl CountingAtlas {
-            fn clear(&self) {
-                self.inner.remove_where(&mut |_| true);
-            }
-        }
-
-        impl PlatformAtlas for CountingAtlas {
-            fn get_or_insert_with<'a>(
-                &self,
-                key: AtlasKey,
-                build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
-            ) -> Result<Option<AtlasTile>> {
-                self.lookup_calls.fetch_add(1, Ordering::SeqCst);
-                self.inner.get_or_insert_with(key, build)
-            }
-
-            fn remove(&self, key: &AtlasKey) {
-                self.inner.remove(key);
-            }
-
-            fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
-                self.inner.remove_where(predicate);
-            }
-
-            fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
-                self.inner.texture_bytes(texture_id)
-            }
-
-            fn take_glyphs_invalidated(&self) -> bool {
-                self.inner.take_glyphs_invalidated()
-            }
-        }
+        use std::sync::atomic::Ordering;
 
         let platform = Arc::new(CountingTextSystem::new(1));
         let text_system = WindowTextSystem::new(Arc::new(TextSystem::new(platform.clone())));
-        let counting_atlas = Arc::new(CountingAtlas {
-            inner: HeadlessAtlas::default(),
-            lookup_calls: AtomicUsize::new(0),
-        });
-        let atlas: Arc<dyn PlatformAtlas> = counting_atlas.clone();
+        let counting_atlas = Arc::new(CountingAtlas::new());
+        let atlas: Arc<dyn crate::PlatformAtlas> = counting_atlas.clone();
         let mut cache = super::WindowGlyphCache::new();
 
         let visible_glyph = RenderGlyphParams {
@@ -9815,14 +9888,15 @@ mod tests {
             ..visible_glyph
         };
 
+        cache.begin_frame(atlas.as_ref());
         let (bounds, tile) = cache
-            .resolve_glyph(visible_glyph.clone(), &text_system, &atlas)
+            .resolve_glyph(&visible_glyph, &text_system, &atlas)
             .unwrap();
         assert!(tile.is_some());
         for _ in 0..4 {
             assert_eq!(
                 cache
-                    .resolve_glyph(visible_glyph.clone(), &text_system, &atlas)
+                    .resolve_glyph(&visible_glyph, &text_system, &atlas)
                     .unwrap(),
                 (bounds, tile)
             );
@@ -9834,7 +9908,7 @@ mod tests {
 
         for _ in 0..3 {
             let (empty_bounds, empty_tile) = cache
-                .resolve_glyph(empty_glyph.clone(), &text_system, &atlas)
+                .resolve_glyph(&empty_glyph, &text_system, &atlas)
                 .unwrap();
             assert!(empty_bounds.is_zero());
             assert!(empty_tile.is_none());
@@ -9847,7 +9921,7 @@ mod tests {
         assert!(!atlas.take_glyphs_invalidated());
         cache.clear();
         let (rechecked_bounds, rechecked_tile) = cache
-            .resolve_glyph(visible_glyph.clone(), &text_system, &atlas)
+            .resolve_glyph(&visible_glyph, &text_system, &atlas)
             .unwrap();
         assert_eq!(rechecked_bounds, bounds);
         assert!(rechecked_tile.is_some());
@@ -9856,12 +9930,122 @@ mod tests {
         assert_eq!(counting_atlas.lookup_calls.load(Ordering::SeqCst), 2);
 
         for glyph_index in 1..=(super::MAX_GLYPH_CACHE_ENTRIES as u32 + 16) {
+            if (glyph_index - 1) % 1024 == 0 {
+                cache.begin_frame(atlas.as_ref());
+            }
             let params = RenderGlyphParams {
                 glyph_id: GlyphId(glyph_index),
                 ..visible_glyph
             };
+            cache.resolve_glyph(&params, &text_system, &atlas).unwrap();
+        }
+        assert!(cache.entries.len() <= super::MAX_GLYPH_CACHE_ENTRIES);
+        assert!(counting_atlas.glyph_removals.load(Ordering::SeqCst) > 0);
+        assert!(!atlas.take_glyphs_invalidated());
+    }
+
+    #[test]
+    fn glyph_cache_evicts_by_frame_and_releases_atlas_tiles() {
+        use crate::{TextSystem, WindowTextSystem, text_system::font_resolution_tests::CountingTextSystem};
+        use std::sync::atomic::Ordering;
+
+        let platform = Arc::new(CountingTextSystem::new(1));
+        let text_system = WindowTextSystem::new(Arc::new(TextSystem::new(platform.clone())));
+        let counting_atlas = Arc::new(CountingAtlas::new());
+        let atlas: Arc<dyn crate::PlatformAtlas> = counting_atlas.clone();
+        let mut cache = super::WindowGlyphCache::new();
+
+        let base = RenderGlyphParams {
+            font_id: FontId(1),
+            glyph_id: GlyphId(0),
+            font_size: px(14.),
+            subpixel_variant: Point::default(),
+            scale_factor: 2.0,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        let glyph = |index: u32| RenderGlyphParams {
+            glyph_id: GlyphId(index),
+            ..base
+        };
+        let key = |params: &RenderGlyphParams| AtlasKey::Glyph(params.clone());
+
+        // Frame 1: one old glyph.
+        cache.begin_frame(atlas.as_ref());
+        let old = glyph(1);
+        cache.resolve_glyph(&old, &text_system, &atlas).unwrap();
+        assert!(atlas.contains(&key(&old)));
+
+        // Frame 2: fill the cache to the limit.
+        cache.begin_frame(atlas.as_ref());
+        let mut frame_two = Vec::with_capacity(super::MAX_GLYPH_CACHE_ENTRIES - 1);
+        for index in 2..=super::MAX_GLYPH_CACHE_ENTRIES as u32 {
+            let params = glyph(index);
+            cache.resolve_glyph(&params, &text_system, &atlas).unwrap();
+            frame_two.push(params);
+        }
+        assert_eq!(cache.entries.len(), super::MAX_GLYPH_CACHE_ENTRIES);
+        assert_eq!(counting_atlas.glyph_removals.load(Ordering::SeqCst), 0);
+
+        // Frame 3: the frame-1 glyph is eligible; frame-2 glyphs are protected
+        // as the previous frame.
+        cache.begin_frame(atlas.as_ref());
+        let current = glyph(super::MAX_GLYPH_CACHE_ENTRIES as u32 + 1);
+        cache.resolve_glyph(&current, &text_system, &atlas).unwrap();
+        assert_eq!(cache.entries.len(), super::MAX_GLYPH_CACHE_ENTRIES);
+        assert!(!cache.entries.contains_key(&old));
+        assert!(!atlas.contains(&key(&old)));
+        assert!(atlas.contains(&key(&frame_two[0])));
+        assert!(atlas.contains(&key(&current)));
+        assert_eq!(counting_atlas.glyph_removals.load(Ordering::SeqCst), 1);
+        assert!(!atlas.take_glyphs_invalidated());
+
+        // Frame 3 current glyphs and frame-2 previous glyphs are protected, so
+        // further insertions may temporarily exceed the limit without evicting.
+        let extra = [
+            glyph(super::MAX_GLYPH_CACHE_ENTRIES as u32 + 2),
+            glyph(super::MAX_GLYPH_CACHE_ENTRIES as u32 + 3),
+        ];
+        for params in &extra {
             cache.resolve_glyph(params, &text_system, &atlas).unwrap();
         }
+        assert_eq!(cache.entries.len(), super::MAX_GLYPH_CACHE_ENTRIES + 2);
+        assert_eq!(counting_atlas.glyph_removals.load(Ordering::SeqCst), 1);
+        assert!(atlas.contains(&key(&frame_two[0])));
+        assert!(atlas.contains(&key(&current)));
+        for params in &extra {
+            assert!(atlas.contains(&key(params)));
+        }
+
+        // Frame 4: frame-2 entries age out and are trimmed back to the limit,
+        // while frame-3 glyphs remain protected as the previous frame.
+        cache.begin_frame(atlas.as_ref());
+        assert_eq!(cache.entries.len(), super::MAX_GLYPH_CACHE_ENTRIES);
+        assert_eq!(counting_atlas.glyph_removals.load(Ordering::SeqCst), 3);
+        assert!(cache.entries.contains_key(&current));
+        for params in &extra {
+            assert!(cache.entries.contains_key(params));
+            assert!(atlas.contains(&key(params)));
+        }
+        assert!(!atlas.take_glyphs_invalidated());
+
+        // A glyph replayed by cached paint is refreshed each frame, so it
+        // stays protected even after it is no longer newly painted.
+        cache.mark_painted(std::slice::from_ref(&current));
+        cache.begin_frame(atlas.as_ref());
+        let newer = glyph(super::MAX_GLYPH_CACHE_ENTRIES as u32 + 4);
+        cache.resolve_glyph(&newer, &text_system, &atlas).unwrap();
+        assert!(cache.entries.len() <= super::MAX_GLYPH_CACHE_ENTRIES);
+        assert!(cache.entries.contains_key(&current));
+        assert!(atlas.contains(&key(&current)));
+        assert!(cache.entries.contains_key(&newer));
+        assert!(!atlas.take_glyphs_invalidated());
+        assert_eq!(
+            counting_atlas.lookup_calls.load(Ordering::SeqCst)
+                - counting_atlas.glyph_removals.load(Ordering::SeqCst),
+            cache.entries.len()
+        );
         assert!(cache.entries.len() <= super::MAX_GLYPH_CACHE_ENTRIES);
     }
 
@@ -12194,6 +12378,10 @@ mod tests {
 
         fn remove(&self, key: &AtlasKey) {
             self.keys.lock().remove(key);
+        }
+
+        fn remove_glyph(&self, params: &RenderGlyphParams) {
+            self.keys.lock().remove(&AtlasKey::Glyph(params.clone()));
         }
 
         fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {

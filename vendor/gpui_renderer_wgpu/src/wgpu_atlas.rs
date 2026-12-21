@@ -2,7 +2,8 @@ use anyhow::{Context as _, Result};
 use etagere::{AtlasAllocator, size2};
 use gpui::{
     AtlasBackend, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind,
-    AtlasTextureList, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size,
+    AtlasTextureList, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, RenderGlyphParams,
+    Size,
 };
 use parking_lot::Mutex;
 use std::{borrow::Cow, ops, sync::Arc};
@@ -112,6 +113,32 @@ impl WgpuAtlas {
 
     pub fn take_dropped_textures(&self) -> bool {
         std::mem::take(&mut self.state.lock().backend.dropped_textures)
+    }
+
+    fn remove_with_reclaim(&self, remove: impl FnOnce(&mut AtlasState<WgpuAtlasTextures>)) {
+        #[cfg(not(target_family = "wasm"))]
+        let reclaim_targets = {
+            let mut lock = self.state.lock();
+            let dropped_before = lock.backend.dropped_texture_count;
+            remove(&mut lock);
+            (lock.backend.dropped_texture_count != dropped_before).then(|| {
+                (
+                    Arc::clone(&lock.backend.device),
+                    Arc::clone(&lock.backend.queue),
+                    Arc::clone(&lock.backend.reclaim_poll),
+                )
+            })
+        };
+        #[cfg(target_family = "wasm")]
+        remove(&mut self.state.lock());
+        #[cfg(not(target_family = "wasm"))]
+        if let Some((device, queue, reclaim_poll)) = reclaim_targets {
+            match device.poll(wgpu::PollType::Poll) {
+                Ok(wgpu::PollStatus::QueueEmpty) => {}
+                Ok(_) => Self::schedule_reclaim_poll_with(device, queue, reclaim_poll),
+                Err(error) => log::debug!("wgpu atlas remove poll skipped: {error}"),
+            }
+        }
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -267,55 +294,15 @@ impl PlatformAtlas for WgpuAtlas {
     }
 
     fn remove(&self, key: &AtlasKey) {
-        #[cfg(not(target_family = "wasm"))]
-        let reclaim_targets = {
-            let mut lock = self.state.lock();
-            let dropped_before = lock.backend.dropped_texture_count;
-            lock.remove(key);
-            (lock.backend.dropped_texture_count != dropped_before).then(|| {
-                (
-                    Arc::clone(&lock.backend.device),
-                    Arc::clone(&lock.backend.queue),
-                    Arc::clone(&lock.backend.reclaim_poll),
-                )
-            })
-        };
-        #[cfg(target_family = "wasm")]
-        self.state.lock().remove(key);
-        #[cfg(not(target_family = "wasm"))]
-        if let Some((device, queue, reclaim_poll)) = reclaim_targets {
-            match device.poll(wgpu::PollType::Poll) {
-                Ok(wgpu::PollStatus::QueueEmpty) => {}
-                Ok(_) => Self::schedule_reclaim_poll_with(device, queue, reclaim_poll),
-                Err(error) => log::debug!("wgpu atlas remove poll skipped: {error}"),
-            }
-        }
+        self.remove_with_reclaim(|state| state.remove(key));
+    }
+
+    fn remove_glyph(&self, params: &RenderGlyphParams) {
+        self.remove_with_reclaim(|state| state.remove_glyph(params));
     }
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
-        #[cfg(not(target_family = "wasm"))]
-        let reclaim_targets = {
-            let mut lock = self.state.lock();
-            let dropped_before = lock.backend.dropped_texture_count;
-            lock.remove_where(predicate);
-            (lock.backend.dropped_texture_count != dropped_before).then(|| {
-                (
-                    Arc::clone(&lock.backend.device),
-                    Arc::clone(&lock.backend.queue),
-                    Arc::clone(&lock.backend.reclaim_poll),
-                )
-            })
-        };
-        #[cfg(target_family = "wasm")]
-        self.state.lock().remove_where(predicate);
-        #[cfg(not(target_family = "wasm"))]
-        if let Some((device, queue, reclaim_poll)) = reclaim_targets {
-            match device.poll(wgpu::PollType::Poll) {
-                Ok(wgpu::PollStatus::QueueEmpty) => {}
-                Ok(_) => Self::schedule_reclaim_poll_with(device, queue, reclaim_poll),
-                Err(error) => log::debug!("wgpu atlas remove_where poll skipped: {error}"),
-            }
-        }
+        self.remove_with_reclaim(|state| state.remove_where(predicate));
     }
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
@@ -638,7 +625,7 @@ fn swizzle_upload_data<'a>(bytes: &'a [u8], format: wgpu::TextureFormat) -> Cow<
 mod tests {
     use super::*;
     use gpui::block_on;
-    use gpui::{ImageId, RenderImageParams};
+    use gpui::{FontId, GlyphId, ImageId, RenderImageParams, px};
     use std::sync::Arc;
 
     fn test_device_and_queue() -> anyhow::Result<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
@@ -1024,6 +1011,40 @@ mod tests {
         assert!(!atlas.take_glyphs_invalidated());
         atlas.clear();
         assert!(atlas.take_glyphs_invalidated());
+        assert!(!atlas.take_glyphs_invalidated());
+        Ok(())
+    }
+
+    #[test]
+    fn remove_glyph_releases_tile_without_invalidating_glyph_cache() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+        let params = RenderGlyphParams {
+            font_id: FontId(1),
+            glyph_id: GlyphId(42),
+            font_size: px(14.),
+            subpixel_variant: Point::default(),
+            scale_factor: 2.0,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        let key = AtlasKey::Glyph(params.clone());
+        let size = Size {
+            width: DevicePixels(8),
+            height: DevicePixels(8),
+        };
+        let bytes = [255u8; 64];
+        let mut build = || Ok(Some((size, Cow::Borrowed(bytes.as_slice()))));
+        let tile = atlas
+            .get_or_insert_with(key, &mut build)?
+            .expect("glyph tile should be created");
+        assert!(atlas.get_texture_info(tile.texture_id).is_some());
+
+        atlas.remove_glyph(&params);
+
+        assert!(atlas.get_texture_info(tile.texture_id).is_none());
+        assert!(atlas.take_dropped_textures());
         assert!(!atlas.take_glyphs_invalidated());
         Ok(())
     }

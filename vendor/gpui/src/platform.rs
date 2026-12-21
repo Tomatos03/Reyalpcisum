@@ -1929,6 +1929,12 @@ pub trait PlatformAtlas {
     ) -> Result<Option<AtlasTile>>;
     fn remove(&self, key: &AtlasKey);
 
+    /// Removes a glyph tile without marking glyphs invalidated.
+    ///
+    /// Used for per-entry glyph cache eviction, so the window does not clear
+    /// its whole glyph cache on the next frame.
+    fn remove_glyph(&self, params: &RenderGlyphParams);
+
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool);
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize;
@@ -2076,6 +2082,13 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
         }
     }
 
+    pub fn remove_glyph(&mut self, params: &RenderGlyphParams) {
+        let key = AtlasKey::Glyph(params.clone());
+        if let Some(tile) = self.tiles_by_key.remove(&key) {
+            self.backend.remove(tile);
+        }
+    }
+
     pub fn remove_where(&mut self, mut predicate: impl FnMut(&AtlasKey) -> bool) {
         let backend = &mut self.backend;
         let mut removed_glyph = false;
@@ -2178,6 +2191,10 @@ impl PlatformAtlas for HeadlessAtlas {
 
     fn remove(&self, key: &AtlasKey) {
         self.state.lock().remove(key);
+    }
+
+    fn remove_glyph(&self, params: &RenderGlyphParams) {
+        self.state.lock().remove_glyph(params);
     }
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
@@ -4108,7 +4125,7 @@ mod atlas_tests {
         let mut state = AtlasState::new(RecordingAtlasBackend::default());
         let invalidated = state.glyphs_invalidated_flag();
         let image = image_key(1);
-        let glyph = AtlasKey::Glyph(RenderGlyphParams {
+        let glyph_params = RenderGlyphParams {
             font_id: FontId(1),
             glyph_id: GlyphId(42),
             font_size: px(14.),
@@ -4117,7 +4134,8 @@ mod atlas_tests {
             is_emoji: false,
             subpixel_rendering: false,
             dilation: 0,
-        });
+        };
+        let glyph = AtlasKey::Glyph(glyph_params.clone());
 
         state.get_or_insert_with(image.clone(), &mut build_tile)?;
         state.get_or_insert_with(glyph.clone(), &mut build_tile)?;
@@ -4128,6 +4146,11 @@ mod atlas_tests {
 
         state.remove(&glyph);
         assert!(invalidated.take());
+        assert!(!invalidated.take());
+
+        state.get_or_insert_with(glyph.clone(), &mut build_tile)?;
+        state.remove_glyph(&glyph_params);
+        assert!(!state.contains(&glyph));
         assert!(!invalidated.take());
 
         state.get_or_insert_with(image.clone(), &mut build_tile)?;
