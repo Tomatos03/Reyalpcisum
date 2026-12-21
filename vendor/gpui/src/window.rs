@@ -6051,6 +6051,19 @@ impl Window {
         });
     }
 
+    /// Returns whether any frame of the given image was painted in the most
+    /// recently rendered frame.
+    ///
+    /// Images drawn by cached paint ranges reused from the previous frame are
+    /// included, because their painted image entries are copied into the new
+    /// frame when the range is reused.
+    pub fn is_image_painted(&self, image_id: ImageId) -> bool {
+        self.rendered_frame
+            .painted_images
+            .iter()
+            .any(|params| params.image_id == image_id)
+    }
+
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
         self.image_atlas_cache.request_drop(

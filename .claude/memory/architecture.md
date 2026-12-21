@@ -37,7 +37,7 @@ Thread counts are set explicitly and do not follow `available_parallelism()`:
 | UI | 6 | 6 |
 
 - Blocking pool cap is 16 for all processes.
-- Cover cache soft limit: 96 entries / 32 MiB; completed entries are evicted after leaving the viewport for more than 2 seconds. Hard limit: 144 entries / 48 MiB; if still over budget, LRU eviction removes completed entries (including non-stale ones and failed requests) while skipping entries that are still loading. GPUI's inactive image atlas is capped at 16 MiB; inactive tiles are evicted least-recently-used at frame end.
+- Cover cache soft limit: 96 entries / 32 MiB; eviction is deferred via `Window::defer` until the current frame has been drawn (multiple loads in the same frame schedule only once), refreshes visible entries from the most recently rendered frame's painted images (including reused paint ranges), and evicts only completed entries not painted in the latest frame that have been off-screen for more than 2 seconds and are not in failed-request backoff. Hard limit: 144 entries / 48 MiB; if still over budget, LRU eviction prefers completed entries not painted in the latest frame (including non-stale ones and failed requests, while skipping entries still loading), falling back to the oldest painted completed entry only when nothing else is evictable. GPUI's inactive image atlas is capped at 16 MiB; inactive tiles are evicted least-recently-used at frame end.
 - At startup, `mallopt(M_MMAP_THRESHOLD, 128 KiB)` makes frame buffers return to the kernel after release.
 - The release settings `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, and `strip = true` are intentional; do not change them just to reduce binary size.
 
