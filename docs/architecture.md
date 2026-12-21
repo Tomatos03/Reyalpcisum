@@ -78,7 +78,7 @@ IPC 协议版本为 7，单帧上限 8 MiB。socket 目录权限 `0700`、socket
 ## 内存取舍
 
 - 进程启动时 `mallopt(M_MMAP_THRESHOLD, 128 KiB)`，让每帧 3.7–8.3 MiB 的临时帧缓冲走 mmap，释放后归还内核。
-- 封面缓存上限 96 条 / 32 MiB，按最后一次渲染时间淘汰离开视口超过 2 秒的条目；失败请求按 2–60 秒指数退避重试。
+- 封面缓存软上限 96 条 / 32 MiB，按最后一次渲染时间淘汰离开视口超过 2 秒的已完成条目；失败请求按 2–60 秒指数退避重试。硬上限 48 MiB / 144 条，软淘汰后仍超限时按 LRU 兜底淘汰已完成条目（允许淘汰未满 2 秒的条目，跳过加载中的条目）。GPUI 非活跃图片 atlas 上限为 16 MiB，离开视口的纹理在帧结束时按最久未用淘汰。
 - Release 配置：`opt-level = 3`、`lto = "fat"`、`codegen-units = 1`、`panic = "abort"`、`strip = true`。
 - 本机 release 隔离冒烟（私有 D-Bus、无 OSD、未播放）：service RSS ≈ 33MB、14 线程，`/proc/<pid>/maps` 不含 `libLLVM`、`libgallium`、`libvulkan`、`libEGL`、`libwayland`。播放解码后会随 GStreamer 编解码插件上升，但 GUI 部分在关闭窗口后仍会整体回收。
 

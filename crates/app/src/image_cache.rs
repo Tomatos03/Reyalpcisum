@@ -1,8 +1,14 @@
 //! 有界图片缓存：按 LRU 淘汰解码后的封面，避免长时间浏览时内存单调增长。
 //!
-//! 淘汰以「距最后一次渲染的时间」判断视口活跃度：当前仍在显示的图片每帧都会被
-//! `load` touch，因此不会被淘汰。失败的图片保留并在退避后重试，避免长列表滚动时
-//! 反复创建请求导致更多失败。
+//! 淘汰分为两个阶段：
+//! 1. 软上限（96 条 / 32 MiB）：以「距最后一次渲染的时间」判断视口活跃度，
+//!    只淘汰已完成、离开视口超过 2 秒且不在失败退避中的最旧条目；当前仍在显示的
+//!    图片每帧都会被 `load` touch，因此不会被淘汰，失败的图片保留并在退避后重试。
+//! 2. 硬上限（144 条 / 48 MiB）：软淘汰后仍超限时按 LRU 兜底，允许淘汰未满 2 秒的
+//!    已完成条目（含失败条目），但跳过仍在加载中的条目，保证条目数与解码字节数有上界。
+//!
+//! 窗口内的 GPUI 非活跃图片 atlas 另有 16 MiB 上限（见 vendor/gpui 的
+//! `WindowImageAtlasCache`），离开视口的纹理会在帧结束时按最久未用淘汰。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -13,16 +19,22 @@ use gpui::{
     RenderImage, Resource, Window,
 };
 
-/// 条目数上限。超过时只淘汰已经离开视口足够久的条目。
+/// 软条目数上限。超过时只淘汰已经离开视口足够久的条目。
 const MAX_ENTRIES: usize = 96;
-/// 解码后 BGRA 图片的字节预算（32 MiB），按第 0 帧字节数估算。
+/// 解码后 BGRA 图片的软字节预算（32 MiB），按第 0 帧字节数估算。
 ///
-/// GPUI 首次绘制还会把图片上传到窗口的 sprite atlas，因此实际占用约为
-/// 该预算的两倍（集显上两份都算系统内存）。当前网格卡片 320px（约 400 KiB）、
-/// 详情封面 512px、沉浸大图 640px、背景 1200px；字节预算会先于条目数触发淘汰，
+/// GPUI 首次绘制还会把图片上传到窗口的 sprite atlas（非活跃 atlas 上限 16 MiB），
+/// 实际占用约为该预算加上少量纹理内存。当前网格卡片 320px（约 400 KiB）、
+/// 详情封面 512px、沉浸大图 640px、背景 1200px；字节预算会先于条目数触发软淘汰，
 /// 离开视口的封面宁可淘汰后重取，也不长期占住内存。
 const MAX_BYTES: usize = 32 * 1024 * 1024;
-/// 超过这个时间没有再被渲染，才认为已经离开视口、可以淘汰。
+/// 硬条目数上限（96 的 1.5 倍）。软淘汰后仍超限时按 LRU 兜底，
+/// 允许淘汰未满 [`STALE_AFTER`] 的已完成条目。
+const HARD_ENTRIES: usize = 144;
+/// 解码图片的硬字节上限（48 MiB，为软预算的 1.5 倍）。软淘汰后仍超限时按 LRU
+/// 兜底，允许淘汰未满 [`STALE_AFTER`] 的已完成条目，保证内存有严格上界。
+const HARD_BYTES: usize = 48 * 1024 * 1024;
+/// 超过这个时间没有再被渲染，才认为已经离开视口、可以软淘汰。
 const STALE_AFTER: Duration = Duration::from_secs(2);
 /// 图片加载失败后的初次重试等待；按失败次数指数退避直到上限。
 const RETRY_BASE: Duration = Duration::from_secs(2);
@@ -130,7 +142,9 @@ impl BoundedImageCache {
         CoverTintState::Ready(entry.tint.flatten())
     }
 
-    /// 超限时淘汰「已完成、已离开视口、且不在失败退避中」的最旧条目。
+    /// 两阶段淘汰：先按软预算淘汰「已完成、已离开视口、且不在失败退避中」的最旧条目；
+    /// 若仍超过硬上限，则按 LRU 淘汰已完成条目（允许未满 [`STALE_AFTER`]），
+    /// 跳过加载中的条目，保证条目数与解码字节数有严格上界。
     fn evict(&mut self, now: Instant, window: &mut Window, cx: &mut App) {
         while self.entries.len() > MAX_ENTRIES
             || (self.total_bytes > MAX_BYTES && self.entries.len() > 1)
@@ -143,6 +157,18 @@ impl BoundedImageCache {
                 )
             })) else {
                 // 没有符合条件的条目：暂时超限也不能闪或打断重试。
+                break;
+            };
+            self.remove(key, window, cx);
+        }
+
+        while self.entries.len() > HARD_ENTRIES
+            || (self.total_bytes > HARD_BYTES && self.entries.len() > 1)
+        {
+            let Some(key) = oldest_completed_key(self.entries.iter().map(|(&key, entry)| {
+                (key, entry.last_touch_seq, entry.item.get().is_some())
+            })) else {
+                // 所有条目都在加载中：没有可淘汰的候选，停止循环避免死循环。
                 break;
             };
             self.remove(key, window, cx);
@@ -232,6 +258,15 @@ fn oldest_eligible_key(items: impl Iterator<Item = (u64, u64, bool)>) -> Option<
         .map(|(key, _, _)| key)
 }
 
+/// 硬上限兜底：从 `(key, last_touch_seq, completed)` 中选出最旧的已完成条目。
+/// `completed == false` 表示仍在加载，必须跳过。
+fn oldest_completed_key(items: impl Iterator<Item = (u64, u64, bool)>) -> Option<u64> {
+    items
+        .filter(|(_, _, completed)| *completed)
+        .min_by_key(|(_, seq, _)| *seq)
+        .map(|(key, _, _)| key)
+}
+
 /// 用第 0 帧的解码字节数估算图片内存占用（BGRA，4 字节/像素）。
 fn image_bytes(image: &RenderImage) -> usize {
     image.as_bytes(0).map_or(0, |bytes| bytes.len())
@@ -258,5 +293,23 @@ mod tests {
     fn eviction_scan_stops_when_all_entries_are_active() {
         let items = [(1, 10, false), (2, 20, false)];
         assert_eq!(oldest_eligible_key(items.into_iter()), None);
+    }
+
+    #[test]
+    fn hard_cap_scan_selects_oldest_completed_entry() {
+        let items = [(1, 30, true), (2, 10, true), (3, 20, true)];
+        assert_eq!(oldest_completed_key(items.into_iter()), Some(2));
+    }
+
+    #[test]
+    fn hard_cap_scan_skips_loading_entries() {
+        let items = [(1, 5, false), (2, 30, true), (3, 20, false), (4, 40, true)];
+        assert_eq!(oldest_completed_key(items.into_iter()), Some(2));
+    }
+
+    #[test]
+    fn hard_cap_scan_stops_when_no_completed_entries() {
+        let items = [(1, 5, false), (2, 10, false)];
+        assert_eq!(oldest_completed_key(items.into_iter()), None);
     }
 }
