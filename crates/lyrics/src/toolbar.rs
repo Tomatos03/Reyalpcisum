@@ -813,6 +813,48 @@ mod tests {
     use crate::render::CARD_HEIGHT;
 
     #[test]
+    fn clearing_glyph_cache_preserves_toolbar_pixels() {
+        let _lock = crate::config::display_mode_test_lock();
+        let mut renderer =
+            crate::render::Renderer::new(crate::render::WIDTH, crate::render::HEIGHT);
+        let mut toolbar = ToolbarRenderer::new(renderer.font_system_mut());
+        let frame = OsdFrame {
+            playing: true,
+            ..OsdFrame::default()
+        };
+
+        let (font_system, cache) = renderer.font_system_and_cache();
+        let before = toolbar
+            .render(
+                font_system,
+                cache,
+                &frame,
+                Some(ToolbarButton::PlayPause),
+                None,
+            )
+            .to_vec();
+        assert!(
+            renderer.glyph_cache_entries() > 0,
+            "工具栏 tooltip 应写入字形缓存"
+        );
+
+        renderer.clear_glyph_cache();
+        assert_eq!(renderer.glyph_cache_entries(), 0);
+
+        let (font_system, cache) = renderer.font_system_and_cache();
+        let after = toolbar
+            .render(
+                font_system,
+                cache,
+                &frame,
+                Some(ToolbarButton::PlayPause),
+                None,
+            )
+            .to_vec();
+        assert_eq!(before, after, "工具栏清理字形缓存前后像素必须一致");
+    }
+
+    #[test]
     fn background_opacity_is_fixed() {
         // 工具栏背景与设置页歌词透明度解耦，固定 92%。
         assert_eq!(background_opacity(), TOOLBAR_BG_OPACITY);

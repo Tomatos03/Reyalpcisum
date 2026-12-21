@@ -92,6 +92,11 @@ const ELLIPSIS: &str = "…";
 const FIT_CACHE_CAP: usize = 64;
 /// 绘制布局缓存上限：可见行只有 2~3 行，留出测量与滑出行的余量即可。
 const LAYOUT_CACHE_CAP: usize = 12;
+/// SwashCache 字形位图与轮廓命令合计条目的硬上限。
+///
+/// 稳态下可见歌词、滚动双行与工具栏文字只占数百条，4096 留出充足余量；
+/// 仅在长会话积累到上限时于渲染周期边界整体回收，不会每帧重光栅化。
+pub(crate) const MAX_SWASH_GLYPH_CACHE_ENTRIES: usize = 4096;
 /// 拖动上传条带在活跃行墨迹上下预留的像素，覆盖投影与抗锯齿边缘。
 const DRAG_UPLOAD_PAD: i32 = 4;
 /// 横向上传范围在活跃行可见宽度两侧预留的 1em 安全边距。
@@ -809,7 +814,31 @@ impl Renderer {
 
     /// 工具栏渲染共用同一套字体数据库与字形缓存。
     pub(crate) fn font_system_and_cache(&mut self) -> (&mut FontSystem, &mut SwashCache) {
+        // 工具栏渲染是独立的一帧绘制入口，在此之前检查字形缓存硬上限。
+        self.enforce_glyph_cache_limit();
         (&mut self.font_system, &mut self.cache)
+    }
+
+    /// 清空 SwashCache 的字形位图与轮廓命令缓存。
+    ///
+    /// `&mut self` 借用保证不会在正在借用 `SwashCache` 绘制字形的调用栈中途
+    /// 执行；重复调用或缓存为空时同样安全。
+    pub(crate) fn clear_glyph_cache(&mut self) {
+        self.cache.image_cache.clear();
+        self.cache.outline_command_cache.clear();
+    }
+
+    /// SwashCache 两个 map 当前的条目总数。
+    pub(crate) fn glyph_cache_entries(&self) -> usize {
+        self.cache.image_cache.len() + self.cache.outline_command_cache.len()
+    }
+
+    /// 渲染周期边界的硬容量保护：只有超过上限才整体清空，
+    /// 稳态复用不受影响，也不会每帧触发重光栅化。
+    fn enforce_glyph_cache_limit(&mut self) {
+        if self.glyph_cache_entries() > MAX_SWASH_GLYPH_CACHE_ENTRIES {
+            self.clear_glyph_cache();
+        }
     }
 
     /// 当前显示模式下的卡片高度：双行 / 单行固定 140；滚动双行按字号自适应。
@@ -1316,6 +1345,9 @@ impl Renderer {
         hint_alpha: f32,
         partial: Option<(i32, i32)>,
     ) {
+        // 每次渲染周期开始前检查 SwashCache 硬上限；超过时才整体清空，
+        // 正常情况下保持稳态复用。
+        self.enforce_glyph_cache_limit();
         let card_height = self.card_height();
         let key = card_base_key(card_height);
         if self.base_key != key {
@@ -5070,6 +5102,216 @@ mod tests {
         // 缓存仍然可用：最近的行命中。
         let text = format!("第 {} 行", LAYOUT_CACHE_CAP + 3);
         assert!(renderer.layout_cache.iter().any(|entry| entry.text == text));
+    }
+
+    /// 在一个字形缓存键基础上生成互不相同的键：同时改变字号位与 glyph_id。
+    fn distinct_cache_key(base: CacheKey, index: usize) -> CacheKey {
+        CacheKey {
+            glyph_id: index as u16,
+            font_size_bits: index as u32,
+            ..base
+        }
+    }
+
+    #[test]
+    fn clear_glyph_cache_empties_both_maps() {
+        let mut renderer = Renderer::new(WIDTH, HEIGHT);
+        // 新渲染器缓存本来就为空：清理必须安全。
+        assert_eq!(renderer.glyph_cache_entries(), 0);
+        renderer.clear_glyph_cache();
+        assert!(renderer.cache.image_cache.is_empty());
+        assert!(renderer.cache.outline_command_cache.is_empty());
+
+        let frame = crate::OsdFrame {
+            first: split_line("夜色渐浓", 0),
+            second: Some(split_line("灯火映出谁的侧脸", 0)),
+            active_slot: OsdSlot::First,
+            ..crate::OsdFrame::default()
+        };
+        renderer.render(&frame, false);
+        assert!(
+            !renderer.cache.image_cache.is_empty(),
+            "渲染后应缓存字形位图"
+        );
+
+        let key = *renderer
+            .cache
+            .image_cache
+            .keys()
+            .next()
+            .expect("渲染后应至少有一个字形缓存键");
+        renderer.cache.outline_command_cache.insert(key, None);
+        assert!(!renderer.cache.outline_command_cache.is_empty());
+
+        renderer.clear_glyph_cache();
+        assert!(renderer.cache.image_cache.is_empty(), "image_cache 必须被清空");
+        assert!(
+            renderer.cache.outline_command_cache.is_empty(),
+            "outline_command_cache 必须被清空"
+        );
+        assert_eq!(renderer.glyph_cache_entries(), 0);
+
+        // 空缓存重复清理同样安全。
+        renderer.clear_glyph_cache();
+        assert_eq!(renderer.glyph_cache_entries(), 0);
+    }
+
+    #[test]
+    fn glyph_cache_limit_clears_both_maps_only_when_exceeded() {
+        let _lock = lock_display_mode();
+        let mut renderer = Renderer::new(WIDTH, HEIGHT);
+        let frame = crate::OsdFrame {
+            first: crate::OsdLine {
+                current: "国".to_string(),
+                pending: String::new(),
+                partial: 0.0,
+            },
+            ..crate::OsdFrame::default()
+        };
+        renderer.render(&frame, false);
+        let base = *renderer
+            .cache
+            .image_cache
+            .keys()
+            .next()
+            .expect("渲染后应至少有一个字形缓存键");
+
+        // 恰好等于上限时不得清空。
+        renderer.clear_glyph_cache();
+        for index in 0..MAX_SWASH_GLYPH_CACHE_ENTRIES {
+            renderer
+                .cache
+                .image_cache
+                .insert(distinct_cache_key(base, index), None);
+        }
+        assert_eq!(renderer.glyph_cache_entries(), MAX_SWASH_GLYPH_CACHE_ENTRIES);
+        renderer.enforce_glyph_cache_limit();
+        assert_eq!(
+            renderer.glyph_cache_entries(),
+            MAX_SWASH_GLYPH_CACHE_ENTRIES,
+            "未超过上限时不得清空，保持稳态复用"
+        );
+
+        // 两 map 合计超过上限：两个 map 必须一起清空。
+        let split = MAX_SWASH_GLYPH_CACHE_ENTRIES / 2;
+        renderer.clear_glyph_cache();
+        for index in 0..split {
+            renderer
+                .cache
+                .image_cache
+                .insert(distinct_cache_key(base, index), None);
+        }
+        for index in 0..=MAX_SWASH_GLYPH_CACHE_ENTRIES - split {
+            renderer
+                .cache
+                .outline_command_cache
+                .insert(distinct_cache_key(base, index), None);
+        }
+        assert!(renderer.glyph_cache_entries() > MAX_SWASH_GLYPH_CACHE_ENTRIES);
+        renderer.enforce_glyph_cache_limit();
+        assert_eq!(renderer.glyph_cache_entries(), 0);
+        assert!(renderer.cache.image_cache.is_empty());
+        assert!(renderer.cache.outline_command_cache.is_empty());
+
+        // 渲染周期边界同样会触发清理，清理后只保留当前帧重新光栅化的条目。
+        for index in 0..=MAX_SWASH_GLYPH_CACHE_ENTRIES {
+            renderer
+                .cache
+                .image_cache
+                .insert(distinct_cache_key(base, index), None);
+        }
+        assert!(renderer.glyph_cache_entries() > MAX_SWASH_GLYPH_CACHE_ENTRIES);
+        let output = renderer.render(&frame, false).to_vec();
+        assert!(renderer.glyph_cache_entries() <= MAX_SWASH_GLYPH_CACHE_ENTRIES);
+        assert!(renderer.cache.outline_command_cache.is_empty());
+        assert_eq!(
+            output,
+            renderer.render(&frame, false).to_vec(),
+            "清理后重新渲染的像素必须一致"
+        );
+    }
+
+    #[test]
+    fn steady_render_reuses_glyph_cache_without_clearing() {
+        let _lock = lock_display_mode();
+        let _guard = DisplayModeGuard::set(0);
+        let _font = FontSizeGuard::set(28);
+        let mut renderer = Renderer::new(WIDTH, HEIGHT);
+        let frame = crate::OsdFrame {
+            first: split_line("夜色渐浓", 0),
+            second: Some(split_line("灯火映出谁的侧脸", 0)),
+            active_slot: OsdSlot::First,
+            ..crate::OsdFrame::default()
+        };
+
+        renderer.render(&frame, false);
+        let entries = renderer.glyph_cache_entries();
+        assert!(entries > 0);
+        let keys: Vec<CacheKey> = renderer.cache.image_cache.keys().copied().collect();
+        renderer.render(&frame, false);
+        assert!(renderer.glyph_cache_entries() >= entries);
+        assert!(
+            entries <= MAX_SWASH_GLYPH_CACHE_ENTRIES,
+            "单帧稳态缓存应远低于硬上限"
+        );
+        for key in keys {
+            assert!(
+                renderer.cache.image_cache.contains_key(&key),
+                "未超上限时稳态重绘不得清空已有字形缓存"
+            );
+        }
+    }
+
+    #[test]
+    fn clearing_glyph_cache_preserves_rendered_pixels() {
+        let _lock = lock_display_mode();
+
+        // 普通双行歌词。
+        {
+            let _guard = DisplayModeGuard::set(0);
+            let _font = FontSizeGuard::set(48);
+            let mut renderer = Renderer::new(WIDTH, HEIGHT);
+            let frame = crate::OsdFrame {
+                first: split_line("夜色渐浓灯火映出谁的侧脸", "夜色渐浓".len()),
+                second: Some(split_line("晚风轻拂旧日旋律就在耳边", 0)),
+                active_slot: OsdSlot::First,
+                ..crate::OsdFrame::default()
+            };
+            let before = renderer.render(&frame, false).to_vec();
+            assert!(renderer.glyph_cache_entries() > 0);
+            renderer.clear_glyph_cache();
+            assert_eq!(renderer.glyph_cache_entries(), 0);
+            let after = renderer.render(&frame, false).to_vec();
+            assert_eq!(before, after, "普通双行歌词清理前后像素必须一致");
+        }
+
+        // 滚动双行（含下一行）。
+        {
+            let _guard = DisplayModeGuard::set_scroll();
+            let _font = FontSizeGuard::set(28);
+            let mut renderer = Renderer::new(WIDTH, HEIGHT);
+            let frame = scroll_frame("当前行", Some("下一行歌词"));
+            let before = renderer.render(&frame, false).to_vec();
+            assert!(renderer.glyph_cache_entries() > 0);
+            renderer.clear_glyph_cache();
+            assert_eq!(renderer.glyph_cache_entries(), 0);
+            let after = renderer.render(&frame, false).to_vec();
+            assert_eq!(before, after, "滚动双行清理前后像素必须一致");
+        }
+
+        // 占位提示。
+        {
+            let _guard = DisplayModeGuard::set(0);
+            let _font = FontSizeGuard::set(28);
+            let mut renderer = Renderer::new(WIDTH, HEIGHT);
+            let frame = crate::OsdFrame::placeholder("等待播放歌曲");
+            let before = renderer.render(&frame, false).to_vec();
+            assert!(renderer.glyph_cache_entries() > 0);
+            renderer.clear_glyph_cache();
+            assert_eq!(renderer.glyph_cache_entries(), 0);
+            let after = renderer.render(&frame, false).to_vec();
+            assert_eq!(before, after, "占位提示清理前后像素必须一致");
+        }
     }
 
     #[test]

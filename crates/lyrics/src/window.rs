@@ -846,6 +846,19 @@ struct ToolbarKey {
     passthrough: bool,
 }
 
+/// 替换时间轴并回收不再复用的字形位图缓存。
+///
+/// 切歌 / 换时间轴后旧歌词的 `SwashCache` 条目不会被再次引用；在时间轴
+/// 替换完成后、下一帧绘制前清空。空时间轴、重复设置与空缓存均安全。
+fn replace_timeline(
+    timeline: &mut Vec<TimelineLine>,
+    renderer: &mut Renderer,
+    lines: Vec<TimelineLine>,
+) {
+    *timeline = lines;
+    renderer.clear_glyph_cache();
+}
+
 struct WindowState {
     conn: RustConnection,
     lyrics: XWindow,
@@ -963,7 +976,7 @@ impl WindowState {
                 self.toolbar_dirty = true;
             }
             OsdCommand::SetTimeline(lines) => {
-                self.timeline = lines;
+                replace_timeline(&mut self.timeline, &mut self.renderer, lines);
                 // 切歌 / 换时间轴：索引跳变不播放长距离滚动，直接定位。
                 self.frame_transition = None;
                 self.reset_line_scroll();
@@ -2552,6 +2565,58 @@ mod tests {
             },
             ..OsdFrame::default()
         }
+    }
+
+    #[test]
+    fn replace_timeline_clears_glyph_cache_and_handles_edge_cases() {
+        let _lock = config::display_mode_test_lock();
+        let frame = OsdFrame {
+            first: crate::OsdLine {
+                current: "夜色渐浓".to_string(),
+                pending: String::new(),
+                partial: 0.0,
+            },
+            ..OsdFrame::default()
+        };
+        let lines = vec![TimelineLine {
+            time: Duration::ZERO,
+            text: "夜色渐浓".to_string(),
+            chars: Vec::new(),
+        }];
+
+        let mut renderer = render::Renderer::new(WIDTH, HEIGHT);
+        let mut timeline = Vec::new();
+        renderer.render(&frame, false);
+        assert!(
+            renderer.glyph_cache_entries() > 0,
+            "渲染后应存在字形缓存条目"
+        );
+
+        // SetTimeline 路径：替换时间轴并清理字形缓存。
+        replace_timeline(&mut timeline, &mut renderer, lines.clone());
+        assert_eq!(timeline, lines, "时间轴数据必须原样替换");
+        assert_eq!(
+            renderer.glyph_cache_entries(),
+            0,
+            "SetTimeline 路径必须清空字形缓存"
+        );
+
+        // 重复 SetTimeline。
+        replace_timeline(&mut timeline, &mut renderer, lines.clone());
+        assert_eq!(timeline, lines);
+        assert_eq!(renderer.glyph_cache_entries(), 0);
+
+        // 空时间轴。
+        replace_timeline(&mut timeline, &mut renderer, Vec::new());
+        assert!(timeline.is_empty());
+        assert_eq!(renderer.glyph_cache_entries(), 0);
+
+        // 本来就是空的缓存。
+        let mut fresh = render::Renderer::new(WIDTH, HEIGHT);
+        let mut empty = Vec::new();
+        replace_timeline(&mut empty, &mut fresh, lines.clone());
+        assert_eq!(empty, lines);
+        assert_eq!(fresh.glyph_cache_entries(), 0);
     }
 
     #[test]
