@@ -553,6 +553,7 @@ impl AppShell {
                 source: VirtualAlbumSource::Discover,
                 columns: album_grid.columns,
                 max_width: album_grid.card_width,
+                row_gap: DISCOVER_ALBUM_ROW_GAP,
                 scroll: self.scroll.discover_album_scroll.clone(),
             },
             visible_albums,

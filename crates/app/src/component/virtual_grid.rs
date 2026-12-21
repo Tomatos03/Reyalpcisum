@@ -22,6 +22,9 @@ use gpui::px;
 /// 封面网格的行间距（逻辑像素）：文字块与下一排封面之间保留充分留白。
 pub(crate) const COVER_GRID_ROW_GAP: f32 = 32.0;
 
+/// 发现页专辑网格的行间距（逻辑像素）：`COVER_GRID_ROW_GAP` 的 50%，更紧凑。
+pub(crate) const DISCOVER_ALBUM_ROW_GAP: f32 = 16.0;
+
 /// 相关推荐区块的行/列间距（逻辑像素）：比首页网格更紧凑。
 pub(crate) const COVER_GRID_COMPACT_GAP: f32 = 19.0;
 
@@ -314,6 +317,7 @@ pub(crate) struct VirtualAlbumGrid {
     pub source: VirtualAlbumSource,
     pub columns: usize,
     pub max_width: f32,
+    pub row_gap: f32,
     pub scroll: VirtualListScrollHandle,
 }
 
@@ -353,7 +357,7 @@ pub(crate) fn virtual_album_grid(
     };
     let rows = albums.len().div_ceil(columns);
     let row_height =
-        cover_grid_uniform_row_height(max_width, CoverTextLayout::album(), COVER_GRID_ROW_GAP);
+        cover_grid_uniform_row_height(max_width, CoverTextLayout::album(), spec.row_gap);
     let geometry = RowGeometry::uniform(row_height, rows);
     windowed_rows(
         view,
@@ -521,6 +525,13 @@ pub(crate) fn virtual_square_playlist_grid(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discover_album_row_gap_is_half_of_default() {
+        assert_eq!(COVER_GRID_ROW_GAP, 32.0);
+        assert_eq!(DISCOVER_ALBUM_ROW_GAP, COVER_GRID_ROW_GAP / 2.0);
+        assert_eq!(DISCOVER_ALBUM_ROW_GAP, 16.0);
+    }
 
     #[test]
     fn uniform_row_height_adds_card_width_gap_and_text_once() {

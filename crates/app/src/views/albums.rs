@@ -135,6 +135,7 @@ impl AppShell {
                 source: VirtualAlbumSource::Library,
                 columns: album_columns,
                 max_width: card_width,
+                row_gap: COVER_GRID_ROW_GAP,
                 scroll: self.scroll.library_album_scroll.clone(),
             },
             self.library_albums.len(),
