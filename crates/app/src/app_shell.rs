@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use crate::{
     close_action, component, dialog, format, host, i18n, image_cache, immersive, metrics, mv, perf,
-    player, presentation, settings_store, smooth_scroll, state, theme, update, window_rounding,
+    player, presentation, settings_store, sidebar, smooth_scroll, state, theme, update,
+    window_rounding,
 };
 
 use gpui::base::{
@@ -513,6 +514,12 @@ pub struct AppShell {
     pub(crate) user: UserDetailState,
     /// 曲目行展示缓存；账号/语言/列表替换时清空。
     pub(crate) song_row_cache: SongRowCache,
+    /// 侧栏导航项宽度缓存；只保存宽度值与文本指纹，不保存名称副本。
+    pub(crate) sidebar_measure_cache: RefCell<sidebar::SidebarMeasureCache>,
+    /// 当前播放条标题与艺人宽度单条记忆。
+    pub(crate) player_text_widths: RefCell<player::PlayerTextWidths>,
+    /// 标题栏用户名宽度单条记忆。
+    pub(crate) titlebar_user_name_width: RefCell<component::text::TextWidthMemo>,
     /// 沉浸页封面主色的候选缩略图 URL；按原图 URL 缓存，避免每帧重新解析。
     pub(crate) cover_tint_urls: RefCell<Option<(String, [SharedString; 3])>>,
     /// 沉浸页封面主色结果；键为原图 URL 与当前明暗主题。
@@ -1055,6 +1062,9 @@ impl AppShell {
             artist: ArtistDetailState::new(),
             user: UserDetailState::new(),
             song_row_cache: SongRowCache::default(),
+            sidebar_measure_cache: RefCell::new(sidebar::SidebarMeasureCache::default()),
+            player_text_widths: RefCell::new(player::PlayerTextWidths::default()),
+            titlebar_user_name_width: RefCell::new(component::text::TextWidthMemo::default()),
             cover_tint_urls: RefCell::new(None),
             cover_tint_cache: RefCell::new(None),
             immersive_copy: RefCell::new(immersive::ImmersiveCopyCache::default()),
@@ -1285,6 +1295,7 @@ impl AppShell {
                     this.save_settings();
                     // fallback 文案与搜索文本均已缓存，切换语言必须一起失效。
                     this.song_row_cache.clear();
+                    this.sidebar_measure_cache.borrow_mut().invalidate_fixed();
                     this.search.song_views = RefCell::new(None);
                     this.search.album_views = RefCell::new(None);
                     this.search.playlist_views = RefCell::new(None);

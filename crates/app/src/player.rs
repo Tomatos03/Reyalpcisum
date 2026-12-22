@@ -19,16 +19,17 @@ use gpui::prelude::FluentBuilder as _;
 
 use gpui::{
     canvas, div, img, point, relative, Animation, AnimationExt as _, AnyElement, Bounds, BoxShadow,
-    Context, DispatchPhase, Entity, Font, FontFeatures, FontWeight, Hitbox, HitboxBehavior, Hsla,
+    Context, DispatchPhase, Entity, FontFeatures, FontWeight, Hitbox, HitboxBehavior, Hsla,
     InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseExitEvent,
     MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _, Path, PathBuilder, Pixels, Point,
     StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledImage as _, Subscription,
-    TextRun, WeakEntity, Window,
+    WeakEntity, Window,
 };
 use reyalpcisum_core::library::queue::RepeatMode;
 use reyalpcisum_core::player::controller::PlayerControllerCommand;
 use reyalpcisum_core::player::model::LyricState;
 
+use super::component::text::{measure_text_width, TextWidthMemo};
 use super::metrics as m;
 use super::motion::motion;
 use super::volume::{ratio_from_y, VolumeDragSource, VolumeState};
@@ -796,25 +797,33 @@ fn toggle_button_palette(active: bool) -> ToggleButtonPalette {
     }
 }
 
-/// 按当前窗口字体实测文字宽度，用于判断歌曲名/作者是否已被省略号截断。
-fn text_width(text: &str, font_size: Pixels, weight: FontWeight, window: &Window) -> Pixels {
-    let style = window.text_style();
-    let run = TextRun {
-        len: text.len(),
-        font: Font {
-            family: style.font_family,
-            features: style.font_features,
-            fallbacks: style.font_fallbacks,
-            weight,
-            style: style.font_style,
-        },
-        color: metrics::text(),
-        ..Default::default()
-    };
-    window
-        .text_system()
-        .layout_line(text, font_size, &[run], None)
-        .width
+/// 当前播放条标题与艺人的单条宽度记忆，仅保留最近一次文本指纹与宽度。
+#[derive(Default)]
+pub(crate) struct PlayerTextWidths {
+    title: TextWidthMemo,
+    artist: TextWidthMemo,
+}
+
+impl PlayerTextWidths {
+    fn resolve(&mut self, title: &str, artist: &str, window: &Window) -> (Pixels, Pixels) {
+        let title_width = self.title.resolve(title, || {
+            measure_text_width(
+                title,
+                metrics::text_px(12.0),
+                FontWeight(670.0),
+                window,
+            )
+        });
+        let artist_width = self.artist.resolve(artist, || {
+            measure_text_width(
+                artist,
+                metrics::text_px(10.0),
+                FontWeight::NORMAL,
+                window,
+            )
+        });
+        (title_width, artist_width)
+    }
 }
 
 /// 试听文字：不铺容器背景，只用蓝色文字提示当前为试听片段。
@@ -1201,11 +1210,18 @@ impl super::AppShell {
             - actions_visible_width
             - 11.0)
             .max(0.0);
-        let title_truncated = text_width(&title, metrics::text_px(12.0), FontWeight(670.0), window)
-            > px(text_available_width);
-        let artist_truncated =
-            text_width(&artist, metrics::text_px(10.0), FontWeight::NORMAL, window)
-                > px(text_available_width);
+        let (title_truncated, artist_truncated) = if card_reveal > 0.0 {
+            let (title_width, artist_width) = self
+                .player_text_widths
+                .borrow_mut()
+                .resolve(&title, &artist, window);
+            (
+                title_width > px(text_available_width),
+                artist_width > px(text_available_width),
+            )
+        } else {
+            (false, false)
+        };
         let time_width = lerp(39.0, 59.0, control_scale);
         let time_padding = lerp(7.0, 13.0, control_scale);
         let time_font_size = lerp(9.0, 10.0, control_scale);

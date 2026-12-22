@@ -14,11 +14,12 @@ use gpui::component::tooltip::Tooltip;
 use gpui::component::{ActiveTheme, Icon};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, AnyElement, Context, ElementId, Font, FontWeight, InteractiveElement as _, IntoElement,
+    div, AnyElement, Context, ElementId, FontWeight, InteractiveElement as _, IntoElement,
     MouseButton, ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _,
-    Styled as _, TextRun, Window,
+    Styled as _, Window,
 };
 
+use super::component::text::{measure_text_width, CachedWeightWidths, WeightWidths};
 use super::format::format_count;
 use super::metrics as m;
 use super::motion::set_hovered;
@@ -55,6 +56,198 @@ fn count_badge(count: usize) -> Option<String> {
     (count > 0).then(|| format_count(count as u64))
 }
 
+/// 侧栏固定导航项；用静态槽位保存宽度缓存，不随历史条目增长。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FixedNavSlot {
+    Home,
+    Recent,
+    Albums,
+    Favorites,
+    Discover,
+    Square,
+}
+
+impl FixedNavSlot {
+    const COUNT: usize = 6;
+
+    fn index(self) -> usize {
+        match self {
+            Self::Home => 0,
+            Self::Recent => 1,
+            Self::Albums => 2,
+            Self::Favorites => 3,
+            Self::Discover => 4,
+            Self::Square => 5,
+        }
+    }
+}
+
+/// 一个导航项的标签与徽标在两种字重下的宽度。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct NavWidths {
+    label: WeightWidths,
+    badge: WeightWidths,
+}
+
+impl NavWidths {
+    fn for_active(self, active: bool) -> (Pixels, Pixels) {
+        if active {
+            (self.label.bold, self.badge.bold)
+        } else {
+            (self.label.normal, self.badge.normal)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SidebarEntryMeasure {
+    label: CachedWeightWidths,
+    badge: CachedWeightWidths,
+}
+
+impl SidebarEntryMeasure {
+    fn resolve<F>(&mut self, label: &str, badge: Option<&str>, mut measure: F) -> NavWidths
+    where
+        F: FnMut(&str, Pixels, FontWeight) -> Pixels,
+    {
+        let label = self.label.resolve(label, |weight| {
+            measure(label, m::text_px(NAV_TEXT_SIZE), weight)
+        });
+        let badge = match badge {
+            Some(value) => self.badge.resolve(value, |weight| {
+                measure(value, m::text_px(10.0), weight)
+            }),
+            None => {
+                self.badge.clear();
+                WeightWidths::default()
+            }
+        };
+        NavWidths { label, badge }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PlaylistMeasureEntry {
+    id: u64,
+    measure: SidebarEntryMeasure,
+}
+
+/// 当前侧栏条目的宽度缓存；只保存宽度值与文本指纹，不保留名称字符串副本。
+#[derive(Default)]
+pub(crate) struct SidebarMeasureCache {
+    fixed: [SidebarEntryMeasure; FixedNavSlot::COUNT],
+    playlists: Vec<PlaylistMeasureEntry>,
+}
+
+impl SidebarMeasureCache {
+    /// 列表变短时裁剪缓存，使条目数始终不超过当前侧栏歌单数。
+    pub(crate) fn sync_playlist_count(&mut self, len: usize) {
+        self.playlists.truncate(len);
+    }
+
+    /// 语言切换后让固定导航项的翻译文案在下一次渲染时重测。
+    pub(crate) fn invalidate_fixed(&mut self) {
+        self.fixed = [SidebarEntryMeasure::default(); FixedNavSlot::COUNT];
+    }
+
+    fn resolve_fixed<F>(
+        &mut self,
+        slot: FixedNavSlot,
+        label: &str,
+        badge: Option<&str>,
+        measure: F,
+    ) -> NavWidths
+    where
+        F: FnMut(&str, Pixels, FontWeight) -> Pixels,
+    {
+        self.fixed[slot.index()].resolve(label, badge, measure)
+    }
+
+    fn resolve_playlist<F>(
+        &mut self,
+        index: usize,
+        id: u64,
+        name: &str,
+        measure: F,
+    ) -> NavWidths
+    where
+        F: FnMut(&str, Pixels, FontWeight) -> Pixels,
+    {
+        if self.playlists.len() <= index {
+            self.playlists
+                .resize_with(index + 1, PlaylistMeasureEntry::default);
+        }
+        let entry = &mut self.playlists[index];
+        if entry.id != id {
+            *entry = PlaylistMeasureEntry {
+                id,
+                measure: SidebarEntryMeasure::default(),
+            };
+        }
+        entry.measure.resolve(name, None, measure)
+    }
+}
+
+/// 与 `.truncate()` 的真实可用宽度对齐：图标、间距和徽标都会占位。
+fn nav_truncated(
+    content_width: f32,
+    widths: NavWidths,
+    active: bool,
+    has_badge: bool,
+) -> bool {
+    let (label_width, badge_width) = widths.for_active(active);
+    let badge_gap = if has_badge { px(11.0) } else { px(0.0) };
+    let available_width =
+        px(content_width) - px(24.0) - px(NAV_ICON_SIZE) - px(11.0) - badge_gap - badge_width;
+    available_width > px(0.0) && label_width > available_width
+}
+
+impl AppShell {
+    fn fixed_nav_truncated(
+        &self,
+        slot: FixedNavSlot,
+        label: &str,
+        badge: Option<&str>,
+        active: bool,
+        compact: bool,
+        content_width: f32,
+        window: &Window,
+    ) -> bool {
+        if compact {
+            return false;
+        }
+        let widths = {
+            let mut cache = self.sidebar_measure_cache.borrow_mut();
+            cache.resolve_fixed(slot, label, badge, |text, size, weight| {
+                measure_text_width(text, size, weight, window)
+            })
+        };
+        nav_truncated(content_width, widths, active, badge.is_some())
+    }
+
+    fn playlist_nav_truncated(
+        &self,
+        index: usize,
+        id: u64,
+        name: &str,
+        active: bool,
+        compact: bool,
+        content_width: f32,
+        window: &Window,
+    ) -> bool {
+        if compact {
+            return false;
+        }
+        let widths = {
+            let mut cache = self.sidebar_measure_cache.borrow_mut();
+            cache.resolve_playlist(index, id, name, |text, size, weight| {
+                measure_text_width(text, size, weight, window)
+            })
+        };
+        nav_truncated(content_width, widths, active, false)
+    }
+}
+
 impl AppShell {
     pub(super) fn render_sidebar(
         &self,
@@ -66,11 +259,62 @@ impl AppShell {
     ) -> impl IntoElement {
         // 动画结束时宽度才到折叠档，此时才真正移除文字节点；过渡期间靠透明度淡化。
         let compact = layout.sidebar_width <= m::SIDEBAR_COMPACT_WIDTH;
+        self.sidebar_measure_cache
+            .borrow_mut()
+            .sync_playlist_count(self.catalog.playlists.len());
         // 专辑详情借用了 Playlist 视图状态，侧边栏仍然属于 Albums。
         let showing_album = self.router.page() == NavPage::Playlist
             && self.router.current().playlist_kind() == CollectionKind::Album;
         // 导航项可用宽度：侧栏内边距之外的整行宽度，文字测量与截断判断共用。
         let nav_content_width = layout.sidebar_width - 2.0 * (9.0 + 5.0 * expanded);
+
+        let home_label = t!("nav.home").to_string();
+        let home_active = self.router.page() == NavPage::Home;
+        let home_truncated = self.fixed_nav_truncated(
+            FixedNavSlot::Home,
+            &home_label,
+            None,
+            home_active,
+            compact,
+            nav_content_width,
+            window,
+        );
+        let recent_label = t!("nav.recent").to_string();
+        let recent_badge = count_badge(self.library.songs.len());
+        let recent_active = self.router.page() == NavPage::RecentlyPlayed;
+        let recent_truncated = self.fixed_nav_truncated(
+            FixedNavSlot::Recent,
+            &recent_label,
+            recent_badge.as_deref(),
+            recent_active,
+            compact,
+            nav_content_width,
+            window,
+        );
+        let albums_label = t!("nav.albums").to_string();
+        let albums_badge = count_badge(self.library_albums.len());
+        let albums_active = self.router.page() == NavPage::Albums || showing_album;
+        let albums_truncated = self.fixed_nav_truncated(
+            FixedNavSlot::Albums,
+            &albums_label,
+            albums_badge.as_deref(),
+            albums_active,
+            compact,
+            nav_content_width,
+            window,
+        );
+        let favorites_label = t!("nav.favorites").to_string();
+        let favorites_badge = count_badge(self.liked.song_ids.len());
+        let favorites_active = self.router.page() == NavPage::Favorites;
+        let favorites_truncated = self.fixed_nav_truncated(
+            FixedNavSlot::Favorites,
+            &favorites_label,
+            favorites_badge.as_deref(),
+            favorites_active,
+            compact,
+            nav_content_width,
+            window,
+        );
         let library = div()
             .v_flex()
             .when(!compact, |el| {
@@ -80,63 +324,85 @@ impl AppShell {
                 cx,
                 window,
                 "sidebar-home".to_string(),
-                t!("nav.home").to_string(),
+                home_label,
                 IconName::House,
                 None,
-                self.router.page() == NavPage::Home,
+                home_active,
                 crate::motion::hovered_page("sidebar-home"),
                 View::Home,
                 compact,
                 expanded,
-                nav_content_width,
+                home_truncated,
                 false,
             ))
             .child(nav_item(
                 cx,
                 window,
                 "sidebar-recent".to_string(),
-                t!("nav.recent").to_string(),
+                recent_label,
                 IconName::ListMusic,
-                count_badge(self.library.songs.len()),
-                self.router.page() == NavPage::RecentlyPlayed,
+                recent_badge,
+                recent_active,
                 crate::motion::hovered_page("sidebar-recent"),
                 View::RecentlyPlayed,
                 compact,
                 expanded,
-                nav_content_width,
+                recent_truncated,
                 false,
             ))
             .child(nav_item(
                 cx,
                 window,
                 "sidebar-albums".to_string(),
-                t!("nav.albums").to_string(),
+                albums_label,
                 IconName::Disc3,
-                count_badge(self.library_albums.len()),
-                self.router.page() == NavPage::Albums || showing_album,
+                albums_badge,
+                albums_active,
                 crate::motion::hovered_page("sidebar-albums"),
                 View::Albums,
                 compact,
                 expanded,
-                nav_content_width,
+                albums_truncated,
                 false,
             ))
             .child(nav_item(
                 cx,
                 window,
                 "sidebar-favorites".to_string(),
-                t!("nav.favorites").to_string(),
+                favorites_label,
                 IconName::Heart,
-                count_badge(self.liked.song_ids.len()),
-                self.router.page() == NavPage::Favorites,
+                favorites_badge,
+                favorites_active,
                 crate::motion::hovered_page("sidebar-favorites"),
                 View::Favorites,
                 compact,
                 expanded,
-                nav_content_width,
+                favorites_truncated,
                 false,
             ));
 
+        let discover_label = t!("nav.discover").to_string();
+        let discover_active = self.router.page() == NavPage::Discover;
+        let discover_truncated = self.fixed_nav_truncated(
+            FixedNavSlot::Discover,
+            &discover_label,
+            None,
+            discover_active,
+            compact,
+            nav_content_width,
+            window,
+        );
+        let square_label = t!("nav.playlist_square").to_string();
+        let square_active = self.router.page() == NavPage::PlaylistSquare;
+        let square_truncated = self.fixed_nav_truncated(
+            FixedNavSlot::Square,
+            &square_label,
+            None,
+            square_active,
+            compact,
+            nav_content_width,
+            window,
+        );
         let explore = div()
             .v_flex()
             .when(!compact, |el| {
@@ -146,30 +412,30 @@ impl AppShell {
                 cx,
                 window,
                 "sidebar-discover".to_string(),
-                t!("nav.discover").to_string(),
+                discover_label,
                 IconName::Compass,
                 None,
-                self.router.page() == NavPage::Discover,
+                discover_active,
                 crate::motion::hovered_page("sidebar-discover"),
                 View::Discover,
                 compact,
                 expanded,
-                nav_content_width,
+                discover_truncated,
                 false,
             ))
             .child(nav_item(
                 cx,
                 window,
                 "sidebar-square".to_string(),
-                t!("nav.playlist_square").to_string(),
+                square_label,
                 IconName::Grid2x2,
                 None,
-                self.router.page() == NavPage::PlaylistSquare,
+                square_active,
                 crate::motion::hovered_page("sidebar-square"),
                 View::PlaylistSquare,
                 compact,
                 expanded,
-                nav_content_width,
+                square_truncated,
                 false,
             ));
 
@@ -189,11 +455,20 @@ impl AppShell {
             });
         let mut playlists = div().v_flex();
         // 歌单项完全由用户歌单接口提供；详情按 ID 请求，名字只用于展示。
-        for playlist in &self.catalog.playlists {
+        for (index, playlist) in self.catalog.playlists.iter().enumerate() {
             let name = &playlist.name;
             let active = !showing_album
                 && self.router.page() == NavPage::Playlist
                 && self.router.current().playlist_id() == Some(playlist.id);
+            let truncated = self.playlist_nav_truncated(
+                index,
+                playlist.id,
+                name,
+                active,
+                compact,
+                nav_content_width,
+                window,
+            );
             let icon = match name.as_str() {
                 "Recently Played" => IconName::ListMusic,
                 "Chill" => IconName::Disc,
@@ -227,7 +502,7 @@ impl AppShell {
                 )),
                 compact,
                 expanded,
-                nav_content_width,
+                truncated,
                 can_edit,
             ));
         }
@@ -493,33 +768,6 @@ fn create_playlist_button(
         )
 }
 
-/// 按当前窗口字体实测文字宽度，用于判断是否真的被截断。
-fn text_width(
-    text: &str,
-    font_size: Pixels,
-    weight: FontWeight,
-    window: &Window,
-    cx: &Context<AppShell>,
-) -> Pixels {
-    let style = window.text_style();
-    let run = TextRun {
-        len: text.len(),
-        font: Font {
-            family: style.font_family,
-            features: style.font_features,
-            fallbacks: style.font_fallbacks,
-            weight,
-            style: style.font_style,
-        },
-        color: cx.theme().foreground,
-        ..Default::default()
-    };
-    window
-        .text_system()
-        .layout_line(text, font_size, &[run], None)
-        .width
-}
-
 fn nav_item(
     cx: &mut Context<AppShell>,
     window: &mut Window,
@@ -532,7 +780,7 @@ fn nav_item(
     view: View,
     compact: bool,
     expanded: f32,
-    content_width: f32,
+    truncated: bool,
     can_edit_playlist: bool,
 ) -> AnyElement {
     let label = SharedString::from(label);
@@ -541,22 +789,6 @@ fn nav_item(
     } else {
         FontWeight::NORMAL
     };
-    // 与 `.truncate()` 的真实可用宽度对齐：图标、间距和徽标都会占位。
-    let label_width = text_width(
-        label.as_ref(),
-        m::text_px(NAV_TEXT_SIZE),
-        nav_weight,
-        window,
-        cx,
-    );
-    let badge_width = count
-        .as_deref()
-        .map(|value| text_width(value, m::text_px(10.0), nav_weight, window, cx))
-        .unwrap_or(px(0.0));
-    let badge_gap = if count.is_some() { px(11.0) } else { px(0.0) };
-    let available_width =
-        px(content_width) - px(24.0) - px(NAV_ICON_SIZE) - px(11.0) - badge_gap - badge_width;
-    let truncated = !compact && available_width > px(0.0) && label_width > available_width;
     let active_t = transition(
         format!("sidebar-nav-active-{key}"),
         if active { 1.0_f32 } else { 0.0 },
@@ -693,4 +925,137 @@ fn nav_item(
         )
     })
     .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        nav_truncated, FixedNavSlot, NavWidths, SidebarMeasureCache, WeightWidths, NAV_TEXT_SIZE,
+    };
+    use crate::metrics as m;
+    use gpui::{px, FontWeight, Pixels};
+
+    fn fake_width(text: &str, size: Pixels, weight: FontWeight) -> Pixels {
+        let bold = if weight == FontWeight(700.0) {
+            100.0
+        } else {
+            0.0
+        };
+        px(text.len() as f32 + f32::from(size) + bold)
+    }
+
+    #[test]
+    fn fixed_nav_reuses_both_weights_and_badge_until_text_changes() {
+        let mut cache = SidebarMeasureCache::default();
+        let calls = std::cell::Cell::new(0usize);
+        let mut measure = |text: &str, size: Pixels, weight: FontWeight| {
+            calls.set(calls.get() + 1);
+            fake_width(text, size, weight)
+        };
+
+        let first = cache.resolve_fixed(FixedNavSlot::Home, "Home", Some("12"), &mut measure);
+        assert_eq!(calls.get(), 4);
+        assert_eq!(
+            first.label.normal,
+            fake_width("Home", m::text_px(NAV_TEXT_SIZE), FontWeight::NORMAL)
+        );
+        assert_eq!(
+            first.label.bold,
+            fake_width("Home", m::text_px(NAV_TEXT_SIZE), FontWeight(700.0))
+        );
+        assert_eq!(
+            first.badge.normal,
+            fake_width("12", m::text_px(10.0), FontWeight::NORMAL)
+        );
+
+        // 同一文案与计数（含选中态切换）直接复用两种字重宽度。
+        let again = cache.resolve_fixed(FixedNavSlot::Home, "Home", Some("12"), &mut measure);
+        assert_eq!(again, first);
+        assert_eq!(calls.get(), 4);
+
+        // 翻译文案变化：只重测标签，不重测未变的徽标。
+        let translated =
+            cache.resolve_fixed(FixedNavSlot::Home, "Accueil", Some("12"), &mut measure);
+        assert_eq!(calls.get(), 6);
+        assert_ne!(translated.label, first.label);
+        assert_eq!(translated.badge, first.badge);
+
+        // 计数显示变化：只重测徽标。
+        let counted =
+            cache.resolve_fixed(FixedNavSlot::Home, "Accueil", Some("1.2K"), &mut measure);
+        assert_eq!(calls.get(), 8);
+        assert_eq!(counted.label, translated.label);
+        assert_ne!(counted.badge, translated.badge);
+
+        // 徽标隐藏后再出现必须重测；隐藏本身不触发测量。
+        let hidden = cache.resolve_fixed(FixedNavSlot::Home, "Accueil", None, &mut measure);
+        assert_eq!(calls.get(), 8);
+        assert_eq!(hidden.badge, WeightWidths::default());
+        let shown = cache.resolve_fixed(FixedNavSlot::Home, "Accueil", Some("12"), &mut measure);
+        assert_eq!(calls.get(), 10);
+        assert_eq!(shown.badge, first.badge);
+
+        cache.invalidate_fixed();
+        let _ = cache.resolve_fixed(FixedNavSlot::Home, "Accueil", Some("12"), &mut measure);
+        assert_eq!(calls.get(), 14);
+    }
+
+    #[test]
+    fn playlist_cache_keys_by_id_and_name_and_trims_with_list() {
+        let mut cache = SidebarMeasureCache::default();
+        let calls = std::cell::Cell::new(0usize);
+        let mut measure = |text: &str, size: Pixels, weight: FontWeight| {
+            calls.set(calls.get() + 1);
+            fake_width(text, size, weight)
+        };
+
+        let first = cache.resolve_playlist(0, 7, "Chill", &mut measure);
+        assert_eq!(calls.get(), 2);
+        let again = cache.resolve_playlist(0, 7, "Chill", &mut measure);
+        assert_eq!(again, first);
+        assert_eq!(calls.get(), 2);
+
+        let renamed = cache.resolve_playlist(0, 7, "Focuses", &mut measure);
+        assert_eq!(calls.get(), 4);
+        assert_ne!(renamed, first);
+
+        let reidentified = cache.resolve_playlist(0, 8, "Focuses", &mut measure);
+        assert_eq!(calls.get(), 6);
+        assert_eq!(reidentified, renamed);
+
+        let _ = cache.resolve_playlist(1, 9, "Second", &mut measure);
+        assert_eq!(calls.get(), 8);
+        assert_eq!(cache.playlists.len(), 2);
+
+        cache.sync_playlist_count(1);
+        assert_eq!(cache.playlists.len(), 1);
+        let _ = cache.resolve_playlist(0, 8, "Focuses", &mut measure);
+        assert_eq!(calls.get(), 8);
+
+        cache.sync_playlist_count(0);
+        assert_eq!(cache.playlists.len(), 0);
+    }
+
+    #[test]
+    fn truncation_matches_previous_available_width_formula() {
+        let widths = NavWidths {
+            label: WeightWidths {
+                normal: px(100.0),
+                bold: px(110.0),
+            },
+            badge: WeightWidths {
+                normal: px(20.0),
+                bold: px(22.0),
+            },
+        };
+
+        // 200 - 24 - 16 - 11 - 11 - 20 = 118，标签 100 不截断。
+        assert!(!nav_truncated(200.0, widths, false, true));
+        // 150 - 24 - 16 - 11 - 11 - 20 = 68，标签 100 截断。
+        assert!(nav_truncated(150.0, widths, false, true));
+        // 无徽标时不留徽标间距：150 - 24 - 16 - 11 = 99，标签 100 截断。
+        assert!(nav_truncated(150.0, widths, false, false));
+        // 选中态使用 700 加粗宽度：160 - 24 - 16 - 11 - 11 - 22 = 76。
+        assert!(nav_truncated(160.0, widths, true, true));
+    }
 }

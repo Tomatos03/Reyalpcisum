@@ -15,11 +15,12 @@ use gpui::prelude::FluentBuilder as _;
 use std::time::Duration;
 
 use gpui::{
-    div, img, AnyElement, BoxShadow, Context, Focusable as _, Font, FontWeight,
-    InteractiveElement as _, IntoElement, MouseButton, ObjectFit, ParentElement as _, Pixels,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, TextRun, Window,
+    div, img, AnyElement, BoxShadow, Context, Focusable as _, FontWeight,
+    InteractiveElement as _, IntoElement, MouseButton, ObjectFit, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
 };
 
+use super::component::text::measure_text_width;
 use super::metrics as m;
 use super::motion::{motion, set_hovered};
 use super::state::View;
@@ -260,8 +261,10 @@ impl AppShell {
         let show_user_name = layout.titlebar_height > 50.0;
         let name_max_width = px(USER_NAME_MAX_WIDTH);
         let name_truncated = show_user_name
-            && text_width(&user_name, m::text_px(11.0), FontWeight(650.0), window, cx)
-                > name_max_width;
+            && self.titlebar_user_name_width.borrow_mut().resolve(
+                &user_name,
+                || measure_text_width(&user_name, m::text_px(11.0), FontWeight(650.0), window),
+            ) > name_max_width;
 
         let user_button = div()
             .id("titlebar-user")
@@ -714,31 +717,4 @@ impl AppShell {
 
         user_menu
     }
-}
-
-/// 按当前窗口字体实测文字宽度，用于判断用户名是否超出显示上限。
-fn text_width(
-    text: &str,
-    font_size: Pixels,
-    weight: FontWeight,
-    window: &Window,
-    cx: &Context<AppShell>,
-) -> Pixels {
-    let style = window.text_style();
-    let run = TextRun {
-        len: text.len(),
-        font: Font {
-            family: style.font_family,
-            features: style.font_features,
-            fallbacks: style.font_fallbacks,
-            weight,
-            style: style.font_style,
-        },
-        color: cx.theme().foreground,
-        ..Default::default()
-    };
-    window
-        .text_system()
-        .layout_line(text, font_size, &[run], None)
-        .width
 }

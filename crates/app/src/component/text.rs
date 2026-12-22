@@ -1,9 +1,14 @@
 //! 标题、分组标题与注释文本。
 
+use std::hash::{Hash, Hasher};
+
 use gpui::base::h_flex;
 use gpui::component::{ActiveTheme, Icon};
 use gpui::prelude::FluentBuilder as _;
-use gpui::{div, AnyElement, Context, FontWeight, IntoElement, ParentElement as _, Styled as _};
+use gpui::{
+    div, AnyElement, Context, Font, FontWeight, IntoElement, ParentElement as _, Pixels, Styled as _,
+    TextRun, Window,
+};
 
 // 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::super::format::format_count;
@@ -116,6 +121,109 @@ pub(crate) fn stat_item(cx: &mut Context<AppShell>, icon: Icon, value: u64) -> i
         )
 }
 
+/// 按当前窗口字体实测单行文字宽度，用于判断文本是否被截断。
+///
+/// `TextRun.color` 不参与宽度计算，因此这里不依赖当前主题色。
+pub(crate) fn measure_text_width(
+    text: &str,
+    font_size: Pixels,
+    weight: FontWeight,
+    window: &Window,
+) -> Pixels {
+    let style = window.text_style();
+    let run = TextRun {
+        len: text.len(),
+        font: Font {
+            family: style.font_family,
+            features: style.font_features,
+            fallbacks: style.font_fallbacks,
+            weight,
+            style: style.font_style,
+        },
+        ..Default::default()
+    };
+    window
+        .text_system()
+        .layout_line(text, font_size, &[run], None)
+        .width
+}
+
+/// 仅保存文本长度与哈希，不复制原文。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TextFingerprint {
+    len: usize,
+    hash: u64,
+}
+
+impl TextFingerprint {
+    pub(crate) fn new(text: &str) -> Self {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut hasher);
+        Self {
+            len: text.len(),
+            hash: hasher.finish(),
+        }
+    }
+}
+
+/// 单条文本宽度记忆：文本指纹不变时复用宽度，常量内存。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct TextWidthMemo {
+    key: Option<TextFingerprint>,
+    width: Pixels,
+}
+
+impl TextWidthMemo {
+    pub(crate) fn resolve(&mut self, text: &str, measure: impl FnOnce() -> Pixels) -> Pixels {
+        let key = TextFingerprint::new(text);
+        if self.key == Some(key) {
+            return self.width;
+        }
+        let width = measure();
+        self.key = Some(key);
+        self.width = width;
+        width
+    }
+}
+
+/// 同一段文本在普通与 700 加粗字重下的宽度。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct WeightWidths {
+    pub(crate) normal: Pixels,
+    pub(crate) bold: Pixels,
+}
+
+/// 单个文本的普通/加粗宽度缓存；选中态在两种字重间切换时无需重测。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct CachedWeightWidths {
+    key: Option<TextFingerprint>,
+    widths: WeightWidths,
+}
+
+impl CachedWeightWidths {
+    pub(crate) fn resolve(
+        &mut self,
+        text: &str,
+        mut measure: impl FnMut(FontWeight) -> Pixels,
+    ) -> WeightWidths {
+        let key = TextFingerprint::new(text);
+        if self.key == Some(key) {
+            return self.widths;
+        }
+        let widths = WeightWidths {
+            normal: measure(FontWeight::NORMAL),
+            bold: measure(FontWeight(700.0)),
+        };
+        self.key = Some(key);
+        self.widths = widths;
+        widths
+    }
+
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// 宽字符（中文等）按 1 em，窄字符按 0.55 em 估算字符宽度。
 fn estimated_char_advance(ch: char, font_size: f32) -> f32 {
     if ch == '\n' {
@@ -194,7 +302,86 @@ pub(crate) fn clamp_description(
 
 #[cfg(test)]
 mod tests {
-    use super::clamp_description;
+    use super::{
+        clamp_description, CachedWeightWidths, TextFingerprint, TextWidthMemo, WeightWidths,
+    };
+    use gpui::{px, FontWeight};
+
+    #[test]
+    fn text_fingerprint_matches_only_same_content() {
+        assert_eq!(TextFingerprint::new("song"), TextFingerprint::new("song"));
+        assert_ne!(TextFingerprint::new("song"), TextFingerprint::new("song!"));
+        assert_ne!(TextFingerprint::new("a"), TextFingerprint::new("b"));
+    }
+
+    #[test]
+    fn single_width_memo_reuses_hit_and_updates_on_text_change() {
+        let mut memo = TextWidthMemo::default();
+        let mut calls = 0usize;
+
+        let first = memo.resolve("hello", || {
+            calls += 1;
+            px(42.0)
+        });
+        assert_eq!(first, px(42.0));
+        assert_eq!(calls, 1);
+
+        let cached = memo.resolve("hello", || {
+            calls += 1;
+            px(99.0)
+        });
+        assert_eq!(cached, px(42.0));
+        assert_eq!(calls, 1);
+
+        let updated = memo.resolve("hello!", || {
+            calls += 1;
+            px(55.0)
+        });
+        assert_eq!(updated, px(55.0));
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn weight_width_cache_stores_both_weights_until_text_changes() {
+        let mut cache = CachedWeightWidths::default();
+        let calls = std::cell::Cell::new(0usize);
+        let mut measure = |weight: FontWeight| {
+            calls.set(calls.get() + 1);
+            px(if weight == FontWeight(700.0) {
+                20.0
+            } else {
+                10.0
+            })
+        };
+
+        let first = cache.resolve("Home", &mut measure);
+        assert_eq!(
+            first,
+            WeightWidths {
+                normal: px(10.0),
+                bold: px(20.0),
+            }
+        );
+        assert_eq!(calls.get(), 2);
+
+        let again = cache.resolve("Home", &mut measure);
+        assert_eq!(again, first);
+        assert_eq!(calls.get(), 2);
+
+        let renamed = cache.resolve("Accueil", &mut measure);
+        assert_eq!(
+            renamed,
+            WeightWidths {
+                normal: px(10.0),
+                bold: px(20.0),
+            }
+        );
+        assert_eq!(calls.get(), 4);
+
+        cache.clear();
+        let _ = cache.resolve("Accueil", &mut measure);
+        assert_eq!(calls.get(), 6);
+    }
 
     #[test]
     fn description_clamps_across_explicit_newlines() {
