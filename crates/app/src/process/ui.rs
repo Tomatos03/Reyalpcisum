@@ -15,7 +15,7 @@ use super::ipc::{self, PROTOCOL_VERSION};
 use super::protocol::service_ui::{PlayerStateIpc, ProgressIpc, ServiceCommand, UiCommand};
 use crate::host::AppHost;
 use crate::runtime;
-use crate::state::View;
+use crate::state::{SharedState, View};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -301,6 +301,33 @@ fn should_accept_player_revision(current: u64, incoming: u64) -> bool {
     incoming == 0 || incoming > current
 }
 
+struct PlayerFieldChanges {
+    queue_changed: bool,
+    lyric_changed: bool,
+    collection_changed: bool,
+}
+
+/// 将 IPC 状态里显式携带的队列/歌词/合集字段写入共享状态。
+/// `None` 表示与本连接上一帧相同，直接跳过，不做比较或重建。
+fn apply_player_fields(shared: &mut SharedState, player: &PlayerStateIpc) -> PlayerFieldChanges {
+    let queue_changed = match &player.queue_ids {
+        Some(song_ids) => shared.apply_playback_event(&PlayerControllerEvent::QueueChanged {
+            song_ids: Arc::clone(song_ids),
+        }),
+        None => false,
+    };
+    let lyric_changed = match &player.lyric_state {
+        Some(lyric_state) => shared.apply_lyric_snapshot(player.song_id, lyric_state.clone()),
+        None => false,
+    };
+    let collection_changed = shared.set_playing_collection(player.playing_collection);
+    PlayerFieldChanges {
+        queue_changed,
+        lyric_changed,
+        collection_changed,
+    }
+}
+
 fn apply_player(host: &AppHost, player: PlayerStateIpc, cx: &mut gpui::AsyncApp) {
     let current = host.player_revision.load(Ordering::Acquire);
     if !should_accept_player_revision(current, player.revision) {
@@ -342,29 +369,33 @@ fn apply_player(host: &AppHost, player: PlayerStateIpc, cx: &mut gpui::AsyncApp)
             });
         }
     }
-    // 事件重放完成后，以显式歌曲/歌词字段作为最终真值写入共享状态。
-    let lyric_changed = cx.update(|cx| {
-        host.shared.update(cx, |shared, cx| {
-            let changed = shared.apply_lyric_snapshot(player.song_id, player.lyric_state);
-            if changed {
-                cx.notify();
-            }
-            changed
-        })
-    });
-    notify_shared |= lyric_changed;
 
-    let collection_changed = cx.update(|cx| {
+    let fields = cx.update(|cx| {
         host.shared.update(cx, |shared, cx| {
-            let changed = shared.set_playing_collection(player.playing_collection);
-            if changed {
+            let fields = apply_player_fields(shared, &player);
+            if fields.queue_changed || fields.lyric_changed || fields.collection_changed {
                 cx.notify();
             }
-            changed
+            fields
         })
     });
-    notify_shared |= collection_changed;
-    if lyric_changed || collection_changed {
+    notify_shared |= fields.queue_changed || fields.lyric_changed || fields.collection_changed;
+
+    if let Some(song_ids) = player.queue_ids.clone() {
+        let event = PlayerControllerEvent::QueueChanged { song_ids };
+        let view = host.active_view.lock().ok().and_then(|guard| guard.clone());
+        if let Some(view) = view {
+            let _ = cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    let view_changed = view.apply_playback_event(&event, cx);
+                    if view_changed || notify_shared {
+                        cx.notify();
+                    }
+                })
+            });
+        }
+    }
+    if fields.lyric_changed || fields.collection_changed {
         let view = host.active_view.lock().ok().and_then(|guard| guard.clone());
         if let Some(view) = view {
             let _ = cx.update(|cx| view.update(cx, |_, cx| cx.notify()));
@@ -440,7 +471,12 @@ mod tests {
             for event in &snapshot.events {
                 shared.apply_playback_event(event);
             }
-            shared.apply_lyric_snapshot(snapshot.song_id, snapshot.lyric_state.clone());
+            if let Some(song_ids) = snapshot.queue_ids.clone() {
+                shared.apply_playback_event(&PlayerControllerEvent::QueueChanged { song_ids });
+            }
+            if let Some(lyric_state) = snapshot.lyric_state.clone() {
+                shared.apply_lyric_snapshot(snapshot.song_id, lyric_state);
+            }
         }
 
         let mut shared = SharedState::new();
@@ -449,11 +485,13 @@ mod tests {
             events: vec![PlayerControllerEvent::CurrentSongChanged { song_id: Some(7) }],
             playing_collection: None,
             song_id: Some(7),
-            lyric_state: LyricState::Loading,
+            lyric_state: Some(LyricState::Loading),
+            queue_ids: Some(Arc::new(vec![7, 8])),
         };
         assert!(should_accept_player_revision(1, loading.revision));
         restore_shared(&mut shared, &loading);
         assert_eq!(shared.player().song_id(), Some(7));
+        assert_eq!(shared.player().queue_ids(), &[7, 8]);
         assert_eq!(shared.player().lyric_state(), &LyricState::Loading);
         assert!(shared.player().lyric().lines().is_empty());
 
@@ -463,20 +501,98 @@ mod tests {
             events: Vec::new(),
             playing_collection: None,
             song_id: Some(7),
-            lyric_state: LyricState::Ready(Arc::new(lyric.clone())),
+            lyric_state: Some(LyricState::Ready(Arc::new(lyric.clone()))),
+            queue_ids: Some(Arc::new(vec![7, 8])),
         };
         assert!(should_accept_player_revision(
             loading.revision,
             ready.revision
         ));
         restore_shared(&mut shared, &ready);
-        assert_eq!(shared.player().lyric_state(), &ready.lyric_state);
+        assert_eq!(
+            shared.player().lyric_state(),
+            ready.lyric_state.as_ref().unwrap()
+        );
         assert_eq!(shared.player().lyric().lines(), lyric.lines());
 
         // 重复或旧 revision 必须被丢弃。
         assert!(!should_accept_player_revision(3, 3));
         assert!(!should_accept_player_revision(3, 2));
         assert!(should_accept_player_revision(3, 0));
+    }
+
+    #[test]
+    fn player_delta_fields_skip_none_lyric_and_apply_queue() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use reyalpcisum_core::library::model::{Lyric, LyricLine};
+        use reyalpcisum_core::player::model::LyricState;
+
+        use crate::state::SharedState;
+
+        let lyric = Lyric::new(vec![LyricLine::new(Duration::from_secs(1), "已有歌词")]);
+        let mut shared = SharedState::new();
+        shared
+            .apply_playback_event(&PlayerControllerEvent::CurrentSongChanged { song_id: Some(7) });
+        assert!(shared.apply_lyric_snapshot(Some(7), LyricState::Ready(Arc::new(lyric.clone()))));
+        shared.apply_playback_event(&PlayerControllerEvent::QueueChanged {
+            song_ids: Arc::new(vec![1]),
+        });
+
+        let delta = PlayerStateIpc {
+            revision: 4,
+            events: Vec::new(),
+            playing_collection: None,
+            song_id: Some(7),
+            lyric_state: None,
+            queue_ids: Some(Arc::new(vec![9, 8])),
+        };
+        let changes = apply_player_fields(&mut shared, &delta);
+        assert!(changes.queue_changed);
+        assert!(!changes.lyric_changed);
+        assert!(!changes.collection_changed);
+        assert_eq!(shared.player().queue_ids(), &[9, 8]);
+        assert!(shared.player().queue_id_set().contains(&8));
+        assert_eq!(shared.player().lyric().lines(), lyric.lines());
+        assert_eq!(
+            shared.player().lyric_state(),
+            &LyricState::Ready(Arc::new(lyric.clone()))
+        );
+
+        // queue_ids 为 None 时保持现有顺序，只应用歌词变化。
+        let delta = PlayerStateIpc {
+            revision: 5,
+            events: Vec::new(),
+            playing_collection: None,
+            song_id: Some(7),
+            lyric_state: Some(LyricState::Empty),
+            queue_ids: None,
+        };
+        let changes = apply_player_fields(&mut shared, &delta);
+        assert!(!changes.queue_changed);
+        assert!(changes.lyric_changed);
+        assert_eq!(shared.player().queue_ids(), &[9, 8]);
+        assert_eq!(shared.player().lyric_state(), &LyricState::Empty);
+        assert!(shared.player().lyric().lines().is_empty());
+
+        // 完整快照里的 Some 歌词仍要写入共享状态。
+        let next_lyric = Lyric::new(vec![LyricLine::new(Duration::from_secs(2), "新歌词")]);
+        let delta = PlayerStateIpc {
+            revision: 6,
+            events: Vec::new(),
+            playing_collection: None,
+            song_id: Some(7),
+            lyric_state: Some(LyricState::Ready(Arc::new(next_lyric.clone()))),
+            queue_ids: None,
+        };
+        let changes = apply_player_fields(&mut shared, &delta);
+        assert!(changes.lyric_changed);
+        assert_eq!(shared.player().lyric().lines(), next_lyric.lines());
+        assert_eq!(
+            shared.player().lyric_state(),
+            &LyricState::Ready(Arc::new(next_lyric))
+        );
     }
 
     #[test]

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use gpui::App;
 use reyalpcisum_core::player::controller::PlayerControllerEvent;
+use reyalpcisum_core::player::model::LyricState;
 use reyalpcisum_core::service::cookie::CookieStore;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -360,9 +361,6 @@ fn player_events(player: &PlayerSnapshot) -> Vec<PlayerControllerEvent> {
         PlayerControllerEvent::ShuffleChanged {
             enabled: player.shuffle(),
         },
-        PlayerControllerEvent::QueueChanged {
-            song_ids: Arc::new(player.queue_ids().to_vec()),
-        },
     ];
     // 失败信息在下次播放尝试前保持有效：引擎报错后总线仍可能发 Idle/Loading 等收尾状态，
     // 不能因为当前状态不是 Failed 就丢弃提示。UI 按 (message, kind) 去重，不会重复弹。
@@ -375,14 +373,74 @@ fn player_events(player: &PlayerSnapshot) -> Vec<PlayerControllerEvent> {
     events
 }
 
-/// 把 service 的播放快照投影成 IPC 状态；合集身份不落盘，但随每次快照同步。
+/// 把 service 的播放快照投影成完整 IPC 状态；合集身份不落盘，但随每次快照同步。
 fn player_state(revision: u64, player: &PlayerSnapshot) -> PlayerStateIpc {
     PlayerStateIpc {
         revision,
         events: player_events(player),
         playing_collection: player.playing_collection(),
         song_id: player.song_id(),
-        lyric_state: player.lyric_state().clone(),
+        lyric_state: Some(player.lyric_state().clone()),
+        queue_ids: Some(player.queue_ids_arc()),
+    }
+}
+
+/// 单条 UI 连接的变化跟踪器：只保留上次发送的队列 Arc 与歌词状态，恒定大小。
+struct PlayerDeltaTracker {
+    queue_ids: Arc<Vec<u64>>,
+    lyric_state: LyricState,
+}
+
+impl PlayerDeltaTracker {
+    fn from_snapshot(snapshot: &PlayerStateIpc) -> Self {
+        Self {
+            queue_ids: snapshot
+                .queue_ids
+                .clone()
+                .expect("首帧快照必须携带完整队列"),
+            lyric_state: snapshot
+                .lyric_state
+                .clone()
+                .expect("首帧快照必须携带完整歌词状态"),
+        }
+    }
+
+    /// 根据 watch 中的完整状态生成增量帧；未变化字段置为 `None`。
+    fn delta(&mut self, state: &PlayerStateIpc) -> PlayerStateIpc {
+        let queue_ids = state.queue_ids.as_ref().and_then(|ids| {
+            if Arc::ptr_eq(&self.queue_ids, ids) {
+                None
+            } else {
+                self.queue_ids = Arc::clone(ids);
+                Some(Arc::clone(ids))
+            }
+        });
+        let lyric_state = state.lyric_state.as_ref().and_then(|next| {
+            if lyric_state_eq(&self.lyric_state, next) {
+                None
+            } else {
+                self.lyric_state = next.clone();
+                Some(next.clone())
+            }
+        });
+        PlayerStateIpc {
+            revision: state.revision,
+            events: state.events.clone(),
+            playing_collection: state.playing_collection,
+            song_id: state.song_id,
+            lyric_state,
+            queue_ids,
+        }
+    }
+}
+
+/// 歌词变化判定：`Loading`/`Empty` 按变体相等，`Ready` 按 Arc 指针，`Failed` 比较消息。
+fn lyric_state_eq(previous: &LyricState, next: &LyricState) -> bool {
+    match (previous, next) {
+        (LyricState::Loading, LyricState::Loading) | (LyricState::Empty, LyricState::Empty) => true,
+        (LyricState::Ready(a), LyricState::Ready(b)) => Arc::ptr_eq(a, b),
+        (LyricState::Failed(a), LyricState::Failed(b)) => a == b,
+        _ => false,
     }
 }
 
@@ -1101,8 +1159,10 @@ async fn ui_session(
     let mut volume_rx = volume_tx.subscribe();
     let mut osd_rx = osd_tx.subscribe();
 
+    let initial_player = player_rx.borrow().clone();
+    let mut player_tracker = PlayerDeltaTracker::from_snapshot(&initial_player);
     let snapshot = ServiceCommand::Snapshot {
-        player: player_rx.borrow().clone(),
+        player: initial_player,
         progress: *progress_rx.borrow(),
         volume: *volume_rx.borrow(),
         osd_enabled: *osd_rx.borrow(),
@@ -1166,7 +1226,8 @@ async fn ui_session(
                 }
             }
             _ = player_rx.changed() => {
-                let player = player_rx.borrow_and_update().clone();
+                let full = player_rx.borrow_and_update().clone();
+                let player = player_tracker.delta(&full);
                 ipc::write_frame(&mut writer, &ServiceCommand::Player(player)).await?;
             }
             _ = progress_rx.changed() => {
@@ -1279,7 +1340,11 @@ mod tests {
             LyricLine::new(Duration::from_secs(1), "第一行"),
             LyricLine::new(Duration::from_secs(2), "第二行"),
         ]);
+        let queue = Arc::new(vec![4, 2, 9]);
         let mut player = PlayerSnapshot::new();
+        player.apply(PlayerControllerEvent::QueueChanged {
+            song_ids: Arc::clone(&queue),
+        });
         player.apply(PlayerControllerEvent::CurrentSongChanged { song_id: Some(7) });
         player.apply(PlayerControllerEvent::StateChanged {
             state: PlaybackState::Playing,
@@ -1292,7 +1357,21 @@ mod tests {
         assert_eq!(state.song_id, Some(7));
         assert_eq!(
             state.lyric_state,
-            LyricState::Ready(Arc::new(lyric.clone()))
+            Some(LyricState::Ready(Arc::new(lyric.clone())))
+        );
+        assert!(
+            state
+                .queue_ids
+                .as_ref()
+                .is_some_and(|ids| Arc::ptr_eq(ids, &queue)),
+            "完整快照必须复用队列 Arc，并携带当前队列"
+        );
+        assert!(
+            !state
+                .events
+                .iter()
+                .any(|event| matches!(event, PlayerControllerEvent::QueueChanged { .. })),
+            "队列只通过 queue_ids 字段传递，不能再由事件重放提供"
         );
         assert!(
             !state
@@ -1309,13 +1388,256 @@ mod tests {
         for event in &decoded.events {
             shared.apply_playback_event(event);
         }
-        shared.apply_lyric_snapshot(decoded.song_id, decoded.lyric_state.clone());
+        if let Some(song_ids) = decoded.queue_ids.clone() {
+            shared.apply_playback_event(&PlayerControllerEvent::QueueChanged { song_ids });
+        }
+        shared.apply_lyric_snapshot(
+            decoded.song_id,
+            decoded.lyric_state.clone().expect("首帧歌词必须完整"),
+        );
         assert_eq!(shared.player().song_id(), Some(7));
+        assert_eq!(shared.player().queue_ids(), &[4, 2, 9]);
+        assert!(shared.player().queue_id_set().contains(&9));
         assert_eq!(shared.player().lyric().lines(), lyric.lines());
         assert_eq!(
             shared.player().lyric_state(),
             &LyricState::Ready(Arc::new(lyric))
         );
+    }
+
+    fn full_player_state(
+        revision: u64,
+        queue: Arc<Vec<u64>>,
+        lyric_state: LyricState,
+    ) -> PlayerStateIpc {
+        PlayerStateIpc {
+            revision,
+            events: Vec::new(),
+            playing_collection: None,
+            song_id: Some(7),
+            lyric_state: Some(lyric_state),
+            queue_ids: Some(queue),
+        }
+    }
+
+    #[test]
+    fn delta_tracker_omits_unchanged_queue_and_lyric() {
+        let queue = Arc::new(vec![1, 2, 3]);
+        let initial = full_player_state(1, Arc::clone(&queue), LyricState::Loading);
+        let mut tracker = PlayerDeltaTracker::from_snapshot(&initial);
+
+        let delta = tracker.delta(&initial);
+        assert!(delta.queue_ids.is_none());
+        assert!(delta.lyric_state.is_none());
+        assert_eq!(delta.revision, 1);
+        assert_eq!(delta.song_id, Some(7));
+
+        let next_queue = Arc::new(vec![3, 2, 1]);
+        let changed = full_player_state(2, Arc::clone(&next_queue), LyricState::Loading);
+        let delta = tracker.delta(&changed);
+        let ids = delta.queue_ids.as_ref().expect("队列变化必须发送完整队列");
+        assert!(Arc::ptr_eq(ids, &next_queue));
+        assert!(delta.lyric_state.is_none());
+
+        let repeated = tracker.delta(&changed);
+        assert!(repeated.queue_ids.is_none());
+        assert!(repeated.lyric_state.is_none());
+
+        let newer = full_player_state(3, Arc::new(vec![9]), LyricState::Loading);
+        assert!(tracker.delta(&newer).queue_ids.is_some());
+    }
+
+    #[test]
+    fn delta_tracker_detects_lyric_state_changes() {
+        let queue = Arc::new(Vec::new());
+        let lyric_a = Arc::new(Lyric::new(vec![LyricLine::new(
+            Duration::from_secs(1),
+            "same",
+        )]));
+        let lyric_a_copy = Arc::new((*lyric_a).clone());
+        let lyric_b = Arc::new(Lyric::new(vec![LyricLine::new(
+            Duration::from_secs(1),
+            "same",
+        )]));
+        let mut tracker = PlayerDeltaTracker::from_snapshot(&full_player_state(
+            0,
+            Arc::clone(&queue),
+            LyricState::Loading,
+        ));
+
+        let delta = tracker.delta(&full_player_state(
+            1,
+            Arc::clone(&queue),
+            LyricState::Loading,
+        ));
+        assert!(delta.lyric_state.is_none());
+
+        let delta = tracker.delta(&full_player_state(2, Arc::clone(&queue), LyricState::Empty));
+        assert_eq!(delta.lyric_state, Some(LyricState::Empty));
+
+        let delta = tracker.delta(&full_player_state(3, Arc::clone(&queue), LyricState::Empty));
+        assert!(delta.lyric_state.is_none());
+
+        let delta = tracker.delta(&full_player_state(
+            4,
+            Arc::clone(&queue),
+            LyricState::Ready(Arc::clone(&lyric_a)),
+        ));
+        assert!(matches!(
+            delta.lyric_state,
+            Some(LyricState::Ready(ref arc)) if Arc::ptr_eq(arc, &lyric_a)
+        ));
+
+        // 同一个 Arc 未变化；内容相同但不同 Arc 视为变化。
+        let delta = tracker.delta(&full_player_state(
+            5,
+            Arc::clone(&queue),
+            LyricState::Ready(Arc::clone(&lyric_a)),
+        ));
+        assert!(delta.lyric_state.is_none());
+
+        let delta = tracker.delta(&full_player_state(
+            6,
+            Arc::clone(&queue),
+            LyricState::Ready(Arc::clone(&lyric_a_copy)),
+        ));
+        assert!(matches!(
+            delta.lyric_state,
+            Some(LyricState::Ready(ref arc)) if Arc::ptr_eq(arc, &lyric_a_copy)
+        ));
+
+        let delta = tracker.delta(&full_player_state(
+            7,
+            Arc::clone(&queue),
+            LyricState::Ready(Arc::clone(&lyric_b)),
+        ));
+        assert!(delta.lyric_state.is_some());
+
+        let delta = tracker.delta(&full_player_state(
+            8,
+            Arc::clone(&queue),
+            LyricState::Failed("first".to_string()),
+        ));
+        assert_eq!(delta.lyric_state, Some(LyricState::Failed("first".into())));
+
+        let delta = tracker.delta(&full_player_state(
+            9,
+            Arc::clone(&queue),
+            LyricState::Failed("first".to_string()),
+        ));
+        assert!(delta.lyric_state.is_none());
+
+        let delta = tracker.delta(&full_player_state(
+            10,
+            Arc::clone(&queue),
+            LyricState::Failed("second".to_string()),
+        ));
+        assert_eq!(delta.lyric_state, Some(LyricState::Failed("second".into())));
+
+        let delta = tracker.delta(&full_player_state(
+            11,
+            Arc::clone(&queue),
+            LyricState::Loading,
+        ));
+        assert_eq!(delta.lyric_state, Some(LyricState::Loading));
+    }
+
+    #[tokio::test]
+    async fn reconnect_snapshot_starts_from_full_player_state() {
+        let queue = Arc::new(vec![4, 2, 9]);
+        let lyric = Lyric::new(vec![LyricLine::new(Duration::from_secs(1), "line")]);
+        let initial = full_player_state(
+            1,
+            Arc::clone(&queue),
+            LyricState::Ready(Arc::new(lyric.clone())),
+        );
+        let (player_tx, _) = watch::channel(initial);
+        let (host_tx, _host_rx) = mpsc::unbounded_channel();
+        let (control_tx, _control_rx) = mpsc::unbounded_channel();
+        let (progress_tx, _) = watch::channel(ProgressIpc::default());
+        let (volume_tx, _) = watch::channel(0);
+        let (osd_tx, _) = watch::channel(false);
+        let ui = Arc::new(UiSupervisor::new());
+
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let first_task = tokio::spawn(ui_session(
+            server,
+            host_tx.clone(),
+            control_tx.clone(),
+            player_tx.clone(),
+            progress_tx.clone(),
+            volume_tx.clone(),
+            osd_tx.clone(),
+            Arc::clone(&ui),
+            1,
+            event_rx,
+        ));
+        let mut client = client;
+        let first: ServiceCommand = ipc::read_frame(&mut client).await.unwrap().unwrap();
+        let first = match first {
+            ServiceCommand::Snapshot { player, .. } => player,
+            other => panic!("unexpected first frame: {other:?}"),
+        };
+        assert_eq!(first.queue_ids.as_deref(), Some(&*queue));
+        assert_eq!(
+            first.lyric_state,
+            Some(LyricState::Ready(Arc::new(lyric.clone())))
+        );
+        assert!(!first
+            .events
+            .iter()
+            .any(|event| matches!(event, PlayerControllerEvent::QueueChanged { .. })));
+
+        let next_lyric = Lyric::new(vec![LyricLine::new(Duration::from_secs(2), "next")]);
+        let next_lyric_state = LyricState::Ready(Arc::new(next_lyric.clone()));
+        player_tx.send_replace(full_player_state(
+            2,
+            Arc::clone(&queue),
+            next_lyric_state.clone(),
+        ));
+        let frame: ServiceCommand = ipc::read_frame(&mut client).await.unwrap().unwrap();
+        let delta = match frame {
+            ServiceCommand::Player(player) => player,
+            other => panic!("unexpected delta frame: {other:?}"),
+        };
+        assert!(delta.queue_ids.is_none());
+        assert_eq!(delta.lyric_state, Some(next_lyric_state.clone()));
+
+        // 新连接/重连必须重新发送完整快照，不继承旧连接的跟踪状态。
+        let (event_tx2, event_rx2) = mpsc::unbounded_channel();
+        let (client2, server2) = tokio::net::UnixStream::pair().unwrap();
+        let second_task = tokio::spawn(ui_session(
+            server2,
+            host_tx,
+            control_tx,
+            player_tx,
+            progress_tx,
+            volume_tx,
+            osd_tx,
+            ui,
+            2,
+            event_rx2,
+        ));
+        let mut client2 = client2;
+        let reconnect: ServiceCommand = ipc::read_frame(&mut client2).await.unwrap().unwrap();
+        let reconnect = match reconnect {
+            ServiceCommand::Snapshot { player, .. } => player,
+            other => panic!("unexpected reconnect frame: {other:?}"),
+        };
+        assert_eq!(reconnect.queue_ids.as_deref(), Some(&*queue));
+        assert_eq!(reconnect.lyric_state, Some(next_lyric_state));
+        assert!(!reconnect
+            .events
+            .iter()
+            .any(|event| matches!(event, PlayerControllerEvent::QueueChanged { .. })));
+
+        first_task.abort();
+        second_task.abort();
+        drop(client);
+        drop(client2);
+        drop(event_tx);
+        drop(event_tx2);
     }
 
     #[test]

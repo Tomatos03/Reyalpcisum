@@ -2,6 +2,8 @@
 //!
 //! 传输格式与 Unix socket 收发见 `crate::process::ipc`。
 
+use std::sync::Arc;
+
 use reyalpcisum_core::player::controller::{
     EndOfQueueReason, PlayerControllerCommand, PlayerControllerEvent,
 };
@@ -82,17 +84,21 @@ pub(crate) enum HeartbeatFailureKind {
     Other,
 }
 
-/// 当前播放状态的完整投影；`revision` 用于 UI 丢弃重复快照。
+/// 播放状态投影；首帧为完整快照，后续帧只携带变化字段。
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct PlayerStateIpc {
     pub revision: u64,
     pub events: Vec<PlayerControllerEvent>,
     /// 当前封面卡合集身份；是否算“正在播放”仍由 UI 按播放状态判断。
     pub playing_collection: Option<CollectionIdentity>,
-    /// 当前歌曲 ID；与 `lyric_state` 一起作为 UI 恢复歌词状态的显式真值。
+    /// 当前歌曲 ID。
     pub song_id: Option<u64>,
-    /// 当前歌词生命周期；事件重放完成后以该字段写入共享状态。
-    pub lyric_state: LyricState,
+    /// `None` 表示与本连接上一帧相同；`Some` 为当前完整值。
+    /// 事件重放完成后以该字段写入共享状态；首帧始终为 `Some`。
+    pub lyric_state: Option<LyricState>,
+    /// `None` 表示与本连接上一帧相同；`Some` 为当前完整队列顺序。
+    /// 队列不再通过 `events` 里的 `QueueChanged` 传递；首帧始终为 `Some`。
+    pub queue_ids: Option<Arc<Vec<u64>>>,
 }
 
 impl Default for PlayerStateIpc {
@@ -102,7 +108,8 @@ impl Default for PlayerStateIpc {
             events: Vec::new(),
             playing_collection: None,
             song_id: None,
-            lyric_state: LyricState::Empty,
+            lyric_state: None,
+            queue_ids: None,
         }
     }
 }
@@ -324,27 +331,49 @@ mod tests {
             ],
             playing_collection: None,
             song_id: Some(7),
-            lyric_state: LyricState::Ready(Arc::new(lyric.clone())),
+            lyric_state: Some(LyricState::Ready(Arc::new(lyric.clone()))),
+            queue_ids: Some(Arc::new(vec![7, 8])),
         };
         let bytes = serde_json::to_vec(&state).unwrap();
         let decoded: PlayerStateIpc = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(decoded.song_id, Some(7));
         assert_eq!(
             decoded.lyric_state,
-            LyricState::Ready(Arc::new(lyric.clone()))
+            Some(LyricState::Ready(Arc::new(lyric.clone())))
         );
+        assert_eq!(decoded.queue_ids.as_deref(), Some(&vec![7, 8]));
 
         let mut shared = SharedState::new();
         for event in &decoded.events {
             shared.apply_playback_event(event);
         }
-        shared.apply_lyric_snapshot(decoded.song_id, decoded.lyric_state.clone());
+        let lyric_state = decoded.lyric_state.clone().unwrap();
+        shared.apply_lyric_snapshot(decoded.song_id, lyric_state);
         assert_eq!(shared.player().song_id(), Some(7));
         assert_eq!(
             shared.player().lyric_state(),
             &LyricState::Ready(Arc::new(lyric.clone()))
         );
         assert_eq!(shared.player().lyric().lines(), lyric.lines());
+    }
+
+    #[test]
+    fn incremental_player_state_round_trips_none_fields() {
+        let state = PlayerStateIpc {
+            revision: 12,
+            events: vec![PlayerControllerEvent::StateChanged {
+                state: PlaybackState::Playing,
+            }],
+            playing_collection: None,
+            song_id: Some(5),
+            lyric_state: None,
+            queue_ids: None,
+        };
+        let bytes = serde_json::to_vec(&state).unwrap();
+        let decoded: PlayerStateIpc = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded, state);
+        assert!(decoded.lyric_state.is_none());
+        assert!(decoded.queue_ids.is_none());
     }
 
     #[test]
@@ -358,7 +387,8 @@ mod tests {
             events: Vec::new(),
             playing_collection: Some(collection),
             song_id: Some(42),
-            lyric_state: reyalpcisum_core::player::model::LyricState::Loading,
+            lyric_state: Some(reyalpcisum_core::player::model::LyricState::Loading),
+            queue_ids: Some(Arc::new(vec![42, 43])),
         };
         let bytes = serde_json::to_vec(&state).unwrap();
         assert_eq!(

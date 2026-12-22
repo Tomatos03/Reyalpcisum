@@ -551,6 +551,11 @@ impl PlayerSnapshot {
         &self.queue_ids
     }
 
+    /// 廉价共享当前队列顺序，供 IPC 快照复用同一个 Arc。
+    pub fn queue_ids_arc(&self) -> Arc<Vec<u64>> {
+        Arc::clone(&self.queue_ids)
+    }
+
     pub fn queue_id_set(&self) -> &Arc<HashSet<u64>> {
         &self.queue_id_set
     }
