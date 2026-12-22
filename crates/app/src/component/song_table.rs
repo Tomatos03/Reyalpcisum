@@ -24,7 +24,7 @@ use crate::presentation::{cover_mark, SongRowView};
 use super::super::metrics as m;
 use super::super::motion::{hovered_page, motion};
 use super::super::smooth_scroll::SmoothScroll;
-use super::super::state::{format_duration, ArtistRef};
+use super::super::state::ArtistRef;
 use super::super::{AppShell, SongListSource};
 use super::hover::{page_hover, page_hover_t};
 use super::virtual_list::{windowed_rows, RowGeometry, WindowedListSpec};
@@ -518,13 +518,15 @@ pub(crate) fn numbered_song_table(
             geometry: RowGeometry::uniform(px(DETAIL_SONG_ROW_HEIGHT), rows),
             columns: 1,
         },
-        move |_this, visible_range: Range<usize>, window, cx| {
+        move |this, visible_range: Range<usize>, window, cx| {
             let start = visible_range.start;
             visible_range
                 .filter_map(|index| songs.get(index))
                 .enumerate()
                 .map(|(offset, song)| {
-                    let is_current = current == Some(song.id());
+                    let song_id = song.id();
+                    let view = this.song_row_cache.get_or_insert(id_prefix, song);
+                    let is_current = current == Some(song_id);
                     numbered_song_row(
                         cx,
                         window,
@@ -532,7 +534,8 @@ pub(crate) fn numbered_song_table(
                         small,
                         show_artist,
                         start + offset,
-                        song,
+                        song_id,
+                        &view,
                         play,
                         is_current,
                         playing,
@@ -551,14 +554,14 @@ fn numbered_song_row(
     small: bool,
     show_artist: bool,
     index: usize,
-    song: &Song,
+    song_id: u64,
+    view: &SongRowView,
     play: fn(&mut AppShell, u64, &mut Context<AppShell>),
     current: bool,
     playing: bool,
 ) -> AnyElement {
-    let song_id = song.id();
-    let key = format!("{id_prefix}-{song_id}");
-    let hover_t = page_hover_t(&key, window, cx, 240);
+    let key = view.key.as_ref();
+    let hover_t = page_hover_t(key, window, cx, 240);
     // 一次性过渡：切歌时旧行淡出、新行淡入；首帧直接采用目标值。
     let active_t = transition(
         format!("now-playing-{key}"),
@@ -567,7 +570,7 @@ fn numbered_song_row(
         window,
         cx,
     );
-    let hovered = hovered_page(&key);
+    let hovered = hovered_page(key);
     let hover_bg = m::mix(cx.theme().transparent, m::hover_black(), hover_t);
     let current_bg = m::mix(m::blue_soft(), m::blue_soft_active(), hover_t);
     let bg = m::mix(hover_bg, current_bg, active_t);
@@ -577,15 +580,16 @@ fn numbered_song_row(
         .hover(bg)
         .active(m::active_black())
         .shadow(false);
-    let title = if song.title().is_empty() {
-        t!("common.unknown_title").to_string()
+    // 翻译后的 fallback 仍在渲染时解析，不写进缓存。
+    let title: SharedString = if view.title.is_empty() {
+        t!("common.unknown_title").into()
     } else {
-        song.title().to_string()
+        view.title.clone()
     };
-    let artist = if song.artist().is_empty() {
-        t!("common.unknown_artist").to_string()
+    let artist: SharedString = if view.artist.is_empty() {
+        t!("common.unknown_artist").into()
     } else {
-        song.artist().to_string()
+        view.artist.clone()
     };
     let title_color = m::mix(m::button_neutral_foreground_hover(), m::blue(), active_t);
     let marker = if hovered {
@@ -594,12 +598,13 @@ fn numbered_song_row(
         format!("{:02}", index + 1)
     };
     // 有艺人 ID 时作者名可点击；点击只导航，不触发整行播放。
-    let artist_element: AnyElement = match song.artist_id() {
+    let artist_element: AnyElement = match view.artist_id {
         Some(artist_id) => {
             let click_name = artist.clone();
             div()
-                .id(ElementId::Name(
-                    format!("{id_prefix}-artist-{song_id}").into(),
+                .id((
+                    ElementId::Name(view.key.clone()),
+                    SharedString::new_static("artist"),
                 ))
                 .mt(px(4.0))
                 .max_w_full()
@@ -615,7 +620,7 @@ fn numbered_song_row(
                     this.go_to_artist(
                         ArtistRef {
                             id: artist_id,
-                            name: click_name.clone(),
+                            name: click_name.to_string(),
                             avatar_url: String::new(),
                         },
                         cx,
@@ -635,9 +640,9 @@ fn numbered_song_row(
     };
 
     let accessibility_label = if current {
-        t!("common.now_playing_title", title = &title)
+        t!("common.now_playing_title", title = title.as_ref())
     } else {
-        t!("common.play_title", title = &title)
+        t!("common.play_title", title = title.as_ref())
     };
     let row = Button::new(ElementId::NamedInteger(id_prefix.into(), song_id))
         .custom(variant)
@@ -647,7 +652,7 @@ fn numbered_song_row(
         .px(px(if small { 8.0 } else { 14.0 }))
         .gap(px(if small { 8.0 } else { 12.0 }))
         .rounded(m::radius_md())
-        .on_hover(page_hover(&key))
+        .on_hover(page_hover(key))
         .on_click(cx.listener(move |this, _, _, cx| {
             play(this, song_id, cx);
             cx.notify();
@@ -712,7 +717,7 @@ fn numbered_song_row(
                 .text_right()
                 .text_size(m::text_px(10.0))
                 .text_color(cx.theme().muted_foreground)
-                .child(format_duration(song.duration())),
+                .child(view.duration.clone()),
         );
 
     div()
