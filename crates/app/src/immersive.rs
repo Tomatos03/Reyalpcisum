@@ -36,7 +36,7 @@ use super::host::ActiveView;
 use super::metrics as m;
 use super::motion::{motion, set_hovered};
 use super::smooth_scroll::SmoothScroll;
-use super::state::{favorite_for, ArtistRef, ProgressState, SharedState};
+use super::state::{ArtistRef, ProgressState, SharedState};
 
 /// 沉浸页辅助按钮的背景/前景色过渡时长（HTML `.overlay-icon-button` 等 180ms）。
 const ICON_MOTION_MS: u64 = 180;
@@ -2656,7 +2656,7 @@ impl super::AppShell {
         let lyrics_layer_shift = compact_motion.lyrics_shift;
         let details_layer_opacity = compact_motion.details_opacity;
         let details_layer_shift = compact_motion.details_shift;
-        let favorite = favorite_for(player.song_id(), &self.liked.song_ids);
+        let favorite = self.liked.current_favorite();
         let playing = player.state().is_playing();
         // 循环模式复用底部条的状态映射。
         let loop_mode = LoopMode::from_repeat(player.repeat());

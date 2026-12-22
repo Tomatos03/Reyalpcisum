@@ -69,13 +69,13 @@ use close_action::CloseAction;
 use host::AppHost;
 use settings_store::{theme_index, DesktopLyricsStartup, StoredSettings};
 use state::{
-    favorite_for, AlbumDetailState, ArtistDetailState, ArtistRef, ArtistTab, AuthSession,
-    AuthState, CatalogState, CollectionIdentity, CollectionKind, CollectionRef, DiscoverState,
-    FollowTarget, HeartbeatSession, HeartbeatState, HomeLoadState, HomeState, LazySection,
-    LibraryState, LikedState, LoginInputs, LoginTab, NavPage, PlaylistDetailState, ProgressState,
-    QrStatus, ScrollHandles, SearchFilter, SearchState, SearchStatus, SettingsPageControls,
-    SettingsUiState, SharedState, SquareState, Tasks, ThemeChoice, ToastState, UpdateNotice,
-    UserDetailState, UserRef, UserTab, View, LIBRARY_SONG_LIMIT, LIST_PAGE_STEP,
+    AlbumDetailState, ArtistDetailState, ArtistRef, ArtistTab, AuthSession, AuthState,
+    CatalogState, CollectionIdentity, CollectionKind, CollectionRef, DiscoverState, FollowTarget,
+    HeartbeatSession, HeartbeatState, HomeLoadState, HomeState, LazySection, LibraryState,
+    LikedState, LoginInputs, LoginTab, NavPage, PlaylistDetailState, ProgressState, QrStatus,
+    ScrollHandles, SearchFilter, SearchState, SearchStatus, SettingsPageControls, SettingsUiState,
+    SharedState, SquareState, Tasks, ThemeChoice, ToastState, UpdateNotice, UserDetailState,
+    UserRef, UserTab, View, LIBRARY_SONG_LIMIT, LIST_PAGE_STEP,
 };
 use update::UpdateStatus;
 
@@ -987,6 +987,7 @@ impl AppShell {
                 details_loading: false,
                 epoch: 0,
                 mutation_seq: 0,
+                current_favorite: false,
             },
             library_albums: Vec::new(),
             library_albums_state: HomeLoadState::Idle,
@@ -2253,9 +2254,9 @@ impl AppShell {
         cx.notify();
     }
 
-    /// 把当前曲的喜欢状态同步给桌面歌词与系统托盘；播放条与沉浸页直接派生自同一集合。
+    /// 把当前曲的喜欢状态同步给桌面歌词与系统托盘；播放条与沉浸页直接读取缓存字段。
     pub(crate) fn sync_favorite(&mut self, song_id: Option<u64>) {
-        let liked = favorite_for(song_id, &self.liked.song_ids);
+        let liked = self.liked.refresh_current_favorite(song_id);
         if reyalpcisum_desktop_lyrics::liked() != liked {
             // 托盘“加入喜欢”在已收藏时置灰；窗口关闭时托盘保留最后一次状态。
             self.host.set_liked(liked);

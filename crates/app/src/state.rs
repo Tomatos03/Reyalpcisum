@@ -1069,6 +1069,8 @@ pub(super) struct LikedState {
     pub(super) epoch: u64,
     /// 本地点赞写入递增：早于它的列表快照不得覆盖新写入。
     pub(super) mutation_seq: u64,
+    /// 当前播放曲目是否已收藏；仅在收藏同步点刷新，渲染期直接读取。
+    pub(super) current_favorite: bool,
 }
 
 impl LikedState {
@@ -1077,6 +1079,7 @@ impl LikedState {
         self.members_revision = self.members_revision.wrapping_add(1);
         self.epoch = self.epoch.wrapping_add(1);
         self.song_ids.clear();
+        self.current_favorite = false;
         self.songs.clear();
         self.song_cursor = 0;
         self.more_loading = false;
@@ -1124,6 +1127,18 @@ impl LikedState {
             }
         }
         self.songs.retain(|song| song.id() != song_id);
+    }
+
+    /// 依据当前喜欢集合重算并保存 `song_id` 的收藏态，返回结果。
+    pub(super) fn refresh_current_favorite(&mut self, song_id: Option<u64>) -> bool {
+        let favorite = favorite_for(song_id, &self.song_ids);
+        self.current_favorite = favorite;
+        favorite
+    }
+
+    /// 当前播放曲目的收藏态；供渲染路径 O(1) 读取。
+    pub(super) fn current_favorite(&self) -> bool {
+        self.current_favorite
     }
 }
 
@@ -2386,7 +2401,39 @@ mod tests {
             details_loading: false,
             epoch: 0,
             mutation_seq: 0,
+            current_favorite: false,
         }
+    }
+
+    #[test]
+    fn refresh_current_favorite_tracks_liked_and_unliked_songs() {
+        let mut liked = ready_liked(&[1, 2, 3]);
+        assert!(liked.refresh_current_favorite(Some(2)));
+        assert!(liked.current_favorite());
+        assert!(!liked.refresh_current_favorite(Some(9)));
+        assert!(!liked.current_favorite());
+        assert!(!liked.refresh_current_favorite(None));
+        assert!(!liked.current_favorite());
+    }
+
+    #[test]
+    fn refresh_current_favorite_updates_after_song_ids_change() {
+        let mut liked = ready_liked(&[1]);
+        assert!(!liked.refresh_current_favorite(Some(2)));
+        liked.song_ids.push(2);
+        assert!(liked.refresh_current_favorite(Some(2)));
+        assert!(liked.current_favorite());
+        liked.remove_local(2);
+        assert!(!liked.refresh_current_favorite(Some(2)));
+        assert!(!liked.current_favorite());
+    }
+
+    #[test]
+    fn reset_clears_current_favorite() {
+        let mut liked = ready_liked(&[1]);
+        assert!(liked.refresh_current_favorite(Some(1)));
+        liked.reset();
+        assert!(!liked.current_favorite());
     }
 
     #[test]

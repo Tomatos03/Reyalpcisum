@@ -36,7 +36,7 @@ use super::volume::{ratio_from_y, VolumeDragSource, VolumeState};
 use super::{
     metrics,
     state::{
-        favorite_for, format_duration, ArtistRef, HeartbeatState, ProgressState, SharedState, View,
+        format_duration, ArtistRef, HeartbeatState, ProgressState, SharedState, View,
     },
     window_rounding,
 };
@@ -955,7 +955,7 @@ impl super::AppShell {
         let has_track = player.track().is_some();
         let has_song = player.song_id().is_some();
         let playing = has_track && player.state().is_playing();
-        let favorite = favorite_for(player.song_id(), &self.liked.song_ids);
+        let favorite = self.liked.current_favorite();
         // 切歌期间 `track` 会短暂保留上一首；详情未到前不要把旧曲目标成试听。
         let trial = player.trial() && player.song_id() == player.track().map(|track| track.id());
         let shuffle = player.shuffle();
