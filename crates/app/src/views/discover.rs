@@ -9,6 +9,7 @@
 
 use std::collections::HashSet;
 use std::future::Future;
+use std::rc::Rc;
 use std::time::Duration;
 
 use rust_i18n::t;
@@ -179,22 +180,24 @@ impl AppShell {
                                 }
                             }),
                     );
-                for (tag_id, name) in tags.clone() {
+                for &(tag_id, ref name) in tags.iter() {
                     let active = matches!(
                         &tab,
                         DiscoverTab::Style { tag_id: id, .. } if *id == tag_id
                     );
-                    let next = DiscoverTab::Style {
-                        tag_id,
-                        name: name.clone(),
-                    };
+                    let item_tags = tags.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(localized_style_name(&name))
+                        PopupMenuItem::new(localized_style_name(name))
                             .checked(active)
                             .on_click({
                                 let view = view.clone();
                                 move |_, _, cx| {
-                                    let next = next.clone();
+                                    let name = item_tags
+                                        .iter()
+                                        .find(|(id, _)| *id == tag_id)
+                                        .map(|(_, name)| name.clone())
+                                        .unwrap_or_default();
+                                    let next = DiscoverTab::Style { tag_id, name };
                                     view.update(cx, move |this, cx| {
                                         this.select_discover_tab(next, cx);
                                         cx.notify();
@@ -813,7 +816,7 @@ impl AppShell {
         self.discover.playlists.clear();
         self.discover.albums.clear();
         self.discover.charts.clear();
-        self.discover.style_tags.clear();
+        self.discover.style_tags = Rc::new(Vec::new());
         self.discover.hero_state = HomeLoadState::Loading;
         self.discover.playlists_state = HomeLoadState::Loading;
         self.discover.albums_state = HomeLoadState::Loading;
@@ -953,7 +956,7 @@ impl AppShell {
                     this.discover.albums_state = albums_state;
 
                     apply_discover_section(tags, signed_in, |tags| {
-                        this.discover.style_tags = tags;
+                        this.discover.style_tags = Rc::new(tags);
                     });
 
                     // 榜单是只读速览：失败不参与鉴权失效判定，也不提示登录。

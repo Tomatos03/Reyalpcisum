@@ -27,6 +27,7 @@ use super::super::smooth_scroll::SmoothScroll;
 use super::super::state::ArtistRef;
 use super::super::{AppShell, SongListSource};
 use super::hover::{page_hover, page_hover_t};
+use super::text::two_digit_label;
 use super::virtual_list::{windowed_rows, RowGeometry, WindowedListSpec};
 use gpui::px;
 
@@ -43,6 +44,8 @@ const SONG_ROW_INDICATOR_WIDTH: f32 = 16.0;
 const NOW_PLAYING_BAR_WIDTH: f32 = 2.0;
 const NOW_PLAYING_BAR_GAP: f32 = 2.0;
 const NOW_PLAYING_BAR_HEIGHTS: [f32; 3] = [6.0, 11.0, 4.0];
+/// 悬停编号行时显示的播放标记；静态 `SharedString` 避免逐行逐帧分配。
+const HOVER_PLAY_MARKER: SharedString = SharedString::new_static("▶");
 /// 指示槽高度略高于最高一根竖条，保证 44px 紧凑行也放得下。
 pub(crate) const NOW_PLAYING_BARS_HEIGHT: f32 = 12.0;
 /// 暂停时均衡器整体变淡，但仍保留蓝色标识。
@@ -173,7 +176,7 @@ impl RenderOnce for SongRow {
         } = self;
 
         let key = view.key.clone();
-        let hover_t = page_hover_t(key.as_ref(), window, cx, 260);
+        let hover_t = page_hover_t(key.clone(), window, cx, 260);
         // 一次性过渡：切歌时旧行淡出、新行淡入；首帧直接采用目标值。
         let active_t = transition(
             format!("now-playing-{key}"),
@@ -238,7 +241,7 @@ impl RenderOnce for SongRow {
                 .into_any_element(),
         };
         let mark: SharedString = if view.title.is_empty() {
-            cover_mark(title.as_ref(), '♪').into()
+            cover_mark(title.as_ref(), '♪')
         } else {
             view.mark.clone()
         };
@@ -358,7 +361,7 @@ impl RenderOnce for SongRow {
             .px(px(12.0))
             .py(px(if small { 3.0 } else { 5.0 }))
             .rounded(m::radius_md())
-            .on_hover(page_hover(key.as_ref()))
+            .on_hover(page_hover(key))
             .child(row);
         if let Some(on_play) = on_play {
             button = button.on_click(on_play);
@@ -560,8 +563,8 @@ fn numbered_song_row(
     current: bool,
     playing: bool,
 ) -> AnyElement {
-    let key = view.key.as_ref();
-    let hover_t = page_hover_t(key, window, cx, 240);
+    let key = view.key.clone();
+    let hover_t = page_hover_t(key.clone(), window, cx, 240);
     // 一次性过渡：切歌时旧行淡出、新行淡入；首帧直接采用目标值。
     let active_t = transition(
         format!("now-playing-{key}"),
@@ -570,7 +573,7 @@ fn numbered_song_row(
         window,
         cx,
     );
-    let hovered = hovered_page(key);
+    let hovered = hovered_page(key.as_ref());
     let hover_bg = m::mix(cx.theme().transparent, m::hover_black(), hover_t);
     let current_bg = m::mix(m::blue_soft(), m::blue_soft_active(), hover_t);
     let bg = m::mix(hover_bg, current_bg, active_t);
@@ -592,10 +595,10 @@ fn numbered_song_row(
         view.artist.clone()
     };
     let title_color = m::mix(m::button_neutral_foreground_hover(), m::blue(), active_t);
-    let marker = if hovered {
-        "▶".to_string()
+    let marker: SharedString = if hovered {
+        HOVER_PLAY_MARKER.clone()
     } else {
-        format!("{:02}", index + 1)
+        two_digit_label(index + 1)
     };
     // 有艺人 ID 时作者名可点击；点击只导航，不触发整行播放。
     let artist_element: AnyElement = match view.artist_id {

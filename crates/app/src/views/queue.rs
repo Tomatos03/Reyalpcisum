@@ -492,8 +492,8 @@ fn queue_row(
     reorder: Option<ReorderSlot>,
     small: bool,
 ) -> AnyElement {
-    let key = format!("queue-track-{song_id}");
-    let hover_t = page_hover_t(&key, window, cx, 240);
+    let key: SharedString = format!("queue-track-{song_id}").into();
+    let hover_t = page_hover_t(key.clone(), window, cx, 240);
     let is_current = current_id == Some(song_id);
     // 与「我的喜欢」页一致：当前曲切歌时背景、标题和指示槽平滑过渡。
     let active_t = transition(
@@ -597,7 +597,7 @@ fn queue_row(
             images,
             song_id,
             cover_color(song_id),
-            cover_mark(title.as_ref(), '♪').into(),
+            cover_mark(title.as_ref(), '♪'),
             None,
             COVER_SIZE,
         ),
@@ -626,7 +626,7 @@ fn queue_row(
                         .opacity(1.0 - active_t)
                         .text_size(m::text_px(10.0))
                         .text_color(m::muted())
-                        .child(format!("{index:02}")),
+                        .child(two_digit_label(index)),
                 )
                 .when(active_t > NOW_PLAYING_EPSILON, |el| {
                     el.child(
@@ -714,10 +714,10 @@ fn queue_row(
         }))
         .child(content);
 
-    let up_key = format!("queue-move-up-{song_id}");
-    let down_key = format!("queue-move-down-{song_id}");
-    let up_t = page_hover_t(&up_key, window, cx, 220);
-    let down_t = page_hover_t(&down_key, window, cx, 220);
+    let up_key: SharedString = format!("queue-move-up-{song_id}").into();
+    let down_key: SharedString = format!("queue-move-down-{song_id}").into();
+    let up_t = page_hover_t(up_key.clone(), window, cx, 220);
+    let down_t = page_hover_t(down_key.clone(), window, cx, 220);
     let can_move_up = reorder.is_some_and(|slot| slot.can_move_up);
     let can_move_down = reorder.is_some_and(|slot| slot.can_move_down);
     let up_label = t!("queue.move_up").to_string();
@@ -745,7 +745,7 @@ fn queue_row(
 
     let move_up = div()
         .id(ElementId::Name(format!("queue-up-hover-{song_id}").into()))
-        .on_hover(page_hover(&up_key))
+        .on_hover(page_hover(up_key))
         .child(
             Button::new(ElementId::NamedInteger("queue-move-up".into(), song_id))
                 .custom(up_variant)
@@ -767,7 +767,7 @@ fn queue_row(
         .id(ElementId::Name(
             format!("queue-down-hover-{song_id}").into(),
         ))
-        .on_hover(page_hover(&down_key))
+        .on_hover(page_hover(down_key))
         .child(
             Button::new(ElementId::NamedInteger("queue-move-down".into(), song_id))
                 .custom(down_variant)
@@ -797,7 +797,7 @@ fn queue_row(
         .py(px(7.0))
         .rounded(m::radius_md())
         .bg(row_bg)
-        .on_hover(page_hover(&key))
+        .on_hover(page_hover(key))
         .child(select)
         .child(
             h_flex()

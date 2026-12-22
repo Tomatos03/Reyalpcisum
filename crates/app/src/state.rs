@@ -1173,7 +1173,7 @@ pub(super) struct DiscoverState {
     pub(super) albums: Vec<CatalogAlbum>,
     /// 榜单速览：`toplist` 返回的榜单（每项都是可播放歌单）。
     pub(super) charts: Vec<CatalogPlaylist>,
-    pub(super) style_tags: Vec<(u64, String)>,
+    pub(super) style_tags: Rc<Vec<(u64, String)>>,
     pub(super) hero_state: HomeLoadState,
     pub(super) playlists_state: HomeLoadState,
     pub(super) albums_state: HomeLoadState,
@@ -1205,7 +1205,7 @@ impl Default for DiscoverState {
             playlists: Vec::new(),
             albums: Vec::new(),
             charts: Vec::new(),
-            style_tags: Vec::new(),
+            style_tags: Rc::new(Vec::new()),
             hero_state: HomeLoadState::Idle,
             playlists_state: HomeLoadState::Idle,
             albums_state: HomeLoadState::Idle,
@@ -1309,7 +1309,7 @@ impl DiscoverState {
         self.clear_hero_songs();
         self.playlists.clear();
         self.albums.clear();
-        self.style_tags.clear();
+        self.style_tags = Rc::new(Vec::new());
         self.hero_state = HomeLoadState::Idle;
         self.playlists_state = HomeLoadState::Idle;
         self.albums_state = HomeLoadState::Idle;

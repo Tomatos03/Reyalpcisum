@@ -289,8 +289,8 @@ fn icon_button(
     label: impl Into<gpui::SharedString>,
 ) -> gpui::component::button::Button {
     let id: ElementId = id.into();
-    let key = id.to_string();
-    let t = page_hover_t(&key, window, cx, 300);
+    let key: gpui::SharedString = id.to_string().into();
+    let t = page_hover_t(key, window, cx, 300);
     let bg = m::mix(m::button_neutral(), m::button_neutral_hover(), t);
     let foreground = m::mix(cx.theme().muted_foreground, cx.theme().foreground, t);
     let variant = gpui::component::button::ButtonCustomVariant::new(cx)

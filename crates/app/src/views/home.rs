@@ -73,7 +73,7 @@ fn recent_song_tile(
     let row = rows.get_or_insert("home-recent", song);
     let key = row.key.clone();
     let is_current = current == Some(song_id);
-    let t = page_hover_t(key.as_ref(), window, cx, 300);
+    let t = page_hover_t(key.clone(), window, cx, 300);
     let active_t = transition(
         format!("home-recent-now-playing-{key}"),
         if is_current { 1.0_f32 } else { 0.0 },
@@ -205,7 +205,7 @@ fn recent_song_tile(
         .h(px(64.0))
         .p(px(11.0))
         .rounded(m::radius_md())
-        .on_hover(page_hover(key.as_ref()))
+        .on_hover(page_hover(key))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.play_home_recent_song(song_id, cx);
         }))

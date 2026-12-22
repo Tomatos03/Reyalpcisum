@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     hash, App, AppContext as _, Entity, Hsla, ImageCache, ImageCacheError, ImageCacheItem, ImageId,
-    RenderImage, Resource, WeakEntity, Window,
+    RenderImage, Resource, SharedString, WeakEntity, Window,
 };
 
 /// 软条目数上限。超过时只淘汰已经离开视口足够久的条目。
@@ -184,8 +184,8 @@ impl BoundedImageCache {
 
     /// 已解码封面的主色。`Ready(None)` 表示已确认没有可用的彩色主色
     /// （例如灰度封面）；提取结果按资源记忆，同一封面只遍历一次像素。
-    pub(crate) fn cover_tint_state(&mut self, url: &str) -> CoverTintState {
-        let resource = Resource::Uri(url.to_owned().into());
+    pub(crate) fn cover_tint_state(&mut self, url: &SharedString) -> CoverTintState {
+        let resource = Resource::Uri(url.clone().into());
         let Some(entry) = self.entries.get_mut(&hash(&resource)) else {
             return CoverTintState::Missing;
         };
@@ -408,6 +408,22 @@ mod tests {
         assert_eq!(retry_delay(0), RETRY_BASE);
         assert_eq!(retry_delay(1), RETRY_BASE * 2);
         assert_eq!(retry_delay(20), RETRY_MAX);
+    }
+
+    #[test]
+    fn cover_tint_state_accepts_shared_url_and_reports_missing() {
+        let mut cache = BoundedImageCache {
+            entries: HashMap::new(),
+            next_touch_seq: 0,
+            total_bytes: 0,
+            self_handle: None,
+            evict_scheduled: Rc::new(Cell::new(false)),
+        };
+        let url = SharedString::from("https://p2.music.126.net/a.jpg?param=120y120");
+        assert!(matches!(
+            cache.cover_tint_state(&url),
+            CoverTintState::Missing
+        ));
     }
 
     #[test]

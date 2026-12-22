@@ -89,7 +89,7 @@ pub(crate) fn mv_card(
 ) -> gpui::Stateful<gpui::Div> {
     let id = mv.id;
     let title: SharedString = if mv.name.is_empty() {
-        t!("common.unknown_title").to_string().into()
+        t!("common.unknown_title").into()
     } else {
         mv.name.clone().into()
     };

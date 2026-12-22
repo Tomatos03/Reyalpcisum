@@ -707,8 +707,8 @@ fn search_song_row(
     song: &SearchSong,
     small: bool,
 ) -> Button {
-    let key = format!("search-result-song-{}", song.id);
-    let t = page_hover_t(&key, window, cx, 260);
+    let key: SharedString = format!("search-result-song-{}", song.id).into();
+    let t = page_hover_t(key.clone(), window, cx, 260);
     let _view = cx.entity();
     let bg = m::mix(cx.theme().transparent, m::hover_black(), t);
     let variant = ButtonCustomVariant::new(cx)
@@ -865,7 +865,7 @@ fn search_song_row(
         .px(px(12.0))
         .py(px(if small { 3.0 } else { 5.0 }))
         .rounded(m::radius_md())
-        .on_hover(page_hover(&key))
+        .on_hover(page_hover(key))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.play_search_song(song_id, cx);
             cx.notify();

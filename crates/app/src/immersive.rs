@@ -2386,7 +2386,7 @@ impl super::AppShell {
                 let mut pending = false;
                 let mut tint = None;
                 for url in candidates {
-                    match cache.cover_tint_state(url.as_ref()) {
+                    match cache.cover_tint_state(url) {
                         super::image_cache::CoverTintState::Ready(Some(color)) => {
                             resolved = true;
                             tint = Some(color);

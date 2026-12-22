@@ -88,8 +88,8 @@ impl SoftButton {
 
 impl RenderOnce for SoftButton {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let key = self.id.to_string();
-        let t = page_hover_t(&key, window, cx, 300);
+        let key: SharedString = self.id.to_string().into();
+        let t = page_hover_t(key.clone(), window, cx, 300);
         let (base, hover, active, foreground) = if self.primary {
             (
                 m::button_accent_background(),
@@ -125,7 +125,7 @@ impl RenderOnce for SoftButton {
             .rounded(self.radius.map_or_else(m::radius_sm, px))
             .text_size(m::text_px(self.text_size))
             .font_weight(FontWeight(550.0))
-            .on_hover(page_hover(&key));
+            .on_hover(page_hover(key));
         if self.disabled {
             button = button.disabled(true);
         }
@@ -185,8 +185,8 @@ impl PillButton {
 
 impl RenderOnce for PillButton {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let key = self.id.to_string();
-        let t = page_hover_t(&key, window, cx, 250);
+        let key: SharedString = self.id.to_string().into();
+        let t = page_hover_t(key.clone(), window, cx, 250);
         let (base, hover, active, foreground) = if self.active {
             (
                 m::blue_soft(),
@@ -221,7 +221,7 @@ impl RenderOnce for PillButton {
             } else {
                 FontWeight::MEDIUM
             })
-            .on_hover(page_hover(&key));
+            .on_hover(page_hover(key));
         if let Some(on_click) = self.on_click {
             button.on_click(move |event, window, cx| on_click(event, window, cx))
         } else {
@@ -270,8 +270,8 @@ fn page_button(
     primary: bool,
 ) -> Button {
     let id: ElementId = id.into();
-    let key = id.to_string();
-    let t = page_hover_t(&key, window, cx, 300);
+    let key: SharedString = id.to_string().into();
+    let t = page_hover_t(key.clone(), window, cx, 300);
     let (base, hover, active, foreground) = if primary {
         (
             m::button_accent_background(),
@@ -302,7 +302,7 @@ fn page_button(
         .rounded(m::radius_sm())
         .text_size(m::text_px(11.0))
         .font_weight(FontWeight(600.0))
-        .on_hover(page_hover(&key))
+        .on_hover(page_hover(key))
 }
 
 pub(crate) fn primary_button(
@@ -333,8 +333,8 @@ pub(crate) fn detail_button(
     primary: bool,
 ) -> Button {
     let id: ElementId = id.into();
-    let key = id.to_string();
-    let t = page_hover_t(&key, window, cx, 300);
+    let key: SharedString = id.to_string().into();
+    let t = page_hover_t(key.clone(), window, cx, 300);
     let (base, hover, active, foreground) = if primary {
         (
             m::button_accent_background(),
@@ -365,7 +365,7 @@ pub(crate) fn detail_button(
         .rounded_full()
         .text_size(m::text_px(11.0))
         .font_weight(FontWeight(if primary { 620.0 } else { 560.0 }))
-        .on_hover(page_hover(&key));
+        .on_hover(page_hover(key));
     if primary {
         button = button.shadow(vec![
             BoxShadow::new(px(0.0), px(4.0), m::alpha(0x00000010)).blur_radius(px(12.0))

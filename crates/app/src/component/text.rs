@@ -6,8 +6,8 @@ use gpui::base::h_flex;
 use gpui::component::{ActiveTheme, Icon};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, AnyElement, Context, Font, FontWeight, IntoElement, ParentElement as _, Pixels, Styled as _,
-    TextRun, Window,
+    div, AnyElement, Context, Font, FontWeight, IntoElement, ParentElement as _, Pixels,
+    SharedString, Styled as _, TextRun, Window,
 };
 
 // 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
@@ -119,6 +119,28 @@ pub(crate) fn stat_item(cx: &mut Context<AppShell>, icon: Icon, value: u64) -> i
                 .text_color(cx.theme().muted_foreground)
                 .child(format_count(value)),
         )
+}
+
+/// 栈缓冲格式化编号：语义与 `format!("{:02}", index)` 完全一致
+/// （至少两位十进制，超过两位按原样输出），返回内联的 `SharedString`。
+pub(crate) fn two_digit_label(index: usize) -> SharedString {
+    let mut buf = [0u8; 20];
+    let mut value = index;
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    if buf.len() - pos == 1 {
+        pos -= 1;
+        buf[pos] = b'0';
+    }
+    let text = std::str::from_utf8(&buf[pos..]).expect("ASCII digits");
+    SharedString::from(text)
 }
 
 /// 按当前窗口字体实测单行文字宽度，用于判断文本是否被截断。
@@ -303,9 +325,17 @@ pub(crate) fn clamp_description(
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_description, CachedWeightWidths, TextFingerprint, TextWidthMemo, WeightWidths,
+        clamp_description, two_digit_label, CachedWeightWidths, TextFingerprint, TextWidthMemo,
+        WeightWidths,
     };
     use gpui::{px, FontWeight};
+
+    #[test]
+    fn two_digit_label_matches_format_semantics() {
+        for index in [0usize, 1, 9, 10, 99, 100, 123, 1000, usize::MAX] {
+            assert_eq!(two_digit_label(index).as_ref(), format!("{index:02}"));
+        }
+    }
 
     #[test]
     fn text_fingerprint_matches_only_same_content() {

@@ -596,7 +596,7 @@ impl PaintKey {
                     // cut_px / fill_cover / partial_full）只影响活跃行的分色与字内
                     // 填充；非活跃行当前与待唱同用基础色，进度变化不改变像素。
                     // 因此任意槽位的进度推进都允许只更新活跃行条带。
-                    if current.text != previous.text
+                    if !current.text.same_content(&previous.text)
                         || current.font_bits != previous.font_bits
                         || current.weight != previous.weight
                         || current.ellipsis != previous.ellipsis
@@ -611,10 +611,57 @@ impl PaintKey {
     }
 }
 
+/// 不分配的行文本指纹。
+///
+/// `content` 覆盖 `current` 与 `pending` 顺序拼接后的完整文本，`len` 保存
+/// 完整文本字节数；`split` 额外覆盖两段之间的分界，使同一内容的不同拆分
+/// 也得到不同指纹。逐字推进只改变 `current_len` / 进度字段时，文本内容
+/// 不变，仍可只更新活跃行。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TextFingerprint {
+    len: usize,
+    content: u64,
+    split: u64,
+}
+
+impl TextFingerprint {
+    fn new(current: &str, pending: &str) -> Self {
+        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+        let mut content = FNV_OFFSET;
+        for &byte in current.as_bytes() {
+            content = (content ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
+        }
+        for &byte in pending.as_bytes() {
+            content = (content ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
+        }
+        let mut split = FNV_OFFSET ^ 0x9e37_79b9_7f4a_7c15;
+        for &byte in current.as_bytes() {
+            split = (split ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
+        }
+        for &byte in &(current.len() as u64).to_le_bytes() {
+            split = (split ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
+        }
+        for &byte in pending.as_bytes() {
+            split = (split ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
+        }
+        Self {
+            len: current.len() + pending.len(),
+            content,
+            split,
+        }
+    }
+
+    /// 仅比较完整文本内容（忽略 current/pending 分界）。
+    fn same_content(&self, other: &Self) -> bool {
+        self.len == other.len && self.content == other.content
+    }
+}
+
 /// 参与绘制的单行指纹。
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LinePaint {
-    text: String,
+    text: TextFingerprint,
     font_bits: u32,
     weight: u16,
     /// `current` 的字节边界（与绘制使用的分界完全一致）。
@@ -1024,7 +1071,7 @@ impl Renderer {
                 lines[1] = view.next.as_deref().map(|text| {
                     let side = scroll_side_font(font);
                     LinePaint {
-                        text: text.to_owned(),
+                        text: TextFingerprint::new(text, ""),
                         font_bits: side.to_bits(),
                         weight: Weight::NORMAL.0,
                         current_len: text.len(),
@@ -1240,9 +1287,7 @@ impl Renderer {
         if line.current.is_empty() && line.pending.is_empty() {
             return None;
         }
-        let mut text = String::with_capacity(line.current.len() + line.pending.len());
-        text.push_str(&line.current);
-        text.push_str(&line.pending);
+        let fingerprint = TextFingerprint::new(&line.current, &line.pending);
 
         let (font_bits, ellipsis, current_len, partial, layout) = match available_width {
             Some(available) => {
@@ -1257,7 +1302,8 @@ impl Renderer {
                 )
             }
             None => {
-                let layout = self.layout_str_weighted(&text, font, weight);
+                // 复用 `line_text` 缓冲拼接完整行，避免每帧临时 String。
+                let layout = self.layout_line_weighted(line, font, weight);
                 (
                     font.to_bits(),
                     false,
@@ -1299,7 +1345,7 @@ impl Renderer {
         };
 
         Some(LinePaint {
-            text,
+            text: fingerprint,
             font_bits,
             weight: weight.0,
             current_len,
@@ -5397,6 +5443,25 @@ mod tests {
         drop(_guard);
         let _next_guard = DisplayModeGuard::set(1);
         assert_ne!(base, renderer.paint_key(&frame, false));
+    }
+
+    #[test]
+    fn line_text_fingerprint_distinguishes_content_and_split() {
+        let base = TextFingerprint::new("夜色", "渐浓");
+        assert_eq!(base, TextFingerprint::new("夜色", "渐浓"));
+
+        // 同一拼接文本的不同 current/pending 拆分：完整指纹不同，但内容比较一致。
+        let split = TextFingerprint::new("夜", "色渐浓");
+        assert_eq!(base.len, split.len);
+        assert_eq!(base.content, split.content);
+        assert!(base.same_content(&split));
+        assert_ne!(base, split, "不同拆分必须得到不同完整指纹");
+
+        // 同字节长度的内容变化也必须改变内容指纹。
+        let changed = TextFingerprint::new("夜黑", "渐浓");
+        assert_eq!(base.len, changed.len);
+        assert_ne!(base, changed);
+        assert!(!base.same_content(&changed));
     }
 
     #[test]

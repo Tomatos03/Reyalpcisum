@@ -7,6 +7,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use gpui::SharedString;
 
@@ -143,23 +144,41 @@ pub(crate) fn thumbnail_size(url: impl AsRef<str>, width: u32, height: u32) -> S
 
     let (path, fragment) = url.split_once('#').unwrap_or((url, ""));
     let (base, query) = path.split_once('?').unwrap_or((path, ""));
-    let mut pairs: Vec<String> = Vec::new();
-    if !query.is_empty() {
-        pairs.extend(
-            query
-                .split('&')
-                .filter(|pair| !pair.is_empty() && !pair.starts_with("param="))
-                .map(str::to_owned),
-        );
-    }
-    pairs.push(format!("param={width}y{height}"));
 
+    // 一次预留足够容量：base + "?" + 保留 query 及分隔符 + "param=WxH" + fragment。
+    // `param=` 前缀 6 字节，两个 u32 最多各 10 位，再加分隔 `y`。
+    const PARAM_RESERVE: usize = 6 + 10 + 1 + 10;
     let mut result = String::with_capacity(
-        base.len() + pairs.iter().map(String::len).sum::<usize>() + pairs.len() + 2,
+        base.len()
+            + 1
+            + query.len()
+            + 1
+            + PARAM_RESERVE
+            + if fragment.is_empty() {
+                0
+            } else {
+                1 + fragment.len()
+            },
     );
     result.push_str(base);
     result.push('?');
-    result.push_str(&pairs.join("&"));
+    let mut kept_any = false;
+    if !query.is_empty() {
+        for pair in query.split('&') {
+            if pair.is_empty() || pair.starts_with("param=") {
+                continue;
+            }
+            if kept_any {
+                result.push('&');
+            }
+            result.push_str(pair);
+            kept_any = true;
+        }
+    }
+    if kept_any {
+        result.push('&');
+    }
+    let _ = write!(&mut result, "param={width}y{height}");
     if !fragment.is_empty() {
         result.push('#');
         result.push_str(fragment);
@@ -272,6 +291,34 @@ mod tests {
         assert_eq!(
             thumbnail_size("https://p2.music.126.net/a.jpg?foo=1#frag", 480, 270),
             "https://p2.music.126.net/a.jpg?foo=1&param=480y270#frag"
+        );
+    }
+
+    #[test]
+    fn thumbnail_size_filters_all_params_and_empty_pairs() {
+        assert_eq!(
+            thumbnail_size(
+                "https://p1.music.126.net/a.jpg?param=1y2&&x=1&param=3y4&y=2&#frag",
+                120,
+                90
+            ),
+            "https://p1.music.126.net/a.jpg?x=1&y=2&param=120y90#frag"
+        );
+        assert_eq!(
+            thumbnail_size("https://p1.music.126.net/a.jpg?param=1y2&param=3y4", 64, 64),
+            "https://p1.music.126.net/a.jpg?param=64y64"
+        );
+    }
+
+    #[test]
+    fn thumbnail_size_handles_empty_query_and_large_dimensions() {
+        assert_eq!(
+            thumbnail_size("https://p1.music.126.net/a.jpg?", 120, 120),
+            "https://p1.music.126.net/a.jpg?param=120y120"
+        );
+        assert_eq!(
+            thumbnail_size("https://p1.music.126.net/a.jpg?&&#", 1200, 330),
+            "https://p1.music.126.net/a.jpg?param=1200y330"
         );
     }
 }

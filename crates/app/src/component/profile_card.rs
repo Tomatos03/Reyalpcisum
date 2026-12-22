@@ -120,14 +120,14 @@ impl RenderOnce for ProfileCard {
             on_follow_click,
         } = self;
 
-        let key = format!("{prefix}-profile-{id}");
-        let t = page_hover_t(&key, window, cx, 280);
+        let key: SharedString = format!("{prefix}-profile-{id}").into();
+        let t = page_hover_t(key.clone(), window, cx, 280);
 
         // 圆形头像随悬停放大 8%；外层只做固定占位，不裁剪任何内容。
         // 放大后的圆形从中心向四周溢出，落入头像与名称之间及行间留白。
         let inner = avatar_size * (1.0 + 0.08 * t);
         let inset = (avatar_size - inner) * 0.5;
-        let initial: SharedString = fallback.to_string().into();
+        let initial = SharedString::from(fallback);
         let media: AnyElement = match avatar_url.as_deref().filter(|url| !url.is_empty()) {
             Some(url) => {
                 let loading_initial = initial.clone();
@@ -192,7 +192,7 @@ impl RenderOnce for ProfileCard {
             ));
 
         let card = div()
-            .id(ElementId::Name(key.clone().into()))
+            .id(ElementId::Name(key.clone()))
             .flex_1()
             .min_w_0()
             .max_w(px(max_width))
@@ -201,7 +201,7 @@ impl RenderOnce for ProfileCard {
             .top(px(-5.0) * t)
             .v_flex()
             .items_center()
-            .on_hover(page_hover(&key))
+            .on_hover(page_hover(key))
             .child(avatar)
             .child(
                 div()
@@ -260,30 +260,30 @@ pub(crate) fn follow_pill(
         return div().h(px(m::PROFILE_BUTTON_HEIGHT)).into_any_element();
     }
 
-    let key = format!("{prefix}-follow-{id}");
-    let hovered = hovered_page(&key);
+    let key: SharedString = format!("{prefix}-follow-{id}").into();
+    let hovered = hovered_page(key.as_ref());
     let interactive = matches!(state, FollowState::Idle | FollowState::Followed);
     let (label, bg, fg, border): (SharedString, Hsla, Hsla, Option<Hsla>) = match state {
         FollowState::Followed if hovered => (
-            t!("common.unfollow").to_string().into(),
+            t!("common.unfollow").into(),
             m::destructive_soft(),
             m::button_destructive_foreground(),
             Some(m::destructive_soft()),
         ),
         FollowState::Followed => (
-            t!("common.following").to_string().into(),
+            t!("common.following").into(),
             cx.theme().transparent,
             m::button_neutral_foreground_hover(),
             Some(m::border_black()),
         ),
         FollowState::Pending => (
-            t!("common.processing").to_string().into(),
+            t!("common.processing").into(),
             m::button_neutral(),
             m::secondary(),
             None,
         ),
         _ => (
-            t!("common.follow").to_string().into(),
+            t!("common.follow").into(),
             m::button_neutral(),
             m::button_neutral_foreground_hover(),
             None,
@@ -298,7 +298,7 @@ pub(crate) fn follow_pill(
         _ => 0.72 + 0.28 * card_hover,
     };
     let mut button = div()
-        .id(ElementId::Name(key.clone().into()))
+        .id(ElementId::Name(key.clone()))
         .h(px(m::PROFILE_BUTTON_HEIGHT))
         .min_w(px(84.0))
         .px(px(20.0))
@@ -313,7 +313,7 @@ pub(crate) fn follow_pill(
         .opacity(opacity)
         .aria_label(label.clone())
         .child(label)
-        .on_hover(page_hover(&key));
+        .on_hover(page_hover(key));
 
     if let Some(border) = border {
         button = button.border_1().border_color(border);

@@ -144,12 +144,13 @@ pub(super) fn cover_color(id: u64) -> Hsla {
     metrics::color(COVER_COLORS[(id % COVER_COLORS.len() as u64) as usize])
 }
 
-pub(super) fn cover_mark(text: &str, fallback: char) -> String {
-    text.chars()
+pub(super) fn cover_mark(text: &str, fallback: char) -> SharedString {
+    let mark = text
+        .chars()
         .find(|c| !c.is_whitespace())
         .map(|c| c.to_ascii_uppercase())
-        .unwrap_or(fallback)
-        .to_string()
+        .unwrap_or(fallback);
+    SharedString::from(mark)
 }
 
 /// 曲目行展示数据：文本用 SharedString，渲染时只做廉价 clone，
@@ -187,7 +188,7 @@ fn song_row_view(prefix: &'static str, song: &Song) -> SongRowView {
             .filter(|url| !url.is_empty())
             .map(super::image_url::row)
             .map(SharedString::from),
-        mark: cover_mark(song.title(), '♪').into(),
+        mark: cover_mark(song.title(), '♪'),
         color: cover_color(id),
     }
 }
@@ -291,6 +292,13 @@ mod tests {
         assert!(dark.l < light.l, "dark: {dark:?}, light: {light:?}");
         assert!(dark.l < 0.2 && light.l > 0.15);
         assert!(dark.s > 0.0 && light.s > 0.0);
+    }
+
+    #[test]
+    fn cover_mark_skips_whitespace_and_falls_back() {
+        assert_eq!(cover_mark("  hello", '♪'), SharedString::from("H"));
+        assert_eq!(cover_mark("   ", '♪'), SharedString::from("♪"));
+        assert_eq!(cover_mark("", '♪'), SharedString::from("♪"));
     }
 
     #[test]

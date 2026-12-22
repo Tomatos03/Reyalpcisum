@@ -231,7 +231,7 @@ impl RenderOnce for CoverCard {
         } = self;
 
         let key = cover_key(prefix, id);
-        let t = page_hover_t(&key, window, cx, 240);
+        let t = page_hover_t(key.clone(), window, cx, 240);
         let clickable = on_click.is_some();
         let mark = cover_mark(name.as_ref(), fallback);
         let color = cover_color(id);
@@ -333,9 +333,9 @@ impl RenderOnce for CoverCard {
         let badge_pinned = playing;
         let badge_opacity = if badge_pinned { 1.0 } else { t };
         let play_label: SharedString = if playing {
-            t!("player.pause").to_string().into()
+            t!("player.pause").into()
         } else {
-            t!("player.play").to_string().into()
+            t!("player.play").into()
         };
         let mut badge = div()
             .id(ElementId::Name(format!("{prefix}-play-{id}").into()))
@@ -451,7 +451,7 @@ impl RenderOnce for CoverCard {
                     // 与项目其它控件一致：按下时轻微回落，抬手恢复。
                     .active(|style| style.opacity(0.92))
             })
-            .on_hover(page_hover(&key))
+            .on_hover(page_hover(key))
             .child(cover)
             .child(copy);
         if let Some(on_click) = on_click {
