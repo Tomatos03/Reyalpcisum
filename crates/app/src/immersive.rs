@@ -1119,6 +1119,25 @@ fn lyrics_progress_key(shared: &SharedState, progress: &ProgressState) -> Lyrics
     }
 }
 
+/// SharedState 歌词相关过滤键：展示开关、歌曲、展示态与歌词实例身份。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LyricsSharedKey {
+    show_lyrics: bool,
+    song_id: Option<u64>,
+    display_state: LyricDisplayState,
+    lyric_ptr: usize,
+}
+
+fn lyrics_shared_key(shared: &SharedState) -> LyricsSharedKey {
+    let player = shared.player();
+    LyricsSharedKey {
+        show_lyrics: shared.show_lyrics(),
+        song_id: player.song_id(),
+        display_state: lyric_display_state(player.lyric_state()),
+        lyric_ptr: Arc::as_ptr(&player.lyric_arc()) as usize,
+    }
+}
+
 /// 父子视图共享的紧凑进入过渡状态；各自渲染期采样同一实例与目标。
 pub(crate) struct ImmersiveTransition {
     compact_enter: TransitionState<f32>,
@@ -1218,6 +1237,8 @@ pub(super) struct ImmersiveLyricsView {
     line_texts_cache: Option<(Arc<Lyric>, Rc<Vec<SharedString>>)>,
     /// 最近一次响应/渲染的进度过滤键，避免同活跃行的 20Hz 进度触发重绘。
     last_lyrics_progress_key: Option<LyricsProgressKey>,
+    /// 最近一次观察到的歌词相关 SharedState 过滤键。
+    last_lyrics_shared_key: LyricsSharedKey,
     /// 活跃行及前后行的 caller-owned 过渡状态，按绝对行索引最多保留 3 条。
     lyric_row_transitions: HashMap<usize, TransitionState<LyricRowStyle>>,
 }
@@ -1244,11 +1265,16 @@ impl ImmersiveLyricsView {
             }
         });
         let shared_subscription = cx.observe(&shared, |this, _, cx| {
-            if !this.shared.read(cx).show_lyrics() {
-                this.line_texts_cache = None;
+            let key = lyrics_shared_key(this.shared.read(cx));
+            if this.last_lyrics_shared_key != key {
+                this.last_lyrics_shared_key = key;
+                if !key.show_lyrics {
+                    this.line_texts_cache = None;
+                }
+                cx.notify();
             }
-            cx.notify();
         });
+        let last_lyrics_shared_key = lyrics_shared_key(shared.read(cx));
         let smooth_scroll_subscription = cx.observe(&smooth_scroll, |_, _, cx| cx.notify());
         let viewport_size = window.viewport_size();
         let scale_factor = window.scale_factor();
@@ -1288,6 +1314,7 @@ impl ImmersiveLyricsView {
             row_metrics_cache: None,
             line_texts_cache: None,
             last_lyrics_progress_key: None,
+            last_lyrics_shared_key,
             lyric_row_transitions: HashMap::new(),
         }
     }
@@ -2131,6 +2158,9 @@ pub(super) struct ImmersiveVolumeView {
     /// 缓存子视图不会因“读取的普通 Entity” notify 而失效，必须显式观察。
     _volume_subscription: Subscription,
     _shared_subscription: Subscription,
+    /// 最近一次观察到的音量浮层展示依赖，用于过滤 shared 通知。
+    last_immersive_volume_open: bool,
+    last_details_scale: f32,
 }
 
 impl ImmersiveVolumeView {
@@ -2140,12 +2170,34 @@ impl ImmersiveVolumeView {
         volume: Entity<VolumeState>,
     ) -> Self {
         let volume_subscription = cx.observe(&volume, |_, _, cx| cx.notify());
-        let shared_subscription = cx.observe(&shared, |_, _, cx| cx.notify());
+        let shared_subscription = cx.observe(&shared, |this, _, cx| {
+            let (open, details_scale) = {
+                let shared = this.shared.read(cx);
+                (
+                    shared.immersive_volume_open(),
+                    shared.immersive_details_scale(),
+                )
+            };
+            if this.last_immersive_volume_open != open || this.last_details_scale != details_scale {
+                this.last_immersive_volume_open = open;
+                this.last_details_scale = details_scale;
+                cx.notify();
+            }
+        });
+        let (last_immersive_volume_open, last_details_scale) = {
+            let shared = shared.read(cx);
+            (
+                shared.immersive_volume_open(),
+                shared.immersive_details_scale(),
+            )
+        };
         Self {
             shared,
             volume,
             _volume_subscription: volume_subscription,
             _shared_subscription: shared_subscription,
+            last_immersive_volume_open,
+            last_details_scale,
         }
     }
 }
