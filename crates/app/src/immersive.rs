@@ -1363,7 +1363,6 @@ impl ImmersiveLyricsView {
             discrete_lines,
         );
         if steps == 0 {
-            cx.notify();
             return;
         }
         let max_top = self.scroll_max_top as i32;
