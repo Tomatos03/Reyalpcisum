@@ -4,6 +4,7 @@
 //! `gpui::base::transition`，由 GPUI 在帧间插值。
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::time::Duration;
 
 use gpui::base::{Easing, Transition};
@@ -11,12 +12,12 @@ use gpui::App;
 
 thread_local! {
     /// 渲染期可直接读取的悬停快照：渲染 `AppShell` 时不能再 `read` 它自身。
-    static HOVERED_PAGE: RefCell<Option<String>> = const { RefCell::new(None) };
+    static HOVERED_PAGE: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
 }
 
 /// 渲染期查询当前悬停的控件。
 pub fn hovered_page(key: &str) -> bool {
-    HOVERED_PAGE.with(|slot| slot.borrow().as_deref() == Some(key))
+    HOVERED_PAGE.with(|set| set.borrow().contains(key))
 }
 
 /// 对应参考稿的 `cubic-bezier(.25,.1,.25,1)`。
@@ -37,10 +38,12 @@ pub fn motion(milliseconds: u64) -> Transition {
 /// 悬停状态只写局部快照，不再 `AppShell::notify()` 触发整棵树重建。
 /// GPUI 自身的 hover 命中会请求重绘，过渡由 keyed state 自行插值。
 pub fn set_hovered(_cx: &mut App, key: &str, hovered: bool) {
-    HOVERED_PAGE.with(|slot| {
-        let next = if hovered { Some(key.to_string()) } else { None };
-        if *slot.borrow() != next {
-            *slot.borrow_mut() = next;
+    HOVERED_PAGE.with(|set| {
+        let mut set = set.borrow_mut();
+        if hovered {
+            set.insert(key.to_string());
+        } else {
+            set.remove(key);
         }
     });
 }

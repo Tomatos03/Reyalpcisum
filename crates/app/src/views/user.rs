@@ -227,29 +227,15 @@ impl AppShell {
         } else {
             FollowState::Idle
         };
-        let follow_hovered = self.search.follow_hovered.contains(&target);
         let uid = meta.uid;
         let follow_click = cx.listener(move |this, _, _, cx| this.toggle_follow_user(uid, cx));
-        let follow_hover = cx.listener(move |this, hovered: &bool, _, cx| {
-            let target = FollowTarget::User(uid);
-            let changed = if *hovered {
-                this.search.follow_hovered.insert(target)
-            } else {
-                this.search.follow_hovered.remove(&target)
-            };
-            if changed {
-                cx.notify();
-            }
-        });
         let follow_pill = follow_pill(
             uid,
             "user",
             follow,
-            follow_hovered,
             1.0,
             cx,
             Some(Box::new(follow_click)),
-            Some(Box::new(follow_hover)),
         );
 
         let has_details = !meta.signature.is_empty()

@@ -1048,23 +1048,11 @@ fn windowed_search_artist_grid(
                                 this.images.clone(),
                             )
                             .follow(follow)
-                            .follow_hovered(this.search.follow_hovered.contains(&target))
                             .on_follow_click(
                                 cx.listener(move |this, _, _, cx| {
                                     this.toggle_follow_artist(id, cx)
                                 }),
                             )
-                            .on_follow_hover(cx.listener(move |this, hovered, _, cx| {
-                                let target = FollowTarget::Artist(id);
-                                let changed = if *hovered {
-                                    this.search.follow_hovered.insert(target)
-                                } else {
-                                    this.search.follow_hovered.remove(&target)
-                                };
-                                if changed {
-                                    cx.notify();
-                                }
-                            }))
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     this.go_to_artist(
@@ -1227,21 +1215,9 @@ fn windowed_search_user_grid(
                                 this.images.clone(),
                             )
                             .follow(follow)
-                            .follow_hovered(this.search.follow_hovered.contains(&target))
                             .on_follow_click(
                                 cx.listener(move |this, _, _, cx| this.toggle_follow_user(id, cx)),
                             )
-                            .on_follow_hover(cx.listener(move |this, hovered, _, cx| {
-                                let target = FollowTarget::User(id);
-                                let changed = if *hovered {
-                                    this.search.follow_hovered.insert(target)
-                                } else {
-                                    this.search.follow_hovered.remove(&target)
-                                };
-                                if changed {
-                                    cx.notify();
-                                }
-                            }))
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     this.go_to_user(
@@ -1398,7 +1374,6 @@ impl AppShell {
         self.search.user_more_task = Task::ready(());
         // 新搜索开始：旧关注请求不得再回写结果。
         self.search.follow_pending.clear();
-        self.search.follow_hovered.clear();
         self.search.follow_tasks.clear();
         self.search.revision += 1;
         let revision = self.search.revision;

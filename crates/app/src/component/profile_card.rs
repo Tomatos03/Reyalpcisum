@@ -17,6 +17,7 @@ use gpui::{
 use crate::image_cache::BoundedImageCache;
 
 use super::super::metrics as m;
+use super::super::motion::hovered_page;
 use super::hover::{page_hover, page_hover_t};
 use gpui::px;
 
@@ -34,7 +35,6 @@ pub(crate) enum FollowState {
 }
 
 type ClickListener = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
-type HoverListener = Box<dyn Fn(&bool, &mut Window, &mut App) + 'static>;
 
 /// 圆形头像资料卡。`RenderOnce` 在绘制时才拿到 `Window`，
 /// 悬停过渡交给 keyed transition 逐帧插值。
@@ -49,10 +49,8 @@ pub(crate) struct ProfileCard {
     max_width: f32,
     images: Entity<BoundedImageCache>,
     follow_state: FollowState,
-    follow_hovered: bool,
     on_click: Option<ClickListener>,
     on_follow_click: Option<ClickListener>,
-    on_follow_hover: Option<HoverListener>,
 }
 
 impl ProfileCard {
@@ -77,10 +75,8 @@ impl ProfileCard {
             max_width,
             images,
             follow_state: FollowState::Idle,
-            follow_hovered: false,
             on_click: None,
             on_follow_click: None,
-            on_follow_hover: None,
         }
     }
 
@@ -99,25 +95,11 @@ impl ProfileCard {
         self
     }
 
-    /// 由调用方写入关注按钮的悬停状态（`Followed` 悬停时切换为「取消关注」）。
-    pub(crate) fn follow_hovered(mut self, hovered: bool) -> Self {
-        self.follow_hovered = hovered;
-        self
-    }
-
     pub(crate) fn on_follow_click(
         mut self,
         listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_follow_click = Some(Box::new(listener));
-        self
-    }
-
-    pub(crate) fn on_follow_hover(
-        mut self,
-        listener: impl Fn(&bool, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        self.on_follow_hover = Some(Box::new(listener));
         self
     }
 }
@@ -134,10 +116,8 @@ impl RenderOnce for ProfileCard {
             max_width,
             images,
             follow_state,
-            follow_hovered,
             on_click,
             on_follow_click,
-            on_follow_hover,
         } = self;
 
         let key = format!("{prefix}-profile-{id}");
@@ -206,11 +186,9 @@ impl RenderOnce for ProfileCard {
                 id,
                 prefix,
                 follow_state,
-                follow_hovered,
                 t,
                 cx,
                 on_follow_click,
-                on_follow_hover,
             ));
 
         let card = div()
@@ -273,17 +251,17 @@ pub(crate) fn follow_pill(
     id: u64,
     prefix: &'static str,
     state: FollowState,
-    hovered: bool,
     card_hover: f32,
     cx: &mut App,
     on_click: Option<ClickListener>,
-    on_hover: Option<HoverListener>,
 ) -> AnyElement {
     // Hidden 不画按钮，但保留同高占位，保证虚拟滚动的行高不变。
     if state == FollowState::Hidden {
         return div().h(px(m::PROFILE_BUTTON_HEIGHT)).into_any_element();
     }
 
+    let key = format!("{prefix}-follow-{id}");
+    let hovered = hovered_page(&key);
     let interactive = matches!(state, FollowState::Idle | FollowState::Followed);
     let (label, bg, fg, border): (SharedString, Hsla, Hsla, Option<Hsla>) = match state {
         FollowState::Followed if hovered => (
@@ -320,7 +298,7 @@ pub(crate) fn follow_pill(
         _ => 0.72 + 0.28 * card_hover,
     };
     let mut button = div()
-        .id(ElementId::Name(format!("{prefix}-follow-{id}").into()))
+        .id(ElementId::Name(key.clone().into()))
         .h(px(m::PROFILE_BUTTON_HEIGHT))
         .min_w(px(84.0))
         .px(px(20.0))
@@ -334,14 +312,11 @@ pub(crate) fn follow_pill(
         .bg(bg)
         .opacity(opacity)
         .aria_label(label.clone())
-        .child(label);
+        .child(label)
+        .on_hover(page_hover(&key));
 
     if let Some(border) = border {
         button = button.border_1().border_color(border);
-    }
-
-    if let Some(on_hover) = on_hover {
-        button = button.on_hover(move |hovered, window, cx| on_hover(hovered, window, cx));
     }
 
     if interactive {

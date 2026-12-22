@@ -1040,7 +1040,6 @@ impl AppShell {
                 rate_limit_strikes: 0,
                 revision: 0,
                 follow_pending: HashSet::new(),
-                follow_hovered: HashSet::new(),
                 follow_tasks: HashMap::new(),
                 song_views: RefCell::new(None),
                 album_views: RefCell::new(None),

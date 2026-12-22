@@ -232,29 +232,15 @@ impl AppShell {
         } else {
             FollowState::Idle
         };
-        let follow_hovered = self.search.follow_hovered.contains(&target);
         let id = meta.id;
         let follow_click = cx.listener(move |this, _, _, cx| this.toggle_follow_artist(id, cx));
-        let follow_hover = cx.listener(move |this, hovered: &bool, _, cx| {
-            let target = FollowTarget::Artist(id);
-            let changed = if *hovered {
-                this.search.follow_hovered.insert(target)
-            } else {
-                this.search.follow_hovered.remove(&target)
-            };
-            if changed {
-                cx.notify();
-            }
-        });
         let follow_pill = follow_pill(
             meta.id,
             "artist",
             follow,
-            follow_hovered,
             1.0,
             cx,
             Some(Box::new(follow_click)),
-            Some(Box::new(follow_hover)),
         );
 
         let has_songs = !self.artist.songs.is_empty();

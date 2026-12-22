@@ -1608,7 +1608,6 @@ pub(super) struct SearchState {
     pub(super) rate_limit_strikes: u32,
     pub(super) revision: u64,
     pub(super) follow_pending: HashSet<FollowTarget>,
-    pub(super) follow_hovered: HashSet<FollowTarget>,
     pub(super) follow_tasks: HashMap<FollowTarget, gpui::Task<()>>,
     pub(super) song_views: RefCell<Option<(u64, usize, Rc<Vec<SearchSong>>)>>,
     pub(super) album_views: RefCell<Option<(u64, usize, usize, Rc<Vec<CatalogAlbum>>)>>,
@@ -1626,7 +1625,6 @@ impl SearchState {
     /// 账号切换：只推进 revision，让旧响应失效；不清当前结果与查询词。
     pub(super) fn reset(&mut self) {
         self.follow_pending.clear();
-        self.follow_hovered.clear();
         // drop 任务即取消尚未返回的关注请求。
         self.follow_tasks.clear();
         self.revision = self.revision.wrapping_add(1);
