@@ -20,11 +20,12 @@ use crate::library::model::{Lyric, LyricChar, LyricLine, Playlist, PlaylistMeta,
 use crate::service::cache::TtlLruCache;
 use crate::service::cookie::CookieStore;
 use crate::service::dto::{
-    AudioQuality, CaptchaSentRequest, EmailLoginRequest, LikeRequest, LyricRequest, LyricResponse,
-    PhoneLoginRequest, PlaylistDetailRequest, PlaylistDetailResponse, QrCheckRequest, QrCreateData,
-    QrCreateRequest, QrCreateResponse, QrKeyRequest, QrKeyResponse, QrLoginStatus,
-    RefreshLoginRequest, ResolvedSongUrl, SearchRequest, SearchResponse, SearchResult, SearchSong,
-    SongDetailRequest, SongDetailResponse, SongDetailsRequest, SongUrlRequest, SongUrlResponse,
+    AudioQuality, CaptchaSentRequest, ComprehensiveSearchResponse, EmailLoginRequest, LikeRequest,
+    LyricRequest, LyricResponse, PhoneLoginRequest, PlaylistDetailRequest, PlaylistDetailResponse,
+    QrCheckRequest, QrCreateData, QrCreateRequest, QrCreateResponse, QrKeyRequest, QrKeyResponse,
+    QrLoginStatus, RefreshLoginRequest, ResolvedSongUrl, SearchRequest, SearchResponse,
+    SearchResult, SearchSong, SearchType, SongDetailRequest, SongDetailResponse,
+    SongDetailsRequest, SongUrlRequest, SongUrlResponse,
 };
 use crate::service::lyric_cache::LyricCache;
 
@@ -482,10 +483,20 @@ impl MusicService {
         check_response(&response.status, &response.body)?;
         reject_soft_limited_search(&response.body)?;
 
-        let payload: SearchResponse = decode(response.body)?;
-        let mut raw = payload.result;
-        self.enrich_songs(&mut raw).await;
-        Ok(raw.into())
+        let kind = request.kind();
+        if kind == SearchType::Comprehensive {
+            let payload: ComprehensiveSearchResponse = decode(response.body)?;
+            let mut result = payload.result;
+            if let Some(section) = result.song.as_mut() {
+                self.enrich_songs(&mut section.songs).await;
+            }
+            Ok(result.into())
+        } else {
+            let payload: SearchResponse = decode(response.body)?;
+            let mut raw = payload.result;
+            self.enrich_songs(&mut raw.songs).await;
+            Ok(raw.into_search_result(kind))
+        }
     }
 
     /// 搜索结果的单曲只有 `album.picId`，详情接口才给出 `al.picUrl`；
@@ -493,11 +504,11 @@ impl MusicService {
     ///
     /// 播放地址不在这里批量解析：点击播放时由播放控制器按当前音质懒解析，
     /// 避免每个搜索页/后台补页为整页歌曲额外发 N 次 `song/url` 请求。
-    async fn enrich_songs(&self, result: &mut crate::service::dto::RawSearchResult) {
-        if result.songs.is_empty() {
+    async fn enrich_songs(&self, songs: &mut Vec<SearchSong>) {
+        if songs.is_empty() {
             return;
         }
-        let ids: Vec<u64> = result.songs.iter().map(|song| song.id).collect();
+        let ids: Vec<u64> = songs.iter().map(|song| song.id).collect();
         let details = match self.song_details(&SongDetailsRequest::new(ids)).await {
             Ok(details) => details,
             Err(error) => {
@@ -509,17 +520,16 @@ impl MusicService {
         for song in details {
             by_id.insert(song.id, song);
         }
-        for song in &mut result.songs {
+        for song in songs {
             if let Some(detail) = by_id.get(&song.id) {
                 if let Some(album) = detail.album.as_ref() {
-                    if song
-                        .album
-                        .as_ref()
-                        .and_then(|a| a.pic_url.clone())
-                        .is_none()
-                    {
+                    let has_cover = song.album.as_ref().is_some_and(|album| {
+                        album.pic_url.as_deref().is_some_and(|url| !url.is_empty())
+                            || album.pic_id.is_some()
+                    });
+                    if !has_cover {
                         let mut merged = song.album.take().unwrap_or_default();
-                        merged.pic_url = album.pic_url.clone();
+                        merged.pic_url = album.pic_url.clone().filter(|url| !url.is_empty());
                         merged.pic_id = album.pic_id;
                         if merged.name.is_empty() {
                             merged.name = album.name.clone();
@@ -1707,8 +1717,70 @@ mod tests {
         assert_eq!(payload.result.albums[0].artist.name, "周杰伦");
         assert_eq!(payload.result.playlists[0].track_count, 10);
         assert_eq!(payload.result.users[0].uid, 5);
+        let result = payload.result.into_search_result(SearchType::Single);
+        assert_eq!(result.songs[0].artist_id(), Some(6452));
+        assert_eq!(result.song_count, 336);
+        assert_eq!(result.song_has_more, Some(true));
+        assert_eq!(result.album_has_more, None);
+    }
+
+    #[test]
+    fn comprehensive_search_response_decodes_nested_sections() {
+        let payload: ComprehensiveSearchResponse = decode(serde_json::json!({
+            "code": 200,
+            "result": {
+                "order": ["song", "playList", "artist", "album", "sim_query", "user"],
+                "song": {
+                    "more": true,
+                    "songs": [{
+                        "id": 1,
+                        "name": "晴天",
+                        "ar": [{"id": 6452, "name": "周杰伦"}],
+                        "dt": 269000
+                    }]
+                },
+                "album": {
+                    "more": false,
+                    "albums": [{
+                        "id": 2,
+                        "name": "叶惠美",
+                        "artist": {"id": 6452, "name": "周杰伦"},
+                        "size": 11
+                    }]
+                },
+                "artist": {
+                    "more": true,
+                    "artists": [{"id": 6452, "name": "周杰伦", "img1v1Url": "https://img"}]
+                },
+                "playList": {
+                    "more": true,
+                    "playLists": [{"id": 4, "name": "Jay", "trackCount": 10}]
+                },
+                "user": {
+                    "more": false,
+                    "users": [{"userId": 5, "nickname": "Tomato"}]
+                },
+                "sim_query": {"more": false, "sim_querys": [{"keyword": "周杰伦"}]},
+                "rec_query": []
+            }
+        }))
+        .unwrap();
         let result: SearchResult = payload.result.into();
         assert_eq!(result.songs[0].artist_id(), Some(6452));
+        assert_eq!(result.albums[0].track_count, 11);
+        assert_eq!(result.artists[0].avatar_url.as_deref(), Some("https://img"));
+        assert_eq!(result.playlists[0].id, 4);
+        assert_eq!(result.users[0].uid, 5);
+        assert_eq!(result.song_count, 1);
+        assert_eq!(result.album_count, 1);
+        assert_eq!(result.artist_count, 1);
+        assert_eq!(result.playlist_count, 1);
+        assert_eq!(result.user_count, 1);
+        assert_eq!(result.song_has_more, Some(true));
+        assert_eq!(result.album_has_more, Some(false));
+        assert_eq!(result.artist_has_more, Some(true));
+        assert_eq!(result.playlist_has_more, Some(true));
+        assert_eq!(result.user_has_more, Some(false));
     }
 
     #[test]

@@ -77,6 +77,11 @@ impl SearchRequest {
         self.kind = kind;
         self
     }
+
+    /// 供服务层按请求类型选择响应解析结构。
+    pub(super) fn kind(&self) -> SearchType {
+        self.kind
+    }
 }
 
 impl From<&SearchRequest> for Query {
@@ -367,6 +372,8 @@ impl<'de> Deserialize<'de> for SearchAlbum {
             artist: Artist,
             #[serde(default, rename = "picUrl")]
             cover_url: Option<String>,
+            #[serde(default, rename = "picId")]
+            pic_id: Option<Value>,
             #[serde(default, rename = "songCount")]
             song_count: Option<Value>,
             #[serde(default)]
@@ -383,12 +390,18 @@ impl<'de> Deserialize<'de> for SearchAlbum {
             .or_else(|| raw.size.as_ref().and_then(value_u64))
             .or_else(|| raw.track_count.as_ref().and_then(value_u64))
             .unwrap_or_default();
+        let cover_url = raw.cover_url.filter(|url| !url.is_empty()).or_else(|| {
+            raw.pic_id
+                .as_ref()
+                .and_then(value_u64)
+                .map(|id| format!("https://p3.music.126.net/{id}.jpg"))
+        });
 
         Ok(Self {
             id: raw.id,
             name: raw.name,
             artist: raw.artist,
-            cover_url: raw.cover_url,
+            cover_url,
             track_count,
         })
     }
@@ -497,74 +510,213 @@ pub struct SearchResult {
     pub artists: Vec<Artist>,
     pub playlists: Vec<SearchPlaylist>,
     pub users: Vec<SearchUser>,
-    /// 各分类命中总数，供 UI 判断分页是否还有下一页。
+    /// 各分类命中总数；综合搜索没有总数字段，填本次已加载条数。
     pub song_count: u64,
     pub album_count: u64,
     pub artist_count: u64,
     pub playlist_count: u64,
     pub user_count: u64,
-    /// 接口直接给出的 `hasMore`；部分分类（如专辑）不返回该字段。
-    pub has_more: Option<bool>,
+    /// 各分类是否还有下一页；单分类响应只有本次请求的分类有值。
+    pub song_has_more: Option<bool>,
+    pub album_has_more: Option<bool>,
+    pub artist_has_more: Option<bool>,
+    pub playlist_has_more: Option<bool>,
+    pub user_has_more: Option<bool>,
 }
 
-impl From<RawSearchResult> for SearchResult {
-    fn from(raw: RawSearchResult) -> Self {
-        Self {
-            songs: raw
-                .songs
-                .into_iter()
-                .map(|mut song| {
-                    let first_artist = song.artists.first();
-                    let artist = first_artist
-                        .map(|artist| artist.name.as_str())
-                        .unwrap_or("未知歌手")
-                        .to_string();
-                    let artist_id = first_artist.map(|artist| artist.id).filter(|id| *id != 0);
-                    let album = song.album.take();
-                    let publish_time = song
-                        .publish_time
-                        .or_else(|| album.as_ref().and_then(|album| album.publish_time));
-                    let cover_url = album
-                        .as_ref()
-                        .and_then(|album| album.pic_url.clone())
-                        .or_else(|| {
-                            album.as_ref().and_then(|album| {
-                                album
-                                    .pic_id
-                                    .map(|id| format!("https://p3.music.126.net/{id}.jpg"))
-                            })
-                        });
-                    let album_name = album.map(|album| album.name).unwrap_or_default();
-                    Song::new(
-                        song.id,
-                        song.name,
-                        artist,
-                        std::time::Duration::from_millis(song.duration),
-                    )
-                    .with_artist_id(artist_id)
-                    .with_meta(album_name, cover_url, publish_time)
-                    .with_audio_url(song.audio_url.clone(), song.audio_trial)
-                })
-                .collect(),
-            albums: raw.albums,
-            artists: raw
-                .artists
-                .into_iter()
-                .map(|mut artist| {
-                    artist.normalize_avatar();
-                    artist
-                })
-                .collect(),
-            playlists: raw.playlists,
-            users: raw.users,
-            song_count: raw.song_count,
-            album_count: raw.album_count,
-            artist_count: raw.artist_count,
-            playlist_count: raw.playlist_count,
-            user_count: raw.user_count,
-            has_more: raw.has_more,
+impl RawSearchResult {
+    /// 单分类响应只有顶层 `hasMore`，映射到本次请求的分类，其余分类留空。
+    pub fn into_search_result(self, kind: SearchType) -> SearchResult {
+        let has_more = self.has_more;
+        let (song_has_more, album_has_more, artist_has_more, playlist_has_more, user_has_more) =
+            match kind {
+                SearchType::Single => (has_more, None, None, None, None),
+                SearchType::Album => (None, has_more, None, None, None),
+                SearchType::Artist => (None, None, has_more, None, None),
+                SearchType::Playlist => (None, None, None, has_more, None),
+                SearchType::User => (None, None, None, None, has_more),
+                _ => (None, None, None, None, None),
+            };
+        SearchResult {
+            songs: convert_search_songs(self.songs),
+            albums: self.albums,
+            artists: convert_search_artists(self.artists),
+            playlists: self.playlists,
+            users: self.users,
+            song_count: self.song_count,
+            album_count: self.album_count,
+            artist_count: self.artist_count,
+            playlist_count: self.playlist_count,
+            user_count: self.user_count,
+            song_has_more,
+            album_has_more,
+            artist_has_more,
+            playlist_has_more,
+            user_has_more,
         }
     }
+}
+
+fn convert_search_songs(songs: Vec<SearchSong>) -> Vec<Song> {
+    songs
+        .into_iter()
+        .map(|mut song| {
+            let first_artist = song.artists.first();
+            let artist = first_artist
+                .map(|artist| artist.name.as_str())
+                .unwrap_or("未知歌手")
+                .to_string();
+            let artist_id = first_artist.map(|artist| artist.id).filter(|id| *id != 0);
+            let album = song.album.take();
+            let publish_time = song
+                .publish_time
+                .or_else(|| album.as_ref().and_then(|album| album.publish_time));
+            let cover_url = album
+                .as_ref()
+                .and_then(|album| album.pic_url.clone())
+                .filter(|url| !url.is_empty())
+                .or_else(|| {
+                    album.as_ref().and_then(|album| {
+                        album
+                            .pic_id
+                            .map(|id| format!("https://p3.music.126.net/{id}.jpg"))
+                    })
+                });
+            let album_name = album.map(|album| album.name).unwrap_or_default();
+            Song::new(
+                song.id,
+                song.name,
+                artist,
+                std::time::Duration::from_millis(song.duration),
+            )
+            .with_artist_id(artist_id)
+            .with_meta(album_name, cover_url, publish_time)
+            .with_audio_url(song.audio_url.clone(), song.audio_trial)
+        })
+        .collect()
+}
+
+fn convert_search_artists(artists: Vec<Artist>) -> Vec<Artist> {
+    artists
+        .into_iter()
+        .map(|mut artist| {
+            artist.normalize_avatar();
+            artist
+        })
+        .collect()
+}
+
+/// 综合搜索响应中单个分类的区块。
+#[derive(Clone, Debug, Default, Deserialize)]
+#[non_exhaustive]
+pub struct ComprehensiveSongSection {
+    #[serde(default)]
+    pub songs: Vec<SearchSong>,
+    #[serde(default)]
+    pub more: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[non_exhaustive]
+pub struct ComprehensiveAlbumSection {
+    #[serde(default)]
+    pub albums: Vec<SearchAlbum>,
+    #[serde(default)]
+    pub more: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[non_exhaustive]
+pub struct ComprehensiveArtistSection {
+    #[serde(default)]
+    pub artists: Vec<Artist>,
+    #[serde(default)]
+    pub more: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[non_exhaustive]
+pub struct ComprehensivePlaylistSection {
+    #[serde(default, rename = "playLists")]
+    pub play_lists: Vec<SearchPlaylist>,
+    #[serde(default)]
+    pub more: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[non_exhaustive]
+pub struct ComprehensiveUserSection {
+    #[serde(default)]
+    pub users: Vec<SearchUser>,
+    #[serde(default)]
+    pub more: bool,
+}
+
+/// 综合搜索 `result`：各分类列表与自己独立的 `more`，没有总数与顶层 `hasMore`。
+#[derive(Clone, Debug, Default, Deserialize)]
+#[non_exhaustive]
+pub struct ComprehensiveSearchResult {
+    #[serde(default)]
+    pub song: Option<ComprehensiveSongSection>,
+    #[serde(default)]
+    pub album: Option<ComprehensiveAlbumSection>,
+    #[serde(default)]
+    pub artist: Option<ComprehensiveArtistSection>,
+    #[serde(default, rename = "playList")]
+    pub play_list: Option<ComprehensivePlaylistSection>,
+    #[serde(default)]
+    pub user: Option<ComprehensiveUserSection>,
+}
+
+impl From<ComprehensiveSearchResult> for SearchResult {
+    fn from(raw: ComprehensiveSearchResult) -> Self {
+        let ComprehensiveSongSection {
+            songs,
+            more: song_more,
+        } = raw.song.unwrap_or_default();
+        let ComprehensiveAlbumSection {
+            albums,
+            more: album_more,
+        } = raw.album.unwrap_or_default();
+        let ComprehensiveArtistSection {
+            artists,
+            more: artist_more,
+        } = raw.artist.unwrap_or_default();
+        let ComprehensivePlaylistSection {
+            play_lists: playlists,
+            more: playlist_more,
+        } = raw.play_list.unwrap_or_default();
+        let ComprehensiveUserSection {
+            users,
+            more: user_more,
+        } = raw.user.unwrap_or_default();
+        let songs = convert_search_songs(songs);
+        let artists = convert_search_artists(artists);
+        Self {
+            song_count: songs.len() as u64,
+            album_count: albums.len() as u64,
+            artist_count: artists.len() as u64,
+            playlist_count: playlists.len() as u64,
+            user_count: users.len() as u64,
+            songs,
+            albums,
+            artists,
+            playlists,
+            users,
+            song_has_more: Some(song_more),
+            album_has_more: Some(album_more),
+            artist_has_more: Some(artist_more),
+            playlist_has_more: Some(playlist_more),
+            user_has_more: Some(user_more),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[non_exhaustive]
+pub struct ComprehensiveSearchResponse {
+    #[serde(default)]
+    pub result: ComprehensiveSearchResult,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1091,6 +1243,22 @@ mod tests {
     }
 
     #[test]
+    fn search_album_derives_cover_from_pic_id_when_pic_url_empty() {
+        let album: SearchAlbum = serde_json::from_str(
+            r#"{"id":1,"name":"Blonde","picUrl":"","picId":109951171358444757}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            album.cover_url.as_deref(),
+            Some("https://p3.music.126.net/109951171358444757.jpg")
+        );
+        let kept: SearchAlbum =
+            serde_json::from_str(r#"{"id":1,"name":"Blonde","picUrl":"https://cover","picId":1}"#)
+                .unwrap();
+        assert_eq!(kept.cover_url.as_deref(), Some("https://cover"));
+    }
+
+    #[test]
     fn search_album_prefers_song_count_when_multiple_keys_exist() {
         let album: SearchAlbum = serde_json::from_str(
             r#"{"id":1,"name":"Blonde","songCount":17,"size":12,"trackCount":9}"#,
@@ -1101,7 +1269,157 @@ mod tests {
 
     fn search_result(json: &str) -> SearchResult {
         let response: SearchResponse = serde_json::from_str(json).unwrap();
+        response.result.into_search_result(SearchType::Single)
+    }
+
+    fn comprehensive_search_result(json: &str) -> SearchResult {
+        let response: ComprehensiveSearchResponse = serde_json::from_str(json).unwrap();
         response.result.into()
+    }
+
+    #[test]
+    fn single_category_has_more_maps_to_requested_category() {
+        let response: SearchResponse =
+            serde_json::from_str(r#"{"result":{"songCount":336,"hasMore":true}}"#).unwrap();
+        let songs = response.result.into_search_result(SearchType::Single);
+        assert_eq!(songs.song_count, 336);
+        assert_eq!(songs.song_has_more, Some(true));
+        assert_eq!(songs.album_has_more, None);
+        assert_eq!(songs.artist_has_more, None);
+        assert_eq!(songs.playlist_has_more, None);
+        assert_eq!(songs.user_has_more, None);
+
+        let response: SearchResponse =
+            serde_json::from_str(r#"{"result":{"albumCount":40,"hasMore":false}}"#).unwrap();
+        let albums = response.result.into_search_result(SearchType::Album);
+        assert_eq!(albums.album_count, 40);
+        assert_eq!(albums.song_has_more, None);
+        assert_eq!(albums.album_has_more, Some(false));
+
+        let response: SearchResponse =
+            serde_json::from_str(r#"{"result":{"userprofileCount":9}}"#).unwrap();
+        let users = response.result.into_search_result(SearchType::User);
+        assert_eq!(users.user_count, 9);
+        assert_eq!(users.user_has_more, None);
+    }
+
+    #[test]
+    fn comprehensive_search_maps_sections_more_and_loaded_counts() {
+        let result = comprehensive_search_result(
+            r#"{
+                "code": 200,
+                "result": {
+                    "order": ["song", "playList", "artist", "album", "sim_query", "user"],
+                    "song": {
+                        "more": true,
+                        "songs": [{
+                            "id": 1888354230,
+                            "name": "默 (Live)",
+                            "ar": [{"id": 4292, "name": "李荣浩"}],
+                            "al": {"id": 135010288, "name": "2021中国好声音 第1期", "picUrl": "", "pic": 109951166537300832},
+                            "dt": 133290,
+                            "publishTime": 1627574400000
+                        }]
+                    },
+                    "album": {
+                        "more": true,
+                        "albums": [{
+                            "id": 18909,
+                            "name": "Partners 拍档",
+                            "picUrl": "",
+                            "picId": 109951171358444757,
+                            "artist": {"id": 6452, "name": "周杰伦"},
+                            "size": 13,
+                            "publishTime": 1019750400000
+                        }]
+                    },
+                    "artist": {
+                        "more": true,
+                        "artists": [{"id": 6452, "name": "周杰伦", "picUrl": "", "img1v1Url": "https://p2/img1.jpg", "followed": false}]
+                    },
+                    "playList": {
+                        "more": true,
+                        "playLists": [{
+                            "id": 6792103822,
+                            "name": "周杰伦-Jay 『网易云精选』",
+                            "coverImgUrl": "",
+                            "trackCount": 146,
+                            "playCount": 35932328
+                        }]
+                    },
+                    "user": {
+                        "more": true,
+                        "users": [{"userId": 639943, "nickname": "周杰伦-", "avatarUrl": "", "followed": false}]
+                    },
+                    "sim_query": {"more": false, "sim_querys": [{"keyword": "林俊杰"}]},
+                    "rec_query": []
+                }
+            }"#,
+        );
+        assert_eq!(result.songs[0].id(), 1888354230);
+        assert_eq!(result.songs[0].title(), "默 (Live)");
+        assert_eq!(result.songs[0].artist(), "李荣浩");
+        assert_eq!(result.songs[0].artist_id(), Some(4292));
+        assert_eq!(result.albums[0].id, 18909);
+        assert_eq!(result.albums[0].artist.name, "周杰伦");
+        assert_eq!(result.albums[0].track_count, 13);
+        assert_eq!(
+            result.artists[0].avatar_url.as_deref(),
+            Some("https://p2/img1.jpg")
+        );
+        assert_eq!(result.playlists[0].id, 6792103822);
+        assert_eq!(result.playlists[0].track_count, 146);
+        assert_eq!(result.users[0].uid, 639943);
+        assert_eq!(result.song_count, 1);
+        assert_eq!(result.album_count, 1);
+        assert_eq!(result.artist_count, 1);
+        assert_eq!(result.playlist_count, 1);
+        assert_eq!(result.user_count, 1);
+        assert_eq!(result.song_has_more, Some(true));
+        assert_eq!(result.album_has_more, Some(true));
+        assert_eq!(result.artist_has_more, Some(true));
+        assert_eq!(result.playlist_has_more, Some(true));
+        assert_eq!(result.user_has_more, Some(true));
+    }
+
+    #[test]
+    fn comprehensive_search_defaults_missing_sections_and_more() {
+        let result = comprehensive_search_result(
+            r#"{"code":200,"result":{"song":{"songs":[{"id":1,"name":"晴天"}]}}}"#,
+        );
+        assert_eq!(result.song_count, 1);
+        assert_eq!(result.song_has_more, Some(false));
+        assert_eq!(result.album_count, 0);
+        assert_eq!(result.album_has_more, Some(false));
+        assert!(result.albums.is_empty());
+        assert!(result.artists.is_empty());
+        assert_eq!(result.playlist_count, 0);
+        assert_eq!(result.playlist_has_more, Some(false));
+        assert_eq!(result.user_count, 0);
+        assert_eq!(result.user_has_more, Some(false));
+
+        let empty = comprehensive_search_result(r#"{"code":200}"#);
+        assert_eq!(empty.song_count, 0);
+        assert_eq!(empty.song_has_more, Some(false));
+        assert!(empty.songs.is_empty());
+
+        let nulls = comprehensive_search_result(
+            r#"{"code":200,"result":{"song":null,"album":null,"playList":null,"user":null}}"#,
+        );
+        assert_eq!(nulls.song_count, 0);
+        assert_eq!(nulls.song_has_more, Some(false));
+        assert!(nulls.albums.is_empty());
+        assert!(nulls.playlists.is_empty());
+        assert!(nulls.users.is_empty());
+    }
+
+    #[test]
+    fn comprehensive_search_requires_exact_playlist_keys() {
+        let result = comprehensive_search_result(
+            r#"{"result":{"playList":{"more":true,"playlists":[{"id":1}]}}}"#,
+        );
+        assert!(result.playlists.is_empty());
+        assert_eq!(result.playlist_has_more, Some(true));
     }
 
     #[test]

@@ -1382,89 +1382,58 @@ impl AppShell {
 
         let service = self.service.clone();
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        let song_request =
-            SearchRequest::new(keywords.clone()).with_limit(SEARCH_PAGE_SONGS as u32);
-        let album_request = SearchRequest::new(keywords.clone())
-            .with_limit(SEARCH_PAGE_ALBUMS as u32)
-            .with_kind(SearchType::Album);
-        let artist_request = SearchRequest::new(keywords.clone())
-            .with_limit(SEARCH_PAGE_ARTISTS as u32)
-            .with_kind(SearchType::Artist);
-        let playlist_request = SearchRequest::new(keywords.clone())
-            .with_limit(SEARCH_PAGE_PLAYLISTS as u32)
-            .with_kind(SearchType::Playlist);
-        let user_request = SearchRequest::new(keywords)
-            .with_limit(SEARCH_PAGE_USERS as u32)
-            .with_kind(SearchType::User);
+        let request = SearchRequest::new(keywords)
+            .with_limit(30)
+            .with_kind(SearchType::Comprehensive);
         runtime::handle().spawn(async move {
-            let (songs, albums, artists, playlists, users) = tokio::join!(
-                service.search(&song_request),
-                service.search(&album_request),
-                service.search(&artist_request),
-                service.search(&playlist_request),
-                service.search(&user_request),
-            );
-            let _ = sender.send((songs, albums, artists, playlists, users));
+            let result = service.search(&request).await;
+            let _ = sender.send(result);
         });
 
         self.search.search_task = cx.spawn(async move |this, cx| {
             let result = match receiver.await {
                 Ok(result) => result,
-                Err(_) => {
-                    let cancelled =
-                        || Err(ServiceError::Request(t!("search.cancelled").to_string()));
-                    (
-                        cancelled(),
-                        cancelled(),
-                        cancelled(),
-                        cancelled(),
-                        cancelled(),
-                    )
-                }
+                Err(_) => Err(ServiceError::Request(t!("search.cancelled").to_string())),
             };
             let _ = this.update(cx, |view, cx| {
                 if view.search.revision != revision {
                     return;
                 }
                 match result {
-                    (Ok(songs), Ok(albums), Ok(artists), Ok(playlists), Ok(users)) => {
-                        view.search.song_count = songs.song_count;
-                        view.search.album_count = albums.album_count;
-                        view.search.artist_count = artists.artist_count;
-                        view.search.playlist_count = playlists.playlist_count;
-                        view.search.user_count = users.user_count;
-                        view.search.song_has_more = songs
-                            .has_more
-                            .unwrap_or(songs.song_count > songs.songs.len() as u64);
-                        view.search.album_has_more = albums
-                            .has_more
-                            .unwrap_or(albums.album_count > albums.albums.len() as u64);
-                        view.search.artist_has_more = artists
-                            .has_more
-                            .unwrap_or(artists.artist_count > artists.artists.len() as u64);
-                        view.search.playlist_has_more = playlists
-                            .has_more
-                            .unwrap_or(playlists.playlist_count > playlists.playlists.len() as u64);
-                        view.search.user_has_more = users
-                            .has_more
-                            .unwrap_or(users.user_count > users.users.len() as u64);
-                        view.search.song_cursor = songs.songs.len();
-                        view.search.album_cursor = albums.albums.len();
-                        view.search.artist_cursor = artists.artists.len();
-                        view.search.playlist_cursor = playlists.playlists.len();
-                        view.search.user_cursor = users.users.len();
-                        view.search.songs = songs.songs;
-                        view.search.albums = albums.albums;
-                        view.search.artists = artists.artists;
-                        view.search.playlists = playlists.playlists;
-                        view.search.users = users.users;
+                    Ok(result) => {
+                        view.search.song_count = result.song_count;
+                        view.search.album_count = result.album_count;
+                        view.search.artist_count = result.artist_count;
+                        view.search.playlist_count = result.playlist_count;
+                        view.search.user_count = result.user_count;
+                        view.search.song_has_more = result
+                            .song_has_more
+                            .unwrap_or(result.song_count > result.songs.len() as u64);
+                        view.search.album_has_more = result
+                            .album_has_more
+                            .unwrap_or(result.album_count > result.albums.len() as u64);
+                        view.search.artist_has_more = result
+                            .artist_has_more
+                            .unwrap_or(result.artist_count > result.artists.len() as u64);
+                        view.search.playlist_has_more = result
+                            .playlist_has_more
+                            .unwrap_or(result.playlist_count > result.playlists.len() as u64);
+                        view.search.user_has_more = result
+                            .user_has_more
+                            .unwrap_or(result.user_count > result.users.len() as u64);
+                        view.search.song_cursor = result.songs.len();
+                        view.search.album_cursor = result.albums.len();
+                        view.search.artist_cursor = result.artists.len();
+                        view.search.playlist_cursor = result.playlists.len();
+                        view.search.user_cursor = result.users.len();
+                        view.search.songs = result.songs;
+                        view.search.albums = result.albums;
+                        view.search.artists = result.artists;
+                        view.search.playlists = result.playlists;
+                        view.search.users = result.users;
                         view.search.status = SearchStatus::Idle;
                     }
-                    (Err(error), _, _, _, _)
-                    | (_, Err(error), _, _, _)
-                    | (_, _, Err(error), _, _)
-                    | (_, _, _, Err(error), _)
-                    | (_, _, _, _, Err(error)) => {
+                    Err(error) => {
                         eprintln!("Search failed: {error}");
                         if error.is_rate_limited() {
                             view.note_search_rate_limited();
@@ -1529,42 +1498,34 @@ impl AppShell {
             return false;
         }
 
-        let (kind, limit, offset, total) = match filter {
+        let (kind, limit, offset) = match filter {
             SearchFilter::Songs => (
                 SearchType::Single,
                 SEARCH_PAGE_SONGS as u32,
                 self.search.song_cursor as u32,
-                self.search.song_count,
             ),
             SearchFilter::Albums => (
                 SearchType::Album,
                 SEARCH_PAGE_ALBUMS as u32,
                 self.search.album_cursor as u32,
-                self.search.album_count,
             ),
             SearchFilter::Artists => (
                 SearchType::Artist,
                 SEARCH_PAGE_ARTISTS as u32,
                 self.search.artist_cursor as u32,
-                self.search.artist_count,
             ),
             SearchFilter::Playlists => (
                 SearchType::Playlist,
                 SEARCH_PAGE_PLAYLISTS as u32,
                 self.search.playlist_cursor as u32,
-                self.search.playlist_count,
             ),
             SearchFilter::Users => (
                 SearchType::User,
                 SEARCH_PAGE_USERS as u32,
                 self.search.user_cursor as u32,
-                self.search.user_count,
             ),
             SearchFilter::All => return false,
         };
-        if offset as u64 >= total {
-            return false;
-        }
 
         match filter {
             SearchFilter::Songs => self.search.song_more_loading = true,
@@ -1616,8 +1577,7 @@ impl AppShell {
                         let added = result.songs.len();
                         let total = result.song_count;
                         let cursor = view.search.song_cursor + added;
-                        let has_more =
-                            added > 0 && result.has_more.unwrap_or(total > cursor as u64);
+                        let has_more = next_has_more(added, result.song_has_more, total, cursor);
                         view.search.song_has_more = has_more;
                         view.search.song_count = total;
                         view.search.songs.extend(result.songs);
@@ -1629,8 +1589,7 @@ impl AppShell {
                         let added = result.albums.len();
                         let total = result.album_count;
                         let cursor = view.search.album_cursor + added;
-                        let has_more =
-                            added > 0 && result.has_more.unwrap_or(total > cursor as u64);
+                        let has_more = next_has_more(added, result.album_has_more, total, cursor);
                         view.search.album_has_more = has_more;
                         view.search.album_count = total;
                         view.search.albums.extend(result.albums);
@@ -1642,8 +1601,7 @@ impl AppShell {
                         let added = result.artists.len();
                         let total = result.artist_count;
                         let cursor = view.search.artist_cursor + added;
-                        let has_more =
-                            added > 0 && result.has_more.unwrap_or(total > cursor as u64);
+                        let has_more = next_has_more(added, result.artist_has_more, total, cursor);
                         view.search.artist_has_more = has_more;
                         view.search.artist_count = total;
                         view.search.artists.extend(result.artists);
@@ -1656,7 +1614,7 @@ impl AppShell {
                         let total = result.playlist_count;
                         let cursor = view.search.playlist_cursor + added;
                         let has_more =
-                            added > 0 && result.has_more.unwrap_or(total > cursor as u64);
+                            next_has_more(added, result.playlist_has_more, total, cursor);
                         view.search.playlist_has_more = has_more;
                         view.search.playlist_count = total;
                         view.search.playlists.extend(result.playlists);
@@ -1668,8 +1626,7 @@ impl AppShell {
                         let added = result.users.len();
                         let total = result.user_count;
                         let cursor = view.search.user_cursor + added;
-                        let has_more =
-                            added > 0 && result.has_more.unwrap_or(total > cursor as u64);
+                        let has_more = next_has_more(added, result.user_has_more, total, cursor);
                         view.search.user_has_more = has_more;
                         view.search.user_count = total;
                         view.search.users.extend(result.users);
@@ -1734,33 +1691,38 @@ impl AppShell {
     pub(crate) fn search_can_advance(&self, filter: Option<SearchFilter>) -> bool {
         match filter.unwrap_or(self.search.filter) {
             SearchFilter::Songs => {
-                !self.search.song_end_notice
-                    && self.search.song_has_more
-                    && (self.search.song_cursor as u64) < self.search.song_count
+                can_advance_more(self.search.song_end_notice, self.search.song_has_more)
             }
             SearchFilter::Albums => {
-                !self.search.album_end_notice
-                    && self.search.album_has_more
-                    && (self.search.album_cursor as u64) < self.search.album_count
+                can_advance_more(self.search.album_end_notice, self.search.album_has_more)
             }
             SearchFilter::Artists => {
-                !self.search.artist_end_notice
-                    && self.search.artist_has_more
-                    && (self.search.artist_cursor as u64) < self.search.artist_count
+                can_advance_more(self.search.artist_end_notice, self.search.artist_has_more)
             }
-            SearchFilter::Playlists => {
-                !self.search.playlist_end_notice
-                    && self.search.playlist_has_more
-                    && (self.search.playlist_cursor as u64) < self.search.playlist_count
-            }
+            SearchFilter::Playlists => can_advance_more(
+                self.search.playlist_end_notice,
+                self.search.playlist_has_more,
+            ),
             SearchFilter::Users => {
-                !self.search.user_end_notice
-                    && self.search.user_has_more
-                    && (self.search.user_cursor as u64) < self.search.user_count
+                can_advance_more(self.search.user_end_notice, self.search.user_has_more)
             }
             SearchFilter::All => false,
         }
     }
+}
+
+/// 是否还有下一页：以服务端 `more`/`hasMore` 为准。
+///
+/// 综合搜索首屏没有总数，`count` 只是已加载条数，因此不能再用
+/// `cursor < count` 判断。
+fn can_advance_more(end_notice: bool, has_more: bool) -> bool {
+    !end_notice && has_more
+}
+
+/// 单分类补页成功后的 `has_more`：空页终止；否则优先采用服务端标记，
+/// 缺失时回退到「已加载条数与总数比较」。
+fn next_has_more(added: usize, reported_has_more: Option<bool>, total: u64, cursor: usize) -> bool {
+    added > 0 && reported_has_more.unwrap_or(total > cursor as u64)
 }
 
 #[cfg(test)]
@@ -1778,5 +1740,29 @@ mod tests {
         assert_eq!(search_cooldown(6), SEARCH_RATE_LIMIT_MAX_COOLDOWN);
         assert_eq!(search_cooldown(64), SEARCH_RATE_LIMIT_MAX_COOLDOWN);
         assert_eq!(search_cooldown(u32::MAX), SEARCH_RATE_LIMIT_MAX_COOLDOWN);
+    }
+
+    #[test]
+    fn comprehensive_more_allows_advance_at_loaded_count() {
+        // 综合搜索首屏 count == cursor == 已加载条数，但服务端 more=true 仍可加载。
+        let cursor = 30usize;
+        let count = cursor as u64;
+        assert_eq!(cursor as u64, count);
+        assert!(can_advance_more(false, true));
+        // 没有更多或已出现到底提示时不再加载。
+        assert!(!can_advance_more(false, false));
+        assert!(!can_advance_more(true, true));
+    }
+
+    #[test]
+    fn pagination_uses_single_category_total_and_stops_on_empty_page() {
+        // 综合首屏 30 条 + 单分类补页 8 条；单分类响应给出真实总数。
+        let cursor = 30 + 8;
+        assert!(next_has_more(8, Some(true), 336, cursor));
+        assert!(!next_has_more(8, Some(false), 336, cursor));
+        // hasMore 缺失时回退到总数比较。
+        assert!(next_has_more(8, None, 336, cursor));
+        // 空页直接终止，即使服务端标记仍为 true。
+        assert!(!next_has_more(0, Some(true), 336, cursor));
     }
 }

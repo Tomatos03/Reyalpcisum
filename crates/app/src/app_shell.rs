@@ -2477,7 +2477,15 @@ impl AppShell {
         let known = self.search.songs.clone();
         let query = self.search.query.clone();
         let offset = self.search.song_cursor as u32;
-        let song_count = self.search.song_count;
+        // 综合搜索首屏只有已加载条数与 `more`（`count == cursor`）：还有更多时
+        // 补页上限按既有 300 条目标走；已通过单分类补页拿到真实总数时沿用该总数。
+        let song_count = if self.search.song_has_more
+            && (self.search.song_cursor as u64) >= self.search.song_count
+        {
+            SEARCH_QUEUE_BACKFILL_MAX as u64
+        } else {
+            self.search.song_count
+        };
         self.play_ids_from(ids, song_id, known, cx);
         let generation = self.playback_generation;
         self.spawn_search_queue_backfill(query, offset, song_count, generation, cx);
@@ -6075,7 +6083,13 @@ impl Render for AppShell {
                         .min_h_0()
                         .v_flex()
                         .child(self.render_titlebar(&layout, immersive_open, window, cx))
-                        .child(self.render_content(&layout, &page_layout, immersive_open, window, cx)),
+                        .child(self.render_content(
+                            &layout,
+                            &page_layout,
+                            immersive_open,
+                            window,
+                            cx,
+                        )),
                 )
                 .child(self.render_player_bar(&layout, immersive_open, window, cx))
         };
