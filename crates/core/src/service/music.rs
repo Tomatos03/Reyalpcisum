@@ -132,7 +132,7 @@ impl CacheKey {
 ///
 /// 只在锁内读写/克隆数据，绝不跨 `await` 持锁；不持久化、不跨进程。
 struct ServiceCaches {
-    details: StdMutex<TtlLruCache<CacheKey, crate::service::dto::SearchSong>>,
+    details: StdMutex<TtlLruCache<CacheKey, Arc<crate::service::dto::SearchSong>>>,
 }
 
 impl ServiceCaches {
@@ -594,7 +594,7 @@ impl MusicService {
     pub async fn song_details(
         &self,
         request: &SongDetailsRequest,
-    ) -> Result<Vec<SearchSong>, ServiceError> {
+    ) -> Result<Vec<Arc<SearchSong>>, ServiceError> {
         let ids = request.ids();
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -614,7 +614,7 @@ impl MusicService {
             }
         }
 
-        let mut resolved: HashMap<u64, SearchSong> = HashMap::new();
+        let mut resolved: HashMap<u64, Arc<SearchSong>> = HashMap::new();
         let mut missing = Vec::new();
         {
             let mut cache = self
@@ -623,9 +623,9 @@ impl MusicService {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             for &id in &unique_ids {
-                match cache.get(&keys(id), now).cloned() {
+                match cache.get(&keys(id), now) {
                     Some(song) => {
-                        resolved.insert(id, song);
+                        resolved.insert(id, Arc::clone(song));
                     }
                     None => missing.push(id),
                 }
@@ -652,8 +652,9 @@ impl MusicService {
                 if !missing_set.contains(&song.id) {
                     continue;
                 }
+                let song = Arc::new(song);
                 if still_current {
-                    cache.insert(keys(song.id), song.clone(), 1, now);
+                    cache.insert(keys(song.id), Arc::clone(&song), 1, now);
                 }
                 resolved.insert(song.id, song);
             }
@@ -700,7 +701,7 @@ impl MusicService {
     pub async fn song_detail(
         &self,
         request: &SongDetailRequest,
-    ) -> Result<Option<SearchSong>, ServiceError> {
+    ) -> Result<Option<Arc<SearchSong>>, ServiceError> {
         #[cfg(test)]
         self.record_request("detail", request.id());
         // 单曲与批量共用同一份详情缓存和接口查询参数（`ids=<id>`）。
@@ -1937,10 +1938,10 @@ mod tests {
             .details
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .insert(key, song.clone(), 1, now);
+            .insert(key, Arc::new(song.clone()), 1, now);
     }
 
-    fn get_detail(caches: &ServiceCaches, key: CacheKey, now: Instant) -> Option<SearchSong> {
+    fn get_detail(caches: &ServiceCaches, key: CacheKey, now: Instant) -> Option<Arc<SearchSong>> {
         caches
             .details
             .lock()
@@ -2350,6 +2351,26 @@ mod tests {
         put_detail(&observer.caches, key_after, &song, now);
         observer.clear_caches();
         assert!(get_detail(&service.caches, key_after, now).is_none());
+    }
+
+    #[tokio::test]
+    async fn song_details_cache_returns_shared_arc_without_deep_clone() {
+        let service = MusicService::new(None);
+        let now = Instant::now();
+        let song = test_song(7);
+        let key = service.cache_key(7);
+        put_detail(&service.caches, key, &song, now);
+
+        let first = service
+            .song_details(&SongDetailsRequest::new(vec![7]))
+            .await
+            .unwrap();
+        let second = service
+            .song_details(&SongDetailsRequest::new(vec![7]))
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first[0], &second[0]));
+        assert_eq!(first[0].id, 7);
     }
 
     #[tokio::test]

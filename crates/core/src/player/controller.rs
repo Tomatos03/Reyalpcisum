@@ -229,7 +229,7 @@ enum LoadProgress {
     },
     Detail {
         generation: u64,
-        result: Result<Option<SearchSong>, ServiceError>,
+        result: Result<Option<std::sync::Arc<SearchSong>>, ServiceError>,
     },
     Lyric {
         generation: u64,
@@ -2550,7 +2550,7 @@ mod tests {
             .load_tx
             .send(LoadProgress::Detail {
                 generation,
-                result: Ok(Some(song)),
+                result: Ok(Some(std::sync::Arc::new(song))),
             })
             .unwrap();
         controller.poll_load().unwrap();
@@ -4115,7 +4115,7 @@ mod tests {
             .load_tx
             .send(LoadProgress::Detail {
                 generation: old_generation,
-                result: Ok(Some(stale_song)),
+                result: Ok(Some(std::sync::Arc::new(stale_song))),
             })
             .unwrap();
         controller
@@ -4613,7 +4613,7 @@ mod tests {
             .load_tx
             .send(LoadProgress::Detail {
                 generation: 3,
-                result: Ok(Some(
+                result: Ok(Some(std::sync::Arc::new(
                     serde_json::from_value(serde_json::json!({
                         "id": 7,
                         "name": "失败歌曲",
@@ -4621,7 +4621,7 @@ mod tests {
                         "dt": 1000
                     }))
                     .unwrap(),
-                )),
+                ))),
             })
             .unwrap();
         controller

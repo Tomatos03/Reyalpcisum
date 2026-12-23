@@ -829,7 +829,7 @@ impl MusicService {
         let songs = batches
             .into_iter()
             .flatten()
-            .map(song_from_search)
+            .map(|song| song_from_search_ref(&song))
             .collect();
         Ok(order_songs_by_ids(ids, songs))
     }
@@ -2461,6 +2461,31 @@ fn similar_songs_from(body: &Value) -> Vec<Song> {
 }
 
 fn song_from_search(song: SearchSong) -> Song {
+    let SearchSong {
+        id,
+        name,
+        artists,
+        duration,
+        album,
+        publish_time,
+        ..
+    } = song;
+    let (artist, artist_id) = match artists.into_iter().next() {
+        Some(artist) => (artist.name, (artist.id != 0).then_some(artist.id)),
+        None => (String::new(), None),
+    };
+    let (album_name, cover_url) = match album {
+        Some(album) => (album.name, album.pic_url),
+        None => (String::new(), None),
+    };
+    Song::new(id, name, artist, Duration::from_millis(duration))
+        .with_artist_id(artist_id)
+        .with_meta(album_name, cover_url, publish_time)
+}
+
+/// 从共享缓存中的 `Arc<SearchSong>` 构造展示模型：仅复制 `Song` 需要的字段，
+/// 不再深拷贝整份详情（其他艺人、封面等）。
+fn song_from_search_ref(song: &SearchSong) -> Song {
     let first_artist = song.artists.first();
     let artist = first_artist
         .map(|artist| artist.name.clone())
@@ -2474,7 +2499,7 @@ fn song_from_search(song: SearchSong) -> Song {
     let cover_url = song.album.as_ref().and_then(|album| album.pic_url.clone());
     Song::new(
         song.id,
-        song.name,
+        song.name.clone(),
         artist,
         Duration::from_millis(song.duration),
     )
