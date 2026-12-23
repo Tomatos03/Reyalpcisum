@@ -5783,14 +5783,10 @@ impl AppShell {
                             .child(self.render_page(page_layout, window, cx))
                             // 对齐 HTML `.page`：320ms 淡入 + 5px 上移。
                             .with_animation(
-                                ElementId::Name(
-                                    format!(
-                                        "page-{}-{}",
-                                        self.router.page().label(),
-                                        self.router.current().playlist_name()
-                                    )
-                                    .into(),
-                                ),
+                                ElementId::Name(crate::motion::page_animation_key(
+                                    self.router.page().label(),
+                                    self.router.current().playlist_name(),
+                                )),
                                 Animation::new(Duration::from_millis(320))
                                     .with_easing(ease_out_quint()),
                                 |el, delta| {

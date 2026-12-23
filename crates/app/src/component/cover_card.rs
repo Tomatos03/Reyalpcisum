@@ -5,9 +5,6 @@
 
 use rust_i18n::t;
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-
 use gpui::base::StyledExt as _;
 use gpui::component::tooltip::Tooltip;
 use gpui::component::ActiveTheme;
@@ -22,7 +19,7 @@ use reyalpcisum_core::library::model::Song;
 use reyalpcisum_core::service::catalog::{CatalogAlbum, CatalogPlaylist};
 
 use crate::image_cache::BoundedImageCache;
-use crate::presentation::{cover_color, cover_mark};
+use crate::presentation::{cover_color, cover_mark, shared_text};
 use crate::state::{ArtistRef, CollectionRef, View};
 use crate::AppShell;
 
@@ -46,28 +43,6 @@ const COVER_PLAY_BADGE_RATIO: f32 = 0.20;
 const COVER_PLAY_GLYPH_RATIO: f32 = 0.38;
 /// 徽标到封面右边、底边的距离（逻辑像素）。
 const COVER_PLAY_BADGE_INSET: f32 = 16.0;
-
-/// 卡片 hover key 每帧复用：同一 `(prefix, id)` 只格式化一次。
-const COVER_KEY_CACHE_LIMIT: usize = 1024;
-thread_local! {
-    static COVER_KEYS: RefCell<HashMap<(&'static str, u64), SharedString>> =
-        RefCell::new(HashMap::new());
-}
-
-fn cover_key(prefix: &'static str, id: u64) -> SharedString {
-    COVER_KEYS.with(|cache| {
-        if let Some(key) = cache.borrow().get(&(prefix, id)) {
-            return key.clone();
-        }
-        let key: SharedString = format!("{prefix}-{id}").into();
-        let mut cache = cache.borrow_mut();
-        if cache.len() >= COVER_KEY_CACHE_LIMIT {
-            cache.clear();
-        }
-        cache.insert((prefix, id), key.clone());
-        key
-    })
-}
 
 /// 封面文字布局：标题与详情各自声明的行数。
 ///
@@ -230,7 +205,7 @@ impl RenderOnce for CoverCard {
             on_detail_click,
         } = self;
 
-        let key = cover_key(prefix, id);
+        let key = crate::motion::composite_key(prefix, "-", id);
         let t = page_hover_t(key.clone(), window, cx, 240);
         let clickable = on_click.is_some();
         let mark = cover_mark(name.as_ref(), fallback);
@@ -262,7 +237,10 @@ impl RenderOnce for CoverCard {
                 .into_any_element(),
             url => img(crate::image_url::card_shared(url))
                 .image_cache(&images)
-                .id(ElementId::NamedInteger(prefix.into(), id))
+                .id(ElementId::NamedInteger(
+                    SharedString::new_static(prefix),
+                    id,
+                ))
                 .w_full()
                 .h_full()
                 .rounded(m::radius_md())
@@ -441,7 +419,10 @@ impl RenderOnce for CoverCard {
         }
 
         let mut card = div()
-            .id(ElementId::NamedInteger(prefix.into(), id))
+            .id(ElementId::NamedInteger(
+                SharedString::new_static(prefix),
+                id,
+            ))
             .flex_1()
             .min_w_0()
             .max_w(px(max_width))
@@ -579,30 +560,29 @@ pub(crate) fn content_album_card(
     max_width: f32,
     playing: bool,
 ) -> impl IntoElement {
-    let name = album.name.clone();
-    let cover_url = album.cover_url.clone();
+    let name = shared_text(&album.name);
+    let cover_url = shared_text(&album.cover_url);
     let click_name = name.clone();
     let click_cover_url = cover_url.clone();
+    let play_name = name.clone();
+    let play_cover_url = cover_url.clone();
     let id = album.id;
     let detail = if album.artist.is_empty() {
-        t!("common.unknown_artist").to_string()
+        shared_text(&t!("common.unknown_artist"))
     } else {
-        album.artist.clone()
+        shared_text(&album.artist)
     };
     let count: Option<SharedString> = (album.track_count > 0).then(|| {
-        SharedString::from(
-            t!(
-                "common.count_songs",
-                count = format_count(album.track_count)
-            )
-            .to_string(),
-        )
+        shared_text(&t!(
+            "common.count_songs",
+            count = format_count(album.track_count)
+        ))
     });
     let mut card = CoverCard::new(
         album.id,
-        name.clone().into(),
-        detail.into(),
-        cover_url.clone().into(),
+        name,
+        detail,
+        cover_url,
         '♪',
         count,
         20.0,
@@ -616,27 +596,27 @@ pub(crate) fn content_album_card(
         this.push_view(
             View::Playlist(CollectionRef::album(
                 id,
-                click_name.clone(),
-                click_cover_url.clone(),
+                click_name.to_string(),
+                click_cover_url.to_string(),
             )),
             cx,
         );
     }))
     .on_play_click(cx.listener(move |this, _, _, cx| {
         this.play_collection_from_card(
-            CollectionRef::album(id, name.clone(), cover_url.clone()),
+            CollectionRef::album(id, play_name.to_string(), play_cover_url.to_string()),
             cx,
         );
         cx.notify();
     }));
     if album.artist_id != 0 && !album.artist.is_empty() {
         let artist_id = album.artist_id;
-        let click_artist = album.artist.clone();
+        let click_artist = shared_text(&album.artist);
         card = card.on_detail_click(cx.listener(move |this, _, _, cx| {
             this.go_to_artist(
                 ArtistRef {
                     id: artist_id,
-                    name: click_artist.clone(),
+                    name: click_artist.to_string(),
                     avatar_url: String::new(),
                 },
                 cx,
@@ -656,15 +636,15 @@ pub(crate) fn content_song_card(
 ) -> impl IntoElement {
     let id = song.id();
     let detail = if song.artist().is_empty() {
-        t!("common.unknown_artist").to_string()
+        shared_text(&t!("common.unknown_artist"))
     } else {
-        song.artist().to_string()
+        shared_text(song.artist())
     };
     let mut card = CoverCard::new(
         id,
-        song.title().to_string().into(),
-        detail.into(),
-        song.cover_url().unwrap_or_default().to_string().into(),
+        shared_text(song.title()),
+        detail,
+        shared_text(song.cover_url().unwrap_or_default()),
         '♪',
         None,
         20.0,
@@ -684,12 +664,12 @@ pub(crate) fn content_song_card(
     }));
     if let Some(artist_id) = song.artist_id() {
         if !song.artist().is_empty() {
-            let click_artist = song.artist().to_string();
+            let click_artist = shared_text(song.artist());
             card = card.on_detail_click(cx.listener(move |this, _, _, cx| {
                 this.go_to_artist(
                     ArtistRef {
                         id: artist_id,
-                        name: click_artist.clone(),
+                        name: click_artist.to_string(),
                         avatar_url: String::new(),
                     },
                     cx,
@@ -709,25 +689,25 @@ pub(crate) fn content_playlist_card(
     max_width: f32,
     playing: bool,
 ) -> impl IntoElement {
-    let name = playlist.name.clone();
-    let cover_url = playlist.cover_url.clone();
+    let name = shared_text(&playlist.name);
+    let cover_url = shared_text(&playlist.cover_url);
     let click_name = name.clone();
     let click_cover_url = cover_url.clone();
+    let play_name = name.clone();
+    let play_cover_url = cover_url.clone();
     let id = playlist.id;
     // 0 表示接口未提供曲目数，此时不显示「0 首」，避免误导。
     let cover_meta: Option<SharedString> = (playlist.track_count > 0).then(|| {
-        t!(
+        shared_text(&t!(
             "common.count_songs",
             count = format_count(playlist.track_count)
-        )
-        .to_string()
-        .into()
+        ))
     });
     CoverCard::new(
         playlist.id,
-        playlist.name.clone().into(),
-        "".into(),
-        playlist.cover_url.clone().into(),
+        name,
+        SharedString::new_static(""),
+        cover_url,
         '♫',
         cover_meta,
         28.0,
@@ -741,15 +721,15 @@ pub(crate) fn content_playlist_card(
         this.push_view(
             View::Playlist(CollectionRef::playlist(
                 id,
-                click_name.clone(),
-                click_cover_url.clone(),
+                click_name.to_string(),
+                click_cover_url.to_string(),
             )),
             cx,
         );
     }))
     .on_play_click(cx.listener(move |this, _, _, cx| {
         this.play_collection_from_card(
-            CollectionRef::playlist(id, name.clone(), cover_url.clone()),
+            CollectionRef::playlist(id, play_name.to_string(), play_cover_url.to_string()),
             cx,
         );
         cx.notify();

@@ -30,6 +30,7 @@ use reyalpcisum_core::service::music::ServiceError;
 
 use crate::image_cache::BoundedImageCache;
 use crate::load::{end_notice_for_result, should_auto_load, LOAD_MORE_THROTTLE};
+use crate::presentation::shared_text;
 use crate::runtime;
 
 // 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
@@ -1029,18 +1030,19 @@ fn windowed_search_artist_grid(
                                 .avatar_url
                                 .as_deref()
                                 .filter(|url| !url.is_empty())
-                                .map(SharedString::from);
+                                .map(shared_text);
                             let fallback = artist
                                 .name
                                 .chars()
                                 .find(|c| !c.is_whitespace())
                                 .unwrap_or('♪');
-                            let click_name = artist.name.clone();
-                            let click_avatar = artist.avatar_url.clone().unwrap_or_default();
+                            let click_name = shared_text(&artist.name);
+                            let click_avatar =
+                                shared_text(artist.avatar_url.as_deref().unwrap_or_default());
                             ProfileCard::new(
                                 id,
                                 "search-artists",
-                                artist.name.clone().into(),
+                                shared_text(&artist.name),
                                 avatar_url,
                                 fallback,
                                 avatar_size,
@@ -1058,8 +1060,8 @@ fn windowed_search_artist_grid(
                                     this.go_to_artist(
                                         ArtistRef {
                                             id,
-                                            name: click_name.clone(),
-                                            avatar_url: click_avatar.clone(),
+                                            name: click_name.to_string(),
+                                            avatar_url: click_avatar.to_string(),
                                         },
                                         cx,
                                     );
@@ -1196,18 +1198,19 @@ fn windowed_search_user_grid(
                                 .avatar_url
                                 .as_deref()
                                 .filter(|url| !url.is_empty())
-                                .map(SharedString::from);
+                                .map(shared_text);
                             let fallback = user
                                 .nickname
                                 .chars()
                                 .find(|c| !c.is_whitespace())
                                 .unwrap_or('♪');
-                            let click_nickname = user.nickname.clone();
-                            let click_avatar = user.avatar_url.clone().unwrap_or_default();
+                            let click_nickname = shared_text(&user.nickname);
+                            let click_avatar =
+                                shared_text(user.avatar_url.as_deref().unwrap_or_default());
                             ProfileCard::new(
                                 id,
                                 "search-users",
-                                user.nickname.clone().into(),
+                                shared_text(&user.nickname),
                                 avatar_url,
                                 fallback,
                                 avatar_size,
@@ -1223,8 +1226,8 @@ fn windowed_search_user_grid(
                                     this.go_to_user(
                                         UserRef {
                                             uid: id,
-                                            nickname: click_nickname.clone(),
-                                            avatar_url: click_avatar.clone(),
+                                            nickname: click_nickname.to_string(),
+                                            avatar_url: click_avatar.to_string(),
                                         },
                                         cx,
                                     );

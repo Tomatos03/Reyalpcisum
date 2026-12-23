@@ -17,6 +17,7 @@ use super::cover_card::{
 };
 use super::profile_card::{FollowState, ProfileCard};
 use super::virtual_list::{windowed_rows, RowGeometry, WindowedListSpec};
+use crate::presentation::shared_text;
 use gpui::px;
 
 /// 封面网格的行间距（逻辑像素）：文字块与下一排封面之间保留充分留白。
@@ -250,18 +251,18 @@ pub(crate) fn virtual_user_grid_from(
                                 FollowState::Idle
                             };
                             let avatar_url = (!user.avatar_url.is_empty())
-                                .then(|| user.avatar_url.clone().into());
+                                .then(|| shared_text(&user.avatar_url));
                             let fallback = user
                                 .nickname
                                 .chars()
                                 .find(|ch| !ch.is_whitespace())
                                 .unwrap_or('♪');
-                            let nickname = user.nickname.clone();
-                            let avatar = user.avatar_url.clone();
+                            let nickname = shared_text(&user.nickname);
+                            let avatar = shared_text(&user.avatar_url);
                             ProfileCard::new(
                                 uid,
                                 id_prefix,
-                                nickname.clone().into(),
+                                nickname.clone(),
                                 avatar_url,
                                 fallback,
                                 avatar_size,
@@ -277,8 +278,8 @@ pub(crate) fn virtual_user_grid_from(
                                     this.go_to_user(
                                         UserRef {
                                             uid,
-                                            nickname: nickname.clone(),
-                                            avatar_url: avatar.clone(),
+                                            nickname: nickname.to_string(),
+                                            avatar_url: avatar.to_string(),
                                         },
                                         cx,
                                     );

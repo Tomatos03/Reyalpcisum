@@ -207,11 +207,11 @@ impl AppShell {
         let description_width = copy_width.min(560.0);
         let signature = meta.signature.trim();
         let (brief_text, _) = if signature.is_empty() {
-            (String::new(), false)
+            (gpui::SharedString::new_static(""), false)
         } else {
-            clamp_description(signature, description_width, 14.0, BRIEF_MAX_LINES)
+            clamp_description_cached(signature, description_width, 14.0, BRIEF_MAX_LINES)
         };
-        let brief_text = brief_text.trim().to_string();
+        let brief_text = crate::presentation::shared_text(brief_text.trim());
 
         let self_uid = self.home.user.as_ref().map(|user| user.uid);
         let is_self = self_uid == Some(meta.uid);

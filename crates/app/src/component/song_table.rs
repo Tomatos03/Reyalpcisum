@@ -31,6 +31,11 @@ use super::text::two_digit_label;
 use super::virtual_list::{windowed_rows, RowGeometry, WindowedListSpec};
 use gpui::px;
 
+/// now-playing 过渡与艺人链接触发 id 的命名通道号，配合 `ElementId::NamedInteger`
+/// 复用共享 key，避免每行每帧 `format!`。
+const NOW_PLAYING_TRANSITION_CHANNEL: u64 = 0x4E4F_5750_4C41_5949;
+const ARTIST_LINK_ELEMENT_CHANNEL: u64 = 0x534F_4E47_4152_5453;
+
 /// 曲目行与骨架行共用的常规高度，虚拟列表按它构造尺寸表。
 const SONG_ROW_HEIGHT: f32 = 58.0;
 /// 紧凑模式下的行高：更矮的行让同一屏显示更多曲目。
@@ -179,7 +184,7 @@ impl RenderOnce for SongRow {
         let hover_t = page_hover_t(key.clone(), window, cx, 260);
         // 一次性过渡：切歌时旧行淡出、新行淡入；首帧直接采用目标值。
         let active_t = transition(
-            format!("now-playing-{key}"),
+            ElementId::NamedInteger(key.clone(), NOW_PLAYING_TRANSITION_CHANNEL),
             if current { 1.0_f32 } else { 0.0 },
             motion(240),
             window,
@@ -215,7 +220,10 @@ impl RenderOnce for SongRow {
         let color = view.color;
         let artist_element: AnyElement = match on_artist {
             Some(on_artist) if !view.artist.is_empty() => div()
-                .id(ElementId::Name(format!("{}-artist", view.key).into()))
+                .id(ElementId::NamedInteger(
+                    view.key.clone(),
+                    ARTIST_LINK_ELEMENT_CHANNEL,
+                ))
                 .mt(px(4.0))
                 .max_w_full()
                 .truncate()

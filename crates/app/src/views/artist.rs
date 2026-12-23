@@ -205,11 +205,11 @@ impl AppShell {
         let description_width = copy_width.min(560.0);
         let brief = meta.brief_desc.trim();
         let (brief_text, _) = if brief.is_empty() {
-            (String::new(), false)
+            (gpui::SharedString::new_static(""), false)
         } else {
-            clamp_description(brief, description_width, 14.0, BRIEF_MAX_LINES)
+            clamp_description_cached(brief, description_width, 14.0, BRIEF_MAX_LINES)
         };
-        let brief_text = brief_text.trim().to_string();
+        let brief_text = crate::presentation::shared_text(brief_text.trim());
         let description_line = m::line_px(17.0).as_f32();
         let copy_height = px(cover_size).as_f32()
             - px(hero_padding * 2.0).as_f32()

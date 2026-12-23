@@ -1,5 +1,7 @@
 //! 标题、分组标题与注释文本。
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use gpui::base::h_flex;
@@ -13,6 +15,7 @@ use gpui::{
 // 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
 use super::super::format::format_count;
 use super::super::metrics as m;
+use super::super::presentation::shared_text;
 use super::super::AppShell;
 use gpui::px;
 
@@ -36,7 +39,7 @@ pub(crate) fn heading(
                 .text_size(m::text_px(10.0))
                 .font_weight(FontWeight(600.0))
                 .text_color(m::blue())
-                .child(eyebrow.to_string()),
+                .child(shared_text(eyebrow)),
         );
     }
     copy = copy.child(
@@ -45,7 +48,7 @@ pub(crate) fn heading(
             .line_height(m::line_px(title_size))
             .font_weight(FontWeight(680.0))
             .text_color(foreground)
-            .child(title.to_string()),
+            .child(shared_text(title)),
     );
     if let Some(subtitle) = subtitle {
         copy = copy.child(
@@ -54,7 +57,7 @@ pub(crate) fn heading(
                 .text_size(m::text_px(13.0))
                 .line_height(m::line_px(13.0))
                 .text_color(secondary)
-                .child(subtitle.to_string()),
+                .child(shared_text(subtitle)),
         );
     }
     if small {
@@ -90,7 +93,7 @@ pub(crate) fn section_heading(title: &str, trailing: Option<AnyElement>) -> impl
             div()
                 .text_size(m::text_px(17.0))
                 .font_weight(FontWeight(660.0))
-                .child(title.to_string()),
+                .child(shared_text(title)),
         )
         .when_some(trailing, |el, trailing| el.child(trailing))
 }
@@ -99,7 +102,7 @@ pub(crate) fn note_text(cx: &mut Context<AppShell>, text: &str) -> impl IntoElem
     div()
         .text_size(m::text_px(11.0))
         .text_color(cx.theme().muted_foreground)
-        .child(text.to_string())
+        .child(shared_text(text))
 }
 
 /// 头部的一个统计项：图标只作提示，数值保持同一个对齐基线。
@@ -282,22 +285,22 @@ pub(crate) fn clamp_description(
     let mut chars = text.chars().peekable();
 
     // 在行尾补省略号；如果当前行已接近满宽，先回退几个字符避免省略号溢出。
-    let finish = |out: &mut String, used: &mut f32| {
-        while *used + ellipsis_width > width {
+    let finish = |mut out: String, mut used: f32| -> (String, bool) {
+        while used + ellipsis_width > width {
             let Some(prev) = out.pop() else {
                 break;
             };
-            *used -= estimated_char_advance(prev, font_size);
+            used -= estimated_char_advance(prev, font_size);
         }
         out.push('…');
-        (out.clone(), true)
+        (out, true)
     };
 
     while let Some(ch) = chars.next() {
         if ch == '\n' {
             if lines == max_lines {
                 if chars.peek().is_some() {
-                    return finish(&mut out, &mut used);
+                    return finish(out, used);
                 }
                 return (out, false);
             }
@@ -310,7 +313,7 @@ pub(crate) fn clamp_description(
         let advance = estimated_char_advance(ch, font_size);
         if used > 0.0 && used + advance > width {
             if lines == max_lines {
-                return finish(&mut out, &mut used);
+                return finish(out, used);
             }
             lines += 1;
             used = 0.0;
@@ -320,6 +323,61 @@ pub(crate) fn clamp_description(
     }
 
     (out, false)
+}
+
+/// 头部简介裁剪结果的有界缓存：同一文本/宽度/字号/行数在悬停重绘时复用，
+/// 避免每次渲染重新遍历简介字符并分配字符串。
+const CLAMP_CACHE_LIMIT: usize = 32;
+
+struct CachedClamp {
+    source: SharedString,
+    result: SharedString,
+    truncated: bool,
+}
+
+thread_local! {
+    static CLAMP_CACHE: RefCell<HashMap<(u64, usize, u32, u32, usize), CachedClamp>> =
+        RefCell::new(HashMap::new());
+}
+
+pub(crate) fn clamp_description_cached(
+    text: &str,
+    width: f32,
+    font_size: f32,
+    max_lines: usize,
+) -> (SharedString, bool) {
+    if text.is_empty() {
+        return (SharedString::new_static(""), false);
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    let key = (
+        hasher.finish(),
+        text.len(),
+        width.to_bits(),
+        font_size.to_bits(),
+        max_lines,
+    );
+    CLAMP_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(cached) = cache.get(&key) {
+            if cached.source.as_ref() == text {
+                return (cached.result.clone(), cached.truncated);
+            }
+        }
+        let (result, truncated) = clamp_description(text, width, font_size, max_lines);
+        let cached = CachedClamp {
+            source: SharedString::from(text),
+            result: SharedString::from(result),
+            truncated,
+        };
+        let value = (cached.result.clone(), cached.truncated);
+        if cache.len() >= CLAMP_CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(key, cached);
+        value
+    })
 }
 
 #[cfg(test)]
@@ -428,6 +486,18 @@ mod tests {
         let (clamped, truncated) = clamp_description("short", 400.0, 14.0, 2);
         assert!(!truncated);
         assert_eq!(clamped, "short");
+    }
+
+    #[test]
+    fn cached_description_reuses_handle_and_flags() {
+        let text = "first line\nsecond line\nthird line";
+        let (first, first_truncated) = super::clamp_description_cached(text, 400.0, 14.0, 1);
+        let (second, second_truncated) = super::clamp_description_cached(text, 400.0, 14.0, 1);
+        assert!(first_truncated && second_truncated);
+        assert_eq!(first, second);
+        assert_eq!(first.as_ref(), "first line…");
+        let (wider, _) = super::clamp_description_cached(text, 800.0, 14.0, 3);
+        assert_ne!(wider, first);
     }
 
     #[test]

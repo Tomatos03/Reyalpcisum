@@ -13,7 +13,7 @@ use gpui::prelude::FluentBuilder as _;
 
 use gpui::{
     div, img, AnyElement, BoxShadow, Context, ElementId, Entity, FontWeight,
-    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
+    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Task, Window,
 };
 use reyalpcisum_core::library::model::{PlaylistMeta, PlaylistUser, Song};
@@ -405,9 +405,9 @@ impl AppShell {
             (content_width - 2.0 * hero_padding - hero_gap - cover_size).max(0.0)
         };
         let (description_text, _description_truncated) = if description_lines == 0 {
-            (String::new(), false)
+            (SharedString::new_static(""), false)
         } else {
-            clamp_description(
+            clamp_description_cached(
                 &meta.description,
                 copy_width.min(620.0),
                 11.0 + 3.0,

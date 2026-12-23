@@ -120,7 +120,7 @@ impl RenderOnce for ProfileCard {
             on_follow_click,
         } = self;
 
-        let key: SharedString = format!("{prefix}-profile-{id}").into();
+        let key: SharedString = crate::motion::composite_key(prefix, "-profile-", id);
         let t = page_hover_t(key.clone(), window, cx, 280);
 
         // 圆形头像随悬停放大 8%；外层只做固定占位，不裁剪任何内容。
@@ -134,7 +134,10 @@ impl RenderOnce for ProfileCard {
                 let error_initial = initial.clone();
                 img(crate::image_url::avatar_large(url))
                     .image_cache(&images)
-                    .id(ElementId::NamedInteger(prefix.into(), id))
+                    .id(ElementId::NamedInteger(
+                        SharedString::new_static(prefix),
+                        id,
+                    ))
                     .w(px(inner))
                     .h(px(inner))
                     .flex_shrink_0()

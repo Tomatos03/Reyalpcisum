@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
 use gpui::{Hsla, RenderImage, Rgba, SharedString};
 use reyalpcisum_core::library::model::Song;
@@ -10,6 +11,39 @@ use super::metrics;
 
 const COVER_COLORS: [u32; 4] = [0x303035, 0x45454B, 0x5A5A61, 0x77777E];
 const MAX_SONG_ROWS: usize = 2048;
+
+/// 渲染期重复文本的 UI 线程有界句柄缓存：命中返回 `SharedString` 引用计数副本，
+/// 避免卡片/标题/悬停重绘时逐帧分配新字符串；超出上限整批清空。
+const SHARED_TEXT_CACHE_LIMIT: usize = 1024;
+type SharedTextKey = (u64, usize);
+thread_local! {
+    static SHARED_TEXTS: RefCell<HashMap<SharedTextKey, Vec<SharedString>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// 复用重复文本的 `SharedString` 句柄。空串返回静态空串，不占缓存。
+pub(crate) fn shared_text(text: &str) -> SharedString {
+    if text.is_empty() {
+        return SharedString::new_static("");
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    let key = (hasher.finish(), text.len());
+    SHARED_TEXTS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(entries) = cache.get(&key) {
+            if let Some(value) = entries.iter().find(|value| value.as_ref() == text) {
+                return value.clone();
+            }
+        }
+        let value: SharedString = text.into();
+        if cache.len() >= SHARED_TEXT_CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.entry(key).or_default().push(value.clone());
+        value
+    })
+}
 
 /// 封面取色最多采样这么多像素；500×500 的封面也无需逐像素统计。
 const COVER_SAMPLE_BUDGET: usize = 4096;
@@ -150,7 +184,8 @@ pub(super) fn cover_mark(text: &str, fallback: char) -> SharedString {
         .find(|c| !c.is_whitespace())
         .map(|c| c.to_ascii_uppercase())
         .unwrap_or(fallback);
-    SharedString::from(mark)
+    let mut buf = [0u8; 4];
+    shared_text(mark.encode_utf8(&mut buf))
 }
 
 /// 曲目行展示数据：文本用 SharedString，渲染时只做廉价 clone，
@@ -338,6 +373,18 @@ mod tests {
         assert_eq!(cache.entries.borrow().len(), 1);
         assert_eq!(fresh.title, SharedString::from("fresh"));
         assert!(!cache.entries.borrow().contains_key(&("bulk", 0)));
+    }
+
+    #[test]
+    fn shared_text_reuses_identical_text_handle() {
+        let text = "a-long-repeated-song-title-that-uses-shared-storage";
+        let first = shared_text(text);
+        let second = shared_text(text);
+        assert_eq!(first, second);
+        assert_eq!(first.as_ref(), text);
+        let other = shared_text("a-different-long-song-title-for-cache-miss");
+        assert_ne!(first, other);
+        assert_eq!(shared_text(""), "");
     }
 
     #[test]

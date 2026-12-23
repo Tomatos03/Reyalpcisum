@@ -17,7 +17,7 @@ use std::time::Duration;
 use gpui::{
     div, img, AnyElement, BoxShadow, Context, Focusable as _, FontWeight,
     InteractiveElement as _, IntoElement, MouseButton, ObjectFit, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
+    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
 };
 
 use super::component::text::measure_text_width;
@@ -353,9 +353,14 @@ impl AppShell {
                                   delta: isize| {
             // 参考稿 .history-button 背景/颜色 240ms；禁用的方向键不参与悬停。
             let hovered = crate::motion::hovered_page(id);
+            let hover_transition_id = if id == "titlebar-history-back" {
+                SharedString::new_static("titlebar-history-hover-back")
+            } else {
+                SharedString::new_static("titlebar-history-hover-forward")
+            };
             let t = if available {
                 transition(
-                    format!("titlebar-history-hover-{id}"),
+                    hover_transition_id,
                     if hovered { 1.0_f32 } else { 0.0 },
                     motion(240),
                     window,
@@ -543,8 +548,22 @@ fn window_control(
     let key = kind.key();
     let close = kind == WindowControl::Close;
     let fullscreen = window.is_fullscreen();
+    let (hover_transition_id, control_id) = match kind {
+        WindowControl::Minimize => (
+            SharedString::new_static("titlebar-control-minimize-hover"),
+            SharedString::new_static("titlebar-control-minimize"),
+        ),
+        WindowControl::Zoom => (
+            SharedString::new_static("titlebar-control-zoom-hover"),
+            SharedString::new_static("titlebar-control-zoom"),
+        ),
+        WindowControl::Close => (
+            SharedString::new_static("titlebar-control-close-hover"),
+            SharedString::new_static("titlebar-control-close"),
+        ),
+    };
     let hover_t = transition(
-        format!("titlebar-control-{key}-hover"),
+        hover_transition_id,
         if hovered { 1.0_f32 } else { 0.0 },
         Transition::new(WINDOW_MOTION).easing(window_motion_ease()),
         window,
@@ -578,7 +597,7 @@ fn window_control(
     let tooltip = t!(kind.tooltip(fullscreen));
 
     div()
-        .id(format!("titlebar-control-{key}"))
+        .id(control_id)
         .cursor_pointer()
         .w(px(32.0))
         .h(px(31.0))

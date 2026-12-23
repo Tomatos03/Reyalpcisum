@@ -15,8 +15,8 @@ use gpui::prelude::FluentBuilder as _;
 
 use gpui::{
     div, img, AnyElement, BoxShadow, Context, FontWeight, InteractiveElement as _, IntoElement,
-    ObjectFit, ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    Window,
+    ObjectFit, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Window,
 };
 use reyalpcisum_core::service::catalog::{CatalogAlbum, PageRequest};
 
@@ -398,9 +398,9 @@ impl AppShell {
         let copy_width = (content_width - 2.0 * hero_padding - hero_gap - cover_size).max(0.0);
         let description_width = copy_width.min(560.0);
         let (description_text, description_truncated) = if full_description.is_empty() {
-            (String::new(), false)
+            (SharedString::new_static(""), false)
         } else {
-            clamp_description(
+            clamp_description_cached(
                 full_description,
                 description_width,
                 11.0 + 3.0,

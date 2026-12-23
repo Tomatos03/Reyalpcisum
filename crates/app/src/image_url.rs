@@ -8,6 +8,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::hash::{Hash, Hasher};
 
 use gpui::SharedString;
 
@@ -42,96 +43,118 @@ const MV_COVER_HEIGHT: u32 = 338;
 const MV_HERO_WIDTH: u32 = 960;
 const MV_HERO_HEIGHT: u32 = 540;
 
-/// 网格卡片每帧重绘，缩略图 URL 只按原图缓存一次，避免逐帧拼接字符串。
-const CARD_URL_CACHE_LIMIT: usize = 512;
+/// 各尺寸缩略图 URL 的 UI 线程有界缓存。
+///
+/// 键先按 URL 哈希 + 尺寸定位，再比对原文避免哈希碰撞；命中返回共享句柄，
+/// 避免卡片/头像在悬停动画期间逐帧分配字符串。超出上限整批清空。
+const SHARED_URL_CACHE_LIMIT: usize = 1024;
+type UrlCacheKey = (u64, u32, u32);
+
 thread_local! {
-    static CARD_URLS: RefCell<HashMap<SharedString, SharedString>> =
+    static SHARED_URLS: RefCell<HashMap<UrlCacheKey, Vec<(SharedString, SharedString)>>> =
         RefCell::new(HashMap::new());
 }
 
-/// 卡片缩略图 URL（带 UI 线程缓存）。
-pub(crate) fn card_shared(url: &str) -> SharedString {
-    CARD_URLS.with(|cache| {
-        if let Some(value) = cache.borrow().get(url) {
-            return value.clone();
-        }
-        let value: SharedString = card(url).into();
+/// 返回带尺寸参数的缩略图 URL（UI 线程缓存，命中时仅克隆 `SharedString`）。
+pub(crate) fn shared_thumbnail_size(url: &str, width: u32, height: u32) -> SharedString {
+    if url.is_empty() {
+        return SharedString::new_static("");
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut hasher);
+    let key = (hasher.finish(), width, height);
+    SHARED_URLS.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if cache.len() >= CARD_URL_CACHE_LIMIT {
+        if let Some(entries) = cache.get(&key) {
+            if let Some((_, value)) = entries.iter().find(|(stored, _)| stored.as_ref() == url) {
+                return value.clone();
+            }
+        }
+        let value: SharedString = thumbnail_size(url, width, height).into();
+        if cache.len() >= SHARED_URL_CACHE_LIMIT {
             cache.clear();
         }
-        cache.insert(SharedString::from(url), value.clone());
+        cache
+            .entry(key)
+            .or_default()
+            .push((SharedString::from(url), value.clone()));
         value
     })
 }
 
+/// 卡片缩略图 URL（带 UI 线程缓存）。
+pub(crate) fn card_shared(url: &str) -> SharedString {
+    shared_thumbnail_size(url, CARD_PX, CARD_PX)
+}
+
 /// 标题栏与歌单创建者小头像（22–29px）。
-pub(crate) fn avatar_tiny(url: impl AsRef<str>) -> String {
-    thumbnail(url, AVATAR_TINY_PX)
+pub(crate) fn avatar_tiny(url: impl AsRef<str>) -> SharedString {
+    shared_thumbnail_size(url.as_ref(), AVATAR_TINY_PX, AVATAR_TINY_PX)
 }
 
 /// 设置页头像（46px）。
-pub(crate) fn avatar_small(url: impl AsRef<str>) -> String {
-    thumbnail(url, AVATAR_SMALL_PX)
+pub(crate) fn avatar_small(url: impl AsRef<str>) -> SharedString {
+    shared_thumbnail_size(url.as_ref(), AVATAR_SMALL_PX, AVATAR_SMALL_PX)
 }
 
 /// 首页欢迎区头像（66px）。
-pub(crate) fn avatar_medium(url: impl AsRef<str>) -> String {
-    thumbnail(url, AVATAR_MEDIUM_PX)
+pub(crate) fn avatar_medium(url: impl AsRef<str>) -> SharedString {
+    shared_thumbnail_size(url.as_ref(), AVATAR_MEDIUM_PX, AVATAR_MEDIUM_PX)
 }
 
 /// 搜索资料卡头像（100px，悬停放大后 108px）。
-pub(crate) fn avatar_large(url: impl AsRef<str>) -> String {
-    thumbnail(url, AVATAR_LARGE_PX)
+pub(crate) fn avatar_large(url: impl AsRef<str>) -> SharedString {
+    shared_thumbnail_size(url.as_ref(), AVATAR_LARGE_PX, AVATAR_LARGE_PX)
 }
 
 /// 个人详情页头像（160px）。
-pub(crate) fn avatar_detail(url: impl AsRef<str>) -> String {
-    thumbnail(url, AVATAR_DETAIL_PX)
+pub(crate) fn avatar_detail(url: impl AsRef<str>) -> SharedString {
+    shared_thumbnail_size(url.as_ref(), AVATAR_DETAIL_PX, AVATAR_DETAIL_PX)
 }
 
 /// 歌曲行、播放条与队列行封面（32–49px）。
-pub(crate) fn row(url: impl AsRef<str>) -> String {
-    thumbnail(url, ROW_PX)
+pub(crate) fn row(url: impl AsRef<str>) -> SharedString {
+    shared_thumbnail_size(url.as_ref(), ROW_PX, ROW_PX)
 }
 
 /// 最近播放概览与队列当前曲目封面（62–76px）。
-pub(crate) fn cover_medium(url: impl AsRef<str>) -> String {
-    thumbnail(url, COVER_MEDIUM_PX)
+pub(crate) fn cover_medium(url: impl AsRef<str>) -> SharedString {
+    shared_thumbnail_size(url.as_ref(), COVER_MEDIUM_PX, COVER_MEDIUM_PX)
 }
 
 /// 专辑/歌单网格卡片封面（最大约 299px）。
-pub(crate) fn card(url: impl AsRef<str>) -> String {
-    thumbnail(url, CARD_PX)
+pub(crate) fn card(url: impl AsRef<str>) -> SharedString {
+    shared_thumbnail_size(url.as_ref(), CARD_PX, CARD_PX)
 }
 
 /// 专辑/歌单/艺人详情封面（最大约 248px）。
-pub(crate) fn detail_cover(url: impl AsRef<str>) -> String {
-    thumbnail(url, DETAIL_COVER_PX)
+pub(crate) fn detail_cover(url: impl AsRef<str>) -> SharedString {
+    shared_thumbnail_size(url.as_ref(), DETAIL_COVER_PX, DETAIL_COVER_PX)
 }
 
 /// 沉浸式播放页大图（最大约 400px）。
-pub(crate) fn hero(url: impl AsRef<str>) -> String {
-    thumbnail(url, HERO_PX)
+pub(crate) fn hero(url: impl AsRef<str>) -> SharedString {
+    shared_thumbnail_size(url.as_ref(), HERO_PX, HERO_PX)
 }
 
 /// 发现页 Hero 背景图：按 Hero 宽高比请求 1200×330，降低解码缓存与 atlas 纹理占用。
-pub(crate) fn backdrop(url: impl AsRef<str>) -> String {
-    thumbnail_size(url, BACKDROP_WIDTH, BACKDROP_HEIGHT)
+pub(crate) fn backdrop(url: impl AsRef<str>) -> SharedString {
+    shared_thumbnail_size(url.as_ref(), BACKDROP_WIDTH, BACKDROP_HEIGHT)
 }
 
 /// MV 卡片封面：16:9，约 600×338。
-pub(crate) fn mv_cover(url: impl AsRef<str>) -> String {
-    thumbnail_size(url, MV_COVER_WIDTH, MV_COVER_HEIGHT)
+pub(crate) fn mv_cover(url: impl AsRef<str>) -> SharedString {
+    shared_thumbnail_size(url.as_ref(), MV_COVER_WIDTH, MV_COVER_HEIGHT)
 }
 
 /// MV 播放层加载前的大封面：16:9，约 960×540。
-pub(crate) fn mv_hero(url: impl AsRef<str>) -> String {
-    thumbnail_size(url, MV_HERO_WIDTH, MV_HERO_HEIGHT)
+pub(crate) fn mv_hero(url: impl AsRef<str>) -> SharedString {
+    shared_thumbnail_size(url.as_ref(), MV_HERO_WIDTH, MV_HERO_HEIGHT)
 }
 
 /// 给网易云图片 URL 设置方形 `param=px x px`；其它来源保持原样。
-pub(crate) fn thumbnail(url: impl AsRef<str>, px: u32) -> String {
+#[cfg(test)]
+fn thumbnail(url: impl AsRef<str>, px: u32) -> String {
     thumbnail_size(url, px, px)
 }
 
@@ -276,7 +299,7 @@ mod tests {
         let first = card_shared(COVER);
         let second = card_shared(COVER);
         assert_eq!(first, second);
-        assert_eq!(first.as_ref(), card(COVER));
+        assert_eq!(first.as_ref(), card(COVER).as_ref());
     }
 
     #[test]
