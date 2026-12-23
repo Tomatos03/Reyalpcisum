@@ -362,10 +362,14 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let small = layout.small;
-        let player = self.shared.read(cx).player().clone();
-        let current_id = player.song_id();
-        let playing = player.state().is_playing();
-        let queue_ids = player.queue_ids().to_vec();
+        let (current_id, playing, queue_ids) = {
+            let player = self.shared.read(cx).player();
+            (
+                player.song_id(),
+                player.state().is_playing(),
+                player.queue_ids_arc(),
+            )
+        };
         let total = queue_ids.len();
         // 队列可能包含整张歌单或全部搜索结果：只为当前可见窗口补详情。
         let row_height = queue_row_height(small);
