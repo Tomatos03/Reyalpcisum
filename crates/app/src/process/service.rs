@@ -13,7 +13,7 @@ use reyalpcisum_core::player::controller::PlayerControllerEvent;
 use reyalpcisum_core::player::model::LyricState;
 use reyalpcisum_core::service::cookie::CookieStore;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::timeout;
 
 use super::ipc::{self, PROTOCOL_VERSION};
@@ -21,10 +21,10 @@ use super::protocol::service_ui::{PlayerStateIpc, ProgressIpc, ServiceCommand, U
 use crate::host::AppHost;
 use crate::playback::PlaybackCommand;
 use crate::runtime;
-use crate::state::PlayerSnapshot;
+use crate::state::{PlayerSnapshot, ProgressState, SharedState};
 use crate::update::{self, UpdateStatus};
+use crate::volume::VolumeState;
 
-const STATE_TICK: Duration = Duration::from_millis(50);
 const VERSION_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 /// 启动后只做一次静默检查；不轮询，避免给 GitHub 和 service 制造持续负载。
 const AUTO_UPDATE_DELAY: Duration = Duration::from_secs(8);
@@ -51,7 +51,7 @@ pub(crate) fn start(
     ui: Arc<UiSupervisor>,
     startup_token: Option<String>,
 ) {
-    // 首帧快照直接用 service 的当前状态：UI 在第一个 50ms tick 之前连接也不会
+    // 首帧快照直接用 service 的当前状态：UI 在状态桥首次同步之前连接也不会
     // 先显示空队列/错误音量。
     let initial_player = {
         let shared = host.shared.read(cx);
@@ -159,6 +159,83 @@ fn spawn_auto_update_check(ui: Arc<UiSupervisor>) {
     });
 }
 
+/// 状态桥写入信号：写入方只调用 `notify`，桥任务被唤醒后统一读取最新实体。
+///
+/// `Notify::notify_one` 在没有等待者时保留一个许可，因此“读取完成之后、开始
+/// 等待之前”到达的通知不会丢失；连续多次写入合并成一次唤醒，空闲时任务
+/// 真正挂起、不产生周期唤醒。
+#[derive(Clone, Default)]
+pub(crate) struct StateBridgeWake {
+    notify: Arc<Notify>,
+}
+
+impl StateBridgeWake {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn notify(&self) {
+        self.notify.notify_one();
+    }
+
+    /// 等待下一次变化；已保存的许可会让它立即返回。
+    pub(crate) async fn notified(&self) {
+        self.notify.notified().await;
+    }
+}
+
+/// 状态桥每次唤醒后读取到的一组最新值。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BridgeState {
+    revision: u64,
+    progress: ProgressIpc,
+    volume: u32,
+    osd: bool,
+}
+
+impl BridgeState {
+    fn read(shared: &SharedState, progress: &ProgressState, volume: &VolumeState) -> Self {
+        Self {
+            revision: shared.player_revision(),
+            progress: ProgressIpc {
+                position_ms: progress.position().as_millis() as u64,
+                duration_ms: progress.duration().as_millis() as u64,
+            },
+            volume: volume.percent(),
+            osd: shared.osd_enabled(),
+        }
+    }
+}
+
+fn replace_if_changed<T: Clone + PartialEq>(current: &mut T, next: &T) -> bool {
+    if *current == *next {
+        false
+    } else {
+        *current = next.clone();
+        true
+    }
+}
+
+/// 把最新值推送到 watch：只有 `player_revision` 变化时才调用 `build_player`
+/// 构造完整 `PlayerStateIpc`；进度 / 音量 / OSD 仅在值真正变化时发送。
+fn sync_state_bridge(
+    state: BridgeState,
+    last_revision: &mut Option<u64>,
+    build_player: impl FnOnce() -> PlayerStateIpc,
+    player_tx: &watch::Sender<PlayerStateIpc>,
+    progress_tx: &watch::Sender<ProgressIpc>,
+    volume_tx: &watch::Sender<u32>,
+    osd_tx: &watch::Sender<bool>,
+) {
+    if *last_revision != Some(state.revision) {
+        *last_revision = Some(state.revision);
+        player_tx.send_replace(build_player());
+    }
+    progress_tx.send_if_modified(|current| replace_if_changed(current, &state.progress));
+    volume_tx.send_if_modified(|current| replace_if_changed(current, &state.volume));
+    osd_tx.send_if_modified(|current| replace_if_changed(current, &state.osd));
+}
+
 fn spawn_state_bridge(
     cx: &mut App,
     host: &AppHost,
@@ -170,59 +247,32 @@ fn spawn_state_bridge(
     let shared = host.shared.clone();
     let progress = host.progress.clone();
     let volume = host.volume.clone();
+    let wake = host.state_bridge.clone();
 
     let task = cx.spawn(async move |cx| {
-        let mut last_revision = u64::MAX;
+        let mut last_revision = None;
         loop {
-            let (revision, progress_value, volume_value, osd_value) = cx.update(|cx| {
+            let state = cx.update(|cx| {
                 let shared = shared.read(cx);
                 let progress = progress.read(cx);
-                (
-                    shared.player_revision(),
-                    ProgressIpc {
-                        position_ms: progress.position().as_millis() as u64,
-                        duration_ms: progress.duration().as_millis() as u64,
-                    },
-                    volume.read(cx).percent(),
-                    shared.osd_enabled(),
-                )
+                let volume = volume.read(cx);
+                BridgeState::read(&shared, &progress, &volume)
             });
-
-            // 只在版本变化时构造完整事件投影；队列可能很长，不能每 50ms 复制一次。
-            if revision != last_revision {
-                last_revision = revision;
-                let state = cx.update(|cx| {
-                    let shared = shared.read(cx);
-                    player_state(revision, shared.player())
-                });
-                player_tx.send_replace(state);
-            }
-            progress_tx.send_if_modified(|current| {
-                if *current == progress_value {
-                    false
-                } else {
-                    *current = progress_value;
-                    true
-                }
-            });
-            volume_tx.send_if_modified(|current| {
-                if *current == volume_value {
-                    false
-                } else {
-                    *current = volume_value;
-                    true
-                }
-            });
-            osd_tx.send_if_modified(|current| {
-                if *current == osd_value {
-                    false
-                } else {
-                    *current = osd_value;
-                    true
-                }
-            });
-
-            cx.background_executor().timer(STATE_TICK).await;
+            sync_state_bridge(
+                state,
+                &mut last_revision,
+                || {
+                    cx.update(|cx| {
+                        let shared = shared.read(cx);
+                        player_state(state.revision, shared.player())
+                    })
+                },
+                &player_tx,
+                &progress_tx,
+                &volume_tx,
+                &osd_tx,
+            );
+            runtime::scope(wake.notified()).await;
         }
     });
     task.detach();
@@ -1677,5 +1727,154 @@ mod tests {
         assert_eq!(restored.playing_collection(), Some(album));
         assert_eq!(restored.active_playing_collection(), None);
         assert!(!player.state().is_playing());
+    }
+
+    fn bridge_state(revision: u64, position_ms: u64, volume: u32, osd: bool) -> BridgeState {
+        BridgeState {
+            revision,
+            progress: ProgressIpc {
+                position_ms,
+                duration_ms: 180_000,
+            },
+            volume,
+            osd,
+        }
+    }
+
+    #[test]
+    fn state_bridge_only_rebuilds_player_when_revision_changes() {
+        let (player_tx, mut player_rx) = watch::channel(PlayerStateIpc::default());
+        let (progress_tx, mut progress_rx) = watch::channel(ProgressIpc::default());
+        let (volume_tx, mut volume_rx) = watch::channel(0u32);
+        let (osd_tx, mut osd_rx) = watch::channel(false);
+        let mut last_revision = None;
+        let mut builds = 0;
+
+        let state = bridge_state(1, 1000, 60, true);
+        sync_state_bridge(
+            state,
+            &mut last_revision,
+            || {
+                builds += 1;
+                full_player_state(1, Arc::new(vec![1, 2]), LyricState::Empty)
+            },
+            &player_tx,
+            &progress_tx,
+            &volume_tx,
+            &osd_tx,
+        );
+        assert_eq!(last_revision, Some(1));
+        assert_eq!(builds, 1);
+        assert_eq!(player_rx.borrow().revision, 1);
+        assert!(player_rx.has_changed().unwrap());
+        player_rx.borrow_and_update();
+        assert_eq!(progress_rx.borrow().position_ms, 1000);
+        assert!(progress_rx.has_changed().unwrap());
+        progress_rx.borrow_and_update();
+        assert_eq!(*volume_rx.borrow(), 60);
+        assert!(volume_rx.has_changed().unwrap());
+        volume_rx.borrow_and_update();
+        assert!(*osd_rx.borrow());
+        assert!(osd_rx.has_changed().unwrap());
+        osd_rx.borrow_and_update();
+
+        // 相同值不重复构造、不重复发送。
+        sync_state_bridge(
+            state,
+            &mut last_revision,
+            || {
+                builds += 1;
+                unreachable!("revision 未变时不应构造完整 player 状态")
+            },
+            &player_tx,
+            &progress_tx,
+            &volume_tx,
+            &osd_tx,
+        );
+        assert_eq!(builds, 1);
+        assert!(!player_rx.has_changed().unwrap());
+        assert!(!progress_rx.has_changed().unwrap());
+        assert!(!volume_rx.has_changed().unwrap());
+        assert!(!osd_rx.has_changed().unwrap());
+
+        // 仅进度 / 音量 / OSD 变化：各自只在值改变时发送，player 不重建。
+        let changed = BridgeState {
+            progress: ProgressIpc {
+                position_ms: 2000,
+                ..state.progress
+            },
+            volume: 75,
+            osd: false,
+            ..state
+        };
+        sync_state_bridge(
+            changed,
+            &mut last_revision,
+            || {
+                builds += 1;
+                unreachable!("只有进度变化时不应构造完整 player 状态")
+            },
+            &player_tx,
+            &progress_tx,
+            &volume_tx,
+            &osd_tx,
+        );
+        assert_eq!(builds, 1);
+        assert!(!player_rx.has_changed().unwrap());
+        assert!(progress_rx.has_changed().unwrap());
+        progress_rx.borrow_and_update();
+        assert_eq!(progress_rx.borrow().position_ms, 2000);
+        assert!(volume_rx.has_changed().unwrap());
+        volume_rx.borrow_and_update();
+        assert_eq!(*volume_rx.borrow(), 75);
+        assert!(osd_rx.has_changed().unwrap());
+        osd_rx.borrow_and_update();
+        assert!(!*osd_rx.borrow());
+
+        // revision 变化才重建并替换完整快照。
+        let next = bridge_state(2, 2000, 75, false);
+        sync_state_bridge(
+            next,
+            &mut last_revision,
+            || {
+                builds += 1;
+                full_player_state(2, Arc::new(vec![3]), LyricState::Empty)
+            },
+            &player_tx,
+            &progress_tx,
+            &volume_tx,
+            &osd_tx,
+        );
+        assert_eq!(last_revision, Some(2));
+        assert_eq!(builds, 2);
+        assert!(player_rx.has_changed().unwrap());
+        assert_eq!(player_rx.borrow().revision, 2);
+        assert!(!progress_rx.has_changed().unwrap());
+        assert!(!volume_rx.has_changed().unwrap());
+        assert!(!osd_rx.has_changed().unwrap());
+    }
+
+    #[tokio::test]
+    async fn state_bridge_wake_keeps_permit_between_read_and_wait() {
+        let wake = StateBridgeWake::new();
+        // 读取完成之后、开始等待之前到达的通知仍保留许可。
+        let notified = wake.notified();
+        wake.notify();
+        tokio::time::timeout(Duration::from_secs(1), notified)
+            .await
+            .expect("读取与等待之间的通知不能丢失");
+
+        // 连续多次写入合并为一个待处理许可，不积压重复唤醒。
+        wake.notify();
+        wake.notify();
+        tokio::time::timeout(Duration::from_secs(1), wake.notified())
+            .await
+            .expect("待处理许可应立即可用");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), wake.notified())
+                .await
+                .is_err(),
+            "多次写入只保留一个许可，不能留下额外唤醒"
+        );
     }
 }

@@ -2496,7 +2496,7 @@ impl AppShell {
         &mut self,
         query: String,
         mut offset: u32,
-        song_count: u64,
+        mut song_count: u64,
         generation: u64,
         cx: &mut Context<Self>,
     ) {
@@ -2529,6 +2529,8 @@ impl AppShell {
                     }
                     match result {
                         Ok(result) => {
+                            let total = result.song_count;
+                            let has_more = result.song_has_more;
                             let songs = result.songs;
                             if songs.is_empty() {
                                 return false;
@@ -2540,7 +2542,15 @@ impl AppShell {
                             }
                             view.song_row_cache.clear();
                             view.send_command(PlayerControllerCommand::Enqueue { song_ids: ids });
-                            next_offset = Some(offset.saturating_add(added));
+                            // 单分类响应带真实总数：收紧补页上限，避免到末尾后再发一次空页请求。
+                            if total > 0 {
+                                song_count = song_count.min(total);
+                            }
+                            let next = offset.saturating_add(added);
+                            next_offset = (has_more != Some(false)
+                                && (next as u64)
+                                    < song_count.min(SEARCH_QUEUE_BACKFILL_MAX as u64))
+                            .then_some(next);
                             cx.notify();
                             true
                         }

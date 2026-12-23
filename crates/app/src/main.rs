@@ -275,7 +275,13 @@ fn run_ui(launch: process::ui::Launch) {
                     });
 
                     // 事件循环在窗口创建后才开始消费积压的 service 事件。
-                    process::ui::spawn_reader(cx, host.clone(), connection.events);
+                    process::ui::spawn_reader(
+                        cx,
+                        host.clone(),
+                        connection.events,
+                        connection.progress,
+                        connection.progress_wake,
+                    );
                     connection.ipc.ready();
 
                     if launch.open_settings {

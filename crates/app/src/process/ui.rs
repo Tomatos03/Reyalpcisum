@@ -5,7 +5,7 @@
 //! 关闭到托盘时本进程直接退出，Mesa/wgpu/字体映射与全部 GUI 堆由内核回收。
 
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use reyalpcisum_core::player::controller::PlayerControllerEvent;
@@ -83,10 +83,38 @@ impl HostIpc {
     }
 }
 
+/// 进度事件的 latest-wins 槽位：socket reader 只覆盖最新值并用容量 1 的
+/// 唤醒通道通知 UI，不把高频进度帧塞进无界事件队列；UI 卡顿期间旧进度
+/// 直接丢弃，恢复后只需应用最新一条。
+pub(crate) struct ProgressMailbox {
+    latest: Mutex<Option<ProgressIpc>>,
+    wake: mpsc::Sender<()>,
+}
+
+impl ProgressMailbox {
+    fn publish(&self, progress: ProgressIpc) {
+        *self
+            .latest
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(progress);
+        // 容量 1：已有未消费的唤醒时无需重复排队。
+        let _ = self.wake.try_send(());
+    }
+
+    fn take_latest(&self) -> Option<ProgressIpc> {
+        self.latest
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    }
+}
+
 pub(crate) struct Connection {
     pub snapshot: Snapshot,
     pub ipc: Arc<HostIpc>,
     pub events: mpsc::UnboundedReceiver<ServiceCommand>,
+    pub progress: Arc<ProgressMailbox>,
+    pub progress_wake: mpsc::Receiver<()>,
 }
 
 /// 连接 service 并完成 VersionCheck/Snapshot 握手。只在创建 GPUI 应用之前调用。
@@ -125,9 +153,14 @@ pub(crate) fn connect() -> anyhow::Result<Connection> {
     let (reader, writer) = tokio::io::split(stream);
     let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let (progress_wake_tx, progress_wake_rx) = mpsc::channel(1);
+    let progress = Arc::new(ProgressMailbox {
+        latest: Mutex::new(None),
+        wake: progress_wake_tx,
+    });
 
     spawn_writer(writer, outbound_rx, event_tx.clone());
-    spawn_socket_reader(reader, event_tx);
+    spawn_socket_reader(reader, event_tx, Arc::clone(&progress));
 
     Ok(Connection {
         snapshot,
@@ -135,6 +168,8 @@ pub(crate) fn connect() -> anyhow::Result<Connection> {
             outbound: outbound_tx,
         }),
         events: event_rx,
+        progress,
+        progress_wake: progress_wake_rx,
     })
 }
 
@@ -165,10 +200,12 @@ fn spawn_writer(
 fn spawn_socket_reader(
     mut reader: tokio::io::ReadHalf<tokio::net::UnixStream>,
     events: mpsc::UnboundedSender<ServiceCommand>,
+    progress: Arc<ProgressMailbox>,
 ) {
     runtime::handle().spawn(async move {
         loop {
             match ipc::read_frame::<_, ServiceCommand>(&mut reader).await {
+                Ok(Some(ServiceCommand::Progress(next))) => progress.publish(next),
                 Ok(Some(event)) => {
                     if events.send(event).is_err() {
                         break;
@@ -188,10 +225,45 @@ pub(crate) fn spawn_reader(
     cx: &mut gpui::App,
     host: AppHost,
     mut events: mpsc::UnboundedReceiver<ServiceCommand>,
+    progress: Arc<ProgressMailbox>,
+    mut progress_wake: mpsc::Receiver<()>,
 ) {
     let task = cx.spawn(async move |cx| {
-        while let Some(event) = runtime::scope(events.recv()).await {
-            if !apply_event(&host, event, cx) {
+        enum Wake {
+            Event(Option<ServiceCommand>),
+            Progress,
+        }
+
+        'events: loop {
+            let wake = runtime::scope(async {
+                tokio::select! {
+                    event = events.recv() => Wake::Event(event),
+                    _ = progress_wake.recv() => Wake::Progress,
+                }
+            })
+            .await;
+
+            let mut connection_closed = false;
+            let mut pending = Vec::new();
+            match wake {
+                Wake::Event(Some(event)) => pending.push(event),
+                Wake::Event(None) => connection_closed = true,
+                Wake::Progress => {}
+            }
+            // 一次排空非进度事件，保持原有顺序与语义。
+            while let Ok(event) = events.try_recv() {
+                pending.push(event);
+            }
+            for event in pending {
+                if !apply_event(&host, event, cx) {
+                    break 'events;
+                }
+            }
+            // 进度在非进度事件之后应用，避免 Snapshot 的初始进度覆盖刚到的更新值。
+            if let Some(progress) = progress.take_latest() {
+                apply_progress(&host, progress, cx);
+            }
+            if connection_closed {
                 break;
             }
         }
@@ -604,5 +676,48 @@ mod tests {
         let empty = Launch::parse(&args(&[]));
         assert!(empty.token.is_none());
         assert!(!empty.open_settings);
+    }
+
+    fn progress(position_ms: u64) -> ProgressIpc {
+        ProgressIpc {
+            position_ms,
+            duration_ms: 180_000,
+        }
+    }
+
+    #[test]
+    fn progress_mailbox_keeps_only_latest_and_wakes_once() {
+        let (wake_tx, mut wake_rx) = mpsc::channel(1);
+        let mailbox = ProgressMailbox {
+            latest: Mutex::new(None),
+            wake: wake_tx,
+        };
+
+        assert!(mailbox.take_latest().is_none());
+        mailbox.publish(progress(10));
+        mailbox.publish(progress(20));
+        mailbox.publish(progress(30));
+        assert_eq!(mailbox.take_latest().map(|p| p.position_ms), Some(30));
+        assert!(mailbox.take_latest().is_none());
+        // 连续进度只保留一个唤醒，不会在 UI 卡顿期间积压 20Hz 唤醒。
+        assert!(wake_rx.try_recv().is_ok());
+        assert!(wake_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn progress_mailbox_publishes_after_wake_consumed() {
+        let (wake_tx, mut wake_rx) = mpsc::channel(1);
+        let mailbox = ProgressMailbox {
+            latest: Mutex::new(None),
+            wake: wake_tx,
+        };
+        mailbox.publish(progress(10));
+        assert!(wake_rx.try_recv().is_ok());
+        assert_eq!(mailbox.take_latest().map(|p| p.position_ms), Some(10));
+
+        mailbox.publish(progress(20));
+        mailbox.publish(progress(30));
+        assert_eq!(wake_rx.try_recv().is_ok(), true);
+        assert_eq!(mailbox.take_latest().map(|p| p.position_ms), Some(30));
     }
 }

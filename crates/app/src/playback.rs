@@ -30,7 +30,7 @@ use reyalpcisum_core::service::music::{MusicService, ServiceError};
 
 use super::host::ActiveView;
 use super::process::protocol::service_ui::{HeartbeatFailureKind, ServiceCommand};
-use super::process::service::UiSupervisor;
+use super::process::service::{StateBridgeWake, UiSupervisor};
 use super::queue_store;
 use super::runtime as tokio_scope;
 use super::settings_store::autoplay_queue_on_start;
@@ -148,6 +148,8 @@ struct PlaybackRuntime {
     queue_dirty: bool,
     /// MV 覆盖层打开时拒绝任何会启动音乐播放的命令。
     mv_active: Arc<AtomicBool>,
+    /// 共享快照 / 进度 / 音量变化后唤醒 service 的状态桥任务。
+    state_bridge: StateBridgeWake,
 }
 
 /// 播放循环的唤醒源。命令、MPRIS、加载结果与 bus 事件都是即时唤醒；
@@ -175,6 +177,7 @@ pub(super) async fn run(
     osd_epoch: Arc<AtomicU64>,
     mv_active: Arc<AtomicBool>,
     ui: Arc<UiSupervisor>,
+    state_bridge: StateBridgeWake,
     cx: &mut AsyncApp,
 ) {
     // 续拉请求在后台任务里使用独立的 MusicService 克隆；cookie 变化由共享客户端同步。
@@ -188,6 +191,7 @@ pub(super) async fn run(
                 &volume,
                 &view,
                 &tray,
+                &state_bridge,
                 PlayerControllerEvent::Failed {
                     message: error.to_string(),
                     kind: PlaybackFailureKind::Player,
@@ -256,6 +260,7 @@ pub(super) async fn run(
         last_progress_save: Instant::now(),
         queue_dirty: false,
         mv_active,
+        state_bridge,
     };
     runtime
         .publish_snapshot(&controller, mpris.as_ref(), cx)
@@ -502,13 +507,18 @@ impl PlaybackRuntime {
 
     /// 把合集身份写入 service 的共享快照；revision 变化后由状态桥推给 UI。
     fn set_playing_collection(&self, collection: Option<CollectionIdentity>, cx: &mut AsyncApp) {
-        let _ = cx.update(|cx| {
+        let changed = cx.update(|cx| {
             self.shared.update(cx, |shared, cx| {
-                if shared.set_playing_collection(collection) {
+                let changed = shared.set_playing_collection(collection);
+                if changed {
                     cx.notify();
                 }
-            });
+                changed
+            })
         });
+        if changed {
+            self.state_bridge.notify();
+        }
     }
 
     /// 一轮排空：`SetVolume` 按 latest-wins 合并成一条，其余命令保持原顺序。
@@ -615,6 +625,7 @@ impl PlaybackRuntime {
             &self.volume,
             &self.view,
             &self.tray,
+            &self.state_bridge,
             PlayerControllerEvent::StateChanged {
                 state: PlaybackState::Idle,
             },
@@ -626,6 +637,7 @@ impl PlaybackRuntime {
             &self.volume,
             &self.view,
             &self.tray,
+            &self.state_bridge,
             PlayerControllerEvent::CurrentSongChanged {
                 song_id: controller.current_song(),
             },
@@ -637,6 +649,7 @@ impl PlaybackRuntime {
             &self.volume,
             &self.view,
             &self.tray,
+            &self.state_bridge,
             PlayerControllerEvent::VolumeChanged {
                 volume: controller.volume(),
             },
@@ -648,6 +661,7 @@ impl PlaybackRuntime {
             &self.volume,
             &self.view,
             &self.tray,
+            &self.state_bridge,
             PlayerControllerEvent::RepeatModeChanged {
                 mode: controller.queue().repeat(),
             },
@@ -659,6 +673,7 @@ impl PlaybackRuntime {
             &self.volume,
             &self.view,
             &self.tray,
+            &self.state_bridge,
             PlayerControllerEvent::ShuffleChanged {
                 enabled: controller.is_shuffled(),
             },
@@ -670,6 +685,7 @@ impl PlaybackRuntime {
             &self.volume,
             &self.view,
             &self.tray,
+            &self.state_bridge,
             PlayerControllerEvent::QueueChanged {
                 song_ids: Arc::new(controller.queue().play_order().to_vec()),
             },
@@ -682,6 +698,7 @@ impl PlaybackRuntime {
             &self.volume,
             &self.view,
             &self.tray,
+            &self.state_bridge,
             PlayerControllerEvent::PositionChanged {
                 position: controller.playback_position(),
             },
@@ -693,6 +710,7 @@ impl PlaybackRuntime {
             &self.volume,
             &self.view,
             &self.tray,
+            &self.state_bridge,
             PlayerControllerEvent::DurationChanged {
                 duration: controller.playback_duration(),
             },
@@ -718,6 +736,7 @@ impl PlaybackRuntime {
             &self.volume,
             &self.view,
             &self.tray,
+            &self.state_bridge,
             PlayerControllerEvent::RestoredProgressChanged { position },
             cx,
         );
@@ -752,6 +771,7 @@ impl PlaybackRuntime {
                     &self.volume,
                     &self.view,
                     &self.tray,
+                    &self.state_bridge,
                     PlayerControllerEvent::VolumeChanged { volume },
                     cx,
                 );
@@ -776,6 +796,7 @@ impl PlaybackRuntime {
                 &self.volume,
                 &self.view,
                 &self.tray,
+                &self.state_bridge,
                 event,
                 cx,
             );
@@ -964,6 +985,7 @@ impl PlaybackRuntime {
             &self.volume,
             &self.view,
             &self.tray,
+            &self.state_bridge,
             PlayerControllerEvent::Failed {
                 message: error.to_string(),
                 kind,
@@ -1205,6 +1227,7 @@ fn publish(
     volume: &Entity<VolumeState>,
     view: &ActiveView,
     tray: &Arc<Mutex<tray::AppTray>>,
+    state_bridge: &StateBridgeWake,
     event: PlayerControllerEvent,
     cx: &mut AsyncApp,
 ) {
@@ -1221,6 +1244,9 @@ fn publish(
                 state.ratio() != before
             })
         });
+        if accepted {
+            state_bridge.notify();
+        }
         if let Some(event) = event_desc {
             eprintln!("[player-trace] publish event={event} volume_only=true accepted={accepted}");
         }
@@ -1236,16 +1262,21 @@ fn publish(
     let is_progress = is_progress_event(&event);
 
     if is_progress {
-        let _ = cx.update(|cx| {
+        let progress_changed = cx.update(|cx| {
             progress.update(cx, |progress, cx| {
-                if progress.apply(&event) {
+                let changed = progress.apply(&event);
+                if changed {
                     cx.notify();
                 }
-            });
+                changed
+            })
         });
         if shared_changed {
             // 拖动预览被清掉时，只需让读取预览的进度视图刷新。
             let _ = cx.update(|cx| shared.update(cx, |_, cx| cx.notify()));
+        }
+        if shared_changed || progress_changed {
+            state_bridge.notify();
         }
         if let Some(event) = event_desc {
             eprintln!(
@@ -1257,6 +1288,7 @@ fn publish(
 
     if shared_changed {
         let _ = cx.update(|cx| shared.update(cx, |_, cx| cx.notify()));
+        state_bridge.notify();
     }
     sync_tray(tray, shared, &event, cx);
     let current = view.lock().ok().and_then(|guard| guard.clone());

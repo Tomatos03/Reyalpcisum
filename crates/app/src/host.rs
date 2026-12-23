@@ -27,7 +27,7 @@ use super::volume::VolumeState;
 use super::{runtime, tray, AppShell};
 use crate::instance::{self, ShowRequest};
 use crate::process::protocol::service_ui::{LyricsConfigIpc, UiCommand};
-use crate::process::service::UiSupervisor;
+use crate::process::service::{StateBridgeWake, UiSupervisor};
 use crate::process::ui::HostIpc;
 
 /// 所有任务共用的当前窗口引用；新窗口创建时替换，旧窗口失效后由 GPUI 拒绝更新。
@@ -60,6 +60,8 @@ pub struct AppHost {
     pub(crate) player_revision: Arc<AtomicU64>,
     /// OSD 开关或拖动预览变化时唤醒播放循环；`Notify` 自动合并连续唤醒。
     osd_wakeup: Arc<Notify>,
+    /// 共享快照 / 进度 / 音量 / OSD 写入后唤醒 service 状态桥任务。
+    pub(crate) state_bridge: StateBridgeWake,
     /// 每次 OSD 开关自增；播放循环据此判断需要完整重推时间轴。
     osd_epoch: Arc<AtomicU64>,
     /// 本进程内已自动强制重拉过歌词的歌曲 ID（仅用于失败态每首歌重试一次）。
@@ -131,6 +133,7 @@ impl AppHost {
             ipc: None,
             player_revision: Arc::new(AtomicU64::new(0)),
             osd_wakeup: Arc::clone(&osd_wakeup),
+            state_bridge: StateBridgeWake::new(),
             osd_epoch: Arc::clone(&osd_epoch),
             auto_reload_lyric_attempted: Arc::new(Mutex::new(HashSet::new())),
         };
@@ -147,6 +150,7 @@ impl AppHost {
             osd_epoch,
             Arc::clone(&host.mv_active),
             playback_ui,
+            host.state_bridge.clone(),
             cx,
         );
         spawn_tray(host.clone(), tray_rx, cx);
@@ -191,6 +195,7 @@ impl AppHost {
             ipc: Some(Arc::clone(&ipc)),
             player_revision: Arc::new(AtomicU64::new(initial.player.revision)),
             osd_wakeup: Arc::new(Notify::new()),
+            state_bridge: StateBridgeWake::new(),
             osd_epoch: Arc::new(AtomicU64::new(0)),
             auto_reload_lyric_attempted: Arc::new(Mutex::new(HashSet::new())),
         };
@@ -413,10 +418,15 @@ impl AppHost {
     }
 
     pub(crate) fn set_osd_enabled(&self, cx: &mut App, enabled: bool) {
-        self.shared.update(cx, |shared, cx| {
+        let changed = self.shared.update(cx, |shared, cx| {
+            let changed = shared.osd_enabled() != enabled;
             shared.set_osd_enabled(enabled);
             cx.notify();
+            changed
         });
+        if changed {
+            self.state_bridge.notify();
+        }
         // 单一真源在 `SharedState`：所有入口（托盘 / 播放条 / OSD 关闭）
         // 都经这里写入，并统一回写托盘勾选态。
         self.tray_set_osd_enabled(enabled);
@@ -605,12 +615,24 @@ fn spawn_playback(
     osd_epoch: Arc<AtomicU64>,
     mv_active: Arc<AtomicBool>,
     ui: Arc<UiSupervisor>,
+    state_bridge: StateBridgeWake,
     cx: &mut App,
 ) {
     let task = cx.spawn(async move |cx| {
         playback::run(
-            service, view, shared, progress, volume, tray, commands, osd_wakeup, osd_epoch,
-            mv_active, ui, cx,
+            service,
+            view,
+            shared,
+            progress,
+            volume,
+            tray,
+            commands,
+            osd_wakeup,
+            osd_epoch,
+            mv_active,
+            ui,
+            state_bridge,
+            cx,
         )
         .await;
     });
