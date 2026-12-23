@@ -5,6 +5,8 @@
 //! 转换。高频帧只保留 current + retiring 两张，且由独立的 `MvFrameView` 持有：
 //! 帧更新只重建一层 `img`，不会把标题、控制条与相关视频列表一起标脏。
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,14 +37,14 @@ use super::component::{mv_card, MvCardTone, MvCardWidth};
 use super::format::{format_count, format_date};
 use super::image_cache::BoundedImageCache;
 use super::metrics as m;
-use super::mv_client::{MvClient, MvEventReceiver};
+use super::mv_client::{frame_byte_len, MvClient, MvEventReceiver};
 use super::player::volume_icon;
 use super::runtime;
 use super::smooth_scroll::SmoothScroll;
 use super::state::format_duration;
 use super::volume::{VolumeDragSource, VolumeState};
 use crate::playback::PlaybackCommand;
-use crate::process::protocol::ui_mv::{MvHelperCommand, MvHelperEvent};
+use crate::process::protocol::ui_mv::{MvHelperCommand, MvHelperEvent, MAX_FRAME_BYTES};
 
 const PAGE_PADDING_X: f32 = 48.0;
 const VIDEO_MAX_WIDTH: f32 = 980.0;
@@ -171,6 +173,86 @@ enum MvCommand {
     },
 }
 
+/// 与 `MvFrameView` 的 current + retiring 两帧生命周期一致。
+const FRAME_BUFFER_POOL_CAP: usize = 2;
+
+/// 最多保留两帧字节缓冲；超出上限或单帧上限时直接丢弃，不阻塞、不增长。
+pub(super) struct FrameBufferPool {
+    buffers: Vec<Vec<u8>>,
+    max_buffers: usize,
+    max_frame_bytes: usize,
+}
+
+impl FrameBufferPool {
+    fn new() -> Self {
+        Self {
+            buffers: Vec::new(),
+            max_buffers: FRAME_BUFFER_POOL_CAP,
+            max_frame_bytes: MAX_FRAME_BYTES,
+        }
+    }
+
+    /// 取出容量足够的最小缓冲；都不足时复用最大的一块，池为空则返回空 `Vec`。
+    fn acquire(&mut self, capacity: usize) -> Vec<u8> {
+        let index = self
+            .buffers
+            .iter()
+            .enumerate()
+            .filter(|(_, buffer)| buffer.capacity() >= capacity)
+            .min_by_key(|(_, buffer)| buffer.capacity())
+            .map(|(index, _)| index)
+            .or_else(|| {
+                self.buffers
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, buffer)| buffer.capacity())
+                    .map(|(index, _)| index)
+            });
+        match index {
+            Some(index) => self.buffers.swap_remove(index),
+            None => Vec::new(),
+        }
+    }
+
+    /// 归还缓冲；超过池上限或单帧上限时丢弃。
+    fn recycle(&mut self, mut buffer: Vec<u8>) {
+        if buffer.capacity() == 0
+            || buffer.capacity() > self.max_frame_bytes
+            || self.buffers.len() >= self.max_buffers
+        {
+            return;
+        }
+        buffer.clear();
+        self.buffers.push(buffer);
+    }
+
+    /// 释放池内所有缓冲（关闭 MV 时归还常驻内存）。
+    fn clear(&mut self) {
+        self.buffers.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.buffers.len()
+    }
+}
+
+/// 释放帧纹理；只有确认 GPUI 不再持有该 `RenderImage` 时，才回收其字节缓冲。
+fn release_image(
+    frame_buffers: &Rc<RefCell<FrameBufferPool>>,
+    image: Arc<RenderImage>,
+    window: Option<&mut Window>,
+    cx: &mut gpui::App,
+) {
+    let probe = Arc::clone(&image);
+    cx.drop_image(image, window);
+    if let Ok(image) = Arc::try_unwrap(probe) {
+        if let Some(bytes) = image.into_bgra() {
+            frame_buffers.borrow_mut().recycle(bytes);
+        }
+    }
+}
+
 /// MV 帧层：唯一会在每个视频帧被 notify 的视图。
 ///
 /// 父页面（标题、控制条、元信息与相关视频）因此保持缓存，30/60fps 的帧
@@ -178,32 +260,52 @@ enum MvCommand {
 pub(super) struct MvFrameView {
     frame: Option<Arc<RenderImage>>,
     retiring_frame: Option<Arc<RenderImage>>,
+    frame_buffers: Rc<RefCell<FrameBufferPool>>,
 }
 
 impl MvFrameView {
-    fn new() -> Self {
+    fn new(frame_buffers: Rc<RefCell<FrameBufferPool>>) -> Self {
         Self {
             frame: None,
             retiring_frame: None,
+            frame_buffers,
         }
+    }
+
+    fn drop_frame(
+        &self,
+        image: Arc<RenderImage>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        release_image(&self.frame_buffers, image, window, &mut **cx);
     }
 
     /// 释放帧纹理。关闭覆盖层时窗口仍然存在，必须把窗口传进来；否则
     /// `App::drop_image(.., None)` 会跳过当前窗口，atlas tile 不会回收。
     fn clear(&mut self, mut window: Option<&mut Window>, cx: &mut Context<Self>) {
         if let Some(image) = self.retiring_frame.take() {
-            cx.drop_image(image, window.as_deref_mut());
+            self.drop_frame(image, window.as_deref_mut(), cx);
         }
         if let Some(image) = self.frame.take() {
-            cx.drop_image(image, window.as_deref_mut());
+            self.drop_frame(image, window.as_deref_mut(), cx);
         }
+        self.frame_buffers.borrow_mut().clear();
         cx.notify();
     }
 
-    fn set_frame(&mut self, image: Arc<RenderImage>, cx: &mut Context<Self>) {
-        if let Some(old) = self.retiring_frame.take() {
-            cx.drop_image(old, None);
+    fn recycle_retiring(&mut self, cx: &mut Context<Self>) {
+        if let Some(image) = self.retiring_frame.take() {
+            self.drop_frame(image, None, cx);
         }
+    }
+
+    fn discard_frame(&self, image: Arc<RenderImage>, cx: &mut Context<Self>) {
+        self.drop_frame(image, None, cx);
+    }
+
+    fn set_frame(&mut self, image: Arc<RenderImage>, cx: &mut Context<Self>) {
+        self.recycle_retiring(cx);
         self.retiring_frame = self.frame.take();
         self.frame = Some(image);
         cx.notify();
@@ -214,7 +316,7 @@ impl Render for MvFrameView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // 上一帧仍可能被缓存的场景引用；等这一帧重绘后再释放纹理。
         if let Some(image) = self.retiring_frame.take() {
-            cx.drop_image(image, Some(window));
+            self.drop_frame(image, Some(window), cx);
         }
 
         match self.frame.clone() {
@@ -274,7 +376,8 @@ impl MvPlayerView {
     ) -> Self {
         let (commands, command_rx) = mpsc::unbounded_channel();
         let command_tx = commands.clone();
-        let frame_view = cx.new(|_| MvFrameView::new());
+        let frame_buffers = Rc::new(RefCell::new(FrameBufferPool::new()));
+        let frame_view = cx.new(|_| MvFrameView::new(Rc::clone(&frame_buffers)));
         // 音量变化（滑条拖动、播放条回传、键盘调节）都需要刷新 MV 页滑条。
         let volume_subscription = cx.observe(&volume, |_, _, cx| cx.notify());
         let mut view = Self {
@@ -308,7 +411,16 @@ impl MvPlayerView {
         view._task = cx.spawn(async move |this, cx| {
             // 子进程 IO、tokio 定时器与超时都需要 runtime 上下文；GPUI 前台
             // 的 future 默认不在 tokio 上下文里 poll。
-            runtime::scope(run(this, cx, service, volume, command_rx, command_tx)).await;
+            runtime::scope(run(
+                this,
+                cx,
+                service,
+                volume,
+                command_rx,
+                command_tx,
+                frame_buffers,
+            ))
+            .await;
         });
         view
     }
@@ -478,6 +590,16 @@ impl MvPlayerView {
         // 只失效帧层；父页面与其它视频帧无关。
         self.frame_view
             .update(cx, |frame, cx| frame.set_frame(image, cx));
+    }
+
+    fn recycle_retiring_frame(&mut self, cx: &mut Context<Self>) {
+        self.frame_view
+            .update(cx, |frame, cx| frame.recycle_retiring(cx));
+    }
+
+    fn discard_frame(&mut self, image: Arc<RenderImage>, cx: &mut Context<Self>) {
+        self.frame_view
+            .update(cx, |frame, cx| frame.discard_frame(image, cx));
     }
 
     fn scrub_target(&self, fraction: f32) -> Duration {
@@ -1458,6 +1580,7 @@ async fn run(
     volume: Entity<VolumeState>,
     mut commands: UnboundedReceiver<MvCommand>,
     command_tx: UnboundedSender<MvCommand>,
+    frame_buffers: Rc<RefCell<FrameBufferPool>>,
 ) {
     let mut client: Option<MvClient> = None;
     let mut events: Option<MvEventReceiver> = None;
@@ -1885,27 +2008,59 @@ async fn run(
                         });
                     }
                     Ok(MvHelperEvent::Frame { request, slot, width, height, .. }) => {
+                        let current_request = request == active_request;
+                        if current_request {
+                            // 先归还 retiring 帧的字节缓冲，供本帧拷贝复用，稳态只保留两帧。
+                            let _ = this.update(cx, |view, cx| view.recycle_retiring_frame(cx));
+                        }
+                        let copied = match client.as_ref() {
+                            Some(client) => {
+                                let mut buffers = frame_buffers.borrow_mut();
+                                let mut buffer =
+                                    buffers.acquire(frame_byte_len(width, height).unwrap_or(0));
+                                match client.copy_frame_into(slot, width, height, &mut buffer) {
+                                    Some(len) => Some((buffer, len)),
+                                    None => {
+                                        buffers.recycle(buffer);
+                                        None
+                                    }
+                                }
+                            }
+                            None => None,
+                        };
                         // 槽位必须尽快归还，即使这一帧属于已经过期的请求。
-                        let bytes = client
-                            .as_ref()
-                            .and_then(|client| client.copy_frame(slot, width, height));
                         if let Some(client) = client.as_mut() {
                             let _ = client.send(&MvHelperCommand::Ack { slot }).await;
                         }
-                        if request != active_request {
+                        if !current_request {
+                            if let Some((buffer, _)) = copied {
+                                frame_buffers.borrow_mut().recycle(buffer);
+                            }
                             continue;
                         }
-                        let Some(bytes) = bytes else { continue };
-                        let Some(image) = frame_to_image(width, height, bytes) else {
+                        let Some((buffer, _)) = copied else { continue };
+                        let Some(image) = frame_to_image(width, height, buffer) else {
                             continue;
                         };
-                        let _ = this.update(cx, |view, cx| {
+                        let mut pending_image = Some(image);
+                        let updated = this.update(cx, |view, cx| {
+                            let Some(image) = pending_image.take() else {
+                                return;
+                            };
                             if view.request_generation == generation {
                                 view.set_frame(image, cx);
                             } else {
-                                cx.drop_image(image, None);
+                                view.discard_frame(image, cx);
                             }
                         });
+                        if updated.is_err() {
+                            // 视图已销毁时仍走 drop_image，随后回收字节缓冲。
+                            if let Some(image) = pending_image.take() {
+                                cx.update(|cx| {
+                                    release_image(&frame_buffers, image, None, cx);
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -2085,8 +2240,7 @@ fn report_failure(
 }
 
 fn frame_to_image(width: u32, height: u32, bytes: Vec<u8>) -> Option<Arc<RenderImage>> {
-    let buffer = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(width, height, bytes)?;
-    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+    RenderImage::from_bgra(width, height, bytes).map(Arc::new)
 }
 
 /// 发布时间展示：空串省略；毫秒时间戳按日期格式化；`YYYY-MM-DD` 前缀取前 10 位；
@@ -2138,9 +2292,81 @@ fn related_card_width(content_width: f32, gap: f32, columns: usize) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        mv_candidates, mv_publish_date, related_card_width, related_columns, MORE_MAX_CARD,
+        mv_candidates, mv_publish_date, related_card_width, related_columns, FrameBufferPool,
+        MORE_MAX_CARD,
     };
     use reyalpcisum_core::service::catalog::{MvDetail, MvResolution};
+
+    #[test]
+    fn frame_buffer_pool_reuses_recycled_buffer() {
+        let mut pool = FrameBufferPool::new();
+        let mut buffer = pool.acquire(1024);
+        assert_eq!(buffer.capacity(), 0);
+        buffer.reserve_exact(1024);
+        let pointer = buffer.as_ptr();
+        pool.recycle(buffer);
+        assert_eq!(pool.len(), 1);
+
+        let mut reused = pool.acquire(1024);
+        assert_eq!(reused.as_ptr(), pointer);
+        assert!(reused.capacity() >= 1024);
+        assert!(reused.is_empty());
+        assert_eq!(pool.len(), 0);
+
+        reused.push(1);
+        pool.recycle(reused);
+        assert_eq!(pool.len(), 1);
+    }
+
+    #[test]
+    fn frame_buffer_pool_falls_back_to_existing_or_empty_buffer() {
+        let mut pool = FrameBufferPool::new();
+        let empty = pool.acquire(1024);
+        assert_eq!(empty.capacity(), 0);
+
+        let mut small = Vec::with_capacity(64);
+        small.extend_from_slice(&[1u8; 64]);
+        pool.recycle(small);
+        // 没有足够大的缓冲时复用最大的一块，由调用方扩容；不额外保留第三块。
+        let reused = pool.acquire(1024);
+        assert!(reused.capacity() >= 64);
+        assert!(reused.is_empty());
+        assert_eq!(pool.len(), 0);
+    }
+
+    #[test]
+    fn frame_buffer_pool_does_not_grow_past_cap_or_oversized() {
+        let mut pool = FrameBufferPool::new();
+        for capacity in [64usize, 128, 256] {
+            pool.recycle(Vec::with_capacity(capacity));
+        }
+        assert_eq!(pool.len(), 2);
+
+        // 超过单帧上限的缓冲直接丢弃。
+        let oversized = Vec::with_capacity(pool.max_frame_bytes + 1);
+        pool.recycle(oversized);
+        assert_eq!(pool.len(), 2);
+        // 空容量缓冲不保留。
+        pool.clear();
+        pool.recycle(Vec::new());
+        assert_eq!(pool.len(), 0);
+    }
+
+    #[test]
+    fn frame_buffer_pool_prefers_smallest_sufficient_buffer() {
+        let mut pool = FrameBufferPool::new();
+        pool.recycle(Vec::with_capacity(64));
+        pool.recycle(Vec::with_capacity(4096));
+
+        let picked = pool.acquire(128);
+        assert!(picked.capacity() >= 4096);
+        assert_eq!(pool.len(), 1);
+
+        let remaining = pool.acquire(32);
+        assert!(remaining.capacity() >= 64);
+        assert!(remaining.capacity() < 4096);
+        assert_eq!(pool.len(), 0);
+    }
 
     fn detail(resolutions: &[&str]) -> MvDetail {
         MvDetail {

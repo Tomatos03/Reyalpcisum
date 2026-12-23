@@ -1,4 +1,4 @@
-use crate::{DevicePixels, Pixels, Result, SharedString, Size, size};
+use crate::{size, DevicePixels, Pixels, Result, SharedString, Size};
 use smallvec::SmallVec;
 
 use image::{Delay, Frame};
@@ -68,6 +68,34 @@ impl RenderImage {
         }
     }
 
+    /// Create a single-frame image from an existing BGRA byte buffer without copying.
+    ///
+    /// Returns `None` when `bytes.len()` is not exactly `width * height * 4`.
+    pub fn from_bgra(width: u32, height: u32, bytes: Vec<u8>) -> Option<Self> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        if bytes.len() != expected {
+            return None;
+        }
+        let buffer = image::RgbaImage::from_raw(width, height, bytes)?;
+        Some(Self::new(SmallVec::from_const([Frame::new(buffer)])))
+    }
+
+    /// Consume a single-frame image and return its BGRA frame bytes without copying.
+    ///
+    /// Returns `None` for empty or multi-frame images; their frames are dropped.
+    pub fn into_bgra(self) -> Option<Vec<u8>> {
+        if self.data.len() != 1 {
+            return None;
+        }
+        let frame = self.data.into_iter().next()?;
+        Some(frame.into_buffer().into_raw())
+    }
+
     /// Convert this image into a byte slice.
     pub fn as_bytes(&self, frame_index: usize) -> Option<&[u8]> {
         self.data
@@ -119,6 +147,29 @@ impl fmt::Debug for RenderImage {
 mod tests {
     use super::*;
     use smallvec::SmallVec;
+
+    #[test]
+    fn from_bgra_rejects_mismatched_buffer_length() {
+        assert!(RenderImage::from_bgra(2, 2, vec![0; 16]).is_some());
+        assert!(RenderImage::from_bgra(2, 2, vec![0; 15]).is_none());
+        assert!(RenderImage::from_bgra(0, 2, Vec::new()).is_none());
+        assert!(RenderImage::from_bgra(u32::MAX, u32::MAX, vec![0; 16]).is_none());
+    }
+
+    #[test]
+    fn into_bgra_roundtrips_single_frame_and_rejects_multi_frame() {
+        let bytes = (0..16).collect::<Vec<u8>>();
+        let image = RenderImage::from_bgra(2, 2, bytes.clone()).expect("valid image");
+        assert_eq!(image.size(0), size(DevicePixels(2), DevicePixels(2)));
+        assert_eq!(image.into_bgra().as_deref(), Some(bytes.as_slice()));
+
+        let multi = RenderImage::new(SmallVec::from_iter([
+            Frame::new(image::RgbaImage::new(1, 1)),
+            Frame::new(image::RgbaImage::new(1, 1)),
+        ]));
+        assert!(multi.into_bgra().is_none());
+        assert!(RenderImage::new(SmallVec::new()).into_bgra().is_none());
+    }
 
     #[test]
     fn empty_render_image_does_not_panic() {

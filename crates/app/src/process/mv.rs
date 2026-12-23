@@ -291,7 +291,7 @@ async fn event_loop(mut shm: MmapMut) {
                 else {
                     continue;
                 };
-                if len != frame.bytes.len() {
+                if len == 0 || len > MAX_FRAME_BYTES {
                     continue;
                 }
                 let Some(start) = slot.checked_mul(MAX_FRAME_BYTES) else {
@@ -303,7 +303,10 @@ async fn event_loop(mut shm: MmapMut) {
                 let Some(target) = shm.get_mut(start..end) else {
                     continue;
                 };
-                target.copy_from_slice(&frame.bytes);
+                // 把 appsink 样本的像素行直接写入共享内存槽位，只拷贝一次。
+                if frame.write_bgra(target) != Some(len) {
+                    continue;
+                }
                 slots[slot] = true;
 
                 let event = MvHelperEvent::Frame {

@@ -119,24 +119,16 @@ impl MvClient {
             .map_err(|error| format!("刷新 MV 命令失败: {error}"))
     }
 
-    /// 从共享内存槽位拷贝一帧。元数据越界时返回 `None`，不触碰映射。
-    pub(super) fn copy_frame(&self, slot: u32, width: u32, height: u32) -> Option<Vec<u8>> {
-        let slot = slot as usize;
-        if slot >= SLOT_COUNT || width == 0 || height == 0 {
-            return None;
-        }
-        if width > MV_MAX_WIDTH || height > MV_MAX_HEIGHT {
-            return None;
-        }
-        let len = (width as usize)
-            .checked_mul(height as usize)?
-            .checked_mul(4)?;
-        if len > MAX_FRAME_BYTES {
-            return None;
-        }
-        let start = slot.checked_mul(MAX_FRAME_BYTES)?;
-        let end = start.checked_add(len)?;
-        self.shm.get(start..end).map(|bytes| bytes.to_vec())
+    /// 把共享内存槽位里的一帧拷入可复用缓冲，返回写入的字节数。
+    /// 元数据越界时返回 `None`，不触碰映射，也不修改缓冲。
+    pub(super) fn copy_frame_into(
+        &self,
+        slot: u32,
+        width: u32,
+        height: u32,
+        dest: &mut Vec<u8>,
+    ) -> Option<usize> {
+        copy_frame_into_buffer(&self.shm, slot, width, height, dest)
     }
 
     /// 请求子进程退出；超时后强制 kill。共享内存文件同时清理。
@@ -192,6 +184,46 @@ fn validate_ready(version: u32, slot_count: u32, frame_bytes: u64) -> Result<(),
         ));
     }
     Ok(())
+}
+
+/// 校验帧尺寸并返回紧凑 BGRA 字节数。
+pub(super) fn frame_byte_len(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 || width > MV_MAX_WIDTH || height > MV_MAX_HEIGHT {
+        return None;
+    }
+    (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)
+}
+
+/// 校验槽位与帧尺寸，返回共享内存中的 `[start, end)` 范围。
+fn frame_range(slot: u32, width: u32, height: u32) -> Option<(usize, usize)> {
+    let slot = slot as usize;
+    if slot >= SLOT_COUNT {
+        return None;
+    }
+    let len = frame_byte_len(width, height)?;
+    if len > MAX_FRAME_BYTES {
+        return None;
+    }
+    let start = slot.checked_mul(MAX_FRAME_BYTES)?;
+    let end = start.checked_add(len)?;
+    Some((start, end))
+}
+
+fn copy_frame_into_buffer(
+    shm: &[u8],
+    slot: u32,
+    width: u32,
+    height: u32,
+    dest: &mut Vec<u8>,
+) -> Option<usize> {
+    let (start, end) = frame_range(slot, width, height)?;
+    let source = shm.get(start..end)?;
+    dest.clear();
+    dest.reserve_exact(source.len());
+    dest.extend_from_slice(source);
+    Some(source.len())
 }
 
 async fn read_events(stdout: ChildStdout, tx: UnboundedSender<Result<MvHelperEvent, String>>) {
@@ -296,5 +328,50 @@ mod tests {
             MAX_FRAME_BYTES as u64 + 4
         )
         .is_err());
+    }
+
+    #[test]
+    fn frame_range_validates_slots_and_dimensions() {
+        assert_eq!(
+            frame_range(0, MV_MAX_WIDTH, MV_MAX_HEIGHT),
+            Some((0, MAX_FRAME_BYTES))
+        );
+        assert_eq!(
+            frame_range(1, MV_MAX_WIDTH, MV_MAX_HEIGHT),
+            Some((MAX_FRAME_BYTES, SHARED_BYTES))
+        );
+        assert_eq!(frame_range(SLOT_COUNT as u32, 2, 2), None);
+        assert_eq!(frame_range(0, 0, 2), None);
+        assert_eq!(frame_range(0, 2, 0), None);
+        assert_eq!(frame_range(0, MV_MAX_WIDTH + 1, 1), None);
+        assert_eq!(frame_range(0, 1, MV_MAX_HEIGHT + 1), None);
+        assert_eq!(frame_range(0, 2, 2), Some((0, 16)));
+    }
+
+    #[test]
+    fn copy_frame_into_reuses_destination_buffer() {
+        let mut shm = vec![0u8; 64];
+        for (index, byte) in shm.iter_mut().enumerate() {
+            *byte = index as u8;
+        }
+        let mut dest = Vec::with_capacity(256);
+        dest.extend_from_slice(b"stale");
+        let ptr = dest.as_ptr();
+
+        assert_eq!(copy_frame_into_buffer(&shm, 0, 2, 2, &mut dest), Some(16));
+        assert_eq!(&dest[..], &shm[..16]);
+        assert_eq!(dest.as_ptr(), ptr);
+
+        shm[..16].fill(0xAB);
+        assert_eq!(copy_frame_into_buffer(&shm, 0, 2, 2, &mut dest), Some(16));
+        assert_eq!(&dest[..], &[0xAB; 16]);
+        assert_eq!(dest.as_ptr(), ptr);
+
+        let before = dest.clone();
+        assert_eq!(copy_frame_into_buffer(&shm, 2, 2, 2, &mut dest), None);
+        assert_eq!(copy_frame_into_buffer(&shm, 0, 0, 2, &mut dest), None);
+        assert_eq!(copy_frame_into_buffer(&shm, 1, 1, 1, &mut dest), None);
+        assert_eq!(copy_frame_into_buffer(&shm, 0, 8, 8, &mut dest), None);
+        assert_eq!(dest, before);
     }
 }

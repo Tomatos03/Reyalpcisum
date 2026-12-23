@@ -27,13 +27,36 @@ pub const MV_AUTO_MAX_HEIGHT: u32 = 720;
 /// Rust 侧帧队列容量；配合 appsink 的 `max-buffers=2` 限制整条链路延迟。
 pub const MV_FRAME_QUEUE_CAP: usize = 2;
 
-/// 一帧紧凑排列的 BGRA 像素。
+/// 一帧来自 appsink 的 BGRA 视频样本。
+///
+/// 样本本身持有 GStreamer buffer 引用，在写入共享内存槽位前不会被 GStreamer
+/// 复用；不再在 Rust 侧分配整帧 `Vec<u8>`。
 pub struct MvVideoFrame {
     pub width: u32,
     pub height: u32,
-    /// 紧凑排列的 BGRA 字节，长度 = width * height * 4。
-    pub bytes: Vec<u8>,
+    /// 视频帧时间戳。
     pub pts: Option<Duration>,
+    sample: gst::Sample,
+}
+
+impl MvVideoFrame {
+    /// 把本帧 BGRA 像素按行写入 `dest` 开头，返回写入的紧凑字节数。
+    ///
+    /// 校验尺寸、stride 与源/目标长度；校验失败时不写入并返回 `None`。
+    pub fn write_bgra(&self, dest: &mut [u8]) -> Option<usize> {
+        let caps = self.sample.caps()?;
+        let info = VideoInfo::from_caps(caps).ok()?;
+        let buffer = self.sample.buffer()?;
+        let frame = VideoFrameRef::from_buffer_ref_readable(buffer, &info).ok()?;
+        let width = frame.width();
+        let height = frame.height();
+        if width != self.width || height != self.height {
+            return None;
+        }
+        let stride = frame.plane_stride()[0].max(0) as usize;
+        let data = frame.plane_data(0).ok()?;
+        copy_frame_bytes(data, width, height, stride, dest)
+    }
 }
 
 pub enum MvVideoCommand {
@@ -319,7 +342,7 @@ fn spawn_app_sink_worker(
             let Some(sample) = app_sink.try_pull_sample(gst::ClockTime::from_mseconds(100)) else {
                 continue;
             };
-            let Some(frame) = frame_from_sample(&sample) else {
+            let Some(frame) = frame_from_sample(sample) else {
                 continue;
             };
             let size = (frame.width, frame.height);
@@ -343,17 +366,20 @@ fn spawn_app_sink_worker(
     })
 }
 
-fn frame_from_sample(sample: &gst::Sample) -> Option<MvVideoFrame> {
-    let caps = sample.caps()?;
-    let info = VideoInfo::from_caps(caps).ok()?;
-    let buffer = sample.buffer()?;
-    let frame = VideoFrameRef::from_buffer_ref_readable(buffer, &info).ok()?;
-
-    let width = frame.width();
-    let height = frame.height();
-    let stride = frame.plane_stride()[0].max(0) as usize;
-    let data = frame.plane_data(0).ok()?;
-    let bytes = copy_frame_bytes(data, width, height, stride)?;
+fn frame_from_sample(sample: gst::Sample) -> Option<MvVideoFrame> {
+    let (width, height) = {
+        let caps = sample.caps()?;
+        let info = VideoInfo::from_caps(caps).ok()?;
+        let buffer = sample.buffer()?;
+        let frame = VideoFrameRef::from_buffer_ref_readable(buffer, &info).ok()?;
+        let width = frame.width();
+        let height = frame.height();
+        let stride = frame.plane_stride()[0].max(0) as usize;
+        let data = frame.plane_data(0).ok()?;
+        // 入队前只校验布局，不拷贝像素；真正写入共享内存发生在 helper 事件循环。
+        frame_layout(data.len(), width, height, stride)?;
+        (width, height)
+    };
 
     let pts = sample
         .buffer()
@@ -363,21 +389,18 @@ fn frame_from_sample(sample: &gst::Sample) -> Option<MvVideoFrame> {
     Some(MvVideoFrame {
         width,
         height,
-        bytes,
         pts,
+        sample,
     })
 }
 
-/// 把 BGRA 平面拷成紧凑排列的字节。
-///
-/// videoconvert 输出的行通常已经紧凑（stride == row_bytes），此时整块一次
-/// memcpy；只有带行填充的源才逐行拷贝，避免每帧多出 height 次小拷贝。
-fn copy_frame_bytes(data: &[u8], width: u32, height: u32, stride: usize) -> Option<Vec<u8>> {
-    let width = width as usize;
-    let height = height as usize;
+/// 校验 BGRA 平面布局，返回 `(每行有效字节数, 紧凑帧字节数)`。
+fn frame_layout(data_len: usize, width: u32, height: u32, stride: usize) -> Option<(usize, usize)> {
     if width == 0 || height == 0 {
         return None;
     }
+    let width = width as usize;
+    let height = height as usize;
     let row_bytes = width.checked_mul(4)?;
     if stride < row_bytes {
         return None;
@@ -391,20 +414,36 @@ fn copy_frame_bytes(data: &[u8], width: u32, height: u32, stride: usize) -> Opti
             .checked_mul(height.checked_sub(1)?)?
             .checked_add(row_bytes)?
     };
-    if data.len() < needed {
+    if data_len < needed {
         return None;
     }
+    Some((row_bytes, len))
+}
 
-    let mut bytes = Vec::with_capacity(len);
+/// 把 BGRA 平面按行拷入 `dest` 开头，返回写入的紧凑字节数。
+///
+/// videoconvert 输出的行通常已经紧凑（stride == row_bytes），此时整块一次
+/// memcpy；只有带行填充的源才逐行拷贝，避免每帧多出 height 次小拷贝。
+fn copy_frame_bytes(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    dest: &mut [u8],
+) -> Option<usize> {
+    let (row_bytes, len) = frame_layout(data.len(), width, height, stride)?;
+    let dest = dest.get_mut(..len)?;
     if stride == row_bytes {
-        bytes.extend_from_slice(&data[..len]);
+        dest.copy_from_slice(&data[..len]);
     } else {
+        let height = height as usize;
         for row in 0..height {
             let start = row * stride;
-            bytes.extend_from_slice(&data[start..start + row_bytes]);
+            dest[row * row_bytes..(row + 1) * row_bytes]
+                .copy_from_slice(&data[start..start + row_bytes]);
         }
     }
-    Some(bytes)
+    Some(len)
 }
 
 fn spawn_bus_worker(
@@ -505,31 +544,51 @@ mod tests {
     use super::copy_frame_bytes;
 
     #[test]
-    fn copies_tightly_packed_frame_in_one_pass() {
+    fn copies_tightly_packed_frame_into_destination() {
         let data = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
-        assert_eq!(copy_frame_bytes(&data, 2, 2, 8).as_deref(), Some(&data[..]));
+        let mut dest = [0u8; 16];
+        assert_eq!(copy_frame_bytes(&data, 2, 2, 8, &mut dest), Some(16));
+        assert_eq!(&dest[..], &data[..]);
     }
 
     #[test]
-    fn strips_row_padding() {
+    fn strips_row_padding_when_writing_destination() {
         let data = [
             1u8, 2, 3, 4, //
             99, 99, 99, 99, //
             5, 6, 7, 8,
         ];
-        assert_eq!(
-            copy_frame_bytes(&data, 1, 2, 8).as_deref(),
-            Some(&[1u8, 2, 3, 4, 5, 6, 7, 8][..])
-        );
+        let mut dest = [0u8; 8];
+        assert_eq!(copy_frame_bytes(&data, 1, 2, 8, &mut dest), Some(8));
+        assert_eq!(&dest[..], &[1u8, 2, 3, 4, 5, 6, 7, 8][..]);
     }
 
     #[test]
-    fn rejects_short_buffers_and_empty_frames() {
+    fn writes_only_prefix_of_larger_destination() {
+        let data = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let mut dest = [0xAAu8; 12];
+        assert_eq!(copy_frame_bytes(&data, 1, 2, 4, &mut dest), Some(8));
+        assert_eq!(&dest[..8], &data[..]);
+        assert_eq!(&dest[8..], &[0xAA; 4]);
+    }
+
+    #[test]
+    fn rejects_short_buffers_destinations_and_empty_frames() {
         let short = [0u8; 15];
-        assert_eq!(copy_frame_bytes(&short, 2, 2, 8), None);
-        assert_eq!(copy_frame_bytes(&[], 0, 2, 8), None);
-        assert_eq!(copy_frame_bytes(&[0u8; 8], 2, 0, 8), None);
+        let mut dest = [0u8; 16];
+        assert_eq!(copy_frame_bytes(&short, 2, 2, 8, &mut dest), None);
+
+        let mut short_dest = [0u8; 15];
+        assert_eq!(copy_frame_bytes(&[0u8; 16], 2, 2, 8, &mut short_dest), None);
+
+        assert_eq!(copy_frame_bytes(&[], 0, 2, 8, &mut dest), None);
+        assert_eq!(copy_frame_bytes(&[0u8; 8], 2, 0, 8, &mut dest), None);
         // stride 小于一行所需字节。
-        assert_eq!(copy_frame_bytes(&[0u8; 8], 3, 1, 8), None);
+        assert_eq!(copy_frame_bytes(&[0u8; 8], 3, 1, 8, &mut dest), None);
+        // 尺寸乘法溢出。
+        assert_eq!(
+            copy_frame_bytes(&[0u8; 16], u32::MAX, 2, 8, &mut dest),
+            None
+        );
     }
 }
