@@ -1715,6 +1715,27 @@ artist.album_count:
 artist.mv_count:
   en: "%{count} MVs"
   zh-CN: "%{count} 部 MV"
+artist.search_songs_placeholder:
+  en: Search top songs
+  zh-CN: 搜索热门单曲
+artist.search_albums_placeholder:
+  en: Search albums
+  zh-CN: 搜索专辑
+artist.search_mvs_placeholder:
+  en: Search MVs
+  zh-CN: 搜索 MV
+artist.search_match:
+  en: "Matching %{matched} / %{total}"
+  zh-CN: "匹配 %{matched} / %{total}"
+artist.no_matching_songs:
+  en: No matching songs
+  zh-CN: 没有匹配的歌曲
+artist.no_matching_albums:
+  en: No matching albums
+  zh-CN: 没有匹配的专辑
+artist.no_matching_mvs:
+  en: No matching MVs
+  zh-CN: 没有匹配的 MV
 artist.alias:
   en: Alias
   zh-CN: 别名

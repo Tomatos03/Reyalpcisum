@@ -1448,6 +1448,150 @@ impl AlbumDetailState {
     }
 }
 
+/// 单个 tab 的过滤结果缓存；关键词、列表版本或长度变化时失效。
+struct ArtistFilterCache<T> {
+    keyword: String,
+    revision: u64,
+    len: usize,
+    items: Rc<Vec<T>>,
+}
+
+/// 艺人详情页三个 tab 独立的关键词与过滤结果缓存。
+pub(super) struct ArtistSearchState {
+    keywords: [String; 3],
+    songs: RefCell<Option<ArtistFilterCache<Song>>>,
+    albums: RefCell<Option<ArtistFilterCache<CatalogAlbum>>>,
+    mvs: RefCell<Option<ArtistFilterCache<ArtistMv>>>,
+}
+
+impl ArtistSearchState {
+    pub(super) fn new() -> Self {
+        Self {
+            keywords: std::array::from_fn(|_| String::new()),
+            songs: RefCell::new(None),
+            albums: RefCell::new(None),
+            mvs: RefCell::new(None),
+        }
+    }
+
+    fn keyword(&self, tab: ArtistTab) -> &str {
+        self.keywords[tab.index()].as_str()
+    }
+
+    fn set_keyword(&mut self, tab: ArtistTab, keyword: String) {
+        self.keywords[tab.index()] = keyword;
+    }
+
+    fn is_filtering(&self, tab: ArtistTab) -> bool {
+        !self.keywords[tab.index()].trim().is_empty()
+    }
+
+    fn clear(&mut self) {
+        for keyword in &mut self.keywords {
+            keyword.clear();
+        }
+        *self.songs.get_mut() = None;
+        *self.albums.get_mut() = None;
+        *self.mvs.get_mut() = None;
+    }
+
+    fn invalidate(&mut self, tab: ArtistTab) {
+        match tab {
+            ArtistTab::Songs => *self.songs.get_mut() = None,
+            ArtistTab::Albums => *self.albums.get_mut() = None,
+            ArtistTab::Mvs => *self.mvs.get_mut() = None,
+        }
+    }
+}
+
+/// 关键词非空时按 `(keyword, revision, len)` 复用缓存，避免每帧克隆整张列表。
+fn cached_filter<T, F>(
+    cache: &RefCell<Option<ArtistFilterCache<T>>>,
+    keyword: &str,
+    revision: u64,
+    len: usize,
+    filter: F,
+) -> Option<Rc<Vec<T>>>
+where
+    F: FnOnce(&str) -> Vec<T>,
+{
+    if keyword.trim().is_empty() {
+        return None;
+    }
+    let mut slot = cache.borrow_mut();
+    let fresh = slot.as_ref().is_some_and(|cached| {
+        cached.keyword == keyword && cached.revision == revision && cached.len == len
+    });
+    if !fresh {
+        *slot = Some(ArtistFilterCache {
+            keyword: keyword.to_string(),
+            revision,
+            len,
+            items: Rc::new(filter(keyword)),
+        });
+    }
+    slot.as_ref().map(|cached| Rc::clone(&cached.items))
+}
+
+/// 规范化关键词：去掉首尾空白并转小写；纯空白视为不过滤。
+fn normalized_filter_query(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_lowercase())
+    }
+}
+
+fn contains_ignoring_case(haystack: &str, needle_lower: &str) -> bool {
+    haystack.to_lowercase().contains(needle_lower)
+}
+
+/// 过滤艺人热门单曲：匹配标题、艺人或专辑名；空白关键词返回全部。
+pub(super) fn filter_artist_songs(songs: &[Song], query: &str) -> Vec<Song> {
+    let Some(query) = normalized_filter_query(query) else {
+        return songs.to_vec();
+    };
+    songs
+        .iter()
+        .filter(|song| {
+            contains_ignoring_case(song.title(), &query)
+                || contains_ignoring_case(song.artist(), &query)
+                || contains_ignoring_case(song.album(), &query)
+        })
+        .cloned()
+        .collect()
+}
+
+/// 过滤艺人专辑：匹配专辑名或艺人名；空白关键词返回全部。
+pub(super) fn filter_artist_albums(albums: &[CatalogAlbum], query: &str) -> Vec<CatalogAlbum> {
+    let Some(query) = normalized_filter_query(query) else {
+        return albums.to_vec();
+    };
+    albums
+        .iter()
+        .filter(|album| {
+            contains_ignoring_case(&album.name, &query)
+                || contains_ignoring_case(&album.artist, &query)
+        })
+        .cloned()
+        .collect()
+}
+
+/// 过滤艺人 MV：匹配 MV 名或艺人名；空白关键词返回全部。
+pub(super) fn filter_artist_mvs(mvs: &[ArtistMv], query: &str) -> Vec<ArtistMv> {
+    let Some(query) = normalized_filter_query(query) else {
+        return mvs.to_vec();
+    };
+    mvs.iter()
+        .filter(|mv| {
+            contains_ignoring_case(&mv.name, &query)
+                || contains_ignoring_case(&mv.artist_name, &query)
+        })
+        .cloned()
+        .collect()
+}
+
 /// 艺人详情页：资料、三个可切换区块与各自的游标。
 ///
 /// 每个区块独立保存加载状态，MV 失败不会影响单曲与专辑。
@@ -1471,6 +1615,7 @@ pub(super) struct ArtistDetailState {
     pub(super) mvs_more_loading: bool,
     pub(super) tab: ArtistTab,
     pub(super) revision: u64,
+    pub(super) search: ArtistSearchState,
 }
 
 impl ArtistDetailState {
@@ -1495,6 +1640,7 @@ impl ArtistDetailState {
             mvs_more_loading: false,
             tab: ArtistTab::Songs,
             revision: 0,
+            search: ArtistSearchState::new(),
         }
     }
 
@@ -1518,6 +1664,60 @@ impl ArtistDetailState {
         self.mv_has_more = false;
         self.mvs_more_loading = false;
         self.tab = ArtistTab::Songs;
+        self.search.clear();
+    }
+
+    pub(super) fn clear_search(&mut self) {
+        self.search.clear();
+    }
+
+    pub(super) fn search_keyword(&self, tab: ArtistTab) -> &str {
+        self.search.keyword(tab)
+    }
+
+    pub(super) fn set_search_keyword(&mut self, tab: ArtistTab, keyword: String) {
+        self.search.set_keyword(tab, keyword);
+    }
+
+    pub(super) fn is_search_filtering(&self, tab: ArtistTab) -> bool {
+        self.search.is_filtering(tab)
+    }
+
+    pub(super) fn invalidate_search_cache(&mut self, tab: ArtistTab) {
+        self.search.invalidate(tab);
+    }
+
+    pub(super) fn filtered_songs(&self) -> Option<Rc<Vec<Song>>> {
+        let keyword = self.search.keyword(ArtistTab::Songs);
+        cached_filter(
+            &self.search.songs,
+            keyword,
+            self.revision,
+            self.songs.len(),
+            |query| filter_artist_songs(&self.songs, query),
+        )
+    }
+
+    pub(super) fn filtered_albums(&self) -> Option<Rc<Vec<CatalogAlbum>>> {
+        let keyword = self.search.keyword(ArtistTab::Albums);
+        cached_filter(
+            &self.search.albums,
+            keyword,
+            self.revision,
+            self.albums.len(),
+            |query| filter_artist_albums(&self.albums, query),
+        )
+    }
+
+    pub(super) fn filtered_mvs(&self) -> Option<Rc<Vec<ArtistMv>>> {
+        let keyword = self.search.keyword(ArtistTab::Mvs);
+        cached_filter(
+            &self.search.mvs,
+            keyword,
+            self.revision,
+            self.mvs.len(),
+            |query| filter_artist_mvs(&self.mvs, query),
+        )
     }
 }
 
@@ -2831,6 +3031,132 @@ mod tests {
             assert_eq!(ArtistTab::from_index(tab.index()), tab);
         }
         assert_eq!(ArtistTab::default(), ArtistTab::Songs);
+    }
+
+    fn artist_filter_song(id: u64, title: &str, artist: &str, album: &str) -> Song {
+        Song::new(id, title, artist, Duration::ZERO).with_meta(album, None, None)
+    }
+
+    fn artist_filter_album(id: u64, name: &str, artist: &str) -> CatalogAlbum {
+        CatalogAlbum {
+            id,
+            name: name.to_string(),
+            artist: artist.to_string(),
+            artist_id: 0,
+            cover_url: String::new(),
+            track_count: 0,
+        }
+    }
+
+    fn artist_filter_mv(id: u64, name: &str, artist_name: &str) -> ArtistMv {
+        ArtistMv {
+            id,
+            name: name.to_string(),
+            artist_name: artist_name.to_string(),
+            cover_url: String::new(),
+            play_count: 0,
+            duration_ms: 0,
+        }
+    }
+
+    #[test]
+    fn artist_filter_blank_keyword_returns_everything() {
+        let songs = vec![
+            artist_filter_song(1, "晴天", "周杰伦", "叶惠美"),
+            artist_filter_song(2, "Mojito", "周杰伦", "最伟大的作品"),
+        ];
+        assert_eq!(filter_artist_songs(&songs, "").len(), 2);
+        assert_eq!(filter_artist_songs(&songs, "   \t\n ").len(), 2);
+
+        let albums = vec![artist_filter_album(10, "叶惠美", "周杰伦")];
+        assert_eq!(filter_artist_albums(&albums, "   ").len(), 1);
+
+        let mvs = vec![artist_filter_mv(20, "告白气球 MV", "周杰伦")];
+        assert_eq!(filter_artist_mvs(&mvs, "").len(), 1);
+    }
+
+    #[test]
+    fn artist_filter_is_case_insensitive_trims_and_handles_unicode() {
+        let songs = vec![
+            artist_filter_song(1, "Café del Mar", "Édith Piaf", "Été"),
+            artist_filter_song(2, "以父之名", "周杰伦", "叶惠美"),
+        ];
+        assert_eq!(filter_artist_songs(&songs, "  CAFÉ ")[0].id(), 1);
+        assert_eq!(filter_artist_songs(&songs, "édith")[0].id(), 1);
+        assert_eq!(filter_artist_songs(&songs, "父之")[0].id(), 2);
+    }
+
+    #[test]
+    fn artist_filter_songs_matches_title_artist_and_album() {
+        let songs = vec![
+            artist_filter_song(1, "晴天", "周杰伦", "叶惠美"),
+            artist_filter_song(2, "夜曲", "周杰伦", "十一月的萧邦"),
+            artist_filter_song(3, "Mojito", "周杰伦", "最伟大的作品"),
+        ];
+        let ids = |list: Vec<Song>| list.into_iter().map(|song| song.id()).collect::<Vec<_>>();
+        assert_eq!(ids(filter_artist_songs(&songs, "晴天")), vec![1]);
+        assert_eq!(ids(filter_artist_songs(&songs, "周杰伦")), vec![1, 2, 3]);
+        assert_eq!(ids(filter_artist_songs(&songs, "萧邦")), vec![2]);
+        assert!(filter_artist_songs(&songs, "不存在的关键词").is_empty());
+    }
+
+    #[test]
+    fn artist_filter_albums_matches_name_and_artist() {
+        let albums = vec![
+            artist_filter_album(10, "叶惠美", "周杰伦"),
+            artist_filter_album(11, "范特西", "周杰伦"),
+        ];
+        assert_eq!(
+            filter_artist_albums(&albums, "范特")
+                .into_iter()
+                .map(|album| album.id)
+                .collect::<Vec<_>>(),
+            vec![11]
+        );
+        assert_eq!(filter_artist_albums(&albums, " 周杰伦 ").len(), 2);
+        assert!(filter_artist_albums(&albums, "不存在").is_empty());
+    }
+
+    #[test]
+    fn artist_filter_mvs_matches_name_and_artist_name() {
+        let mvs = vec![
+            artist_filter_mv(20, "告白气球 MV", "周杰伦"),
+            artist_filter_mv(21, "Mojito", "周杰伦"),
+        ];
+        assert_eq!(
+            filter_artist_mvs(&mvs, "mojito")
+                .into_iter()
+                .map(|mv| mv.id)
+                .collect::<Vec<_>>(),
+            vec![21]
+        );
+        assert_eq!(filter_artist_mvs(&mvs, "告白").len(), 1);
+        assert_eq!(filter_artist_mvs(&mvs, "周杰伦").len(), 2);
+        assert!(filter_artist_mvs(&mvs, "zzz").is_empty());
+    }
+
+    #[test]
+    fn artist_search_keywords_are_per_tab_cached_and_cleared_on_reset() {
+        let mut artist = ArtistDetailState::new();
+        artist.songs.push(artist_filter_song(1, "晴天", "周杰伦", "叶惠美"));
+        artist.set_search_keyword(ArtistTab::Songs, "晴".to_string());
+        artist.set_search_keyword(ArtistTab::Albums, "叶".to_string());
+        assert_eq!(artist.search_keyword(ArtistTab::Songs), "晴");
+        assert_eq!(artist.search_keyword(ArtistTab::Albums), "叶");
+        assert!(artist.is_search_filtering(ArtistTab::Songs));
+        assert_eq!(artist.filtered_songs().unwrap().len(), 1);
+
+        // 新加载的数据自动套用当前关键词，缓存按长度失效。
+        artist.songs.push(artist_filter_song(2, "晴天娃娃", "周杰伦", "叶惠美"));
+        assert_eq!(artist.filtered_songs().unwrap().len(), 2);
+        artist.set_search_keyword(ArtistTab::Songs, "不存在".to_string());
+        assert!(artist.filtered_songs().unwrap().is_empty());
+
+        artist.reset();
+        assert_eq!(artist.search_keyword(ArtistTab::Songs), "");
+        assert_eq!(artist.search_keyword(ArtistTab::Albums), "");
+        assert!(!artist.is_search_filtering(ArtistTab::Songs));
+        assert!(artist.filtered_songs().is_none());
     }
 
     #[test]

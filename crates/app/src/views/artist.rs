@@ -8,18 +8,19 @@ use rust_i18n::t;
 
 use gpui::assets::IconName;
 use gpui::base::{h_flex, Disableable as _, StyledExt as _};
+use gpui::component::input::{Input, InputState};
 use gpui::component::tab::{Tab, TabBar};
 use gpui::component::{ActiveTheme, Icon};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, img, AnyElement, BoxShadow, Context, FontWeight, InteractiveElement as _, IntoElement,
-    ObjectFit, ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    Window,
+    div, img, AnyElement, BoxShadow, Context, Entity, Focusable as _, FontWeight,
+    InteractiveElement as _, IntoElement, MouseButton, ObjectFit, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
 };
 
 use reyalpcisum_core::library::model::Song;
 use reyalpcisum_core::service::catalog::{
-    ArtistAlbumRequest, ArtistMvRequest, ArtistRequest, ArtistSongRequest, CatalogAlbum,
+    ArtistAlbumRequest, ArtistMv, ArtistMvRequest, ArtistRequest, ArtistSongRequest, CatalogAlbum,
 };
 use reyalpcisum_core::service::music::ServiceError;
 
@@ -39,6 +40,8 @@ const ARTIST_COVER_SIZE_SMALL: f32 = 200.0;
 const HERO_DESCRIPTION_GAP: f32 = 8.0;
 const HERO_ACTIONS_GAP: f32 = 10.0;
 const BRIEF_MAX_LINES: usize = 3;
+/// 艺人页 tab 下方统一搜索框的最大宽度。
+const ARTIST_SEARCH_MAX_WIDTH: f32 = 360.0;
 
 fn retry_artist(this: &mut AppShell, cx: &mut Context<AppShell>) {
     this.load_artist(cx);
@@ -54,6 +57,24 @@ fn retry_artist_albums(this: &mut AppShell, cx: &mut Context<AppShell>) {
 
 fn retry_artist_mvs(this: &mut AppShell, cx: &mut Context<AppShell>) {
     this.load_artist_mvs(cx);
+}
+
+/// 艺人页三个区块共用的分页页脚：过滤/空态下仍保留加载更多或结束提示。
+fn artist_load_more_footer(
+    has_more: bool,
+    more_loading: bool,
+    id: &'static str,
+    load_more: fn(&mut AppShell, &mut Context<AppShell>),
+    cx: &mut Context<AppShell>,
+) -> AnyElement {
+    if has_more {
+        load_more_row(
+            load_more_button(id, more_loading)
+                .on_click(cx.listener(move |this, _, _, cx| load_more(this, cx))),
+        )
+    } else {
+        load_more_end_row(&t!("load_more.end"))
+    }
 }
 
 fn artist_initial(name: &str) -> String {
@@ -140,6 +161,8 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let small = layout.small;
+        // reset / 缓存恢复 / 账号重置没有 Window；在渲染前把规范关键词同步回输入框。
+        self.sync_artist_search_inputs(window, cx);
         let meta = &self.artist.meta;
         let name = if meta.name.is_empty() {
             self.router.current().artist_name().to_string()
@@ -362,6 +385,7 @@ impl AppShell {
                 this.select_artist_tab(ArtistTab::from_index(*index), cx);
             }));
 
+        let search = self.render_artist_search(self.artist.tab, window, cx);
         let content: AnyElement = match self.artist.tab {
             ArtistTab::Songs => self.render_artist_songs(layout, window, cx),
             ArtistTab::Albums => self.render_artist_albums(layout, window, cx),
@@ -372,9 +396,142 @@ impl AppShell {
             .v_flex()
             .w_full()
             .child(hero)
-            .child(div().w_full().mb(px(22.0)).child(tabs))
+            .child(div().w_full().mb(px(14.0)).child(tabs))
+            .child(div().w_full().mb(px(22.0)).child(search))
             .child(div().v_flex().w_full().mb(px(48.0)).child(content))
             .into_any_element()
+    }
+
+    fn artist_search_input(&self, tab: ArtistTab) -> &Entity<InputState> {
+        match tab {
+            ArtistTab::Songs => &self.artist_search_songs,
+            ArtistTab::Albums => &self.artist_search_albums,
+            ArtistTab::Mvs => &self.artist_search_mvs,
+        }
+    }
+
+    /// 用状态里的规范关键词校正输入框；只在两者不一致时写回，避免每帧触碰输入状态。
+    fn sync_artist_search_inputs(&self, window: &mut Window, cx: &mut Context<Self>) {
+        for tab in [ArtistTab::Songs, ArtistTab::Albums, ArtistTab::Mvs] {
+            let keyword = self.artist.search_keyword(tab);
+            let input = self.artist_search_input(tab);
+            let current = input.read(cx).value();
+            if current.as_str() != keyword {
+                let keyword = keyword.to_string();
+                input.update(cx, |state, cx| {
+                    state.set_value(keyword, window, cx);
+                });
+            }
+        }
+    }
+
+    fn render_artist_search(
+        &self,
+        tab: ArtistTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let input = self.artist_search_input(tab);
+        let has_value = !self.artist.search_keyword(tab).is_empty();
+        let focused = input.read(cx).focus_handle(cx).is_focused(window);
+        let icon_color = m::mix(
+            m::muted(),
+            m::blue(),
+            if has_value || focused { 1.0 } else { 0.0 },
+        );
+        let clear_button = div()
+            .id(("artist-search-clear", tab.index()))
+            .w(px(17.0))
+            .h(px(17.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(m::search_clear())
+            .hover(|style| style.bg(m::search_clear_hover()))
+            .active(|style| style.bg(m::search_clear_hover()))
+            // 固定占位，始终保留元素，只在无输入时隐去可见内容与交互。
+            .opacity(if has_value { 1.0 } else { 0.0 })
+            .when(!has_value, |el| el.occlude())
+            .child(
+                Icon::new(IconName::Close)
+                    .w(px(10.0))
+                    .h(px(10.0))
+                    .text_color(m::search_clear_foreground()),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.clear_artist_search(tab, window, cx);
+                }),
+            );
+        h_flex()
+            .w_full()
+            .max_w(px(ARTIST_SEARCH_MAX_WIDTH))
+            .h(px(34.0))
+            .items_center()
+            .gap(px(9.0))
+            .px(px(11.0))
+            .rounded(m::radius_md())
+            .border_1()
+            .border_color(m::mix(
+                m::alpha(0x00000000),
+                m::focus_ring(),
+                if focused { 1.0 } else { 0.0 },
+            ))
+            .bg(m::surface_raised())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.artist_search_input(tab)
+                        .update(cx, |state, cx| state.focus(window, cx));
+                }),
+            )
+            .child(
+                Icon::new(IconName::Search)
+                    .w(px(14.0))
+                    .h(px(14.0))
+                    .flex_shrink_0()
+                    .text_color(icon_color),
+            )
+            .child(
+                Input::new(input)
+                    .id(("artist-search-input", tab.index()))
+                    .aria_label(match tab {
+                        ArtistTab::Songs => t!("artist.search_songs_placeholder"),
+                        ArtistTab::Albums => t!("artist.search_albums_placeholder"),
+                        ArtistTab::Mvs => t!("artist.search_mvs_placeholder"),
+                    })
+                    .appearance(false)
+                    .bordered(false)
+                    .focus_bordered(false)
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .text_size(m::text_px(12.0))
+                    .text_color(cx.theme().foreground)
+                    .pl(px(0.0))
+                    .pr(px(0.0)),
+            )
+            .child(clear_button)
+            .into_any_element()
+    }
+
+    fn clear_artist_search(
+        &mut self,
+        tab: ArtistTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.artist.set_search_keyword(tab, String::new());
+        self.artist_search_input(tab).update(cx, |state, cx| {
+            state.set_value("", window, cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
     }
 
     fn render_artist_songs(
@@ -384,10 +541,6 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let small = layout.small;
-        let (current, playing) = {
-            let player = self.shared.read(cx).player();
-            (player.song_id(), player.state().is_playing())
-        };
         let loaded = self.artist.songs.len();
         if loaded == 0 {
             return content_list_state(
@@ -408,6 +561,52 @@ impl AppShell {
             );
         }
 
+        let filtering = self.artist.is_search_filtering(ArtistTab::Songs);
+        let filtered = self.artist.filtered_songs();
+        let songs: &[Song] = match filtered.as_deref() {
+            Some(list) => list.as_slice(),
+            None => &self.artist.songs,
+        };
+        let matched = songs.len();
+        let note = if filtering {
+            Some(t!("artist.search_match", matched = matched, total = loaded).to_string())
+        } else {
+            (self.artist.meta.music_count > 0).then(|| {
+                t!(
+                    "artist.music_count",
+                    count = format_count(self.artist.meta.music_count)
+                )
+                .to_string()
+            })
+        };
+        let note_row = content_section_note(cx, note);
+        let footer = artist_load_more_footer(
+            self.artist.song_has_more,
+            self.artist.songs_more_loading,
+            "artist-songs-more",
+            AppShell::load_more_artist_songs,
+            cx,
+        );
+        if songs.is_empty() {
+            return div()
+                .v_flex()
+                .w_full()
+                .when_some(note_row, |el, note| el.child(note))
+                .child(content_empty_state(
+                    cx,
+                    "♪",
+                    &t!("artist.no_matching_songs"),
+                    "",
+                    None,
+                ))
+                .child(footer)
+                .into_any_element();
+        }
+
+        let (current, playing) = {
+            let player = self.shared.read(cx).player();
+            (player.song_id(), player.state().is_playing())
+        };
         let tracks = div()
             .v_flex()
             .w_full()
@@ -422,37 +621,21 @@ impl AppShell {
                     id_prefix: "artist-song",
                     scroll: self.scroll.artist_song_scroll.clone(),
                     small: layout.compact_song_rows(),
-                    rows: loaded,
-                    songs: &self.artist.songs,
+                    rows: matched,
+                    songs,
                     show_artist: false,
                     play: AppShell::play_artist_song,
                     current,
                     playing,
                 },
-            ))
-            .when(self.artist.song_has_more, |el| {
-                el.child(load_more_row(
-                    load_more_button("artist-songs-more", self.artist.songs_more_loading)
-                        .on_click(cx.listener(|this, _, _, cx| this.load_more_artist_songs(cx))),
-                ))
-            })
-            .when(!self.artist.song_has_more, |el| {
-                el.child(load_more_end_row(&t!("load_more.end")))
-            });
+            ));
 
-        let note = (self.artist.meta.music_count > 0).then(|| {
-            t!(
-                "artist.music_count",
-                count = format_count(self.artist.meta.music_count)
-            )
-            .to_string()
-        });
-        let note_row = content_section_note(cx, note);
         div()
             .v_flex()
             .w_full()
             .when_some(note_row, |el, note| el.child(note))
             .child(tracks)
+            .child(footer)
             .into_any_element()
     }
 
@@ -463,19 +646,19 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let loaded = self.artist.albums.len();
-        let note_row = content_section_note(
-            cx,
-            (self.artist.meta.album_count > 0).then(|| {
-                t!(
-                    "artist.album_count",
-                    count = format_count(self.artist.meta.album_count)
-                )
-                .to_string()
-            }),
-        );
         let album_grid = layout.cover_grid(m::DETAIL_MAX_WIDTH);
 
         if loaded == 0 {
+            let note_row = content_section_note(
+                cx,
+                (self.artist.meta.album_count > 0).then(|| {
+                    t!(
+                        "artist.album_count",
+                        count = format_count(self.artist.meta.album_count)
+                    )
+                    .to_string()
+                }),
+            );
             return div()
                 .v_flex()
                 .w_full()
@@ -504,7 +687,48 @@ impl AppShell {
                 .into_any_element();
         }
 
-        let albums: &[CatalogAlbum] = &self.artist.albums;
+        let filtering = self.artist.is_search_filtering(ArtistTab::Albums);
+        let filtered = self.artist.filtered_albums();
+        let albums: &[CatalogAlbum] = match filtered.as_deref() {
+            Some(list) => list.as_slice(),
+            None => &self.artist.albums,
+        };
+        let matched = albums.len();
+        let note = if filtering {
+            Some(t!("artist.search_match", matched = matched, total = loaded).to_string())
+        } else {
+            (self.artist.meta.album_count > 0).then(|| {
+                t!(
+                    "artist.album_count",
+                    count = format_count(self.artist.meta.album_count)
+                )
+                .to_string()
+            })
+        };
+        let note_row = content_section_note(cx, note);
+        let footer = artist_load_more_footer(
+            self.artist.album_has_more,
+            self.artist.albums_more_loading,
+            "artist-albums-more",
+            AppShell::load_more_artist_albums,
+            cx,
+        );
+        if albums.is_empty() {
+            return div()
+                .v_flex()
+                .w_full()
+                .when_some(note_row, |el, note| el.child(note))
+                .child(content_empty_state(
+                    cx,
+                    "◉",
+                    &t!("artist.no_matching_albums"),
+                    "",
+                    None,
+                ))
+                .child(footer)
+                .into_any_element();
+        }
+
         let grid = virtual_album_grid_from(
             self,
             cx,
@@ -525,15 +749,7 @@ impl AppShell {
             .w_full()
             .when_some(note_row, |el, note| el.child(note))
             .child(grid)
-            .when(self.artist.album_has_more, |el| {
-                el.child(load_more_row(
-                    load_more_button("artist-albums-more", self.artist.albums_more_loading)
-                        .on_click(cx.listener(|this, _, _, cx| this.load_more_artist_albums(cx))),
-                ))
-            })
-            .when(!self.artist.album_has_more, |el| {
-                el.child(load_more_end_row(&t!("load_more.end")))
-            })
+            .child(footer)
             .into_any_element()
     }
 
@@ -544,19 +760,19 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let loaded = self.artist.mvs.len();
-        let note_row = content_section_note(
-            cx,
-            (self.artist.meta.mv_count > 0).then(|| {
-                t!(
-                    "artist.mv_count",
-                    count = format_count(self.artist.meta.mv_count)
-                )
-                .to_string()
-            }),
-        );
         let mv_grid = layout.mv_grid(m::DETAIL_MAX_WIDTH);
 
         if loaded == 0 {
+            let note_row = content_section_note(
+                cx,
+                (self.artist.meta.mv_count > 0).then(|| {
+                    t!(
+                        "artist.mv_count",
+                        count = format_count(self.artist.meta.mv_count)
+                    )
+                    .to_string()
+                }),
+            );
             return div()
                 .v_flex()
                 .w_full()
@@ -585,6 +801,48 @@ impl AppShell {
                 .into_any_element();
         }
 
+        let filtering = self.artist.is_search_filtering(ArtistTab::Mvs);
+        let filtered = self.artist.filtered_mvs();
+        let mvs: &[ArtistMv] = match filtered.as_deref() {
+            Some(list) => list.as_slice(),
+            None => &self.artist.mvs,
+        };
+        let matched = mvs.len();
+        let note = if filtering {
+            Some(t!("artist.search_match", matched = matched, total = loaded).to_string())
+        } else {
+            (self.artist.meta.mv_count > 0).then(|| {
+                t!(
+                    "artist.mv_count",
+                    count = format_count(self.artist.meta.mv_count)
+                )
+                .to_string()
+            })
+        };
+        let note_row = content_section_note(cx, note);
+        let footer = artist_load_more_footer(
+            self.artist.mv_has_more,
+            self.artist.mvs_more_loading,
+            "artist-mvs-more",
+            AppShell::load_more_artist_mvs,
+            cx,
+        );
+        if mvs.is_empty() {
+            return div()
+                .v_flex()
+                .w_full()
+                .when_some(note_row, |el, note| el.child(note))
+                .child(content_empty_state(
+                    cx,
+                    "▷",
+                    &t!("artist.no_matching_mvs"),
+                    "",
+                    None,
+                ))
+                .child(footer)
+                .into_any_element();
+        }
+
         // 用显式列数的 Grid + 流体卡片：列数由响应式计算，卡片宽度由实际容器均分，
         // 避免 flex-wrap 因亚像素误差提前换行，也能在侧栏过渡期间跟随内容区伸展。
         let grid = div()
@@ -592,7 +850,7 @@ impl AppShell {
             .grid()
             .grid_cols(mv_grid.columns.max(1) as u16)
             .gap(px(m::GRID_GAP))
-            .children(self.artist.mvs.iter().map(|mv| {
+            .children(mvs.iter().map(|mv| {
                 let id = mv.id;
                 mv_card(&self.images, mv, MvCardWidth::Fill, MvCardTone::Page).on_click(
                     cx.listener(move |this, _, window, cx| {
@@ -608,15 +866,7 @@ impl AppShell {
             .w_full()
             .when_some(note_row, |el, note| el.child(note))
             .child(grid)
-            .when(self.artist.mv_has_more, |el| {
-                el.child(load_more_row(
-                    load_more_button("artist-mvs-more", self.artist.mvs_more_loading)
-                        .on_click(cx.listener(|this, _, _, cx| this.load_more_artist_mvs(cx))),
-                ))
-            })
-            .when(!self.artist.mv_has_more, |el| {
-                el.child(load_more_end_row(&t!("load_more.end")))
-            })
+            .child(footer)
             .into_any_element()
     }
 }
@@ -792,6 +1042,7 @@ impl AppShell {
                             this.artist.song_has_more = page.has_more;
                         }
                         this.artist.songs = merged;
+                        this.artist.invalidate_search_cache(ArtistTab::Songs);
                         this.artist.songs_more_loading = false;
                         this.artist.songs_state = HomeLoadState::Ready;
                     }
@@ -857,6 +1108,7 @@ impl AppShell {
                             this.artist.album_has_more = full_page;
                         }
                         this.artist.albums = merged;
+                        this.artist.invalidate_search_cache(ArtistTab::Albums);
                         this.artist.albums_more_loading = false;
                         this.artist.albums_state = HomeLoadState::Ready;
                     }
@@ -921,6 +1173,7 @@ impl AppShell {
                             this.artist.mv_has_more = page.has_more;
                         }
                         this.artist.mvs = merged;
+                        this.artist.invalidate_search_cache(ArtistTab::Mvs);
                         this.artist.mvs_more_loading = false;
                         this.artist.mvs_state = HomeLoadState::Ready;
                     }
@@ -949,6 +1202,7 @@ impl AppShell {
                 self.artist.song_offset = 0;
                 self.artist.song_has_more = false;
                 self.artist.songs_more_loading = false;
+                self.artist.invalidate_search_cache(ArtistTab::Songs);
             }
             ArtistTab::Albums => {
                 self.tasks.artist_albums_task = gpui::Task::ready(());
@@ -957,6 +1211,7 @@ impl AppShell {
                 self.artist.album_offset = 0;
                 self.artist.album_has_more = false;
                 self.artist.albums_more_loading = false;
+                self.artist.invalidate_search_cache(ArtistTab::Albums);
             }
             ArtistTab::Mvs => {
                 self.tasks.artist_mvs_task = gpui::Task::ready(());
@@ -965,6 +1220,7 @@ impl AppShell {
                 self.artist.mv_offset = 0;
                 self.artist.mv_has_more = false;
                 self.artist.mvs_more_loading = false;
+                self.artist.invalidate_search_cache(ArtistTab::Mvs);
             }
         }
     }
@@ -1017,6 +1273,7 @@ impl AppShell {
             self.artist.song_offset = 0;
             self.artist.song_has_more = false;
             self.artist.songs_state = HomeLoadState::Loading;
+            self.artist.invalidate_search_cache(ArtistTab::Songs);
         } else {
             self.artist.songs_more_loading = true;
         }
@@ -1079,6 +1336,7 @@ impl AppShell {
             self.artist.album_offset = 0;
             self.artist.album_has_more = false;
             self.artist.albums_state = HomeLoadState::Loading;
+            self.artist.invalidate_search_cache(ArtistTab::Albums);
         } else {
             self.artist.albums_more_loading = true;
         }
@@ -1145,6 +1403,7 @@ impl AppShell {
             self.artist.mv_offset = 0;
             self.artist.mv_has_more = false;
             self.artist.mvs_state = HomeLoadState::Loading;
+            self.artist.invalidate_search_cache(ArtistTab::Mvs);
         } else {
             self.artist.mvs_more_loading = true;
         }

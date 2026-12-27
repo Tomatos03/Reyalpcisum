@@ -70,9 +70,10 @@ use close_action::CloseAction;
 use host::AppHost;
 use settings_store::{theme_index, DesktopLyricsStartup, StoredSettings};
 use state::{
-    AlbumDetailState, ArtistDetailState, ArtistRef, ArtistTab, AuthSession, AuthState,
-    CatalogState, CollectionIdentity, CollectionKind, CollectionRef, DiscoverState, FollowTarget,
-    HeartbeatSession, HeartbeatState, HomeLoadState, HomeState, LazySection, LibraryState,
+    AlbumDetailState, ArtistDetailState, ArtistRef, ArtistSearchState, ArtistTab, AuthSession,
+    AuthState, CatalogState, CollectionIdentity, CollectionKind, CollectionRef, DiscoverState,
+    FollowTarget, HeartbeatSession, HeartbeatState, HomeLoadState, HomeState, LazySection,
+    LibraryState,
     LikedState, LoginInputs, LoginTab, NavPage, PlaylistDetailState, ProgressState, QrStatus,
     ScrollHandles, SearchFilter, SearchState, SearchStatus, SettingsPageControls, SettingsUiState,
     SharedState, SquareState, Tasks, ThemeChoice, ToastState, UpdateNotice, UserDetailState,
@@ -449,6 +450,10 @@ fn overlay_surface(surface: gpui::Div) -> AnyElement {
 
 pub struct AppShell {
     pub(crate) query: Entity<InputState>,
+    /// 艺人详情页三个 tab 各自独立的搜索框。
+    pub(crate) artist_search_songs: Entity<InputState>,
+    pub(crate) artist_search_albums: Entity<InputState>,
+    pub(crate) artist_search_mvs: Entity<InputState>,
     pub(crate) new_playlist_input: Entity<InputState>,
     /// 侧边栏歌单与当前账号红心歌单 ID。
     pub(crate) catalog: CatalogState,
@@ -695,6 +700,28 @@ pub(super) enum SongListSource {
     Liked,
 }
 
+/// 艺人页搜索框变更写回对应 tab 的规范关键词；清空由 render 同步回输入框。
+fn artist_search_subscription(
+    input: &Entity<InputState>,
+    tab: ArtistTab,
+    window: &mut Window,
+    cx: &mut Context<AppShell>,
+) -> Subscription {
+    cx.subscribe_in(
+        input,
+        window,
+        move |this, state, event: &InputEvent, _, cx| match event {
+            InputEvent::Change => {
+                let value = state.read(cx).value().to_string();
+                this.artist.set_search_keyword(tab, value);
+                cx.notify();
+            }
+            InputEvent::Focus | InputEvent::Blur => cx.notify(),
+            _ => {}
+        },
+    )
+}
+
 impl AppShell {
     /// 托盘/第二实例激活时由 `process::ui` 聚焦主窗口。
     pub(crate) fn focus_handle(&self) -> &gpui::FocusHandle {
@@ -802,6 +829,28 @@ impl AppShell {
                 InputEvent::Change | InputEvent::Focus | InputEvent::Blur => cx.notify(),
             });
 
+        let artist_search_songs = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t!("artist.search_songs_placeholder"))
+                .clean_on_escape()
+        });
+        let artist_search_albums = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t!("artist.search_albums_placeholder"))
+                .clean_on_escape()
+        });
+        let artist_search_mvs = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t!("artist.search_mvs_placeholder"))
+                .clean_on_escape()
+        });
+        let artist_songs_subscription =
+            artist_search_subscription(&artist_search_songs, ArtistTab::Songs, window, cx);
+        let artist_albums_subscription =
+            artist_search_subscription(&artist_search_albums, ArtistTab::Albums, window, cx);
+        let artist_mvs_subscription =
+            artist_search_subscription(&artist_search_mvs, ArtistTab::Mvs, window, cx);
+
         let new_playlist_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(t!("playlist.name_placeholder"))
@@ -894,6 +943,9 @@ impl AppShell {
 
         let mut view = Self {
             query,
+            artist_search_songs,
+            artist_search_albums,
+            artist_search_mvs,
             new_playlist_input,
             catalog: CatalogState {
                 playlists: Vec::new(),
@@ -1136,6 +1188,9 @@ impl AppShell {
             auto_reload_lyric_attempted: HashSet::new(),
             _subscriptions: vec![
                 subscription,
+                artist_songs_subscription,
+                artist_albums_subscription,
+                artist_mvs_subscription,
                 create_playlist_subscription,
                 activation_subscription,
                 bounds_subscription,
@@ -3017,9 +3072,10 @@ impl AppShell {
         self.add_to_playlist_submit_task = Task::ready(());
         self.add_to_playlist_token = self.add_to_playlist_token.wrapping_add(1);
         self.description_dialog = DescriptionDialog::Closed;
-        // 艺人公开资料可以保留，但关注状态必须回到未关注，并让旧请求失效。
+        // 艺人公开资料可以保留，但关注状态与搜索关键词必须清空，并让旧请求失效。
         self.artist.revision = self.artist.revision.wrapping_add(1);
         self.artist.meta.followed = false;
+        self.artist.clear_search();
         // 用户公开资料同样保留；自己/他人在列表里的已关注状态必须失效。
         self.user.revision = self.user.revision.wrapping_add(1);
         self.user.meta.followed = false;
@@ -3399,6 +3455,7 @@ impl AppShell {
                     mvs_more_loading: false,
                     tab: data.tab,
                     revision,
+                    search: ArtistSearchState::new(),
                 };
                 self.request_detail_scroll_restore(data.scroll_y, cx);
             }
@@ -5611,6 +5668,15 @@ impl AppShell {
 
     /// 语言切换后输入框占位符不会随 render 重算，必须显式同步。
     fn sync_locale_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.artist_search_songs.update(cx, |state, cx| {
+            state.set_placeholder(t!("artist.search_songs_placeholder"), window, cx);
+        });
+        self.artist_search_albums.update(cx, |state, cx| {
+            state.set_placeholder(t!("artist.search_albums_placeholder"), window, cx);
+        });
+        self.artist_search_mvs.update(cx, |state, cx| {
+            state.set_placeholder(t!("artist.search_mvs_placeholder"), window, cx);
+        });
         self.new_playlist_input.update(cx, |state, cx| {
             state.set_placeholder(t!("playlist.name_placeholder"), window, cx);
         });
