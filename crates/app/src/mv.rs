@@ -653,7 +653,7 @@ impl Render for MvPlayerView {
             smooth.register_area("mv-page", scroll_handle, self_id, self_id);
         });
 
-        let viewport = window.viewport_size();
+        let viewport = m::window_content_size(window);
         if self.video_fullscreen {
             let stage =
                 self.render_stage(viewport.width.as_f32(), true, viewport.width.as_f32(), cx);

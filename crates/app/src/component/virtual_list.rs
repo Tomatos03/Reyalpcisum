@@ -82,7 +82,7 @@ pub(crate) fn virtual_rows(
 /// 网格行高固定时按行虚拟化：数据超过一屏也只构建可见行。
 pub(crate) fn virtual_grid_height(window: &Window, rows: usize, row_height: Pixels) -> Pixels {
     // 260 是标题/筛选区域占用的固定高度，与行高一样都是逻辑像素。
-    let available = window.viewport_size().height.as_f32() - 260.0;
+    let available = crate::metrics::window_content_size(window).height.as_f32() - 260.0;
     let max_rows = (available / row_height.as_f32()).floor().clamp(2.0, 6.0) as usize;
     gpui::px(row_height.as_f32() * rows.min(max_rows).max(1) as f32)
 }
@@ -338,7 +338,7 @@ pub(crate) fn windowed_rows(
     let viewport_height = if has_viewport {
         viewport.size.height.as_f32()
     } else {
-        window.viewport_size().height.as_f32() - 160.0
+        crate::metrics::window_content_size(window).height.as_f32() - 160.0
     };
 
     // 锚点 bounds 来自上一帧；补上这一帧页面滚动的位移得到当前列表顶部。

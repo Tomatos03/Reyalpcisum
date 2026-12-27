@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 
-use gpui::{px, rgb, rgba, Hsla, Pixels, Rgba, Window};
+use gpui::{px, rgb, rgba, Decorations, Hsla, Pixels, Rgba, Size, Window};
 
 thread_local! {
     /// 当前是否使用暗色主题；由 `AppShell` 按「跟随系统」等设置切换。
@@ -28,9 +28,46 @@ pub struct Layout {
     pub compact_list: bool,
 }
 
+/// 真实内容区尺寸：从窗口整体视口尺寸扣除客户端装饰在内容外追加的透明阴影内边距。
+///
+/// 规则与 gpui-component `WindowBorder` 的内容 padding 保持一致：
+/// - 仅 `Decorations::Client` 时扣减；`Server` 等非客户端装饰直接返回原视口；
+/// - `client_inset()` 为 `None` 时不扣减；
+/// - `tiling` 中已贴边的方向不绘制阴影内边距，对应方向不扣减；
+/// - 扣减结果逐轴 clamp 到不小于 0。
+pub fn content_size(
+    viewport: Size<Pixels>,
+    inset: Option<Pixels>,
+    decorations: Decorations,
+) -> Size<Pixels> {
+    let Decorations::Client { tiling } = decorations else {
+        return viewport;
+    };
+    let Some(inset) = inset else {
+        return viewport;
+    };
+    let horizontal =
+        (if tiling.left { px(0.0) } else { inset }) + (if tiling.right { px(0.0) } else { inset });
+    let vertical =
+        (if tiling.top { px(0.0) } else { inset }) + (if tiling.bottom { px(0.0) } else { inset });
+    Size {
+        width: (viewport.width - horizontal).max(px(0.0)),
+        height: (viewport.height - vertical).max(px(0.0)),
+    }
+}
+
+/// 当前窗口的真实内容区尺寸（不含客户端装饰阴影内边距）。
+pub fn window_content_size(window: &Window) -> Size<Pixels> {
+    content_size(
+        window.viewport_size(),
+        window.client_inset(),
+        window.window_decorations(),
+    )
+}
+
 impl Layout {
     pub fn from_window(window: &Window) -> Self {
-        let viewport = window.viewport_size();
+        let viewport = window_content_size(window);
         Self::from_size(
             viewport.width.as_f32(),
             viewport.height.as_f32(),
@@ -726,6 +763,97 @@ mod tests {
 
     fn layout(width: f32) -> Layout {
         Layout::from_size(width, 900.0, false)
+    }
+
+    fn tiling(top: bool, left: bool, right: bool, bottom: bool) -> Decorations {
+        Decorations::Client {
+            tiling: gpui::Tiling {
+                top,
+                left,
+                right,
+                bottom,
+            },
+        }
+    }
+
+    #[test]
+    fn content_size_deducts_client_shadow_padding_only_on_untiled_sides() {
+        let viewport = gpui::size(px(1419.0), px(817.0));
+        let inset = Some(px(20.0));
+
+        // 未贴边的客户端装饰：四边各扣 20（阴影内边距）。
+        let untitled = tiling(false, false, false, false);
+        assert_eq!(
+            content_size(viewport, inset, untitled),
+            gpui::size(px(1379.0), px(777.0))
+        );
+
+        // 仅左贴边：只扣右、上、下三边。
+        assert_eq!(
+            content_size(viewport, inset, tiling(false, true, false, false)),
+            gpui::size(px(1399.0), px(777.0))
+        );
+        // 贴上、左：仅扣右、下。
+        assert_eq!(
+            content_size(viewport, inset, tiling(true, true, false, false)),
+            gpui::size(px(1399.0), px(797.0))
+        );
+        // 贴右、下：仅扣左、上。
+        assert_eq!(
+            content_size(viewport, inset, tiling(false, false, true, true)),
+            gpui::size(px(1399.0), px(797.0))
+        );
+
+        // 四边全贴边：不扣减。
+        assert_eq!(
+            content_size(viewport, inset, tiling(true, true, true, true)),
+            viewport
+        );
+        assert_eq!(
+            content_size(
+                viewport,
+                inset,
+                Decorations::Client {
+                    tiling: gpui::Tiling::tiled(),
+                }
+            ),
+            viewport
+        );
+
+        // 尚未设置 client_inset 或服务端装饰：直接返回原视口。
+        assert_eq!(content_size(viewport, None, untitled), viewport);
+        assert_eq!(content_size(viewport, inset, Decorations::Server), viewport);
+
+        // 扣减后不为负。
+        let tiny = gpui::size(px(25.0), px(10.0));
+        assert_eq!(
+            content_size(tiny, inset, untitled),
+            gpui::size(px(0.0), px(0.0))
+        );
+        assert_eq!(
+            content_size(gpui::size(px(30.0), px(50.0)), inset, untitled),
+            gpui::size(px(0.0), px(10.0))
+        );
+    }
+
+    #[test]
+    fn layout_from_real_content_size_matches_reference_geometry() {
+        // 1419×817 surface 扣 2×20 阴影后真实内容区为 1379×777。
+        let viewport = content_size(
+            gpui::size(px(1419.0), px(817.0)),
+            Some(px(20.0)),
+            tiling(false, false, false, false),
+        );
+        let layout = Layout::from_size(viewport.width.as_f32(), viewport.height.as_f32(), false);
+        assert_eq!(viewport.width.as_f32(), 1379.0);
+        assert_eq!(viewport.height.as_f32(), 777.0);
+        assert_eq!(layout.sidebar_width, 229.0);
+        assert!((layout.viewport_width - layout.sidebar_width - 1150.0).abs() < 0.01);
+        // 设置页 760 最大宽度可在内容区内居中（内容宽度足够）。
+        assert_eq!(
+            layout.content_width_capped(PROFILE_MAX_WIDTH),
+            PROFILE_MAX_WIDTH
+        );
     }
 
     #[test]

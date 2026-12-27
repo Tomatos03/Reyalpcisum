@@ -848,7 +848,7 @@ impl AppShell {
         // 右侧网格被裁切，窗口变宽则留下一条空白。仅移动窗口时尺寸不变，
         // 不重建整棵视图。
         let bounds_subscription = cx.observe_window_bounds(window, |this, window, cx| {
-            let size = window.viewport_size();
+            let size = metrics::window_content_size(window);
             if this.observed_viewport != size {
                 this.observed_viewport = size;
                 cx.notify();
@@ -1103,7 +1103,7 @@ impl AppShell {
             sidebar_settled_width: 0.0,
             sidebar_motion_active: false,
             frame_region_layout: None,
-            observed_viewport: window.viewport_size(),
+            observed_viewport: metrics::window_content_size(window),
             smooth_scroll,
             shared,
             service,
@@ -6295,20 +6295,19 @@ impl AppShell {
                 .update(cx, |smooth, _| smooth.clear_areas_owned_by(content_id));
         }
         let root = self.root_surface(root_background, cx);
-        let viewport_height = window.viewport_size().height.as_f32();
-        let right_width = (layout.viewport_width - layout.sidebar_width).max(0.0);
-        let content_height = (viewport_height - layout.titlebar_height).max(0.0);
+        // 根表面本身已经位于客户端装饰阴影 padding 之内（真实内容区），
+        // 各区域使用相对尺寸/约束贴合父容器，避免再次按含阴影的 viewport 显式定宽高而溢出。
         // 沉浸页完全铺满时跳过被遮挡的主界面；过渡期间 lyrics_open < 0.999 仍需底层。
         let root = if immersive_open {
             root
         } else {
             root
-                // 左列：brand + 侧栏，贯穿整个窗口高度。
+                // 左列：brand + 侧栏，贯穿整个内容区高度。
                 .child(
                     regions.sidebar.clone().cached(
                         StyleRefinement::default()
                             .w(px(layout.sidebar_width))
-                            .h(px(viewport_height))
+                            .h_full()
                             .flex_shrink_0(),
                     ),
                 )
@@ -6322,18 +6321,16 @@ impl AppShell {
                         .child(
                             regions.titlebar.clone().cached(
                                 StyleRefinement::default()
-                                    .w(px(right_width))
+                                    .w_full()
                                     .h(px(layout.titlebar_height))
                                     .flex_shrink_0(),
                             ),
                         )
                         .child(
-                            regions.content.clone().cached(
-                                StyleRefinement::default()
-                                    .w(px(right_width))
-                                    .h(px(content_height))
-                                    .flex_shrink_0(),
-                            ),
+                            regions
+                                .content
+                                .clone()
+                                .cached(StyleRefinement::default().w_full().flex_1().min_h_0()),
                         ),
                 )
                 .child(
@@ -6341,8 +6338,8 @@ impl AppShell {
                         StyleRefinement::default()
                             .absolute()
                             .left(px(0.0))
+                            .right(px(0.0))
                             .bottom(px(0.0))
-                            .w(px(layout.viewport_width))
                             .h(px(layout.player_bar_height)),
                     ),
                 )
@@ -6354,14 +6351,10 @@ impl AppShell {
             })
             .when(lyrics_open > 0.0, |el| {
                 el.child(
-                    regions.immersive.clone().cached(
-                        StyleRefinement::default()
-                            .absolute()
-                            .top(px(0.0))
-                            .left(px(0.0))
-                            .w(px(layout.viewport_width))
-                            .h(px(viewport_height)),
-                    ),
+                    regions
+                        .immersive
+                        .clone()
+                        .cached(StyleRefinement::default().absolute().inset_0()),
                 )
             })
             .when(self.add_to_playlist.is_some(), |el| {
@@ -6369,14 +6362,9 @@ impl AppShell {
             })
             .when(self.mv_open, |el| {
                 el.child(
-                    self.mv_player.clone().cached(
-                        StyleRefinement::default()
-                            .absolute()
-                            .top(px(0.0))
-                            .left(px(0.0))
-                            .w(px(layout.viewport_width))
-                            .h(px(viewport_height)),
-                    ),
+                    self.mv_player
+                        .clone()
+                        .cached(StyleRefinement::default().absolute().inset_0()),
                 )
             })
             .when(self.create_playlist_open, |el| {

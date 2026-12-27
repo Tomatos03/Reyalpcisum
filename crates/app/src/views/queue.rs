@@ -134,7 +134,7 @@ fn queue_visible_range(
     let viewport_height = if has_viewport {
         viewport.size.height.as_f32()
     } else {
-        window.viewport_size().height.as_f32() - 160.0
+        m::window_content_size(window).height.as_f32() - 160.0
     };
     let anchor = view.scroll.queue_song_scroll.base_handle().bounds();
     let previous_scroll = view.smooth_scroll.read(cx).previous_page_scroll_y.as_f32();
@@ -319,7 +319,7 @@ impl AppShell {
             return;
         }
         let geometry = RowGeometry::uniform(px(queue_row_height(small)), total);
-        let viewport_height = window.viewport_size().height.as_f32();
+        let viewport_height = m::window_content_size(window).height.as_f32();
         let current_offset = self.smooth_scroll.read(cx).frame_page_scroll_y().as_f32();
         let max_offset = self.scroll.content_scroll.max_offset().y.as_f32();
         let Some(target) = queue_locate_scroll_target(

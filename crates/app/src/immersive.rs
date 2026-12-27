@@ -1276,10 +1276,10 @@ impl ImmersiveLyricsView {
         });
         let last_lyrics_shared_key = lyrics_shared_key(shared.read(cx));
         let smooth_scroll_subscription = cx.observe(&smooth_scroll, |_, _, cx| cx.notify());
-        let viewport_size = window.viewport_size();
+        let viewport_size = m::window_content_size(window);
         let scale_factor = window.scale_factor();
         let bounds_subscription = cx.observe_window_bounds(window, |this, window, cx| {
-            let viewport_size = window.viewport_size();
+            let viewport_size = m::window_content_size(window);
             let scale_factor = window.scale_factor();
             if this.viewport_size != viewport_size || this.scale_factor != scale_factor {
                 this.viewport_size = viewport_size;
@@ -2544,7 +2544,7 @@ impl super::AppShell {
         open_progress: f32,
         background: Hsla,
     ) -> impl IntoElement {
-        let viewport = window.viewport_size();
+        let viewport = m::window_content_size(window);
         let viewport_width = viewport.width.as_f32();
         let viewport_height = viewport.height.as_f32();
         let layout = immersive_layout(viewport_width, viewport_height);
