@@ -103,6 +103,12 @@ settings.theme:
 settings.tray_theme:
   en: Tray theme
   zh-CN: 托盘主题
+settings.window_radius:
+  en: Window corner radius
+  zh-CN: 窗口圆角
+settings.window_radius.hint:
+  en: Corner radius of the main window, 0–200 px. 0 disables rounding.
+  zh-CN: 主窗口的圆角半径，0–200 像素。0 表示完全不圆角。
 settings.theme_modes:
   en: Light / Dark / Follow system
   zh-CN: 浅色 / 深色 / 跟随系统

@@ -24,7 +24,6 @@ use super::format::format_count;
 use super::metrics as m;
 use super::motion::set_hovered_and_notify;
 use super::state::{CollectionKind, CollectionRef, NavPage, View};
-use super::window_rounding;
 use super::AppShell;
 use gpui::px;
 
@@ -503,11 +502,6 @@ impl AppShell {
             .flex_shrink_0()
             .v_flex()
             .bg(m::sidebar())
-            // 侧栏是整列容器：brand 占据顶部，与导航区共用同一底色与左上圆角。
-            .when(!layout.fullscreen, |el| {
-                el.rounded_tl(window_rounding::radius())
-                    .rounded_bl(window_rounding::radius())
-            })
             .when(immersive, |el| el.opacity(0.0))
             .text_color(cx.theme().foreground)
             .child(self.render_brand(layout, cx))

@@ -48,6 +48,19 @@ struct Layer {
     has_native_view: bool,
 }
 
+/// Optional rounded-rectangle clip applied to the whole window's content.
+///
+/// Stored in device pixels. The renderer outputs no content outside this
+/// shape, except for shadow primitives (the window frame's drop shadow is
+/// painted in the transparent padding outside the frame).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowClip {
+    /// The window content frame in device pixels.
+    pub bounds: Bounds<ScaledPixels>,
+    /// Corner radii in device pixels.
+    pub corner_radii: Corners<ScaledPixels>,
+}
+
 #[derive(Default)]
 #[expect(missing_docs)]
 pub struct Scene {
@@ -55,6 +68,8 @@ pub struct Scene {
     primitive_bounds: BoundsTree,
     layer_stack: Vec<usize>,
     layers: VecDeque<Layer>,
+    /// The window's rounded content clip for this frame, if any.
+    pub window_clip: Option<WindowClip>,
     pub shadows: Vec<Shadow>,
     pub quads: Vec<Quad>,
     pub paths: Vec<PaintedPath>,
@@ -74,6 +89,7 @@ impl Scene {
         self.primitive_bounds.clear();
         self.layer_stack.clear();
         self.layers.clear();
+        self.window_clip = None;
         self.paths.clear();
         self.shadows.clear();
         self.quads.clear();

@@ -24,7 +24,6 @@ use super::component::text::measure_text_width;
 use super::metrics as m;
 use super::motion::{motion, set_hovered_and_notify};
 use super::state::View;
-use super::window_rounding;
 use super::AppShell;
 use gpui::px;
 
@@ -461,10 +460,6 @@ impl AppShell {
             // 沉浸页完全展开时整体透明：避免覆盖层圆角的抗锯齿叠在浅色标题栏上。
             .when(immersive, |el| el.opacity(0.0))
             .text_color(cx.theme().foreground)
-            // 左列由侧栏自己负责左上圆角，标题栏只覆盖右列。
-            .when(!layout.fullscreen, |el| {
-                el.rounded_tr(window_rounding::radius())
-            })
             .child(
                 h_flex()
                     .flex_1()
@@ -475,9 +470,6 @@ impl AppShell {
                     .gap(px(14.0))
                     .pl(px(20.0))
                     .pr(px(13.0))
-                    .when(!layout.fullscreen, |el| {
-                        el.rounded_tr(window_rounding::radius())
-                    })
                     .child(nav_history)
                     .child(
                         // 搜索框作为该弹性区域的子元素居中：宽度由 flex 剩余空间约束，

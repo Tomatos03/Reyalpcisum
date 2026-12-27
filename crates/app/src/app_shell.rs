@@ -754,6 +754,8 @@ impl AppShell {
             )
         });
         let stored = StoredSettings::load();
+        // 主窗口应用保存的窗口圆角；关闭确认窗不设置 override，继续使用 16px。
+        window.set_window_corner_radius(Some(px(stored.window_radius as f32)));
         // 播放请求由 core 服务发起，音质在服务层统一生效。
         host.set_audio_quality(stored.audio_quality);
         let mv_output_device =
@@ -818,6 +820,7 @@ impl AppShell {
         let tray_theme_choice = stored.tray_theme;
         let load_more_on_scroll = stored.load_more_on_scroll;
         let audio_quality = stored.audio_quality;
+        let window_radius = stored.window_radius;
         let saved_booleans = stored.booleans;
         let output_device = stored.output_device;
         let close_preference = CloseAction::load();
@@ -1096,6 +1099,7 @@ impl AppShell {
                 output_device,
                 load_more_on_scroll,
                 audio_quality,
+                window_radius,
                 close_preference,
                 update_checking: false,
                 update_latest: None,
@@ -1164,6 +1168,7 @@ impl AppShell {
         let desktop_lyrics_startup = self.settings_ui.desktop_lyrics_startup;
         let load_more_on_scroll = self.settings_ui.load_more_on_scroll;
         let audio_quality = self.settings_ui.audio_quality;
+        let window_radius = self.settings_ui.window_radius;
         let close_preference = self.settings_ui.close_preference;
 
         let theme_select = select_choices(theme_items(), theme_index(theme_choice), window, cx);
@@ -1221,6 +1226,13 @@ impl AppShell {
                 .max(100.0)
                 .step(1.0)
                 .default_value(100.0 - reyalpcisum_desktop_lyrics::opacity() as f32)
+        });
+        let window_radius_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(window_rounding::MAX_WINDOW_RADIUS as f32)
+                .step(1.0)
+                .default_value(window_radius as f32)
         });
         let base_color_picker = cx.new(|cx| {
             ColorPickerState::new(window, cx)
@@ -1322,6 +1334,23 @@ impl AppShell {
                 this.host.sync_lyrics_config();
                 cx.notify();
             });
+        let window_radius_subscription = cx.subscribe_in(
+            &window_radius_slider,
+            window,
+            |this, _, event: &SliderEvent, window, cx| {
+                let radius = match event {
+                    SliderEvent::Change(value) | SliderEvent::Release(value) => value
+                        .end()
+                        .round()
+                        .clamp(0.0, window_rounding::MAX_WINDOW_RADIUS as f32)
+                        as u16,
+                };
+                this.settings_ui.window_radius = radius;
+                this.save_settings();
+                window.set_window_corner_radius(Some(px(radius as f32)));
+                cx.notify();
+            },
+        );
         // Change(None) 表示清空，忽略即可：两个颜色始终有值，不做自动回退。
         let base_color_subscription = cx.subscribe(
             &base_color_picker,
@@ -1402,6 +1431,7 @@ impl AppShell {
             load_more_select,
             audio_quality_select,
             transparency_slider,
+            window_radius_slider,
             base_color_picker,
             active_color_picker,
             _subscriptions: vec![
@@ -1412,6 +1442,7 @@ impl AppShell {
                 desktop_lyrics_startup_subscription,
                 locale_subscription,
                 transparency_subscription,
+                window_radius_subscription,
                 base_color_subscription,
                 active_color_subscription,
                 output_device_subscription,
@@ -5621,6 +5652,7 @@ impl AppShell {
             load_more_on_scroll: self.settings_ui.load_more_on_scroll,
             output_device: self.settings_ui.output_device.clone(),
             audio_quality: self.settings_ui.audio_quality,
+            window_radius: self.settings_ui.window_radius,
         }
         .save();
     }
@@ -5851,9 +5883,6 @@ impl AppShell {
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll.content_scroll)
-                    .when(!layout.fullscreen, |el| {
-                        el.rounded_br(window_rounding::radius())
-                    })
                     .px(px(layout.content_padding_x))
                     .pt(px(layout.content_padding_top))
                     .pb(px(layout.content_padding_bottom))
@@ -6284,6 +6313,7 @@ impl AppShell {
             immersive_open,
             immersive_background,
             dark,
+            window_radius: self.settings_ui.window_radius,
         };
         if let Some(previous) = self.frame_region_layout.as_ref() {
             RegionDirtyMask::between(previous, &region_layout).notify(regions, window);
@@ -6391,8 +6421,7 @@ impl AppShell {
                 &cx.entity(),
             ));
         // 缩放手柄最后追加：盖在内容与捕获层之上，命中时先于任何内容处理。
-        let root = root.child(Self::render_resize_handles(window));
-        window_rounding::round_untiled(root, window)
+        root.child(Self::render_resize_handles(window))
     }
 }
 

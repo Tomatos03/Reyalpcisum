@@ -6,6 +6,7 @@ use gpui::assets::IconName;
 use gpui::base::{h_flex, StyledExt as _};
 use gpui::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui::component::select::{SearchableVec, Select};
+use gpui::component::slider::Slider;
 use gpui::component::tooltip::Tooltip;
 use gpui::component::{ActiveTheme, Icon};
 use gpui::prelude::FluentBuilder as _;
@@ -181,6 +182,27 @@ impl AppShell {
             )
             .into_any_element();
 
+        let window_radius_value = self.settings_ui.window_radius;
+        let window_radius = h_flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .w(px(42.0))
+                    .text_right()
+                    .text_size(m::text_px(11.0))
+                    .child(format!("{window_radius_value}px")),
+            )
+            .child(
+                Slider::new(&controls.window_radius_slider)
+                    .w(px(150.0))
+                    // 显式指定滑块配色，避免主题 token 改变 Apple 蓝强调风格。
+                    .bg(m::blue())
+                    .text_color(m::cover_white())
+                    .accessibility_label(t!("settings.window_radius")),
+            )
+            .into_any_element();
+
         let load_more = Select::new(&controls.load_more_select)
             .id("settings-load-more-select")
             .w(px(150.0))
@@ -332,6 +354,12 @@ impl AppShell {
                 &t!("settings.tray_theme"),
                 &t!("settings.theme_modes"),
                 tray_theme_select,
+            ),
+            setting_row(
+                cx,
+                &t!("settings.window_radius"),
+                &t!("settings.window_radius.hint"),
+                window_radius,
             ),
             setting_row(
                 cx,

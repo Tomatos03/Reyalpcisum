@@ -24,8 +24,8 @@ use crate::{
     SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
     TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
     Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
-    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
+    WindowClip, WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams,
+    WindowTextSystem, WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -1654,6 +1654,8 @@ pub struct Window {
     pub(crate) pending_input_observers: SingleSubscriberSet<AnyObserver>,
     prompt: Option<RenderablePromptHandle>,
     pub(crate) client_inset: Option<Pixels>,
+    /// Per-window corner radius override; `None` falls back to the theme radius.
+    window_corner_radius: Option<Pixels>,
     /// The hitbox that has captured the pointer, if any.
     /// While captured, mouse events route to this hitbox regardless of hit testing.
     captured_hitbox: Option<HitboxId>,
@@ -2855,6 +2857,7 @@ impl Window {
             pending_input_observers: SingleSubscriberSet::new(),
             prompt: None,
             client_inset: None,
+            window_corner_radius: None,
             image_cache_stack: Vec::new(),
             captured_hitbox: None,
             #[cfg(any(feature = "inspector", debug_assertions))]
@@ -3767,6 +3770,35 @@ impl Window {
     /// Sets the client-drawn corner radii so platform effects can match the window's shape.
     pub fn set_client_corner_radii(&mut self, radii: Corners<Pixels>) {
         self.platform_window.set_client_corner_radii(radii);
+    }
+
+    /// Overrides this window's corner radius without changing the shared theme.
+    ///
+    /// Passing `None` falls back to `Theme::window_radius`.
+    pub fn set_window_corner_radius(&mut self, radius: Option<Pixels>) {
+        self.window_corner_radius = radius;
+    }
+
+    /// Returns this window's corner radius override, if any.
+    pub fn window_corner_radius(&self) -> Option<Pixels> {
+        self.window_corner_radius
+    }
+
+    /// Sets the rounded clip shape applied to all non-shadow content in the next frame.
+    ///
+    /// Bounds and radii are in logical window pixels and are converted to device
+    /// pixels with the window's current scale factor. The clip is cleared with
+    /// the next frame's scene, so callers must set it on every frame that needs it.
+    pub fn set_window_corner_clip(&mut self, bounds: Bounds<Pixels>, radii: Corners<Pixels>) {
+        self.next_frame.scene.window_clip = Some(WindowClip {
+            bounds: bounds.scale(self.scale_factor),
+            corner_radii: radii.scale(self.scale_factor),
+        });
+    }
+
+    /// Clears the rounded window content clip for the next frame.
+    pub fn clear_window_corner_clip(&mut self) {
+        self.next_frame.scene.window_clip = None;
     }
 
     /// Returns the client_inset value by [`Self::set_client_inset`].

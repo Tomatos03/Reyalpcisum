@@ -84,7 +84,9 @@ struct GlobalParams {
     depth_scale: f32,
     quad_count: u32,
     premultiplied_alpha: u32,
-    pad: u32,
+    window_clip_enabled: u32,
+    window_clip_bounds: vec4<f32>,
+    window_clip_radii: vec4<f32>,
 }
 
 struct GammaParams {
@@ -391,6 +393,44 @@ fn blend_color(color: vec4<f32>, alpha_factor: f32) -> vec4<f32> {
     return vec4<f32>(color.rgb * multiplier, alpha);
 }
 
+// Coverage of the window's rounded content clip at `position` (device pixels).
+// Returns 1 when clipping is disabled. The SDF math matches `quad_sdf`, with
+// radii clamped to half the shorter side and a 0.5px antialiased edge.
+fn window_clip_coverage(position: vec2<f32>) -> f32 {
+    if (globals.window_clip_enabled == 0u) {
+        return 1.0;
+    }
+    let bounds = Bounds(globals.window_clip_bounds.xy, globals.window_clip_bounds.zw);
+    let half_size = bounds.size * 0.5;
+    let center = bounds.origin + half_size;
+    let center_to_point = position - center;
+    let radii = Corners(
+        globals.window_clip_radii.x,
+        globals.window_clip_radii.y,
+        globals.window_clip_radii.z,
+        globals.window_clip_radii.w,
+    );
+    let max_radius = min(half_size.x, half_size.y);
+    let corner_radius = min(pick_corner_radius(center_to_point, radii), max_radius);
+    let corner_to_point = abs(center_to_point) - half_size;
+    let corner_center_to_point = corner_to_point + corner_radius;
+    let distance = quad_sdf_impl(corner_center_to_point, corner_radius);
+    return saturate(0.5 - distance);
+}
+
+// Applies the window clip to a color already transformed by `blend_color`.
+// Premultiplied output scales rgb and alpha; straight-alpha output scales alpha only.
+fn apply_window_clip(position: vec2<f32>, color: vec4<f32>) -> vec4<f32> {
+    if (globals.window_clip_enabled == 0u) {
+        return color;
+    }
+    let coverage = window_clip_coverage(position);
+    if (globals.premultiplied_alpha != 0u) {
+        return color * coverage;
+    }
+    return vec4<f32>(color.rgb, color.a * coverage);
+}
+
 
 struct PreparedBackground {
     color0: vec4<f32>,
@@ -597,7 +637,7 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
 @fragment
 fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-        return blend_color(input.background_color0, 1.0);
+        return apply_window_clip(input.position.xy, blend_color(input.background_color0, 1.0));
     }
 
     let quad = load_quad(input.quad_id);
@@ -669,7 +709,7 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     // However, that might negatively impact performance in the case of
     // reasonable sizes for rounded corners.
     if (is_within_inner_straight_border && !is_near_rounded_corner) {
-        return blend_color(background, 1.0);
+        return apply_window_clip(input.position.xy, blend_color(background, 1.0));
     }
 
     // Signed distance of the point to the outside edge of the quad's border. It
@@ -905,7 +945,7 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
         color = over(background, border_color);
     }
 
-    return blend_color(color, saturate(antialias_threshold - outer_sdf));
+    return apply_window_clip(input.position.xy, blend_color(color, saturate(antialias_threshold - outer_sdf)));
 }
 
 // Returns the dash velocity of a corner given the dash velocity of the two
@@ -989,7 +1029,9 @@ fn vs_opaque_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
 
 @fragment
 fn fs_opaque_quad(input: OpaqueQuadVarying) -> @location(0) vec4<f32> {
-    return input.color;
+    // This pipeline has no blending, so clipped coverage must be baked into the
+    // premultiplied (or straight-alpha) output written to the transparent surface.
+    return apply_window_clip(input.position.xy, input.color);
 }
 
 // --- shadows --- //
@@ -1107,6 +1149,10 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) ins
 
 @fragment
 fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
+    // Shadows are intentionally not clipped by the window's rounded shape:
+    // the frame's drop shadow is painted in the transparent padding outside the
+    // frame and must remain visible around the rounded window outline. Element
+    // shadows near a window corner are therefore not clipped either.
     let shadow = load_shadow(input.shadow_id);
 
     var alpha: f32;
@@ -1264,7 +1310,7 @@ fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
     let center = floor(input.position.xy) + 0.5;
     if (input.background_tag == 0u
         && (any(center < input.curve_box.xy) || any(center > input.curve_box.zw))) {
-        return blend_color(input.background_color0, 1.0);
+        return apply_window_clip(input.position.xy, blend_color(input.background_color0, 1.0));
     }
     let tile = load_path_tile(input.tile_id);
     let paint = load_path_paint(tile.paint);
@@ -1295,13 +1341,13 @@ fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
     }
 
     if (coverage == 0.0) {
-        return vec4<f32>(0.0);
+        return apply_window_clip(input.position.xy, vec4<f32>(0.0));
     }
 
     let prepared = PreparedBackground(input.background_color0, input.background_color1,
         input.background_tag);
     let color = background_color(prepared, paint.color, paint.bounds, input.position.xy);
-    return blend_color(color, coverage);
+    return apply_window_clip(input.position.xy, blend_color(color, coverage));
 }
 
 // --- underlines --- //
@@ -1342,7 +1388,7 @@ fn fs_underline(input: UnderlineVarying) -> @location(0) vec4<f32> {
     const WAVE_HEIGHT_RATIO: f32 = 0.8;
 
     if ((input.underline_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-        return blend_color(input.color, input.color.a);
+        return apply_window_clip(input.position.xy, blend_color(input.color, input.color.a));
     }
 
     let underline = load_underline(input.underline_id);
@@ -1359,7 +1405,7 @@ fn fs_underline(input: UnderlineVarying) -> @location(0) vec4<f32> {
     let distance_from_top_border = distance_in_pixels - half_thickness;
     let distance_from_bottom_border = distance_in_pixels + half_thickness;
     let alpha = saturate(0.5 - max(-distance_from_bottom_border, distance_from_top_border));
-    return blend_color(input.color, alpha * input.color.a);
+    return apply_window_clip(input.position.xy, blend_color(input.color, alpha * input.color.a));
 }
 
 // --- monochrome sprites --- //
@@ -1403,10 +1449,10 @@ fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
 
     // Alpha clip after using the derivatives.
     if (any(input.clip_distances < vec4<f32>(0.0))) {
-        return vec4<f32>(0.0);
+        return apply_window_clip(input.position.xy, vec4<f32>(0.0));
     }
 
-    return blend_color(input.color, alpha_corrected);
+    return apply_window_clip(input.position.xy, blend_color(input.color, alpha_corrected));
 }
 
 // --- polychrome sprites --- //
@@ -1449,7 +1495,7 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
 fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
     var color = textureSample(t_sprite, s_sprite, input.tile_position);
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-        return blend_color(color, input.opacity);
+        return apply_window_clip(input.position.xy, blend_color(color, input.opacity));
     }
 
     let sprite = load_poly_sprite(input.sprite_id);
@@ -1457,7 +1503,9 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
         color = vec4<f32>(vec3<f32>(dot(color.rgb, GRAYSCALE_FACTORS)), color.a);
     }
     let distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
-    return blend_color(color, input.opacity * saturate(0.5 - distance));
+    return apply_window_clip(
+        input.position.xy,
+        blend_color(color, input.opacity * saturate(0.5 - distance)));
 }
 
 // --- surfaces --- //
@@ -1503,5 +1551,5 @@ fn fs_surface(input: SurfaceVarying) -> @location(0) vec4<f32> {
         textureSampleLevel(t_cb_cr, s_surface, input.texture_position, 0.0).rg,
         1.0);
 
-    return ycbcr_to_RGB * y_cb_cr;
+    return apply_window_clip(input.position.xy, ycbcr_to_RGB * y_cb_cr);
 }

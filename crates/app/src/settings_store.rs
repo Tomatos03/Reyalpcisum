@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use super::i18n::LocaleChoice;
 use super::state::ThemeChoice;
+use super::window_rounding;
 use reyalpcisum_core::service::dto::AudioQuality;
 
 // 只保留设置页实际提供、且代码会读取的开关。
@@ -69,6 +70,7 @@ pub(super) struct StoredSettings {
     pub(super) output_device: String,
     pub(super) audio_quality: AudioQuality,
     pub(super) locale: LocaleChoice,
+    pub(super) window_radius: u16,
 }
 
 impl StoredSettings {
@@ -88,6 +90,7 @@ impl StoredSettings {
             output_device: String::new(),
             audio_quality: AudioQuality::default(),
             locale: LocaleChoice::En,
+            window_radius: window_rounding::DEFAULT_WINDOW_RADIUS,
         }
     }
 
@@ -115,6 +118,7 @@ impl StoredSettings {
                     "output-device" => settings.output_device = value.to_string(),
                     "audio-quality" => settings.audio_quality = AudioQuality::from_level(value),
                     "locale" => settings.locale = LocaleChoice::from_code(value),
+                    "window-radius" => settings.window_radius = window_radius_from_str(value),
                     _ => {}
                 }
             }
@@ -154,6 +158,7 @@ impl StoredSettings {
         lines.push(format!("output-device={}", self.output_device));
         lines.push(format!("audio-quality={}", self.audio_quality.level()));
         lines.push(format!("locale={}", self.locale.code()));
+        lines.push(format!("window-radius={}", self.window_radius));
         lines.sort();
         let _ = fs::write(path, lines.join("\n"));
     }
@@ -270,6 +275,15 @@ fn theme_from_str(value: &str) -> ThemeChoice {
         "dark" => ThemeChoice::Dark,
         _ => ThemeChoice::System,
     }
+}
+
+/// 窗口圆角：解析整数并钳制到 0..=上限；缺失或非法值回退默认 16。
+fn window_radius_from_str(value: &str) -> u16 {
+    value
+        .trim()
+        .parse::<i64>()
+        .map(|radius| radius.clamp(0, i64::from(window_rounding::MAX_WINDOW_RADIUS)) as u16)
+        .unwrap_or(window_rounding::DEFAULT_WINDOW_RADIUS)
 }
 
 fn config_dir() -> Option<PathBuf> {
@@ -407,6 +421,7 @@ mod tests {
             output_device: "alsa_output.usb-headphones".to_string(),
             audio_quality: AudioQuality::Lossless,
             locale: LocaleChoice::ZhCn,
+            window_radius: 42,
         };
         original.save_to(&path);
         let loaded = StoredSettings::load_from(&path);
@@ -422,6 +437,47 @@ mod tests {
         assert_eq!(loaded.output_device, "alsa_output.usb-headphones");
         assert_eq!(loaded.audio_quality, AudioQuality::Lossless);
         assert_eq!(loaded.locale, LocaleChoice::ZhCn);
+        assert_eq!(loaded.window_radius, 42);
+    }
+
+    #[test]
+    fn window_radius_defaults_to_16() {
+        assert_eq!(window_rounding::DEFAULT_WINDOW_RADIUS, 16);
+        assert_eq!(window_rounding::MAX_WINDOW_RADIUS, 200);
+        assert_eq!(
+            StoredSettings::default().window_radius,
+            window_rounding::DEFAULT_WINDOW_RADIUS
+        );
+        let path = std::env::temp_dir().join(format!(
+            "reyalpcisum-settings-radius-default-test-{}.txt",
+            std::process::id()
+        ));
+        fs::write(&path, "theme=dark\n").unwrap();
+        let loaded = StoredSettings::load_from(&path);
+        let _ = fs::remove_file(&path);
+        assert_eq!(loaded.window_radius, 16);
+    }
+
+    #[test]
+    fn window_radius_clamps_out_of_range_and_falls_back_on_invalid() {
+        assert_eq!(window_radius_from_str("0"), 0);
+        assert_eq!(window_radius_from_str("200"), 200);
+        assert_eq!(window_radius_from_str("-5"), 0);
+        assert_eq!(window_radius_from_str("999"), 200);
+        assert_eq!(window_radius_from_str("abc"), 16);
+        assert_eq!(window_radius_from_str(""), 16);
+
+        let path = std::env::temp_dir().join(format!(
+            "reyalpcisum-settings-radius-invalid-test-{}.txt",
+            std::process::id()
+        ));
+        fs::write(&path, "window-radius=999\n").unwrap();
+        assert_eq!(StoredSettings::load_from(&path).window_radius, 200);
+        fs::write(&path, "window-radius=-3\n").unwrap();
+        assert_eq!(StoredSettings::load_from(&path).window_radius, 0);
+        fs::write(&path, "window-radius=bogus\n").unwrap();
+        assert_eq!(StoredSettings::load_from(&path).window_radius, 16);
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

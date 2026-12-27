@@ -54,6 +54,7 @@ pub(crate) struct RegionLayout {
     pub(crate) immersive_open: bool,
     pub(crate) immersive_background: gpui::Hsla,
     pub(crate) dark: bool,
+    pub(crate) window_radius: u16,
 }
 
 /// 根视图派生输入变化时，各区域是否必须被定向失效。
@@ -74,29 +75,35 @@ impl RegionDirtyMask {
         let layout = &next.layout;
         let previous_layout = &previous.layout;
         let theme_changed = next.dark != previous.dark;
+        let radius_changed = next.window_radius != previous.window_radius;
         Self {
             sidebar: theme_changed
+                || radius_changed
                 || layout.sidebar_width != previous_layout.sidebar_width
                 || layout.titlebar_height != previous_layout.titlebar_height
                 || layout.fullscreen != previous_layout.fullscreen
                 || next.sidebar_expanded != previous.sidebar_expanded
                 || next.immersive_open != previous.immersive_open,
             titlebar: theme_changed
+                || radius_changed
                 || layout.viewport_width != previous_layout.viewport_width
                 || layout.sidebar_width != previous_layout.sidebar_width
                 || layout.titlebar_height != previous_layout.titlebar_height
                 || layout.fullscreen != previous_layout.fullscreen
                 || next.immersive_open != previous.immersive_open,
             content: theme_changed
+                || radius_changed
                 || layout != previous_layout
                 || next.page_layout != previous.page_layout
                 || next.immersive_open != previous.immersive_open,
             player_bar: theme_changed
+                || radius_changed
                 || layout.viewport_width != previous_layout.viewport_width
                 || layout.player_bar_height != previous_layout.player_bar_height
                 || layout.fullscreen != previous_layout.fullscreen
                 || next.immersive_open != previous.immersive_open,
             immersive: theme_changed
+                || radius_changed
                 || layout.fullscreen != previous_layout.fullscreen
                 || next.lyrics_open != previous.lyrics_open
                 || next.immersive_background != previous.immersive_background,
@@ -285,6 +292,7 @@ mod tests {
             immersive_open: false,
             immersive_background: metrics::immersive_background(),
             dark: false,
+            window_radius: crate::window_rounding::DEFAULT_WINDOW_RADIUS,
         }
     }
 
@@ -343,6 +351,11 @@ mod tests {
         let mut dark = base.clone();
         dark.dark = true;
         let mask = RegionDirtyMask::between(&base, &dark);
+        assert!(mask.sidebar && mask.titlebar && mask.content && mask.player_bar && mask.immersive);
+
+        let mut rounded = base.clone();
+        rounded.window_radius = 42;
+        let mask = RegionDirtyMask::between(&base, &rounded);
         assert!(mask.sidebar && mask.titlebar && mask.content && mask.player_bar && mask.immersive);
 
         let mask = RegionDirtyMask::between(&base, &base);

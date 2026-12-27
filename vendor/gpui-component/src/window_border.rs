@@ -32,17 +32,35 @@ fn border_size() -> Pixels {
     BORDER_SIZE.get().copied().unwrap_or(DEFAULT_BORDER_SIZE)
 }
 
-/// The window's current corner radii: the theme's `window.radius`
-/// ([`crate::Theme::window_radius`]) for every corner of a client-decorated
-/// window that isn't next to a tiled edge, zero otherwise.
+/// The window's current corner radii: the window's `set_window_corner_radius`
+/// override if set, otherwise the theme's `window.radius`
+/// ([`crate::Theme::window_radius`]), for every corner of a client-decorated
+/// window that isn't next to a tiled edge. Zero when fullscreen, maximized, or
+/// not client-decorated.
 ///
-/// GPUI clips overflowing children to a rectangular content mask, so a non-zero
-/// radius only rounds the frame itself. Elements with a background that touch a
-/// window corner (the root surface, [`crate::TitleBar`], an application's bottom
-/// bar) must round that corner too, for example
-/// `div().rounded_bl(radii.bottom_left)`. The default stays square.
+/// [`WindowBorder`] applies the same radii (clamped to the frame size) as a
+/// window-wide renderer clip, which shapes all painted content, including
+/// elements that touch a window corner.
 pub fn window_corner_radii(window: &Window, cx: &App) -> Corners<Pixels> {
-    corner_radii(cx.theme().window_radius, window.window_decorations())
+    let radius = window
+        .window_corner_radius()
+        .unwrap_or(cx.theme().window_radius);
+    effective_corner_radii(
+        radius,
+        window.window_decorations(),
+        window.is_fullscreen() || window.is_maximized(),
+    )
+}
+
+fn effective_corner_radii(
+    radius: Pixels,
+    decorations: Decorations,
+    fullscreen_or_maximized: bool,
+) -> Corners<Pixels> {
+    if fullscreen_or_maximized {
+        return Corners::default();
+    }
+    corner_radii(radius, decorations)
 }
 
 fn corner_radii(radius: Pixels, decorations: Decorations) -> Corners<Pixels> {
@@ -187,6 +205,7 @@ impl RenderOnce for WindowBorder {
             // decorations can change at runtime (an app switching to server-side decorations,
             // or a compositor granting a different mode), and without the shared id every
             // element id path in the window would change, dropping all keyed element state.
+            window.clear_window_corner_clip();
             return div()
                 .id("window-backdrop")
                 .size_full()
@@ -209,10 +228,19 @@ impl RenderOnce for WindowBorder {
         };
         let resize_hit_size = self.resize_hit_size;
         window.set_client_inset(platform_inset);
-        let radii = window_corner_radii(window, cx);
+        let window_size = window.window_bounds().get_bounds().size;
+        let frame_insets = client_frame_insets(visual_shadow, &tiling);
+        let frame = frame_bounds(window_size, frame_insets);
+        // Keep radii inside half the frame's shortest side for both the frame
+        // geometry and the renderer clip.
+        let radii = window_corner_radii(window, cx).clamp_radii_for_quad_size(frame.size);
         // Lets the compositor treat the rounded corners as transparent.
         window.set_client_corner_radii(radii);
-        let window_size = window.window_bounds().get_bounds().size;
+        if radii.max() > px(0.0) {
+            window.set_window_corner_clip(frame, radii);
+        } else {
+            window.clear_window_corner_clip();
+        }
         let is_window_active = window.is_window_active();
         let border_color = cx.theme().window_border;
 
@@ -475,6 +503,38 @@ mod tests {
         assert_eq!(
             corner_radii(radius, Decorations::Server),
             Corners::default()
+        );
+    }
+
+    #[test]
+    fn fullscreen_and_maximized_windows_have_no_rounded_corners() {
+        use super::effective_corner_radii;
+        use gpui::{Corners, Decorations, Tiling, px};
+
+        let radius = px(16.0);
+        let decorations = Decorations::Client {
+            tiling: Tiling::default(),
+        };
+        assert_eq!(
+            effective_corner_radii(radius, decorations, true),
+            Corners::default()
+        );
+        assert_eq!(
+            effective_corner_radii(radius, decorations, false),
+            Corners::all(radius)
+        );
+    }
+
+    #[test]
+    fn corner_radii_clamp_to_half_the_short_side() {
+        let radii = Corners::all(px(200.0));
+        assert_eq!(
+            radii.clamp_radii_for_quad_size(Size::new(px(760.0), px(560.0))),
+            radii
+        );
+        assert_eq!(
+            radii.clamp_radii_for_quad_size(Size::new(px(300.0), px(200.0))),
+            Corners::all(px(100.0))
         );
     }
 

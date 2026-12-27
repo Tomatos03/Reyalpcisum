@@ -37,7 +37,6 @@ use super::{
     metrics,
     perf::{self, RenderKind},
     state::{format_duration, ArtistRef, HeartbeatState, ProgressState, SharedState, View},
-    window_rounding,
 };
 use gpui::px;
 
@@ -1237,10 +1236,6 @@ impl super::AppShell {
             // 保留 1px 边框占位，但改为透明，再用首个子元素画这条细线。
             .border_t_1()
             .border_color(metrics::alpha(0x00000000))
-            .when(!layout.fullscreen, |el| {
-                el.rounded_bl(window_rounding::radius())
-                    .rounded_br(window_rounding::radius())
-            })
             .text_color(metrics::text())
             // 播放条浮在内容之上：遮挡背后列表行的点击。
             .occlude()

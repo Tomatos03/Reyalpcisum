@@ -67,7 +67,12 @@ struct GlobalParams {
     depth_scale: f32,
     quad_count: u32,
     premultiplied_alpha: u32,
-    pad: u32,
+    /// Non-zero when the window rounded clip is active.
+    window_clip_enabled: u32,
+    /// `[origin.x, origin.y, width, height]` in device pixels.
+    window_clip_bounds: [f32; 4],
+    /// Corner radii `[top_left, top_right, bottom_right, bottom_left]` in device pixels.
+    window_clip_radii: [f32; 4],
 }
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -1372,6 +1377,34 @@ impl WgpuRendererCore {
                 )
             })?;
         let depth_scale = quad_depth_scale(scene.quads.len());
+        // A zero-radius clip is disabled so output stays byte-for-byte identical
+        // to an unclipped frame; callers also clear the clip when all corners are 0.
+        let window_clip = scene.window_clip.filter(|clip| {
+            clip.corner_radii.top_left.0 > 0.0
+                || clip.corner_radii.top_right.0 > 0.0
+                || clip.corner_radii.bottom_right.0 > 0.0
+                || clip.corner_radii.bottom_left.0 > 0.0
+        });
+        let (window_clip_enabled, window_clip_bounds, window_clip_radii) =
+            if let Some(clip) = window_clip {
+                (
+                    1,
+                    [
+                        clip.bounds.origin.x.0,
+                        clip.bounds.origin.y.0,
+                        clip.bounds.size.width.0,
+                        clip.bounds.size.height.0,
+                    ],
+                    [
+                        clip.corner_radii.top_left.0,
+                        clip.corner_radii.top_right.0,
+                        clip.corner_radii.bottom_right.0,
+                        clip.corner_radii.bottom_left.0,
+                    ],
+                )
+            } else {
+                (0, [0.0; 4], [0.0; 4])
+            };
         let globals = GlobalParams {
             viewport_size: [size.width.0 as f32, size.height.0 as f32],
             path_paint_base: instance_bindings.path_tiles.paint_base,
@@ -1379,7 +1412,9 @@ impl WgpuRendererCore {
             depth_scale,
             quad_count: scene.quads.len() as u32,
             premultiplied_alpha: self.resources().pipelines.premultiplied_alpha as u32,
-            pad: 0,
+            window_clip_enabled,
+            window_clip_bounds,
+            window_clip_radii,
         };
         self.resources().queue.write_buffer(
             &self.resources().globals_buffer,
@@ -2904,6 +2939,16 @@ mod tests {
     };
     #[cfg(target_os = "linux")]
     use gpui::{DevicePixels, PlatformHeadlessRenderer, Scene};
+
+    #[test]
+    fn global_params_layout_matches_shader() {
+        // WGSL `GlobalParams` is a uniform layout: vec4 fields are 16-byte aligned
+        // and the struct size must match both sides exactly (gamma_offset follows it).
+        assert_eq!(std::mem::size_of::<GlobalParams>(), 64);
+        assert_eq!(std::mem::offset_of!(GlobalParams, window_clip_enabled), 28);
+        assert_eq!(std::mem::offset_of!(GlobalParams, window_clip_bounds), 32);
+        assert_eq!(std::mem::offset_of!(GlobalParams, window_clip_radii), 48);
+    }
 
     #[cfg(target_os = "linux")]
     fn device_size(width: i32, height: i32) -> Size<DevicePixels> {

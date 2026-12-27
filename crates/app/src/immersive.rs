@@ -3205,8 +3205,8 @@ impl super::AppShell {
             stage.child(content)
         };
 
-        // 背景单独铺在当前可见的底部区域并始终贴合窗口底边圆角：内容整体上滑时，
-        // 背景不会因平移而把方角画到窗口圆角上（GPUI 的溢出裁剪只支持矩形）。
+        // 背景单独铺在当前可见的底部区域：内容整体上滑时不会带着背景一起平移；
+        // 窗口圆角由窗口级圆角裁剪统一处理。
         let backdrop = div()
             .absolute()
             .left_0()
@@ -3214,7 +3214,6 @@ impl super::AppShell {
             .bottom_0()
             .h(relative(open_progress))
             .bg(background);
-        let backdrop = super::window_rounding::round_untiled(backdrop, window);
         let overlay = div()
             .id("immersive-overlay-scroll")
             .absolute()
