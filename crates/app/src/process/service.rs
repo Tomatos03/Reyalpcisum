@@ -60,7 +60,7 @@ pub(crate) fn start(
     let initial_progress = {
         let progress = host.progress.read(cx);
         ProgressIpc {
-            position_ms: progress.position().as_millis() as u64,
+            position_ms: progress.anchor_position().as_millis() as u64,
             duration_ms: progress.duration().as_millis() as u64,
         }
     };
@@ -198,7 +198,7 @@ impl BridgeState {
         Self {
             revision: shared.player_revision(),
             progress: ProgressIpc {
-                position_ms: progress.position().as_millis() as u64,
+                position_ms: progress.anchor_position().as_millis() as u64,
                 duration_ms: progress.duration().as_millis() as u64,
             },
             volume: volume.percent(),

@@ -1,7 +1,8 @@
 //! 主窗口与 OSD 歌词窗口共享的展示状态。
 //!
 //! `SharedState` 保存低频播放状态，两个窗口只读它；
-//! 高频进度单独放在 `ProgressState`，避免每帧失效整个窗口。
+//! 高频进度单独放在 `ProgressState`：service 低频推送锚点，UI 播放中用本地
+//! 单调时钟插值刷新，避免每帧失效整个窗口。
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -37,24 +38,33 @@ use super::i18n;
 use super::settings_store::DesktopLyricsStartup;
 use super::views::search::SearchSong;
 
-/// 高频播放进度：播放中每秒变化约 20 次。
+/// 高频播放进度：service 低频推送锚点，UI 播放中用本地单调时钟外推。
 ///
+/// 锚点只由 service 的进度帧更新；外推值只用于展示与交互，不会写回锚点。
 /// 单独放在一个 Entity 里，让进度只失效真正显示进度的视图，
 /// 避免 `SharedState` 的变更连带整棵 AppShell 每帧重建。
 #[derive(Clone, Copy, Debug)]
 pub struct ProgressState {
+    /// service 上报的锚点位置；只由进度帧更新，不会被本地外推改写。
     position: Duration,
+    /// 本地展示/交互时钟的基准位置：平时跟随锚点，进入暂停时冻结为最后外推值，
+    /// 这样暂停不依赖状态帧与锚点帧的到达顺序，也不会把旧锚点闪回一帧。
+    display_base: Duration,
     duration: Duration,
-    /// 最近一次进度事件到达的时刻，用于帧间插值。
+    /// 最近一次锚点更新或外推基准重置的单调时刻。
     updated_at: Instant,
+    /// 上一次同步的“可本地外推”门控；用于识别恢复播放边界并重置基准。
+    extrapolating: bool,
 }
 
 impl Default for ProgressState {
     fn default() -> Self {
         Self {
             position: Duration::ZERO,
+            display_base: Duration::ZERO,
             duration: Duration::ZERO,
             updated_at: Instant::now(),
+            extrapolating: false,
         }
     }
 }
@@ -64,26 +74,90 @@ impl ProgressState {
         Self::default()
     }
 
-    pub fn position(&self) -> Duration {
+    /// service 上报的锚点位置；只由进度帧更新，不会被本地外推改写。
+    pub fn anchor_position(&self) -> Duration {
         self.position
-    }
-
-    /// 在两次 50ms 轮询之间用本地时钟估计当前位置，避免展示跳变。
-    pub fn estimated_position(&self) -> Duration {
-        self.position.saturating_add(self.updated_at.elapsed())
     }
 
     pub fn duration(&self) -> Duration {
         self.duration
     }
 
-    /// 返回本次事件是否真的改变了进度；调用方据此决定是否 notify。
+    /// 同步“当前是否应本地外推”（播放中且未处于恢复显示态）。
+    ///
+    /// 从非外推态进入外推态（恢复播放 / 恢复显示结束）时，把时间基准重置到
+    /// `now`，避免用暂停前的旧锚点时间戳把位置一下子外推很远。
+    /// 从外推态进入非外推态时，把最后的本地外推值冻结为展示基准：暂停瞬间
+    /// 即使 `StateChanged(Paused)` 先于进度锚点到达，也显示真实暂停位置，
+    /// 随后的锚点帧会再校正 `display_base`。
+    /// 返回门控是否发生变化。
+    pub fn set_extrapolating(&mut self, extrapolating: bool, now: Instant) -> bool {
+        if self.extrapolating == extrapolating {
+            return false;
+        }
+        if extrapolating {
+            self.updated_at = now;
+        } else {
+            self.display_base = self.extrapolated_position(now);
+            self.updated_at = now;
+        }
+        self.extrapolating = extrapolating;
+        true
+    }
+
+    /// 纯位置计算：恢复显示优先；播放中按本地时钟外推并夹取 duration；
+    /// 其余状态冻结在最近展示基准。
+    pub fn position_at(&self, playing: bool, restored: Option<Duration>, now: Instant) -> Duration {
+        if let Some(restored) = restored {
+            return restored;
+        }
+        if playing {
+            self.extrapolated_position(now)
+        } else {
+            self.display_base
+        }
+    }
+
+    /// 播放中的本地外推位置：展示基准 + 距基准更新的经过时间，夹取到非零 duration。
+    pub fn extrapolated_position(&self, now: Instant) -> Duration {
+        let elapsed = now.saturating_duration_since(self.updated_at);
+        let estimated = self.display_base.saturating_add(elapsed);
+        if self.duration.is_zero() {
+            estimated
+        } else {
+            estimated.min(self.duration)
+        }
+    }
+
+    /// 展示/交互用当前位置：拖动预览 > 恢复位置 > 播放中本地外推 > 锚点。
+    pub fn display_position(&self, shared: &SharedState) -> Duration {
+        self.display_position_at(shared, Instant::now())
+    }
+
+    /// 带显式时钟的展示/交互位置计算，便于单元测试。
+    pub fn display_position_at(&self, shared: &SharedState, now: Instant) -> Duration {
+        if let Some((_, target)) = shared.scrub_preview() {
+            return target;
+        }
+        let player = shared.player();
+        self.position_at(player.progress_running(), player.restored_progress(), now)
+    }
+
+    /// 返回本次事件是否真的改变了进度值；调用方据此决定是否 notify。
+    /// 锚点事件即使位置值相同也会重置外推基准。
     pub fn apply(&mut self, event: &PlayerControllerEvent) -> bool {
+        self.apply_at(event, Instant::now())
+    }
+
+    fn apply_at(&mut self, event: &PlayerControllerEvent, now: Instant) -> bool {
         match event {
-            PlayerControllerEvent::PositionChanged { position } if self.position != *position => {
+            PlayerControllerEvent::PositionChanged { position } => {
+                let changed = self.position != *position;
                 self.position = *position;
-                self.updated_at = Instant::now();
-                true
+                // 新锚点是权威位置：覆盖暂停时冻结的本地外推基准（含暂停期间 seek）。
+                self.display_base = *position;
+                self.updated_at = now;
+                changed
             }
             PlayerControllerEvent::DurationChanged { duration } if self.duration != *duration => {
                 self.duration = *duration;
@@ -500,6 +574,11 @@ impl PlayerSnapshot {
 
     pub fn state(&self) -> &PlaybackState {
         &self.state
+    }
+
+    /// 播放中且未被恢复显示覆盖：进度应随本地单调时钟推进。
+    pub fn progress_running(&self) -> bool {
+        self.state.is_playing() && self.restored_progress.is_none()
     }
 
     pub fn song_id(&self) -> Option<u64> {
@@ -1857,19 +1936,9 @@ fn lyric_osd_mode(lyric_state: &LyricState) -> OsdMode {
 pub fn osd_frame(shared: &SharedState, progress: &ProgressState) -> OsdFrame {
     let player = shared.player();
     let restored = player.restored_progress();
-    let position = shared
-        .scrub_preview()
-        .map(|(_, target)| target)
-        .unwrap_or_else(|| {
-            if let Some(position) = restored {
-                // 恢复显示优先于加载期间引擎可能上报的 0 进度。
-                position
-            } else if player.state().is_playing() {
-                progress.estimated_position()
-            } else {
-                progress.position()
-            }
-        });
+    // 拖动预览优先；恢复显示优先于加载期间引擎可能上报的 0 进度；
+    // 播放中用本地外推，其余状态冻结在锚点。
+    let position = progress.display_position(shared);
     let placeholder = |text: String| OsdFrame::placeholder(text);
 
     match osd_mode(player) {
@@ -2096,6 +2165,268 @@ mod tests {
         assert!(!frame.playing);
         let active = frame.active_line();
         assert_eq!(format!("{}{}", active.current, active.pending), "third");
+    }
+
+    #[test]
+    fn progress_position_extrapolates_only_while_playing_and_clamps_to_duration() {
+        let start = Instant::now();
+        let mut progress = ProgressState::new();
+        progress.apply_at(
+            &PlayerControllerEvent::PositionChanged {
+                position: Duration::from_secs(10),
+            },
+            start,
+        );
+        progress.apply_at(
+            &PlayerControllerEvent::DurationChanged {
+                duration: Duration::from_secs(30),
+            },
+            start,
+        );
+
+        let later = start + Duration::from_millis(1_500);
+        // 播放中：锚点 + 距锚点更新的经过时间。
+        assert_eq!(
+            progress.position_at(true, None, later),
+            Duration::from_millis(11_500)
+        );
+        // 暂停 / Idle / Loading / Ended / Failed：冻结在锚点。
+        assert_eq!(
+            progress.position_at(false, None, later),
+            Duration::from_secs(10)
+        );
+        // 恢复显示优先，不外推。
+        assert_eq!(
+            progress.position_at(true, Some(Duration::from_secs(4)), later),
+            Duration::from_secs(4)
+        );
+        // 非零 duration 夹取外推位置。
+        let far = start + Duration::from_secs(100);
+        assert_eq!(
+            progress.position_at(true, None, far),
+            Duration::from_secs(30)
+        );
+        // 外推不写回锚点。
+        assert_eq!(progress.anchor_position(), Duration::from_secs(10));
+
+        // duration 为 0 时不夹取。
+        let mut no_duration = ProgressState::new();
+        no_duration.apply_at(
+            &PlayerControllerEvent::PositionChanged {
+                position: Duration::from_secs(5),
+            },
+            start,
+        );
+        assert_eq!(
+            no_duration.position_at(true, None, start + Duration::from_secs(2)),
+            Duration::from_secs(7)
+        );
+    }
+
+    #[test]
+    fn progress_display_position_prioritizes_scrub_then_restored_then_local_clock() {
+        let start = Instant::now();
+        let mut progress = ProgressState::new();
+        progress.apply_at(
+            &PlayerControllerEvent::PositionChanged {
+                position: Duration::from_secs(10),
+            },
+            start,
+        );
+        progress.apply_at(
+            &PlayerControllerEvent::DurationChanged {
+                duration: Duration::from_secs(60),
+            },
+            start,
+        );
+        let mut shared = SharedState::new();
+        let later = start + Duration::from_secs(1);
+
+        // 非播放态冻结在锚点。
+        assert_eq!(
+            progress.display_position_at(&shared, later),
+            Duration::from_secs(10)
+        );
+        // 播放中本地外推。
+        shared.apply_playback_event(&PlayerControllerEvent::StateChanged {
+            state: PlaybackState::Playing,
+        });
+        assert_eq!(
+            progress.display_position_at(&shared, later),
+            Duration::from_secs(11)
+        );
+        // 暂停冻结。
+        shared.apply_playback_event(&PlayerControllerEvent::StateChanged {
+            state: PlaybackState::Paused,
+        });
+        assert_eq!(
+            progress.display_position_at(&shared, later),
+            Duration::from_secs(10)
+        );
+        // 恢复显示优先于锚点。
+        shared.apply_playback_event(&PlayerControllerEvent::RestoredProgressChanged {
+            position: Some(Duration::from_secs(7)),
+        });
+        assert_eq!(
+            progress.display_position_at(&shared, later),
+            Duration::from_secs(7)
+        );
+        // 拖动 scrub 预览优先于恢复显示与插值。
+        shared.set_scrub_preview(Some((0.5, Duration::from_secs(22))));
+        assert_eq!(
+            progress.display_position_at(&shared, later),
+            Duration::from_secs(22)
+        );
+    }
+
+    #[test]
+    fn progress_resume_resets_baseline_instead_of_extrapolating_from_paused_timestamp() {
+        let start = Instant::now();
+        let mut progress = ProgressState::new();
+        progress.apply_at(
+            &PlayerControllerEvent::PositionChanged {
+                position: Duration::from_secs(10),
+            },
+            start,
+        );
+        progress.apply_at(
+            &PlayerControllerEvent::DurationChanged {
+                duration: Duration::from_secs(30),
+            },
+            start,
+        );
+
+        assert!(progress.set_extrapolating(true, start));
+        assert_eq!(
+            progress.position_at(true, None, start + Duration::from_secs(1)),
+            Duration::from_secs(11)
+        );
+
+        // 暂停：冻结在暂停瞬间的本地外推位置；即使恢复时位置未变化而没有新锚点，
+        // 也不能把暂停时长算进去，也不能退回旧锚点。
+        let paused_at = start + Duration::from_secs(2);
+        assert!(progress.set_extrapolating(false, paused_at));
+        assert_eq!(
+            progress.position_at(false, None, paused_at + Duration::from_secs(5)),
+            Duration::from_secs(12)
+        );
+        assert_eq!(progress.anchor_position(), Duration::from_secs(10));
+
+        // 恢复：从冻结的展示位置继续，基准重置到恢复时刻。
+        let resumed_at = paused_at + Duration::from_secs(5);
+        assert!(progress.set_extrapolating(true, resumed_at));
+        assert_eq!(
+            progress.position_at(true, None, resumed_at),
+            Duration::from_secs(12)
+        );
+        assert_eq!(
+            progress.position_at(true, None, resumed_at + Duration::from_millis(500)),
+            Duration::from_millis(12_500)
+        );
+        // 重复同步外推态不会反复重置基准。
+        assert!(!progress.set_extrapolating(true, resumed_at + Duration::from_secs(1)));
+        assert_eq!(
+            progress.position_at(true, None, resumed_at + Duration::from_secs(1)),
+            Duration::from_secs(13)
+        );
+    }
+
+    #[test]
+    fn progress_pause_freezes_local_position_before_anchor_frame_arrives() {
+        let start = Instant::now();
+        let mut progress = ProgressState::new();
+        progress.apply_at(
+            &PlayerControllerEvent::PositionChanged {
+                position: Duration::from_secs(10),
+            },
+            start,
+        );
+        progress.apply_at(
+            &PlayerControllerEvent::DurationChanged {
+                duration: Duration::from_secs(30),
+            },
+            start,
+        );
+        let mut shared = SharedState::new();
+        shared.apply_playback_event(&PlayerControllerEvent::StateChanged {
+            state: PlaybackState::Playing,
+        });
+        assert!(progress.set_extrapolating(true, start));
+
+        // 模拟 StateChanged(Paused) 先于暂停位置的进度锚点到达：
+        // 暂停瞬间仍应停在本地外推出来的真实位置，而不是闪回上一个 1s 锚点。
+        let paused_at = start + Duration::from_millis(1_400);
+        shared.apply_playback_event(&PlayerControllerEvent::StateChanged {
+            state: PlaybackState::Paused,
+        });
+        assert!(progress.set_extrapolating(false, paused_at));
+        assert_eq!(
+            progress.display_position_at(&shared, paused_at + Duration::from_secs(3)),
+            Duration::from_millis(11_400)
+        );
+        assert_eq!(progress.anchor_position(), Duration::from_secs(10));
+
+        // 稍后到达的权威锚点覆盖冻结值（暂停期间 seek 同样走锚点更新）。
+        progress.apply_at(
+            &PlayerControllerEvent::PositionChanged {
+                position: Duration::from_millis(11_380),
+            },
+            paused_at + Duration::from_millis(20),
+        );
+        assert_eq!(
+            progress.display_position_at(&shared, paused_at + Duration::from_secs(3)),
+            Duration::from_millis(11_380)
+        );
+        assert_eq!(progress.anchor_position(), Duration::from_millis(11_380));
+    }
+
+    #[test]
+    fn progress_anchor_update_replaces_the_baseline_without_drift() {
+        let start = Instant::now();
+        let mut progress = ProgressState::new();
+        progress.apply_at(
+            &PlayerControllerEvent::PositionChanged {
+                position: Duration::from_secs(10),
+            },
+            start,
+        );
+        progress.apply_at(
+            &PlayerControllerEvent::DurationChanged {
+                duration: Duration::from_secs(30),
+            },
+            start,
+        );
+        assert!(progress.set_extrapolating(true, start));
+        assert_eq!(
+            progress.position_at(true, None, start + Duration::from_millis(900)),
+            Duration::from_millis(10_900)
+        );
+
+        // 新锚点到达：从新锚点和新时刻重新起算，不累积上一段经过时间。
+        let anchor_at = start + Duration::from_secs(1);
+        assert!(progress.apply_at(
+            &PlayerControllerEvent::PositionChanged {
+                position: Duration::from_millis(10_800),
+            },
+            anchor_at,
+        ));
+        assert_eq!(
+            progress.position_at(true, None, anchor_at + Duration::from_millis(200)),
+            Duration::from_millis(11_000)
+        );
+
+        // 相同位置的锚点事件也重置基准（例如恢复播放时强制补发）。
+        let resync_at = start + Duration::from_secs(5);
+        assert!(!progress.apply_at(
+            &PlayerControllerEvent::PositionChanged {
+                position: Duration::from_millis(10_800),
+            },
+            resync_at,
+        ));
+        assert_eq!(
+            progress.position_at(true, None, resync_at + Duration::from_millis(100)),
+            Duration::from_millis(10_900)
+        );
     }
 
     #[test]

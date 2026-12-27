@@ -433,10 +433,11 @@ sequenceDiagram
     Ctrl-->>UI: CurrentSongChanged(song_id)
     Ctrl-->>UI: TrackInfoChanged
 
-    loop 上层每 50ms 调用 poll_events
+    loop service 播放中每 1s 调用 poll_events（事件与命令仍即时唤醒）
         Ctrl->>Player: position 与 duration 查询
         Player-->>Ctrl: 当前位置与总时长
-        Ctrl-->>UI: PositionChanged 与 DurationChanged
+        Ctrl-->>UI: PositionChanged 与 DurationChanged 锚点
+        Note over UI: UI 进程播放中按本地时钟以 20Hz（48ms）插值刷新
         Worker->>G: timed_pop_filtered
         G-->>Worker: StateChanged 或 EOS 或 Error
         Worker-->>Ctrl: PlayerEvent
@@ -519,7 +520,7 @@ sequenceDiagram
 
 - `GstreamerPlayer` 创建 `playbin` 与发送命令应在同一线程；当前要求应用主线程。
 - 不使用 `bus.add_watch`：它依赖 GLib 主循环，GPUI 不会自动驱动它。
-- 两个轮询频率：GStreamer bus worker 每 100ms 取底层消息；应用/UI 侧每 50ms 调 `PlayerController::poll_events` 收敛事件并查询进度。
+- 两个轮询频率：GStreamer bus worker 每 100ms 取底层消息；service 播放中每 1s 调 `PlayerController::poll_events` 收敛事件并查询进度锚点（命令、seek、切歌、暂停/恢复与 bus 事件仍即时唤醒校准）；UI 进程在播放中按 48ms（20Hz）用本地单调时钟对锚点插值刷新，不额外轮询引擎。
 - bus worker 只看 pipeline 自身的 `StateChanged`，过滤相邻重复状态；不是每 100ms 都上报一次。
 - `Stop` 期间抑制中间状态，避免 `Paused` / `Loading` 覆盖最终 `Idle`。
 - 播放地址、引擎或同步 `Load` 失败时仍发出 `Failed` 事件，并按本轮失败链自动加载 `play_order` 下一首未尝试歌曲；一轮全部失败后停在 `Failed`，不无限重试。

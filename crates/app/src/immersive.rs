@@ -1114,7 +1114,7 @@ fn lyrics_progress_key(shared: &SharedState, progress: &ProgressState) -> Lyrics
     LyricsProgressKey {
         song_id: player.song_id(),
         display_state: lyric_display_state(player.lyric_state()),
-        active_index: lyric.line_index_at(progress.position()),
+        active_index: lyric.line_index_at(progress.display_position(shared)),
         lyric_ptr: Arc::as_ptr(&lyric) as usize,
     }
 }
@@ -1418,7 +1418,11 @@ impl gpui::Render for ImmersiveLyricsView {
         let viewport_width = viewport.width.as_f32();
         let viewport_height = viewport.height.as_f32();
         let base_narrow_blend = immersive_width_blend(viewport_width).narrow;
-        let position = self.progress.read(cx).position();
+        let position = {
+            let progress = self.progress.read(cx);
+            let shared = self.shared.read(cx);
+            progress.display_position(&shared)
+        };
         // 借用的 guard 必须在这里释放，后面 transition 需要可变 cx。
         let (lyric, display_state, song_id, show_lyrics) = {
             let shared = self.shared.read(cx);
@@ -1877,7 +1881,7 @@ impl gpui::Render for ImmersiveProgressView {
             let progress = self.progress.read(cx);
             let shared = self.shared.read(cx);
             (
-                progress.position(),
+                progress.display_position(&shared),
                 progress.duration(),
                 shared.scrub_preview(),
                 shared.immersive_details_scale(),
@@ -2443,8 +2447,11 @@ impl super::AppShell {
                 move |this, _, cx| {
                     if has_song {
                         let target = {
+                            let shared = this.shared.read(cx);
                             let progress = this.progress.read(cx);
-                            progress.position().saturating_sub(TRANSPORT_SEEK_STEP)
+                            progress
+                                .display_position(&shared)
+                                .saturating_sub(TRANSPORT_SEEK_STEP)
                         };
                         this.send_command(PlayerControllerCommand::Seek { position: target });
                     }
@@ -2511,8 +2518,9 @@ impl super::AppShell {
                 move |this, _, cx| {
                     if has_song {
                         let target = {
+                            let shared = this.shared.read(cx);
                             let progress = this.progress.read(cx);
-                            let position = progress.position();
+                            let position = progress.display_position(&shared);
                             let duration = progress.duration();
                             if duration.is_zero() {
                                 None

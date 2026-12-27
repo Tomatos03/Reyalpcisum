@@ -6,7 +6,7 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reyalpcisum_core::player::controller::PlayerControllerEvent;
 use tokio::sync::mpsc;
@@ -19,6 +19,24 @@ use crate::state::{SharedState, View};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// UI 本地进度刷新间隔：保持原 20Hz 视觉节奏与进度条 48ms transition 对齐。
+const UI_PROGRESS_TICK_INTERVAL: Duration = Duration::from_millis(48);
+
+/// 播放中且未处于恢复显示态时，UI 本地 ticker 才需要 20Hz 唤醒。
+fn ui_progress_ticker_active(shared: &SharedState) -> bool {
+    shared.player().progress_running()
+}
+
+/// 计算下一次 UI 本地进度刷新时间；不活跃时返回 `None`，不保留周期唤醒。
+fn next_progress_tick(active: bool, last_tick: Option<Instant>, now: Instant) -> Option<Instant> {
+    if !active {
+        return None;
+    }
+    Some(match last_tick {
+        Some(last) if last + UI_PROGRESS_TICK_INTERVAL > now => last + UI_PROGRESS_TICK_INTERVAL,
+        _ => now,
+    })
+}
 
 /// service 在拉起本进程时附带的显示意图。
 #[derive(Clone, Debug, Default)]
@@ -84,7 +102,7 @@ impl HostIpc {
 }
 
 /// 进度事件的 latest-wins 槽位：socket reader 只覆盖最新值并用容量 1 的
-/// 唤醒通道通知 UI，不把高频进度帧塞进无界事件队列；UI 卡顿期间旧进度
+/// 唤醒通道通知 UI，不把进度帧塞进无界事件队列；UI 卡顿期间旧进度
 /// 直接丢弃，恢复后只需应用最新一条。
 pub(crate) struct ProgressMailbox {
     latest: Mutex<Option<ProgressIpc>>,
@@ -232,23 +250,43 @@ pub(crate) fn spawn_reader(
         enum Wake {
             Event(Option<ServiceCommand>),
             Progress,
+            Tick,
         }
 
+        let mut last_tick: Option<Instant> = None;
         'events: loop {
+            let now = Instant::now();
+            let active = cx.update(|cx| ui_progress_ticker_active(&host.shared.read(cx)));
+            let deadline = next_progress_tick(active, last_tick, now);
+            if deadline.is_none() {
+                last_tick = None;
+            }
             let wake = runtime::scope(async {
+                let tick = async move {
+                    match deadline {
+                        Some(deadline) => {
+                            let delay = deadline.saturating_duration_since(Instant::now());
+                            tokio::time::sleep(delay).await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                };
                 tokio::select! {
                     event = events.recv() => Wake::Event(event),
                     _ = progress_wake.recv() => Wake::Progress,
+                    _ = tick => Wake::Tick,
                 }
             })
             .await;
 
             let mut connection_closed = false;
+            let mut ticked = false;
             let mut pending = Vec::new();
             match wake {
                 Wake::Event(Some(event)) => pending.push(event),
                 Wake::Event(None) => connection_closed = true,
                 Wake::Progress => {}
+                Wake::Tick => ticked = true,
             }
             // 一次排空非进度事件，保持原有顺序与语义。
             while let Ok(event) = events.try_recv() {
@@ -262,6 +300,19 @@ pub(crate) fn spawn_reader(
             // 进度在非进度事件之后应用，避免 Snapshot 的初始进度覆盖刚到的更新值。
             if let Some(progress) = progress.take_latest() {
                 apply_progress(&host, progress, cx);
+            }
+            if ticked {
+                // 20Hz 只做通知：订阅者读取的是基于锚点的本地外推值，不写回锚点。
+                // 期间状态若已切到暂停 / 恢复显示，立即停表。
+                let active = cx.update(|cx| ui_progress_ticker_active(&host.shared.read(cx)));
+                if active {
+                    last_tick = Some(Instant::now());
+                    let _ = cx.update(|cx| {
+                        host.progress.update(cx, |_, cx| cx.notify());
+                    });
+                } else {
+                    last_tick = None;
+                }
             }
             if connection_closed {
                 break;
@@ -476,6 +527,15 @@ fn apply_player(host: &AppHost, player: PlayerStateIpc, cx: &mut gpui::AsyncApp)
     if notify_shared {
         let _ = cx.update(|cx| host.shared.update(cx, |_, cx| cx.notify()));
     }
+    // 播放态变化后同步外推门控：恢复播放时重置时间基准，暂停立即停表。
+    let _ = cx.update(|cx| {
+        let extrapolating = host.shared.read(cx).player().progress_running();
+        host.progress.update(cx, |progress, cx| {
+            if progress.set_extrapolating(extrapolating, Instant::now()) {
+                cx.notify();
+            }
+        })
+    });
 }
 
 fn apply_progress(host: &AppHost, progress: ProgressIpc, cx: &mut gpui::AsyncApp) {
@@ -524,6 +584,7 @@ fn activate_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::SharedState;
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
@@ -668,6 +729,52 @@ mod tests {
     }
 
     #[test]
+    fn ui_progress_ticker_runs_at_20hz_only_while_playing() {
+        use reyalpcisum_core::player::model::PlaybackState;
+
+        let now = Instant::now();
+        let mut shared = SharedState::new();
+        assert!(!ui_progress_ticker_active(&shared));
+        assert_eq!(next_progress_tick(false, None, now), None);
+
+        shared.apply_playback_event(&PlayerControllerEvent::StateChanged {
+            state: PlaybackState::Playing,
+        });
+        assert!(ui_progress_ticker_active(&shared));
+        // 开始播放立即刷新一次，随后按 48ms（约 20Hz）节奏推进。
+        let first = next_progress_tick(true, None, now).expect("playing ticker");
+        assert_eq!(first, now);
+        let second = next_progress_tick(true, Some(first), now).expect("playing ticker");
+        assert_eq!(second, first + Duration::from_millis(48));
+        // 周期内仍按下一次 48ms 对齐；事件处理延迟超过一个周期时立即补一次。
+        assert_eq!(
+            next_progress_tick(true, Some(second), second + Duration::from_millis(5)),
+            Some(second + Duration::from_millis(48))
+        );
+        let late = second + Duration::from_millis(50);
+        assert_eq!(next_progress_tick(true, Some(second), late), Some(late));
+
+        // 恢复显示态不外推，本地 ticker 停止。
+        shared.apply_playback_event(&PlayerControllerEvent::RestoredProgressChanged {
+            position: Some(Duration::from_secs(5)),
+        });
+        assert!(!ui_progress_ticker_active(&shared));
+        assert_eq!(next_progress_tick(false, Some(late), late), None);
+
+        shared.apply_playback_event(&PlayerControllerEvent::RestoredProgressChanged {
+            position: None,
+        });
+        assert!(ui_progress_ticker_active(&shared));
+
+        // 暂停后立即停表，不保留 20Hz 唤醒。
+        shared.apply_playback_event(&PlayerControllerEvent::StateChanged {
+            state: PlaybackState::Paused,
+        });
+        assert!(!ui_progress_ticker_active(&shared));
+        assert_eq!(next_progress_tick(false, Some(late), late), None);
+    }
+
+    #[test]
     fn launch_args_round_trip() {
         let launch = Launch::parse(&args(&["--token=abc123", "--settings"]));
         assert_eq!(launch.token.as_deref(), Some("abc123"));
@@ -699,7 +806,7 @@ mod tests {
         mailbox.publish(progress(30));
         assert_eq!(mailbox.take_latest().map(|p| p.position_ms), Some(30));
         assert!(mailbox.take_latest().is_none());
-        // 连续进度只保留一个唤醒，不会在 UI 卡顿期间积压 20Hz 唤醒。
+        // 连续进度只保留一个唤醒，不会在 UI 卡顿期间积压旧进度帧。
         assert!(wake_rx.try_recv().is_ok());
         assert!(wake_rx.try_recv().is_err());
     }

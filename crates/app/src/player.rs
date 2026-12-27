@@ -279,7 +279,7 @@ impl gpui::Render for PlayerProgressView {
             let progress = self.progress.read(cx);
             let shared = self.shared.read(cx);
             (
-                progress.position(),
+                progress.display_position(&shared),
                 progress.duration(),
                 shared.scrub_preview(),
                 shared.scrub_dragging(),
@@ -1553,11 +1553,13 @@ impl super::AppShell {
                                     this.show_no_track_hint(cx);
                                     return;
                                 }
-                                let target = this
-                                    .progress
-                                    .read(cx)
-                                    .position()
-                                    .saturating_sub(TRANSPORT_SEEK_STEP);
+                                let target = {
+                                    let shared = this.shared.read(cx);
+                                    let progress = this.progress.read(cx);
+                                    progress
+                                        .display_position(&shared)
+                                        .saturating_sub(TRANSPORT_SEEK_STEP)
+                                };
                                 this.send_command(PlayerControllerCommand::Seek {
                                     position: target,
                                 });
@@ -1685,8 +1687,9 @@ impl super::AppShell {
                                     return;
                                 }
                                 let target = {
+                                    let shared = this.shared.read(cx);
                                     let progress = this.progress.read(cx);
-                                    let position = progress.position();
+                                    let position = progress.display_position(&shared);
                                     let duration = progress.duration();
                                     if duration.is_zero() {
                                         None

@@ -3,8 +3,9 @@
 //! GStreamer 命令要求同一线程调用，因此控制器不放在视图里，
 //! 而是由单个长寿命任务持有；视图只通过通道发送命令、接收事件。
 //!
-//! 循环由命令、MPRIS、加载结果、bus 事件与 OSD 状态变化唤醒。只有播放中
-//! 才按 48ms 刷新进度；暂停 / Idle 且 OSD 关闭时不保留任何固定周期任务。
+//! 循环由命令、MPRIS、加载结果、bus 事件与 OSD 状态变化唤醒。播放中按 1s
+//! 推送进度锚点（UI 在本地以 20Hz 插值，service 同时刷新 MPRIS、OSD 漂移
+//! 校准与进度落盘）；暂停 / Idle 且 OSD 关闭时不保留任何固定周期任务。
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -39,10 +40,12 @@ use super::tray;
 use super::volume::VolumeState;
 use reyalpcisum_desktop_lyrics::{OsdMode, TimelineChar, TimelineLine};
 
-/// 播放中的进度刷新间隔（约 20Hz）。
-const PROGRESS_INTERVAL: Duration = Duration::from_millis(48);
-/// 暂停 / Idle 且 OSD 开启时的安全兜底；只用于时钟重推与状态校验。
-const IDLE_FALLBACK_INTERVAL: Duration = Duration::from_secs(1);
+/// 播放中的进度锚点与后台兜底间隔（1s）。
+///
+/// UI 在本地用单调时钟按 20Hz 插值；service 只用这个周期推送锚点并刷新
+/// MPRIS 位置、OSD 漂移校准与 5s 进度落盘。暂停 / Idle 且 OSD 开启时同样
+/// 用这个间隔做时钟重推与状态校验。
+const PROGRESS_ANCHOR_INTERVAL: Duration = Duration::from_secs(1);
 /// 命令之后补一次进度查询：seek 等命令不会改变播放状态，
 /// 也不一定立即产生 bus 事件，需要短延迟后再校准一次。
 const COMMAND_RESYNC_DELAY: Duration = Duration::from_millis(50);
@@ -449,13 +452,15 @@ fn startup_desktop_lyric_request(
     (shared_song == Some(song_id) && matches!(lyric_state, LyricState::Empty)).then_some(song_id)
 }
 
-/// 播放中固定 48ms 刷新进度；暂停 / Idle 仅在 OSD 开启时保留 1s 兜底，
+/// 播放中按 1s 刷新进度锚点；非播放且 OSD 开启时同样 1s 兜底，
 /// 其余情况完全依赖命令、MPRIS、加载结果与 bus 事件唤醒。
 fn tick_interval(state: &PlaybackState) -> Option<Duration> {
-    if state.is_playing() {
-        Some(PROGRESS_INTERVAL)
-    } else if reyalpcisum_desktop_lyrics::enabled() {
-        Some(IDLE_FALLBACK_INTERVAL)
+    tick_interval_with_osd(state, reyalpcisum_desktop_lyrics::enabled())
+}
+
+fn tick_interval_with_osd(state: &PlaybackState, osd_enabled: bool) -> Option<Duration> {
+    if state.is_playing() || osd_enabled {
+        Some(PROGRESS_ANCHOR_INTERVAL)
     } else {
         None
     }
@@ -1198,7 +1203,7 @@ fn sync_tray(
     });
 }
 
-/// 高频进度事件只刷新 ProgressState 相关子视图，不进入根视图通知路径。
+/// 进度事件只刷新 ProgressState 相关子视图，不进入根视图通知路径。
 fn is_progress_event(event: &PlayerControllerEvent) -> bool {
     matches!(
         event,
@@ -1212,7 +1217,8 @@ fn is_progress_event(event: &PlayerControllerEvent) -> bool {
 /// 播放条与沉浸页的播放按钮在 `AppShell::render` 中直接读取 SharedState；
 /// vendored GPUI 对普通 Entity 的 notify 不会失效已缓存的根视图，
 /// 所以共享快照变化时必须显式 notify 根视图。视图本地状态变化同理。
-/// 高频进度由 ProgressState 单独刷新，不触发整棵 AppShell 重建。
+/// 进度由 ProgressState 单独刷新（service 低频锚点 + UI 本地插值），
+/// 不触发整棵 AppShell 重建。
 fn view_refresh_needed(
     event: &PlayerControllerEvent,
     shared_changed: bool,
@@ -1253,10 +1259,18 @@ fn publish(
         return;
     }
 
-    // 低频快照先写入；高频进度走独立实体，避免带着整棵 AppShell 重绘。
+    // 低频快照先写入；进度走独立实体，避免带着整棵 AppShell 重绘。
     // SharedState 只在真正变化时 notify。
-    let shared_changed =
-        cx.update(|cx| shared.update(cx, |shared, _| shared.apply_playback_event(&event)));
+    let shared_changed = cx.update(|cx| {
+        let shared_changed = shared.update(cx, |shared, _| shared.apply_playback_event(&event));
+        let extrapolating = shared.read(cx).player().progress_running();
+        progress.update(cx, |progress, cx| {
+            if progress.set_extrapolating(extrapolating, Instant::now()) {
+                cx.notify();
+            }
+        });
+        shared_changed
+    });
     let shared_applied = true;
 
     let is_progress = is_progress_event(&event);
@@ -1377,7 +1391,7 @@ fn sync_osd(
             player.state().is_playing() && restored.is_none(),
             osd_mode(player),
             player.lyric_arc(),
-            restored.unwrap_or_else(|| progress.position()),
+            restored.unwrap_or_else(|| progress.anchor_position()),
             shared.scrub_preview().map(|(_, target)| target),
         )
     });
@@ -1400,8 +1414,15 @@ fn sync_osd(
     let anchor_position = preview.unwrap_or(position);
     let anchor_playing = preview.is_none() && playing;
     let preview_changed = preview != sync.last_preview;
-    let seeked = sync.last_preview.is_none()
-        && sync.last_position.abs_diff(anchor_position) > Duration::from_millis(250);
+    // 播放中锚点本身会随 1s 周期推进；与本地预期位置比较才能识别真正的 seek，
+    // 否则每个 1s tick 都会被误判为 seek 而重推 OSD 时钟。
+    let seeked = osd_anchor_seeked(
+        sync.last_position,
+        sync.playing,
+        sync.last_clock.elapsed(),
+        sync.last_preview,
+        anchor_position,
+    );
     if resend
         || lyric_changed
         || mode_changed
@@ -1416,6 +1437,28 @@ fn sync_osd(
         sync.last_position = anchor_position;
         sync.last_preview = preview;
     }
+}
+
+/// 锚点是否偏离本地外推的预期位置（真正的 seek）。
+///
+/// 播放中预期位置随上次锚点发布时间推进；距离超过 250ms 才视为 seek，
+/// 避免 1s 锚点周期的正常前进触发 OSD 时钟重推。拖动预览期间不判定。
+fn osd_anchor_seeked(
+    last_position: Duration,
+    last_playing: bool,
+    elapsed: Duration,
+    last_preview: Option<Duration>,
+    anchor_position: Duration,
+) -> bool {
+    if last_preview.is_some() {
+        return false;
+    }
+    let expected = if last_playing {
+        last_position.saturating_add(elapsed)
+    } else {
+        last_position
+    };
+    expected.abs_diff(anchor_position) > Duration::from_millis(250)
 }
 
 /// 歌词句柄身份是否变化。`Lyric` 在 `Arc` 内不可变，
@@ -1811,6 +1854,74 @@ mod tests {
     fn empty_batch_stays_empty() {
         assert!(coalesce_volume_commands(Vec::new()).is_empty());
         assert!(coalesce_volume_events(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn service_ticks_once_per_second_while_playing_or_osd_enabled() {
+        assert_eq!(
+            tick_interval_with_osd(&PlaybackState::Playing, false),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            tick_interval_with_osd(&PlaybackState::Playing, true),
+            Some(Duration::from_secs(1))
+        );
+        for state in [
+            PlaybackState::Paused,
+            PlaybackState::Idle,
+            PlaybackState::Loading,
+            PlaybackState::Ended,
+            PlaybackState::Failed("boom".to_string()),
+        ] {
+            assert_eq!(
+                tick_interval_with_osd(&state, false),
+                None,
+                "{state:?} with OSD disabled must stay event-driven"
+            );
+            assert_eq!(
+                tick_interval_with_osd(&state, true),
+                Some(Duration::from_secs(1)),
+                "{state:?} with OSD enabled keeps the 1s fallback"
+            );
+        }
+        assert_eq!(PROGRESS_ANCHOR_INTERVAL, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn osd_clock_publish_detects_real_seeks_but_not_one_second_anchor_ticks() {
+        let position = Duration::from_secs(10);
+        // 正常播放 1s 后锚点前进 1s：与本地预期一致，不是 seek。
+        assert!(!osd_anchor_seeked(
+            position,
+            true,
+            Duration::from_secs(1),
+            None,
+            position + Duration::from_secs(1),
+        ));
+        // 实际 seek 偏离预期超过 250ms。
+        assert!(osd_anchor_seeked(
+            position,
+            true,
+            Duration::from_secs(1),
+            None,
+            position + Duration::from_secs(6),
+        ));
+        // 暂停时不推进预期位置。
+        assert!(!osd_anchor_seeked(
+            position,
+            false,
+            Duration::from_secs(5),
+            None,
+            position,
+        ));
+        // 拖动预览期间不判定 seek。
+        assert!(!osd_anchor_seeked(
+            position,
+            true,
+            Duration::from_secs(1),
+            Some(position + Duration::from_secs(50)),
+            Duration::from_secs(2),
+        ));
     }
 
     #[test]

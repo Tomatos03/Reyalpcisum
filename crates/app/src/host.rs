@@ -219,6 +219,7 @@ impl AppHost {
             shared.set_playing_collection(initial.player.playing_collection);
             shared.set_osd_enabled(initial.osd_enabled);
         });
+        let extrapolating = shared.read(cx).player().progress_running();
         progress.update(cx, |progress, cx| {
             progress.apply(&PlayerControllerEvent::PositionChanged {
                 position: std::time::Duration::from_millis(initial.progress.position_ms),
@@ -226,6 +227,7 @@ impl AppHost {
             progress.apply(&PlayerControllerEvent::DurationChanged {
                 duration: std::time::Duration::from_millis(initial.progress.duration_ms),
             });
+            progress.set_extrapolating(extrapolating, std::time::Instant::now());
             cx.notify();
         });
         volume.update(cx, |volume, cx| volume.apply_returned(initial.volume, cx));

@@ -1375,6 +1375,9 @@ impl<E: PlayerEngine> PlayerController<E> {
         match self.state.clone() {
             PlaybackState::Paused => {
                 self.player.handle(&PlayerCommand::Play)?;
+                // 恢复时位置与暂停点常常相同；清掉去重状态，确保发出新锚点
+                // 重置上层（UI / MPRIS / OSD）的本地外推时间基准。
+                self.last_position = None;
                 if let Some(position) = self.player.position() {
                     self.emit_position(position)?;
                 }
@@ -4028,6 +4031,36 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(commands(&controller), vec![PlayerCommand::Play]);
+        assert_eq!(controller.state(), &PlaybackState::Playing);
+    }
+
+    #[tokio::test]
+    async fn resume_emits_a_fresh_position_anchor_even_when_position_is_unchanged() {
+        let (mut controller, events, _player_events_tx) =
+            controller_with_queue(vec![7], RepeatMode::All);
+        controller.player.position = Some(Duration::from_secs(5));
+        controller.state = PlaybackState::Playing;
+        controller.last_position = Some(Duration::from_secs(5));
+        let _ = drain_events(&events);
+
+        controller
+            .handle(PlayerControllerCommand::Pause)
+            .await
+            .unwrap();
+        let _ = drain_events(&events);
+
+        // 恢复时引擎位置仍与暂停点相同；去重不能吞掉新锚点，
+        // 否则上层 UI 会用暂停前的时间戳继续外推。
+        controller
+            .handle(PlayerControllerCommand::Resume)
+            .await
+            .unwrap();
+        let emitted = drain_events(&events);
+        assert!(emitted.iter().any(|event| matches!(
+            event,
+            PlayerControllerEvent::PositionChanged { position }
+                if *position == Duration::from_secs(5)
+        )));
         assert_eq!(controller.state(), &PlaybackState::Playing);
     }
     fn drain_events(events: &Receiver<PlayerControllerEvent>) -> Vec<PlayerControllerEvent> {
