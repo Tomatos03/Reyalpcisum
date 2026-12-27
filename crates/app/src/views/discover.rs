@@ -1,13 +1,11 @@
-//! Discover 页：问候、真实曲风场景、Hero 推荐、为你精选与新碟。
+//! Discover 页：问候、真实曲风场景、Hero 推荐与为你精选。
 //!
 //! - Hero：登录态 `recommend_songs`，游客态 `personalized_newsong`
 //! - 场景：`style_list` / `style_song` / `style_playlist`
 //! - 为你精选：`personalized` 首屏，换一批走 `top_playlist_highquality`
-//! - 新碟：`album_newest` 首屏先展示两行，末尾「查看更多」走 `album_new`
 //!
 //! 所有可见数量、时长、歌名、曲风都来自接口响应；没有字段支撑的「更新于」不展示。
 
-use std::collections::HashSet;
 use std::future::Future;
 use std::rc::Rc;
 use std::time::Duration;
@@ -31,7 +29,6 @@ use reyalpcisum_core::service::music::ServiceError;
 use super::super::metrics as m;
 use super::super::state::DiscoverTab;
 use super::super::AppShell;
-use crate::load::offload_request;
 use crate::runtime;
 use crate::state::HomeLoadState;
 
@@ -524,95 +521,6 @@ impl AppShell {
             .into_any_element()
     }
 
-    fn discover_album_section(
-        &self,
-        layout: &m::Layout,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let state = self.discover.albums_state.clone();
-        let ready = matches!(state, HomeLoadState::Ready);
-
-        // 新碟初始只展示两行；末尾「查看更多」加载后展示全部已加载列表。
-        let album_grid = layout.cover_grid(m::PAGE_MAX_WIDTH);
-        let album_count = self.discover.albums.len();
-        let visible_albums = if self.discover.albums_expanded {
-            album_count
-        } else {
-            album_count.min(album_grid.columns.max(1) * 2)
-        };
-        let grid = virtual_album_grid(
-            self,
-            cx,
-            &self.smooth_scroll,
-            window,
-            VirtualAlbumGrid {
-                id: "discover-albums-virtual",
-                id_prefix: "discover-albums",
-                source: VirtualAlbumSource::Discover,
-                columns: album_grid.columns,
-                max_width: album_grid.card_width,
-                row_gap: DISCOVER_ALBUM_ROW_GAP,
-                scroll: self.scroll.discover_album_scroll.clone(),
-            },
-            visible_albums,
-        );
-        let mut body = div().v_flex().w_full();
-        if let Some(notice) = &self.discover.albums_notice {
-            body = body.child(discover_notice(cx, notice));
-        }
-        body = body.child(grid);
-        if ready && album_count > 0 {
-            if self.discover.albums_has_more {
-                let label = if self.discover.albums_loading {
-                    t!("load_more.loading").to_string()
-                } else {
-                    t!("discover.albums_view_more").to_string()
-                };
-                body = body.child(load_more_row(
-                    SoftButton::new("discover-albums-more", label)
-                        .disabled(self.discover.albums_loading)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.load_more_discover_albums(cx);
-                            cx.notify();
-                        })),
-                ));
-            } else {
-                body = body.child(load_more_end_row(&t!("load_more.end")));
-            }
-        }
-
-        let content = content_list_state(
-            cx,
-            &state,
-            &t!("common.loading_releases"),
-            ContentEmpty {
-                glyph: "◉",
-                title: &t!("discover.no_releases"),
-                detail: &t!("discover.no_releases_hint"),
-                action: None,
-            },
-            "discover-albums-retry",
-            AppShell::load_discover,
-            self.discover.albums.is_empty(),
-            ContentSkeleton::Grid {
-                cards: 6,
-                columns: album_grid.columns,
-                card_width: album_grid.card_width,
-                text_layout: CoverTextLayout::album(),
-            },
-            body.into_any_element(),
-        );
-
-        div()
-            .w_full()
-            .mb(px(12.0))
-            .v_flex()
-            .child(discover_section_head(&t!("discover.albums_title"), None))
-            .child(content)
-            .into_any_element()
-    }
-
     pub(super) fn render_discover_page(
         &self,
         layout: &m::Layout,
@@ -667,7 +575,6 @@ impl AppShell {
             .child(head)
             .child(self.discover_hero_section(layout, window, cx))
             .child(self.discover_playlist_section(layout, window, cx))
-            .child(self.discover_album_section(layout, window, cx))
     }
 }
 
@@ -722,11 +629,9 @@ fn same_playlists(old: &[CatalogPlaylist], new: &[CatalogPlaylist]) -> bool {
 const DISCOVER_HERO_LIMIT: u32 = 20;
 /// Discover「为你精选」与「换一批」每页的歌单数。
 const DISCOVER_PLAYLIST_LIMIT: u32 = 9;
-/// Discover「查看更多」每页的新碟数。
-const DISCOVER_ALBUM_PAGE: u32 = 12;
 
 impl AppShell {
-    /// Discover 完整刷新：曲风标签、Hero、为你精选与新碟互不阻塞。
+    /// Discover 完整刷新：曲风标签、Hero 与为你精选互不阻塞。
     pub(crate) fn load_discover(&mut self, cx: &mut Context<Self>) {
         self.discover.revision = self.discover.revision.wrapping_add(1);
         self.discover.aux_revision = self.discover.aux_revision.wrapping_add(1);
@@ -737,11 +642,9 @@ impl AppShell {
 
         self.discover.clear_hero_songs();
         self.discover.playlists.clear();
-        self.discover.albums.clear();
         self.discover.style_tags = Rc::new(Vec::new());
         self.discover.hero_state = HomeLoadState::Loading;
         self.discover.playlists_state = HomeLoadState::Loading;
-        self.discover.albums_state = HomeLoadState::Loading;
         self.discover.hero_cursor = 0;
         self.discover.hero_has_more = false;
         self.discover.playlist_cursor = 0;
@@ -749,17 +652,12 @@ impl AppShell {
         self.discover.playlists_has_more = false;
         self.discover.playlists_loading = false;
         self.discover.playlists_notice = None;
-        self.discover.album_offset = 0;
-        self.discover.albums_expanded = false;
-        self.discover.albums_has_more = false;
-        self.discover.albums_loading = false;
-        self.discover.albums_notice = None;
 
         let service = self.service.clone();
         let view = cx.entity().downgrade();
         let task_tab = tab.clone();
         self.tasks.discover_task = cx.spawn(async move |_, cx| {
-            let (tags, hero, playlists, albums) = match runtime::offload(async move {
+            let (tags, hero, playlists) = match runtime::offload(async move {
                 let hero = async {
                     match &task_tab {
                         DiscoverTab::Daily if signed_in => {
@@ -800,20 +698,15 @@ impl AppShell {
                             }
                         }
                     };
-                futures::join!(
-                    discover_request(service.style_tags()),
-                    hero,
-                    playlists,
-                    discover_request(service.newest_albums()),
-                )
+                futures::join!(discover_request(service.style_tags()), hero, playlists,)
             })
             .await
             {
                 Some(results) => results,
                 None => {
-                    // worker 被取消 / panic：四个区块都按失败处理，避免半截状态。
+                    // worker 被取消 / panic：三个区块都按失败处理，避免半截状态。
                     let error = || ServiceError::Request("后台请求异常终止".to_string());
-                    (Err(error()), Err(error()), Err(error()), Err(error()))
+                    (Err(error()), Err(error()), Err(error()))
                 }
             };
 
@@ -827,9 +720,7 @@ impl AppShell {
                 let auth_failed = hero_current
                     && (matches!(&hero, Err(ServiceError::AuthRequired(_)))
                         || matches!(&playlists, Err(ServiceError::AuthRequired(_))))
-                    || aux_current
-                        && (matches!(&tags, Err(ServiceError::AuthRequired(_)))
-                            || matches!(&albums, Err(ServiceError::AuthRequired(_))));
+                    || aux_current && matches!(&tags, Err(ServiceError::AuthRequired(_)));
                 if auth_failed && signed_in && this.auth.auth_state.is_signed_in() {
                     this.invalidate_session();
                     this.load_discover(cx);
@@ -862,13 +753,6 @@ impl AppShell {
                 }
 
                 if aux_current {
-                    let albums_state = apply_discover_section(albums, signed_in, |items| {
-                        this.discover.album_offset = items.len() as u32;
-                        this.discover.albums_has_more = true;
-                        this.discover.albums = items;
-                    });
-                    this.discover.albums_state = albums_state;
-
                     apply_discover_section(tags, signed_in, |tags| {
                         this.discover.style_tags = Rc::new(tags);
                     });
@@ -877,7 +761,7 @@ impl AppShell {
             });
         });
     }
-    /// 切换 Discover 场景：只重载 Hero 与「为你精选」，新碟与曲风标签保持不动。
+    /// 切换 Discover 场景：只重载 Hero 与「为你精选」，曲风标签保持不动。
     pub(crate) fn select_discover_tab(&mut self, tab: DiscoverTab, cx: &mut Context<Self>) {
         if self.discover.tab == tab {
             return;
@@ -1151,69 +1035,6 @@ impl AppShell {
                     notice = Some(t!("load_more.end_hint").to_string());
                 }
                 this.discover.playlists_notice = notice;
-                cx.notify();
-            });
-        });
-    }
-
-    /// 「查看更多」：通过 `album_new` 继续加载真实专辑，并按 ID 去重。
-    pub(crate) fn load_more_discover_albums(&mut self, cx: &mut Context<Self>) {
-        if self.discover.albums_loading || !self.discover.albums_has_more {
-            return;
-        }
-        let aux_revision = self.discover.aux_revision;
-        let signed_in = self.auth.auth_state.is_signed_in();
-        let offset = self.discover.album_offset;
-        self.discover.albums_loading = true;
-        self.discover.albums_notice = None;
-        let service = self.service.clone();
-        let view = cx.entity().downgrade();
-        self.tasks.discover_album_more_task = cx.spawn(async move |_, cx| {
-            let result = offload_request(async move {
-                discover_request(service.new_albums("ALL", DISCOVER_ALBUM_PAGE, offset)).await
-            })
-            .await;
-            let _ = view.update(cx, |this, cx| {
-                if this.discover.aux_revision != aux_revision {
-                    return;
-                }
-                this.discover.albums_loading = false;
-                if matches!(&result, Err(ServiceError::AuthRequired(_))) && signed_in {
-                    this.invalidate_session();
-                    this.load_discover(cx);
-                    cx.notify();
-                    return;
-                }
-                match result {
-                    Ok(items) => {
-                        let returned = items.len() as u32;
-                        let mut seen: HashSet<u64> =
-                            this.discover.albums.iter().map(|album| album.id).collect();
-                        let mut added = 0usize;
-                        for album in items {
-                            if seen.insert(album.id) {
-                                this.discover.albums.push(album);
-                                added += 1;
-                            }
-                        }
-                        this.discover.album_offset =
-                            this.discover.album_offset.saturating_add(returned);
-                        this.discover.albums_expanded = true;
-                        this.discover.albums_has_more = returned >= DISCOVER_ALBUM_PAGE;
-                        this.discover.albums_state = HomeLoadState::Ready;
-                        if returned > 0 && added == 0 {
-                            this.discover.albums_notice =
-                                Some(t!("discover.no_new_batch").to_string());
-                        }
-                    }
-                    Err(ServiceError::AuthRequired(_)) if !signed_in => {
-                        this.discover.albums_notice = Some(t!("discover.sign_in_hint").to_string());
-                    }
-                    Err(error) => {
-                        eprintln!("Discover albums load more failed: {error}");
-                        this.discover.albums_notice = Some(error.to_string());
-                    }
-                }
                 cx.notify();
             });
         });

@@ -245,6 +245,7 @@ pub enum NavPage {
     Discover,
     Charts,
     Chart,
+    NewReleases,
     PlaylistSquare,
     Search,
     Profile,
@@ -394,6 +395,7 @@ pub(super) enum View {
     Discover,
     Charts,
     Chart(ChartRef),
+    NewReleases,
     PlaylistSquare,
     Search,
     Profile,
@@ -415,6 +417,7 @@ impl View {
             Self::Discover => NavPage::Discover,
             Self::Charts => NavPage::Charts,
             Self::Chart(_) => NavPage::Chart,
+            Self::NewReleases => NavPage::NewReleases,
             Self::PlaylistSquare => NavPage::PlaylistSquare,
             Self::Search => NavPage::Search,
             Self::Profile => NavPage::Profile,
@@ -509,6 +512,7 @@ impl NavPage {
             Self::Discover => "Discover",
             Self::Charts => "Charts",
             Self::Chart => "Chart",
+            Self::NewReleases => "New Releases",
             Self::PlaylistSquare => "Playlist Square",
             Self::Search => "Search",
             Self::Profile => "Account",
@@ -832,7 +836,8 @@ pub(super) struct ScrollHandles {
     pub(super) home_recent_scroll: gpui::base::VirtualListScrollHandle,
     pub(super) home_album_scroll: gpui::base::VirtualListScrollHandle,
     pub(super) discover_playlist_scroll: gpui::base::VirtualListScrollHandle,
-    pub(super) discover_album_scroll: gpui::base::VirtualListScrollHandle,
+    pub(super) new_releases_album_scroll: gpui::base::VirtualListScrollHandle,
+    pub(super) new_releases_song_scroll: gpui::base::VirtualListScrollHandle,
     pub(super) square_playlist_scroll: gpui::base::VirtualListScrollHandle,
     pub(super) library_album_scroll: gpui::base::VirtualListScrollHandle,
     pub(super) library_song_scroll: gpui::base::VirtualListScrollHandle,
@@ -863,7 +868,8 @@ impl ScrollHandles {
             home_recent_scroll: gpui::base::VirtualListScrollHandle::new(),
             home_album_scroll: gpui::base::VirtualListScrollHandle::new(),
             discover_playlist_scroll: gpui::base::VirtualListScrollHandle::new(),
-            discover_album_scroll: gpui::base::VirtualListScrollHandle::new(),
+            new_releases_album_scroll: gpui::base::VirtualListScrollHandle::new(),
+            new_releases_song_scroll: gpui::base::VirtualListScrollHandle::new(),
             square_playlist_scroll: gpui::base::VirtualListScrollHandle::new(),
             library_album_scroll: gpui::base::VirtualListScrollHandle::new(),
             library_song_scroll: gpui::base::VirtualListScrollHandle::new(),
@@ -909,9 +915,13 @@ pub(super) struct Tasks {
     pub(super) discover_task: gpui::Task<()>,
     pub(super) discover_tab_task: gpui::Task<()>,
     pub(super) discover_more_task: gpui::Task<()>,
-    pub(super) discover_album_more_task: gpui::Task<()>,
     pub(super) charts_task: gpui::Task<()>,
     pub(super) chart_detail_task: gpui::Task<()>,
+    pub(super) new_releases_albums_task: gpui::Task<()>,
+    pub(super) new_releases_album_more_task: gpui::Task<()>,
+    pub(super) new_releases_songs_task: gpui::Task<()>,
+    pub(super) new_releases_mvs_task: gpui::Task<()>,
+    pub(super) new_releases_mv_more_task: gpui::Task<()>,
     pub(super) square_task: gpui::Task<()>,
     pub(super) square_more_task: gpui::Task<()>,
     pub(super) playlists_task: gpui::Task<()>,
@@ -948,9 +958,13 @@ impl Tasks {
             discover_task: gpui::Task::ready(()),
             discover_tab_task: gpui::Task::ready(()),
             discover_more_task: gpui::Task::ready(()),
-            discover_album_more_task: gpui::Task::ready(()),
             charts_task: gpui::Task::ready(()),
             chart_detail_task: gpui::Task::ready(()),
+            new_releases_albums_task: gpui::Task::ready(()),
+            new_releases_album_more_task: gpui::Task::ready(()),
+            new_releases_songs_task: gpui::Task::ready(()),
+            new_releases_mvs_task: gpui::Task::ready(()),
+            new_releases_mv_more_task: gpui::Task::ready(()),
             square_task: gpui::Task::ready(()),
             square_more_task: gpui::Task::ready(()),
             playlists_task: gpui::Task::ready(()),
@@ -1295,19 +1309,17 @@ impl PlaylistDetailState {
     }
 }
 
-/// Discover 页：Hero 曲目、场景曲风、推荐歌单、新碟与各自的加载/错误状态。
+/// Discover 页：Hero 曲目、场景曲风、推荐歌单与各自的加载/错误状态。
 pub(super) struct DiscoverState {
     pub(super) hero_songs: Vec<Song>,
     /// 当前 Hero 曲目 ID 集合；Hero 数据变更时同步更新，避免每次渲染重新构建。
     pub(super) hero_id_set: HashSet<u64>,
     pub(super) playlists: Vec<CatalogPlaylist>,
-    pub(super) albums: Vec<CatalogAlbum>,
     pub(super) style_tags: Rc<Vec<(u64, String)>>,
     pub(super) hero_state: HomeLoadState,
     pub(super) playlists_state: HomeLoadState,
-    pub(super) albums_state: HomeLoadState,
     pub(super) revision: u64,
-    /// 曲风标签与新碟的代际；切换场景不递增，避免取消仍在加载的辅助区块。
+    /// 曲风标签的代际；切换场景不递增，避免取消仍在加载的辅助区块。
     pub(super) aux_revision: u64,
     pub(super) tab: DiscoverTab,
     pub(super) hero_cursor: u64,
@@ -1317,12 +1329,6 @@ pub(super) struct DiscoverState {
     pub(super) playlists_has_more: bool,
     pub(super) playlists_loading: bool,
     pub(super) playlists_notice: Option<String>,
-    pub(super) album_offset: u32,
-    /// 点击末尾「查看更多」加载过更多新碟后，网格不再只显示两行。
-    pub(super) albums_expanded: bool,
-    pub(super) albums_has_more: bool,
-    pub(super) albums_loading: bool,
-    pub(super) albums_notice: Option<String>,
 }
 
 impl Default for DiscoverState {
@@ -1331,11 +1337,9 @@ impl Default for DiscoverState {
             hero_songs: Vec::new(),
             hero_id_set: HashSet::new(),
             playlists: Vec::new(),
-            albums: Vec::new(),
             style_tags: Rc::new(Vec::new()),
             hero_state: HomeLoadState::Idle,
             playlists_state: HomeLoadState::Idle,
-            albums_state: HomeLoadState::Idle,
             revision: 0,
             aux_revision: 0,
             tab: DiscoverTab::Daily,
@@ -1346,11 +1350,6 @@ impl Default for DiscoverState {
             playlists_has_more: false,
             playlists_loading: false,
             playlists_notice: None,
-            album_offset: 0,
-            albums_expanded: false,
-            albums_has_more: false,
-            albums_loading: false,
-            albums_notice: None,
         }
     }
 }
@@ -1392,6 +1391,140 @@ impl Default for ChartDetailState {
             state: HomeLoadState::Idle,
             revision: 0,
         }
+    }
+}
+
+/// 新发行页的三个内容 tab；切换不进入全局导航历史。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NewReleasesTab {
+    #[default]
+    Albums,
+    Songs,
+    Mvs,
+}
+
+impl NewReleasesTab {
+    pub fn index(self) -> usize {
+        match self {
+            Self::Albums => 0,
+            Self::Songs => 1,
+            Self::Mvs => 2,
+        }
+    }
+
+    pub fn from_index(index: usize) -> Self {
+        match index {
+            1 => Self::Songs,
+            2 => Self::Mvs,
+            _ => Self::Albums,
+        }
+    }
+}
+
+/// 新发行页的地区选项；新碟/新歌使用华语等，MV 使用内地/港台等。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NewReleaseRegion {
+    #[default]
+    All,
+    Chinese,
+    Mainland,
+    Gangtai,
+    Western,
+    Korean,
+    Japanese,
+}
+
+/// 新碟 tab 的排序周期。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NewReleasePeriod {
+    #[default]
+    Latest,
+    WeekHot,
+    MonthHot,
+}
+
+/// 新发行页：新碟、新歌、新 MV 三块各自保留数据、地区、分页与加载状态。
+pub(super) struct NewReleasesState {
+    pub(super) tab: NewReleasesTab,
+    pub(super) album_region: NewReleaseRegion,
+    pub(super) song_region: NewReleaseRegion,
+    pub(super) mv_region: NewReleaseRegion,
+    pub(super) album_period: NewReleasePeriod,
+    pub(super) albums: Vec<CatalogAlbum>,
+    pub(super) albums_state: HomeLoadState,
+    pub(super) album_offset: u32,
+    pub(super) albums_has_more: bool,
+    pub(super) albums_loading_more: bool,
+    pub(super) albums_notice: Option<String>,
+    pub(super) albums_revision: u64,
+    pub(super) songs: Vec<Song>,
+    pub(super) songs_state: HomeLoadState,
+    pub(super) songs_revision: u64,
+    pub(super) mvs: Vec<ArtistMv>,
+    pub(super) mvs_state: HomeLoadState,
+    pub(super) mv_offset: u32,
+    pub(super) mvs_has_more: bool,
+    pub(super) mvs_loading_more: bool,
+    pub(super) mvs_notice: Option<String>,
+    pub(super) mvs_revision: u64,
+}
+
+impl Default for NewReleasesState {
+    fn default() -> Self {
+        Self {
+            tab: NewReleasesTab::Albums,
+            album_region: NewReleaseRegion::All,
+            song_region: NewReleaseRegion::All,
+            mv_region: NewReleaseRegion::All,
+            album_period: NewReleasePeriod::Latest,
+            albums: Vec::new(),
+            albums_state: HomeLoadState::Idle,
+            album_offset: 0,
+            albums_has_more: false,
+            albums_loading_more: false,
+            albums_notice: None,
+            albums_revision: 0,
+            songs: Vec::new(),
+            songs_state: HomeLoadState::Idle,
+            songs_revision: 0,
+            mvs: Vec::new(),
+            mvs_state: HomeLoadState::Idle,
+            mv_offset: 0,
+            mvs_has_more: false,
+            mvs_loading_more: false,
+            mvs_notice: None,
+            mvs_revision: 0,
+        }
+    }
+}
+
+impl NewReleasesState {
+    pub(super) fn region_for_tab(&self, tab: NewReleasesTab) -> NewReleaseRegion {
+        match tab {
+            NewReleasesTab::Albums => self.album_region,
+            NewReleasesTab::Songs => self.song_region,
+            NewReleasesTab::Mvs => self.mv_region,
+        }
+    }
+
+    pub(super) fn set_region_for_tab(&mut self, tab: NewReleasesTab, region: NewReleaseRegion) {
+        match tab {
+            NewReleasesTab::Albums => self.album_region = region,
+            NewReleasesTab::Songs => self.song_region = region,
+            NewReleasesTab::Mvs => self.mv_region = region,
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        let albums_revision = self.albums_revision.wrapping_add(1);
+        let songs_revision = self.songs_revision.wrapping_add(1);
+        let mvs_revision = self.mvs_revision.wrapping_add(1);
+        *self = Self {
+            albums_revision,
+            songs_revision,
+            mvs_revision,
+            ..Self::default()
+        };
     }
 }
 
@@ -1474,11 +1607,9 @@ impl DiscoverState {
         self.aux_revision = self.aux_revision.wrapping_add(1);
         self.clear_hero_songs();
         self.playlists.clear();
-        self.albums.clear();
         self.style_tags = Rc::new(Vec::new());
         self.hero_state = HomeLoadState::Idle;
         self.playlists_state = HomeLoadState::Idle;
-        self.albums_state = HomeLoadState::Idle;
         self.tab = DiscoverTab::Daily;
         self.hero_cursor = 0;
         self.hero_has_more = false;
@@ -1487,11 +1618,6 @@ impl DiscoverState {
         self.playlists_has_more = false;
         self.playlists_loading = false;
         self.playlists_notice = None;
-        self.album_offset = 0;
-        self.albums_expanded = false;
-        self.albums_has_more = false;
-        self.albums_loading = false;
-        self.albums_notice = None;
     }
 }
 
@@ -3203,7 +3329,9 @@ mod tests {
     #[test]
     fn artist_search_keywords_are_per_tab_cached_and_cleared_on_reset() {
         let mut artist = ArtistDetailState::new();
-        artist.songs.push(artist_filter_song(1, "晴天", "周杰伦", "叶惠美"));
+        artist
+            .songs
+            .push(artist_filter_song(1, "晴天", "周杰伦", "叶惠美"));
         artist.set_search_keyword(ArtistTab::Songs, "晴".to_string());
         artist.set_search_keyword(ArtistTab::Albums, "叶".to_string());
         assert_eq!(artist.search_keyword(ArtistTab::Songs), "晴");
@@ -3212,7 +3340,9 @@ mod tests {
         assert_eq!(artist.filtered_songs().unwrap().len(), 1);
 
         // 新加载的数据自动套用当前关键词，缓存按长度失效。
-        artist.songs.push(artist_filter_song(2, "晴天娃娃", "周杰伦", "叶惠美"));
+        artist
+            .songs
+            .push(artist_filter_song(2, "晴天娃娃", "周杰伦", "叶惠美"));
         assert_eq!(artist.filtered_songs().unwrap().len(), 2);
         artist.set_search_keyword(ArtistTab::Songs, "不存在".to_string());
         assert!(artist.filtered_songs().unwrap().is_empty());
@@ -3230,6 +3360,69 @@ mod tests {
             assert_eq!(UserTab::from_index(tab.index()), tab);
         }
         assert_eq!(UserTab::default(), UserTab::Playlists);
+    }
+
+    #[test]
+    fn new_releases_tab_index_round_trips() {
+        for tab in [
+            NewReleasesTab::Albums,
+            NewReleasesTab::Songs,
+            NewReleasesTab::Mvs,
+        ] {
+            assert_eq!(NewReleasesTab::from_index(tab.index()), tab);
+        }
+        assert_eq!(NewReleasesTab::default(), NewReleasesTab::Albums);
+    }
+
+    #[test]
+    fn new_releases_regions_are_independent_per_tab() {
+        let mut state = NewReleasesState::default();
+        assert_eq!(
+            state.region_for_tab(NewReleasesTab::Albums),
+            NewReleaseRegion::All
+        );
+        state.set_region_for_tab(NewReleasesTab::Albums, NewReleaseRegion::Chinese);
+        state.set_region_for_tab(NewReleasesTab::Mvs, NewReleaseRegion::Gangtai);
+        assert_eq!(
+            state.region_for_tab(NewReleasesTab::Albums),
+            NewReleaseRegion::Chinese
+        );
+        assert_eq!(
+            state.region_for_tab(NewReleasesTab::Songs),
+            NewReleaseRegion::All
+        );
+        assert_eq!(
+            state.region_for_tab(NewReleasesTab::Mvs),
+            NewReleaseRegion::Gangtai
+        );
+    }
+
+    #[test]
+    fn new_releases_reset_advances_all_tab_revisions() {
+        let mut state = NewReleasesState::default();
+        state.albums_revision = 3;
+        state.songs_revision = 4;
+        state.mvs_revision = 5;
+        state.tab = NewReleasesTab::Songs;
+        state.album_region = NewReleaseRegion::Western;
+        let mut albums = Vec::new();
+        albums.push(CatalogAlbum {
+            id: 1,
+            name: "Album".to_string(),
+            artist: String::new(),
+            artist_id: 0,
+            cover_url: String::new(),
+            track_count: 0,
+        });
+        state.albums = albums;
+        state.reset();
+        assert_eq!(state.albums_revision, 4);
+        assert_eq!(state.songs_revision, 5);
+        assert_eq!(state.mvs_revision, 6);
+        assert_eq!(state.tab, NewReleasesTab::Albums);
+        assert_eq!(state.album_region, NewReleaseRegion::All);
+        assert!(state.albums.is_empty());
+        assert!(matches!(state.albums_state, HomeLoadState::Idle));
     }
 
     #[test]

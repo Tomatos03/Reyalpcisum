@@ -23,9 +23,6 @@ use gpui::px;
 /// 封面网格的行间距（逻辑像素）：文字块与下一排封面之间保留充分留白。
 pub(crate) const COVER_GRID_ROW_GAP: f32 = 32.0;
 
-/// 发现页专辑网格的行间距（逻辑像素）：`COVER_GRID_ROW_GAP` 的 50%，更紧凑。
-pub(crate) const DISCOVER_ALBUM_ROW_GAP: f32 = 16.0;
-
 /// 相关推荐区块的行/列间距（逻辑像素）：比首页网格更紧凑。
 pub(crate) const COVER_GRID_COMPACT_GAP: f32 = 19.0;
 
@@ -297,7 +294,6 @@ pub(crate) fn virtual_user_grid_from(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VirtualAlbumSource {
     Library,
-    Discover,
 }
 
 pub(crate) struct VirtualAlbumGrid {
@@ -325,7 +321,6 @@ pub(crate) fn virtual_album_grid(
     // 行高与渲染必须基于同一份截断后的数据，避免按完整列表算容器高度。
     let albums: &[CatalogAlbum] = match source {
         VirtualAlbumSource::Library => &view.library_albums,
-        VirtualAlbumSource::Discover => &view.discover.albums,
     };
     let albums = &albums[..album_count.min(albums.len())];
     let grid_total =
@@ -516,10 +511,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn discover_album_row_gap_is_half_of_default() {
+    fn cover_grid_row_gap_is_stable() {
         assert_eq!(COVER_GRID_ROW_GAP, 32.0);
-        assert_eq!(DISCOVER_ALBUM_ROW_GAP, COVER_GRID_ROW_GAP / 2.0);
-        assert_eq!(DISCOVER_ALBUM_ROW_GAP, 16.0);
     }
 
     #[test]

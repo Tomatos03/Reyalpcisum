@@ -376,6 +376,9 @@ nav.discover:
 nav.charts:
   en: Charts
   zh-CN: 排行榜
+nav.new_releases:
+  en: New Releases
+  zh-CN: 新发行
 nav.playlist_square:
   en: Playlist Square
   zh-CN: 歌单广场
@@ -755,15 +758,6 @@ discover.refresh:
 discover.no_new_batch:
   en: No new batch right now.
   zh-CN: 暂时没有新的一批。
-discover.albums_title:
-  en: New albums
-  zh-CN: 新碟上架
-discover.albums_note:
-  en: New albums from the catalog.
-  zh-CN: 来自曲库的新专辑。
-discover.albums_view_more:
-  en: View more
-  zh-CN: 查看更多
 discover.tags_note:
   en: Genres from the catalog.
   zh-CN: 来自曲库的曲风。
@@ -861,12 +855,6 @@ discover.no_playlists:
 discover.no_playlists_hint:
   en: Try signing in or check back later.
   zh-CN: 请登录或稍后再来查看。
-discover.no_releases:
-  en: No new releases
-  zh-CN: 暂无新发行
-discover.no_releases_hint:
-  en: Check back soon for fresh albums.
-  zh-CN: 稍后再来查看新专辑。
 
 # Charts
 charts.eyebrow:
@@ -893,6 +881,80 @@ charts.no_tracks:
 charts.no_tracks_hint:
   en: Check back later for the latest chart.
   zh-CN: 稍后再来查看最新榜单。
+
+# New releases
+new_releases.eyebrow:
+  en: RECOMMENDATIONS
+  zh-CN: 推荐
+new_releases.tab_albums:
+  en: New albums
+  zh-CN: 新碟
+new_releases.tab_songs:
+  en: New songs
+  zh-CN: 新歌
+new_releases.tab_mvs:
+  en: New MVs
+  zh-CN: 新 MV
+new_releases.region_filter:
+  en: Region
+  zh-CN: 地区
+new_releases.region_all:
+  en: All regions
+  zh-CN: 全部地区
+new_releases.region_chinese:
+  en: Chinese
+  zh-CN: 华语
+new_releases.region_mainland:
+  en: Mainland China
+  zh-CN: 内地
+new_releases.region_gangtai:
+  en: Hong Kong & Taiwan
+  zh-CN: 港台
+new_releases.region_western:
+  en: Western
+  zh-CN: 欧美
+new_releases.region_korean:
+  en: Korean
+  zh-CN: 韩国
+new_releases.region_japanese:
+  en: Japanese
+  zh-CN: 日本
+new_releases.period_latest:
+  en: Latest releases
+  zh-CN: 最新发行
+new_releases.period_week:
+  en: This week's hot
+  zh-CN: 本周热门
+new_releases.period_month:
+  en: This month's hot
+  zh-CN: 本月热门
+new_releases.loading_albums:
+  en: Loading new albums...
+  zh-CN: 正在加载新碟…
+new_releases.loading_songs:
+  en: Loading new songs...
+  zh-CN: 正在加载新歌…
+new_releases.loading_mvs:
+  en: Loading latest MVs...
+  zh-CN: 正在加载最新 MV…
+new_releases.no_albums:
+  en: No new albums
+  zh-CN: 暂无新碟
+new_releases.no_albums_hint:
+  en: Check back soon for fresh albums.
+  zh-CN: 稍后再来查看最新专辑。
+new_releases.no_songs:
+  en: No new songs
+  zh-CN: 暂无新歌
+new_releases.no_songs_hint:
+  en: Check back soon for fresh songs.
+  zh-CN: 稍后再来查看最新歌曲。
+new_releases.no_mvs:
+  en: No new MVs
+  zh-CN: 暂无新 MV
+new_releases.no_mvs_hint:
+  en: Check back soon for fresh music videos.
+  zh-CN: 稍后再来查看最新 MV。
 
 # Playlist square
 square.eyebrow:

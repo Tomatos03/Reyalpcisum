@@ -215,7 +215,6 @@ impl AppShell {
                 self.library_albums
                     .iter()
                     .chain(self.home.albums.iter())
-                    .chain(self.discover.albums.iter())
                     .find(|album| album.id == id)
                     .map(|album| album.cover_url.clone())
                     .filter(|url| !url.is_empty())
@@ -707,7 +706,6 @@ impl AppShell {
         self.library_albums
             .iter()
             .chain(self.home.albums.iter())
-            .chain(self.discover.albums.iter())
             .find(|album| album.id == id)
             .map(|album| album.artist.clone())
             .filter(|artist| !artist.is_empty())
@@ -745,9 +743,6 @@ impl AppShell {
             }
         };
         for album in &self.library_albums {
-            push(album.clone());
-        }
-        for album in &self.discover.albums {
             push(album.clone());
         }
         for album in &self.home.albums {

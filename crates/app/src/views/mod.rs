@@ -8,6 +8,7 @@ mod discover;
 mod favorites;
 mod home;
 mod login;
+mod new_releases;
 mod playlist;
 mod profile;
 mod queue;
@@ -64,6 +65,9 @@ impl AppShell {
                 .into_any_element(),
             View::Chart(_) => self
                 .render_chart_detail_page(layout, window, cx)
+                .into_any_element(),
+            View::NewReleases => self
+                .render_new_releases_page(layout, window, cx)
                 .into_any_element(),
             View::PlaylistSquare => self
                 .render_square_page(layout, window, cx)

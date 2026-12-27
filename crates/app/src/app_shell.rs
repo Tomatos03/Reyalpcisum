@@ -74,9 +74,9 @@ use state::{
     AuthState, CatalogState, ChartDetailState, ChartsState, CollectionIdentity, CollectionKind,
     CollectionRef, DiscoverState, FollowTarget, HeartbeatSession, HeartbeatState, HomeLoadState,
     HomeState, LazySection, LibraryState, LikedState, LoginInputs, LoginTab, NavPage,
-    PlaylistDetailState, ProgressState, QrStatus, ScrollHandles, SearchFilter, SearchState,
-    SearchStatus, SettingsPageControls, SettingsUiState, SharedState, SquareState, Tasks,
-    ThemeChoice, ToastState, UpdateNotice, UserDetailState, UserRef, UserTab, View,
+    NewReleasesState, PlaylistDetailState, ProgressState, QrStatus, ScrollHandles, SearchFilter,
+    SearchState, SearchStatus, SettingsPageControls, SettingsUiState, SharedState, SquareState,
+    Tasks, ThemeChoice, ToastState, UpdateNotice, UserDetailState, UserRef, UserTab, View,
     LIBRARY_SONG_LIMIT, LIST_PAGE_STEP,
 };
 use update::UpdateStatus;
@@ -507,12 +507,14 @@ pub struct AppShell {
     pub(crate) albums_revision: u64,
     /// 专辑详情头部的元数据与末尾推荐。
     pub(crate) album_detail: AlbumDetailState,
-    /// Discover 页：Hero、为你精选、新碟与曲风。
+    /// Discover 页：Hero、为你精选、排行榜与曲风。
     pub(crate) discover: DiscoverState,
     /// 排行榜页：按分类分组的榜单列表。
     pub(crate) charts: ChartsState,
     /// 榜单详情页：完整曲目与列表元信息。
     pub(crate) chart_detail: ChartDetailState,
+    /// 新发行页：新碟、新歌与新 MV。
+    pub(crate) new_releases: NewReleasesState,
     /// 歌单广场：分类树、筛选与真实歌单网格。
     pub(crate) square: SquareState,
     /// 首页三块数据各自持有加载状态，避免一处失败拖垮整页。
@@ -1064,6 +1066,7 @@ impl AppShell {
             discover: DiscoverState::default(),
             charts: ChartsState::default(),
             chart_detail: ChartDetailState::default(),
+            new_releases: NewReleasesState::default(),
             square: SquareState::default(),
             home: HomeState {
                 user: cached_profile,
@@ -2502,6 +2505,13 @@ impl AppShell {
         self.play_ids_from(ids, song_id, known, cx);
     }
 
+    /// 新发行页点击新歌行：队列为已加载的新歌顺序。
+    pub(crate) fn play_new_releases_song(&mut self, song_id: u64, cx: &mut Context<Self>) {
+        let ids: Vec<u64> = self.new_releases.songs.iter().map(Song::id).collect();
+        let known = self.new_releases.songs.clone();
+        self.play_ids_from(ids, song_id, known, cx);
+    }
+
     /// 艺人页「播放」：从第一首开始。
     pub(crate) fn play_all_artist(&mut self, cx: &mut Context<Self>) {
         let Some(first) = self.artist.songs.first().map(Song::id) else {
@@ -3084,6 +3094,7 @@ impl AppShell {
         self.host.set_liked(false);
         self.albums_revision += 1;
         self.discover.reset();
+        self.new_releases.reset();
         self.catalog.reset();
         self.heartbeat.reset();
         self.host.set_heartbeat(None);
@@ -3212,6 +3223,7 @@ impl AppShell {
             View::Chart(_) => {
                 self.load_chart_detail(cx);
             }
+            View::NewReleases => self.ensure_new_releases_tab(cx),
             View::PlaylistSquare => {
                 self.square.reset_filter();
                 self.load_square(cx);
@@ -5481,7 +5493,7 @@ impl AppShell {
             // 多分类结果（单曲/专辑/歌手/歌单/用户）各自独立分页，滚动无法表达加载哪一个。
             NavPage::Search => matches!(self.search.filter, SearchFilter::All),
             // 这些页面由多个区块/网格组成；若未来加入分页，统一走按钮。
-            NavPage::Home | NavPage::Discover => true,
+            NavPage::Home | NavPage::Discover | NavPage::NewReleases => true,
             // 歌单广场由分类 chip 与网格组成，分页统一走按钮。
             NavPage::PlaylistSquare => true,
             // 艺人页有三个可切换区块，滚动时无法确定该加载哪个 tab。

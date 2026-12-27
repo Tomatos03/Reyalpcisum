@@ -64,11 +64,12 @@ enum FixedNavSlot {
     Favorites,
     Discover,
     Charts,
+    NewReleases,
     Square,
 }
 
 impl FixedNavSlot {
-    const COUNT: usize = 7;
+    const COUNT: usize = 8;
 
     fn index(self) -> usize {
         match self {
@@ -78,7 +79,8 @@ impl FixedNavSlot {
             Self::Favorites => 3,
             Self::Discover => 4,
             Self::Charts => 5,
-            Self::Square => 6,
+            Self::NewReleases => 6,
+            Self::Square => 7,
         }
     }
 }
@@ -393,6 +395,17 @@ impl AppShell {
             nav_content_width,
             window,
         );
+        let new_releases_label = t!("nav.new_releases").to_string();
+        let new_releases_active = self.router.page() == NavPage::NewReleases;
+        let new_releases_truncated = self.fixed_nav_truncated(
+            FixedNavSlot::NewReleases,
+            &new_releases_label,
+            None,
+            new_releases_active,
+            compact,
+            nav_content_width,
+            window,
+        );
         let square_label = t!("nav.playlist_square").to_string();
         let square_active = self.router.page() == NavPage::PlaylistSquare;
         let square_truncated = self.fixed_nav_truncated(
@@ -437,6 +450,21 @@ impl AppShell {
                 compact,
                 expanded,
                 charts_truncated,
+                false,
+            ))
+            .child(nav_item(
+                cx,
+                window,
+                "sidebar-new-releases".to_string(),
+                new_releases_label,
+                IconName::Sparkles,
+                None,
+                new_releases_active,
+                crate::motion::hovered_page("sidebar-new-releases"),
+                View::NewReleases,
+                compact,
+                expanded,
+                new_releases_truncated,
                 false,
             ))
             .child(nav_item(
@@ -1055,6 +1083,7 @@ mod tests {
             FixedNavSlot::Favorites,
             FixedNavSlot::Discover,
             FixedNavSlot::Charts,
+            FixedNavSlot::NewReleases,
             FixedNavSlot::Square,
         ];
         assert_eq!(FixedNavSlot::COUNT, slots.len());

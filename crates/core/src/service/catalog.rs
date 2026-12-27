@@ -86,6 +86,13 @@ pub struct CatalogChartTrack {
     pub artist: String,
 }
 
+/// 热门新碟榜单周期：对应 `top_album` 响应里的 `weekData` / `monthData`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotAlbumPeriod {
+    Week,
+    Month,
+}
+
 /// 歌单分类组：`name` 为分类名（语种/风格/场景…），`tags` 为该组下的 cat 标签。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlaylistCategory {
@@ -1174,6 +1181,69 @@ impl MusicService {
         Ok(albums)
     }
 
+    /// 新歌速递；`area_type` 为接口 `type`（全部 0 / 华语 7 / 欧美 96 / 日本 8 / 韩国 16）。
+    pub async fn new_songs(&self, area_type: u32) -> Result<Vec<Song>, ServiceError> {
+        let query = Query::new().param("type", &area_type.to_string());
+        let response = self.request(self.api().top_song(&query)).await?;
+        check_response(&response.status, &response.body)?;
+        let body: Value = decode(response.body)?;
+        let songs = new_songs_from(&body);
+        self.song_meta.remember_songs(&songs);
+        Ok(songs)
+    }
+
+    /// 最新 MV；`mv_first` 不支持 offset，改用 `mv_all`（`order=最新`）按 offset 分页。
+    ///
+    /// `area` 为空时使用「全部」；其他值为 全部 / 内地 / 港台 / 欧美 / 日本 / 韩国。
+    pub async fn latest_mvs(
+        &self,
+        area: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<CatalogPage<ArtistMv>, ServiceError> {
+        let area = if area.trim().is_empty() {
+            "全部"
+        } else {
+            area
+        };
+        let query = Query::new()
+            .param("area", area)
+            .param("type", "全部")
+            .param("order", "最新")
+            .param("limit", &limit.to_string())
+            .param("offset", &offset.to_string());
+        let response = self.request(self.api().mv_all(&query)).await?;
+        check_response(&response.status, &response.body)?;
+        let body: Value = decode(response.body)?;
+        Ok(latest_mvs_page_from(&body, limit, offset))
+    }
+
+    /// 热门新碟；`top_album` 返回完整周榜/月榜数组，服务层按 `offset` / `limit` 切片分页。
+    ///
+    /// 实测周榜 `weekData` 只在 `area=ALL` 时返回，且接口忽略 `limit` / `offset`；
+    /// 因此周榜固定请求全部地区，再按条目的 `areaId` 过滤目标地区。
+    pub async fn hot_albums(
+        &self,
+        area: &str,
+        period: HotAlbumPeriod,
+        limit: u32,
+        offset: u32,
+    ) -> Result<CatalogPage<CatalogAlbum>, ServiceError> {
+        let query_area = match period {
+            HotAlbumPeriod::Week => "ALL",
+            HotAlbumPeriod::Month => area,
+        };
+        let query = Query::new()
+            .param("area", query_area)
+            .param("type", "hot")
+            .param("limit", &limit.to_string())
+            .param("offset", &offset.to_string());
+        let response = self.request(self.api().top_album(&query)).await?;
+        check_response(&response.status, &response.body)?;
+        let body: Value = decode(response.body)?;
+        Ok(hot_albums_page_from(&body, period, limit, offset, area))
+    }
+
     /// 专辑详情：接口给出标题、艺人与曲目 ID。
     pub async fn album_detail(&self, request: &AlbumRequest) -> Result<AlbumDetail, ServiceError> {
         let response = self.request(self.api().album(&query_from(request))).await?;
@@ -1340,7 +1410,7 @@ impl MusicService {
         mv_stream_from(&body)
     }
 
-    /// 新碟上架，用于 Discover 页。
+    /// 最新专辑（`album_newest`）。
     pub async fn newest_albums(&self) -> Result<Vec<CatalogAlbum>, ServiceError> {
         let response = self.request(self.api().album_newest(&Query::new())).await?;
         check_response(&response.status, &response.body)?;
@@ -2364,23 +2434,73 @@ fn first_text(value: &Value, paths: &[&[&str]]) -> String {
         .unwrap_or_default()
 }
 
+fn catalog_album_from(item: &Value) -> CatalogAlbum {
+    CatalogAlbum {
+        id: id_at(item, "id"),
+        name: text_at(item, &["name"]),
+        artist: album_artist_name(item),
+        artist_id: album_artist_id(item),
+        cover_url: text_at(item, &["picUrl"]),
+        track_count: first_u64(item, &[&["size"], &["songCount"], &["trackCount"]]),
+    }
+}
+
 fn albums_from(body: &Value, path: &[&str]) -> Vec<CatalogAlbum> {
     nested(body, path)
         .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .map(|item| CatalogAlbum {
-                    id: id_at(item, "id"),
-                    name: text_at(item, &["name"]),
-                    artist: album_artist_name(item),
-                    artist_id: album_artist_id(item),
-                    cover_url: text_at(item, &["picUrl"]),
-                    track_count: first_u64(item, &[&["size"], &["songCount"], &["trackCount"]]),
-                })
-                .collect()
-        })
+        .map(|items| items.iter().map(catalog_album_from).collect())
         .unwrap_or_default()
+}
+
+/// 热门新碟：`weekData` / `monthData` 可能是完整数组，按 `offset` / `limit` 切片；
+/// 兼容 `data` 包装与 `albums` / `data.albums` 兜底，并过滤缺 ID 或名称为空的条目。
+fn hot_albums_page_from(
+    body: &Value,
+    period: HotAlbumPeriod,
+    limit: u32,
+    offset: u32,
+    area: &str,
+) -> CatalogPage<CatalogAlbum> {
+    let key = match period {
+        HotAlbumPeriod::Week => "weekData",
+        HotAlbumPeriod::Month => "monthData",
+    };
+    let raw = body
+        .get(key)
+        .or_else(|| body.get("data").and_then(|data| data.get(key)))
+        .or_else(|| body.get("albums"))
+        .or_else(|| body.pointer("/data/albums"))
+        .or_else(|| body.get("data").filter(|data| data.is_array()))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    // `top_album` 条目的 `areaId` 与新歌接口的 `type` 同值：华语 7 / 欧美 96 / 韩国 16 / 日本 8。
+    let area_id = match area {
+        "ZH" => Some(7),
+        "EA" => Some(96),
+        "KR" => Some(16),
+        "JP" => Some(8),
+        _ => None,
+    };
+    let all: Vec<CatalogAlbum> = raw
+        .iter()
+        .filter(|item| {
+            area_id.is_none_or(|expected| item.get("areaId").and_then(u64_value) == Some(expected))
+        })
+        .map(catalog_album_from)
+        .filter(|album| album.id != 0 && !album.name.trim().is_empty())
+        .collect();
+    let start = (offset as usize).min(all.len());
+    let end = if limit == 0 {
+        start
+    } else {
+        start.saturating_add(limit as usize).min(all.len())
+    };
+    CatalogPage {
+        items: all[start..end].to_vec(),
+        next_cursor: end as u64,
+        has_more: end < all.len(),
+    }
 }
 
 /// 艺人详情的真实响应优先放在 `data.artist`，旧版接口也可能直接在顶层。
@@ -2557,11 +2677,33 @@ fn artist_mvs_page_from(body: &Value, limit: u32, offset: u32) -> CatalogPage<Ar
 /// 相似 MV：兼容顶层 `mvs`、`data.mvs`、裸 `data` 数组与 `data.list`，
 /// 并按 id 去重且保持服务端顺序。
 fn similar_mvs_from(body: &Value) -> Vec<ArtistMv> {
+    mvs_from_body(body)
+}
+
+/// 最新 MV 分页：与相似 MV 共用字段解析；优先读取接口的 `hasMore`，
+/// 缺失时用返回条数是否满页推断，空页一律视为没有更多。
+fn latest_mvs_page_from(body: &Value, limit: u32, offset: u32) -> CatalogPage<ArtistMv> {
+    let items = mvs_from_body(body);
+    let returned = items.len();
+    let has_more = body
+        .get("hasMore")
+        .and_then(Value::as_bool)
+        .unwrap_or(limit > 0 && returned as u32 >= limit)
+        && returned > 0;
+    CatalogPage {
+        items,
+        next_cursor: offset as u64 + returned as u64,
+        has_more,
+    }
+}
+
+fn mvs_from_body(body: &Value) -> Vec<ArtistMv> {
     let items = body
         .get("mvs")
         .or_else(|| body.pointer("/data/mvs"))
         .or_else(|| body.get("data").filter(|value| value.is_array()))
         .or_else(|| body.pointer("/data/list"))
+        .or_else(|| body.get("result").filter(|value| value.is_array()))
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
@@ -2737,6 +2879,24 @@ fn similar_songs_from(body: &Value) -> Vec<Song> {
     decode_songs(items)
         .into_iter()
         .map(song_from_search)
+        .collect()
+}
+
+/// 新歌速递：真实响应可能是 `data[]`、`data.songs[]`、`songs[]` 或带 `song` 包装的条目。
+fn new_songs_from(body: &Value) -> Vec<Song> {
+    let items = body
+        .pointer("/data/songs")
+        .or_else(|| body.get("songs"))
+        .or_else(|| body.pointer("/data/list"))
+        .or_else(|| body.get("data").filter(|data| data.is_array()))
+        .or_else(|| body.get("result").filter(|result| result.is_array()))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    decode_songs(items)
+        .into_iter()
+        .map(song_from_search)
+        .filter(|song| song.id() != 0)
         .collect()
 }
 
@@ -4411,5 +4571,273 @@ mod tests {
             partial_without_error.into_complete_songs(),
             Err(ServiceError::Request(_))
         ));
+    }
+
+    #[test]
+    fn new_songs_parse_wrapped_payloads_and_skip_invalid_entries() {
+        let body: Value = serde_json::json!({
+            "code": 200,
+            "data": {
+                "songs": [
+                    {
+                        "id": 5,
+                        "name": "Moon River",
+                        "ar": [{"id": 1, "name": "Frank Ocean"}],
+                        "al": {"name": "Blonde", "picUrl": "https://cover"},
+                        "dt": 180000
+                    },
+                    {
+                        "song": {
+                            "id": 7,
+                            "name": "Solo",
+                            "ar": [{"name": "Frank Ocean"}],
+                            "dt": 120000
+                        }
+                    },
+                    {"id": 0, "name": "zero"},
+                    {"name": "missing id"}
+                ]
+            }
+        });
+        let songs = new_songs_from(&body);
+        assert_eq!(songs.iter().map(Song::id).collect::<Vec<_>>(), vec![5, 7]);
+        assert_eq!(songs[0].title(), "Moon River");
+        assert_eq!(songs[0].artist(), "Frank Ocean");
+        assert_eq!(songs[0].cover_url(), Some("https://cover"));
+        assert_eq!(songs[0].duration(), Duration::from_secs(180));
+    }
+
+    #[test]
+    fn new_songs_accept_plain_data_and_top_level_songs_arrays() {
+        let data: Value = serde_json::json!({
+            "data": [
+                {"id": 9, "name": "Plain", "ar": [{"name": "A"}], "al": {"picUrl": "https://p"}, "dt": 1000}
+            ]
+        });
+        let songs = new_songs_from(&data);
+        assert_eq!(songs.len(), 1);
+        assert_eq!(songs[0].id(), 9);
+        assert_eq!(songs[0].cover_url(), Some("https://p"));
+
+        let top_level: Value = serde_json::json!({
+            "songs": [{"id": 11, "name": "Top"}]
+        });
+        let songs = new_songs_from(&top_level);
+        assert_eq!(songs.iter().map(Song::id).collect::<Vec<_>>(), vec![11]);
+
+        assert!(new_songs_from(&serde_json::json!({})).is_empty());
+        assert!(new_songs_from(&serde_json::json!({"data": null})).is_empty());
+    }
+
+    #[test]
+    fn latest_mvs_parse_wrapped_payloads_dedupe_and_filter_zero_id() {
+        let body: Value = serde_json::json!({
+            "code": 200,
+            "data": [
+                {
+                    "id": 11,
+                    "name": "MV One",
+                    "artistName": "陶喆",
+                    "imgurl16v9": "https://mv-cover",
+                    "playCount": 12345,
+                    "duration": 245000
+                },
+                {"id": 0, "name": "zero id"},
+                {"id": 11, "name": "duplicate id"},
+                {
+                    "mvid": "13",
+                    "title": "MV Two",
+                    "artists": [{"name": "Artist A"}],
+                    "cover": "https://cover-2",
+                    "play_count": "7",
+                    "dt": "90000"
+                }
+            ]
+        });
+        let mvs = latest_mvs_page_from(&body, 30, 0).items;
+        assert_eq!(mvs.len(), 2);
+        assert_eq!(mvs[0].id, 11);
+        assert_eq!(mvs[0].name, "MV One");
+        assert_eq!(mvs[0].artist_name, "陶喆");
+        assert_eq!(mvs[0].cover_url, "https://mv-cover");
+        assert_eq!(mvs[0].play_count, 12_345);
+        assert_eq!(mvs[0].duration_ms, 245_000);
+        assert_eq!(mvs[1].id, 13);
+        assert_eq!(mvs[1].name, "MV Two");
+        assert_eq!(mvs[1].artist_name, "Artist A");
+        assert_eq!(mvs[1].cover_url, "https://cover-2");
+        assert_eq!(mvs[1].play_count, 7);
+        assert_eq!(mvs[1].duration_ms, 90_000);
+    }
+
+    #[test]
+    fn latest_mvs_accept_nested_mvs_and_empty_payloads() {
+        let wrapped: Value = serde_json::json!({
+            "data": {
+                "mvs": [
+                    {"id": 21, "name": "Wrapped", "artistName": "Artist", "imgurl16v9": "https://w"}
+                ]
+            }
+        });
+        let mvs = latest_mvs_page_from(&wrapped, 30, 0).items;
+        assert_eq!(mvs.len(), 1);
+        assert_eq!(mvs[0].id, 21);
+        assert_eq!(mvs[0].cover_url, "https://w");
+
+        let top_level: Value = serde_json::json!({
+            "mvs": [{"id": 22, "name": "Top"}]
+        });
+        assert_eq!(latest_mvs_page_from(&top_level, 30, 0).items.len(), 1);
+        assert!(latest_mvs_page_from(&serde_json::json!({}), 30, 0)
+            .items
+            .is_empty());
+    }
+
+    #[test]
+    fn latest_mvs_page_uses_server_has_more_and_offset_cursor() {
+        let body: Value = serde_json::json!({
+            "code": 200,
+            "hasMore": true,
+            "data": [{"id": 31, "name": "MV A"}, {"id": 32, "name": "MV B"}]
+        });
+        let page = latest_mvs_page_from(&body, 2, 10);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.next_cursor, 12);
+        assert!(page.has_more);
+
+        let last = serde_json::json!({"code": 200, "hasMore": false, "data": [{"id": 33, "name": "MV C"}]});
+        let page = latest_mvs_page_from(&last, 2, 12);
+        assert_eq!(page.items.len(), 1);
+        assert!(!page.has_more);
+
+        let inferred = serde_json::json!({"data": [{"id": 34, "name": "MV D"}]});
+        assert!(latest_mvs_page_from(&inferred, 1, 0).has_more);
+        let empty = serde_json::json!({"hasMore": true, "data": []});
+        assert!(!latest_mvs_page_from(&empty, 24, 0).has_more);
+    }
+
+    #[test]
+    fn hot_albums_slice_full_week_and_month_arrays_with_has_more() {
+        let body: Value = serde_json::json!({
+            "code": 200,
+            "weekData": [
+                {
+                    "id": 1,
+                    "name": "Album 1",
+                    "picUrl": "https://a1",
+                    "artist": {"id": 10, "name": "Artist 1"},
+                    "size": 12
+                },
+                {"id": 0, "name": "zero id"},
+                {"id": 2, "name": "  "},
+                {
+                    "id": 3,
+                    "name": "Album 3",
+                    "artists": [{"id": 30, "name": "Artist 3"}],
+                    "size": 8
+                },
+                {"id": 4, "name": "Album 4"}
+            ],
+            "monthData": [
+                {"id": 5, "name": "Month 1"},
+                {"id": 6, "name": "Month 2"}
+            ]
+        });
+
+        let first = hot_albums_page_from(&body, HotAlbumPeriod::Week, 2, 0, "ALL");
+        assert_eq!(
+            first.items.iter().map(|album| album.id).collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+        assert_eq!(first.items[0].name, "Album 1");
+        assert_eq!(first.items[0].artist, "Artist 1");
+        assert_eq!(first.items[0].artist_id, 10);
+        assert_eq!(first.items[0].cover_url, "https://a1");
+        assert_eq!(first.items[0].track_count, 12);
+        assert_eq!(first.items[1].artist, "Artist 3");
+        assert_eq!(first.next_cursor, 2);
+        assert!(first.has_more);
+
+        let second = hot_albums_page_from(&body, HotAlbumPeriod::Week, 2, 2, "ALL");
+        assert_eq!(
+            second
+                .items
+                .iter()
+                .map(|album| album.id)
+                .collect::<Vec<_>>(),
+            vec![4]
+        );
+        assert_eq!(second.next_cursor, 3);
+        assert!(!second.has_more);
+
+        let month = hot_albums_page_from(&body, HotAlbumPeriod::Month, 10, 0, "ALL");
+        assert_eq!(
+            month.items.iter().map(|album| album.id).collect::<Vec<_>>(),
+            vec![5, 6]
+        );
+        assert_eq!(month.next_cursor, 2);
+        assert!(!month.has_more);
+
+        let past_end = hot_albums_page_from(&body, HotAlbumPeriod::Week, 2, 10, "ALL");
+        assert!(past_end.items.is_empty());
+        assert_eq!(past_end.next_cursor, 3);
+        assert!(!past_end.has_more);
+    }
+
+    #[test]
+    fn hot_albums_accept_nested_wrappers_and_albums_fallback() {
+        let wrapped: Value = serde_json::json!({
+            "data": {
+                "monthData": [
+                    {"id": 8, "name": "Wrapped Month", "artist": {"name": "A"}}
+                ]
+            }
+        });
+        let page = hot_albums_page_from(&wrapped, HotAlbumPeriod::Month, 5, 0, "ALL");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, 8);
+        assert_eq!(page.items[0].name, "Wrapped Month");
+        assert_eq!(page.items[0].artist, "A");
+
+        let fallback: Value = serde_json::json!({
+            "data": {
+                "albums": [{"id": 9, "name": "Fallback", "picUrl": "https://f"}]
+            }
+        });
+        let page = hot_albums_page_from(&fallback, HotAlbumPeriod::Week, 5, 0, "ALL");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, 9);
+        assert_eq!(page.items[0].cover_url, "https://f");
+
+        let empty =
+            hot_albums_page_from(&serde_json::json!({}), HotAlbumPeriod::Week, 24, 0, "ALL");
+        assert!(empty.items.is_empty());
+        assert!(!empty.has_more);
+    }
+    #[test]
+    fn hot_albums_week_filters_by_area_id_from_all_region_payload() {
+        let body: Value = serde_json::json!({
+            "weekData": [
+                {"id": 1, "name": "CN 1", "areaId": 7},
+                {"id": 2, "name": "KR 1", "areaId": 16},
+                {"id": 3, "name": "CN 2", "areaId": 7},
+                {"id": 4, "name": "EA 1", "areaId": 96}
+            ]
+        });
+        let zh = hot_albums_page_from(&body, HotAlbumPeriod::Week, 24, 0, "ZH");
+        assert_eq!(
+            zh.items.iter().map(|a| a.id).collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+        let kr = hot_albums_page_from(&body, HotAlbumPeriod::Week, 24, 0, "KR");
+        assert_eq!(kr.items.iter().map(|a| a.id).collect::<Vec<_>>(), vec![2]);
+        let jp = hot_albums_page_from(&body, HotAlbumPeriod::Week, 24, 0, "JP");
+        assert!(jp.items.is_empty());
+        let paged = hot_albums_page_from(&body, HotAlbumPeriod::Week, 1, 1, "ZH");
+        assert_eq!(
+            paged.items.iter().map(|a| a.id).collect::<Vec<_>>(),
+            vec![3]
+        );
+        assert!(!paged.has_more);
     }
 }
