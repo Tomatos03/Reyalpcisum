@@ -12,11 +12,13 @@ use std::time::Instant;
 use gpui::base::VirtualListScrollHandle;
 
 use gpui::{
-    canvas, point, px, size, Context, DispatchPhase, Entity, IntoElement, IsZero, Pixels, Point,
-    ScrollDelta, ScrollEvent, ScrollHandle, ScrollSource, Size, Styled as _, WeakEntity, Window,
+    canvas, point, px, size, Context, DispatchPhase, Entity, EntityId, IntoElement, IsZero, Pixels,
+    Point, ScrollDelta, ScrollEvent, ScrollHandle, ScrollSource, Size, Styled as _, WeakEntity,
+    Window,
 };
 
 use super::component::virtual_list::RowGeometry;
+use super::render_target;
 use super::AppShell;
 
 /// 弹簧刚度；越大越快贴近目标。
@@ -73,10 +75,17 @@ struct WheelAnimation {
     last_written: Point<Pixels>,
     /// 程序化滚动（如队列定位）还没有被用户输入接管。
     programmatic: bool,
+    /// 该滚动区域所属视图；每帧推进后定向通知它，不再整窗刷新。
+    target: Option<EntityId>,
 }
 
 impl WheelAnimation {
-    fn new(handle: ScrollHandle, offset: Point<Pixels>, now: Instant) -> Self {
+    fn new(
+        handle: ScrollHandle,
+        offset: Point<Pixels>,
+        now: Instant,
+        target: Option<EntityId>,
+    ) -> Self {
         Self {
             handle,
             x: SpringAxis::new(offset.x.as_f32()),
@@ -84,6 +93,7 @@ impl WheelAnimation {
             last_frame: now,
             last_written: offset,
             programmatic: false,
+            target,
         }
     }
 
@@ -180,11 +190,18 @@ struct WindowedMetrics {
     viewport_height: f32,
 }
 
+/// 一个可滚动区域：滚轮命中用 handle，推进后定向通知 target。
+struct ScrollArea {
+    handle: ScrollHandle,
+    target: EntityId,
+    owner: EntityId,
+}
+
 /// 按区域 id 保存动画与当前可滚动区域。
 pub(super) struct SmoothScroll {
     enabled: bool,
     animations: HashMap<&'static str, WheelAnimation>,
-    areas: HashMap<&'static str, ScrollHandle>,
+    areas: HashMap<&'static str, ScrollArea>,
     /// 动画帧里回查分页状态；由 `AppShell::sync_smooth_scroll` 每帧登记。
     view: Option<WeakEntity<AppShell>>,
     /// 虚拟列表（行虚拟化网格）上一帧的行高与列数。
@@ -357,14 +374,23 @@ impl SmoothScroll {
         cx: &mut Context<Self>,
     ) {
         let now = Instant::now();
+        let area_target = self.areas.get(key).map(|area| area.target).or_else(|| {
+            self.view
+                .as_ref()
+                .and_then(|view| view.upgrade())
+                .map(|view| view.entity_id())
+        });
         if let Some(animation) = self.animations.get_mut(&key) {
             animation.x.target = animation.x.position;
             animation.y.target = target.y.as_f32();
             animation.last_frame = now;
             animation.programmatic = true;
+            if area_target.is_some() {
+                animation.target = area_target;
+            }
         } else {
             let offset = handle.offset();
-            let mut animation = WheelAnimation::new(handle, offset, now);
+            let mut animation = WheelAnimation::new(handle, offset, now, area_target);
             animation.y.target = target.y.as_f32();
             animation.programmatic = true;
             self.animations.insert(key, animation);
@@ -381,12 +407,29 @@ impl SmoothScroll {
         self.anchor_page_scroll(offset);
     }
 
-    pub(super) fn clear_areas(&mut self) {
-        self.areas.clear();
+    /// 清掉某个视图上一次渲染登记的区域；其他区域（如缓存未重绘的内容列表）保持不变。
+    pub(super) fn clear_areas_owned_by(&mut self, owner: EntityId) {
+        self.areas.retain(|_, area| area.owner != owner);
     }
 
-    pub(super) fn register_area(&mut self, key: &'static str, handle: ScrollHandle) {
-        self.areas.insert(key, handle);
+    pub(super) fn register_area(
+        &mut self,
+        key: &'static str,
+        handle: ScrollHandle,
+        target: EntityId,
+        owner: EntityId,
+    ) {
+        self.areas.insert(
+            key,
+            ScrollArea {
+                handle,
+                target,
+                owner,
+            },
+        );
+        if let Some(animation) = self.animations.get_mut(key) {
+            animation.target = Some(target);
+        }
     }
 
     /// 登记主视图，供动画帧在弹簧到边界后再次检查是否该补页。
@@ -406,12 +449,12 @@ impl SmoothScroll {
         let over_mv_page = self
             .areas
             .get("mv-page")
-            .is_some_and(|handle| handle.bounds().contains(&event.position));
+            .is_some_and(|area| area.handle.bounds().contains(&event.position));
         let in_content = !over_mv_page
             && self
                 .areas
                 .get("app-content")
-                .is_some_and(|handle| handle.bounds().contains(&event.position));
+                .is_some_and(|area| area.handle.bounds().contains(&event.position));
         let idle = CaptureOutcome {
             claimed: None,
             in_content: false,
@@ -433,7 +476,7 @@ impl SmoothScroll {
             && self
                 .areas
                 .get("immersive-lyrics-lines")
-                .is_some_and(|handle| handle.bounds().contains(&event.position));
+                .is_some_and(|area| area.handle.bounds().contains(&event.position));
         if over_lyrics && !delta.y.is_zero() {
             self.animations.remove("immersive-lyrics-lines");
             return CaptureOutcome {
@@ -448,21 +491,21 @@ impl SmoothScroll {
         let mut candidates: Vec<_> = self
             .areas
             .iter()
-            .filter(|(_, handle)| handle.bounds().contains(&event.position))
-            .map(|(key, handle)| {
-                let bounds = handle.bounds();
-                let area = bounds.size.width.as_f32() * bounds.size.height.as_f32();
-                (*key, handle.clone(), area)
+            .filter(|(_, area)| area.handle.bounds().contains(&event.position))
+            .map(|(key, area)| {
+                let bounds = area.handle.bounds();
+                let size = bounds.size.width.as_f32() * bounds.size.height.as_f32();
+                (*key, area.handle.clone(), area.target, size)
             })
             .collect();
         // MV 覆盖层铺满整个窗口，面积比背后的主内容区大；按面积排序会先
         // 命中最内层，但这里必须让覆盖层独占滚轮，否则背后页面会跟着滚。
         if over_mv_page {
-            candidates.retain(|(key, _, _)| *key == "mv-page");
+            candidates.retain(|(key, _, _, _)| *key == "mv-page");
         }
-        candidates.sort_by(|a, b| a.2.total_cmp(&b.2));
+        candidates.sort_by(|a, b| a.3.total_cmp(&b.3));
 
-        for (key, handle, _) in candidates {
+        for (key, handle, target, _) in candidates {
             let now = Instant::now();
             let offset = handle.offset();
             let from = self
@@ -484,7 +527,8 @@ impl SmoothScroll {
             let animation = self
                 .animations
                 .entry(key)
-                .or_insert_with(|| WheelAnimation::new(handle.clone(), from, now));
+                .or_insert_with(|| WheelAnimation::new(handle.clone(), from, now, Some(target)));
+            animation.target = Some(target);
             animation.x.target = to.x.as_f32();
             animation.y.target = to.y.as_f32();
             animation.last_frame = now;
@@ -501,11 +545,22 @@ impl SmoothScroll {
         outcome
     }
 
-    /// 推进弹簧一帧；返回是否还有动画在进行。
-    fn step(&mut self) -> bool {
+    /// 推进弹簧一帧；返回是否还有动画在进行，以及本帧需要重绘的目标视图。
+    fn step(&mut self) -> (bool, Vec<EntityId>) {
         let now = Instant::now();
         let mut animating = false;
+        let mut targets = Vec::new();
+        let fallback = self
+            .view
+            .as_ref()
+            .and_then(|view| view.upgrade())
+            .map(|view| view.entity_id());
         self.animations.retain(|_, animation| {
+            if let Some(target) = animation.target.or(fallback) {
+                if !targets.contains(&target) {
+                    targets.push(target);
+                }
+            }
             let done = animation.step(now);
             if done {
                 let target = point(px(animation.x.target), px(animation.y.target));
@@ -516,31 +571,36 @@ impl SmoothScroll {
             }
             !done
         });
-        animating
+        (animating, targets)
     }
 }
 
-/// 每帧只改 ScrollHandle 并刷新窗口，不通知任何视图重新 render。
-/// 偏移推进后再检查一次分页：一次大滚轮可能让弹簧在事件结束之后才到达底部。
+/// 每帧推进弹簧后只通知该滚动区域所属视图重绘；偏移推进后再检查一次分页，
+/// 一次大滚轮可能让弹簧在事件结束之后才到达底部。
 fn schedule_tick(window: &mut Window, smooth: WeakEntity<SmoothScroll>) {
     window.on_next_frame(move |window, cx| {
         let Some(entity) = smooth.upgrade() else {
             return;
         };
         let mut animating = false;
+        let mut targets = Vec::new();
         let mut view = None;
         entity.update(cx, |this, _| {
-            animating = this.step();
+            let (still_animating, dirty_targets) = this.step();
+            animating = still_animating;
+            targets = dirty_targets;
             if !animating {
                 this.ticker_running = false;
             }
             view = this.view.clone();
         });
+        for target in targets {
+            render_target::notify(target, cx);
+        }
         if let Some(view) = view.and_then(|view| view.upgrade()) {
             view.update(cx, |this, cx| this.maybe_load_more_on_scroll(cx));
         }
         if animating {
-            window.refresh();
             schedule_tick(window, smooth.clone());
         }
     });
@@ -715,6 +775,14 @@ pub(super) fn capture_layer(
     .inset_0()
 }
 
+/// 虚拟列表行渲染只把 Entity 当作 update 宿主；SmoothScroll 不挂载为视图，
+/// 这里提供空 Render 以满足 `v_virtual_list` 的泛型约束。
+impl gpui::Render for SmoothScroll {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        gpui::div()
+    }
+}
+
 /// 虚拟列表自带滚动容器：注册其 handle 后原样返回，捕获层会统一处理滚轮。
 pub(super) fn smooth_virtual_list(
     cx: &mut Context<AppShell>,
@@ -723,8 +791,9 @@ pub(super) fn smooth_virtual_list(
     scroll: &VirtualListScrollHandle,
     list: impl IntoElement,
 ) -> impl IntoElement {
+    let owner = render_target::current_region().unwrap_or_else(|| cx.entity().entity_id());
     smooth.update(cx, |this, _| {
-        this.register_area(key, scroll.base_handle().clone());
+        this.register_area(key, scroll.base_handle().clone(), owner, owner);
     });
     list
 }
@@ -832,6 +901,30 @@ mod tests {
         assert_eq!(
             windowed_scroll_compensation(0.0, f32::INFINITY, &geometry, 1, &geometry, 1),
             0.0
+        );
+    }
+
+    #[test]
+    fn areas_track_owner_and_target_for_targeted_scroll_notify() {
+        let mut smooth = SmoothScroll::new(true);
+        let tracks_target = EntityId::from(10);
+        let content_owner = EntityId::from(20);
+        smooth.register_area("tracks", ScrollHandle::new(), tracks_target, content_owner);
+        let root_area_target = EntityId::from(11);
+        let root_owner = EntityId::from(21);
+        smooth.register_area(
+            "app-content",
+            ScrollHandle::new(),
+            root_area_target,
+            root_owner,
+        );
+
+        smooth.clear_areas_owned_by(content_owner);
+        assert!(!smooth.areas.contains_key("tracks"));
+        assert!(smooth.areas.contains_key("app-content"));
+        assert_eq!(
+            smooth.areas.get("app-content").map(|area| area.target),
+            Some(root_area_target)
         );
     }
 

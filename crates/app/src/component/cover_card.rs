@@ -432,7 +432,7 @@ impl RenderOnce for CoverCard {
                     // 与项目其它控件一致：按下时轻微回落，抬手恢复。
                     .active(|style| style.opacity(0.92))
             })
-            .on_hover(page_hover(key))
+            .on_hover(page_hover(key, window))
             .child(cover)
             .child(copy);
         if let Some(on_click) = on_click {

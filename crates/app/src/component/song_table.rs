@@ -369,7 +369,7 @@ impl RenderOnce for SongRow {
             .px(px(12.0))
             .py(px(if small { 3.0 } else { 5.0 }))
             .rounded(m::radius_md())
-            .on_hover(page_hover(key))
+            .on_hover(page_hover(key, window))
             .child(row);
         if let Some(on_play) = on_play {
             button = button.on_click(on_play);
@@ -663,7 +663,7 @@ fn numbered_song_row(
         .px(px(if small { 8.0 } else { 14.0 }))
         .gap(px(if small { 8.0 } else { 12.0 }))
         .rounded(m::radius_md())
-        .on_hover(page_hover(key))
+        .on_hover(page_hover(key, window))
         .on_click(cx.listener(move |this, _, _, cx| {
             play(this, song_id, cx);
             cx.notify();

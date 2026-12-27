@@ -8,8 +8,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::app_root::{RegionDirtyMask, RegionHandles, RegionLayout};
 use crate::{
-    close_action, component, dialog, format, host, i18n, image_cache, immersive, metrics, mv, perf,
+    close_action, component, dialog, format, host, i18n, image_cache, immersive, metrics, mv,
     player, presentation, settings_store, sidebar, smooth_scroll, state, theme, update,
     window_rounding,
 };
@@ -28,12 +29,12 @@ use gpui::component::{ActiveTheme, Icon, IndexPath};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     div, ease_out_quint, img, point, size, Animation, AnimationExt as _, AnyElement, App,
-    AppContext as _, Bounds, Context, CursorStyle, Decorations, ElementId, Entity, FocusHandle,
-    Focusable as _, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton, ObjectFit,
-    ParentElement as _, Render, ResizeEdge, Rgba, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task, Tiling,
-    Window, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
-    WindowOptions,
+    AppContext as _, Bounds, Context, CursorStyle, Decorations, ElementId, Entity, EntityId,
+    FocusHandle, Focusable as _, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    MouseButton, ObjectFit, ParentElement as _, ResizeEdge, Rgba, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledImage as _, Subscription,
+    Task, Tiling, Window, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowDecorations, WindowOptions,
 };
 use reyalpcisum_core::library::model::{PlaylistMeta, Song};
 use reyalpcisum_core::library::queue::RepeatMode;
@@ -421,7 +422,7 @@ fn description_close_button(cx: &mut Context<AppShell>, window: &mut Window) -> 
                 .h(px(14.0))
                 .text_color(metrics::mix(metrics::muted(), metrics::text(), t)),
         )
-        .on_hover(component::page_hover(key))
+        .on_hover(component::page_hover(key, window))
         .on_click(cx.listener(|this, _, _, cx| {
             this.description_dialog = DescriptionDialog::Closed;
             cx.notify();
@@ -544,6 +545,8 @@ pub struct AppShell {
     /// 侧栏是否处于过渡分支：紧凑档、手动折叠，或刚离开它们尚未播完的 320ms 过渡。
     /// 仅决定是否经过动画；实际宽度仍唯一由 `layout.sidebar_width` 提供。
     pub(crate) sidebar_motion_active: bool,
+    /// 根视图每帧写入、区域视图读取的派生布局与过渡值。
+    pub(crate) frame_region_layout: Option<RegionLayout>,
     /// 上一次触发重新布局的窗口尺寸；仅移动窗口时 bounds 事件不应重建整个视图。
     pub(crate) observed_viewport: gpui::Size<gpui::Pixels>,
     /// 滚轮补间状态，由独立 Entity 驱动，不触发主视图重建。
@@ -1098,6 +1101,7 @@ impl AppShell {
             },
             sidebar_settled_width: 0.0,
             sidebar_motion_active: false,
+            frame_region_layout: None,
             observed_viewport: window.viewport_size(),
             smooth_scroll,
             shared,
@@ -4142,6 +4146,7 @@ impl AppShell {
         if self.playlist_edit.is_none() {
             return div().into_any_element();
         }
+        let close_hover_target = window.current_view();
         let close_hover_t = transition(
             "playlist-edit-close-icon-hover",
             if crate::motion::hovered_page("playlist-edit-close-icon") {
@@ -4171,9 +4176,13 @@ impl AppShell {
             .rounded(metrics::radius_sm())
             .bg(close_bg)
             .active(|style| style.opacity(0.9))
-            .on_hover(move |hovered, window, cx| {
-                crate::motion::set_hovered(cx, "playlist-edit-close-icon", *hovered);
-                window.refresh();
+            .on_hover(move |hovered, _, cx| {
+                crate::motion::set_hovered_and_notify(
+                    cx,
+                    close_hover_target,
+                    "playlist-edit-close-icon",
+                    *hovered,
+                );
             })
             .on_click(cx.listener(|this, _, _, cx| this.close_playlist_edit_dialog(cx)))
             .child(
@@ -5685,23 +5694,33 @@ impl AppShell {
             .into_any_element()
     }
 
-    /// 每帧重建当前可滚动区域列表。
-    fn register_scroll_areas(&self, cx: &mut Context<Self>) {
+    /// 每帧重建根视图持有的可滚动区域；内容区虚拟列表由其自身渲染登记并保留。
+    fn register_scroll_areas(
+        &self,
+        regions: &RegionHandles,
+        root_id: EntityId,
+        cx: &mut Context<Self>,
+    ) {
         let content = self.scroll.content_scroll.clone();
         let dialog = self.scroll.description_scroll.clone();
         let overlay = self.scroll.fullscreen_overlay_scroll.clone();
-        let lyrics = self
-            .shared
-            .read(cx)
-            .show_lyrics()
-            .then(|| self.immersive_lyrics.read(cx).scroll_handle());
+        let show_lyrics = self.shared.read(cx).show_lyrics();
+        let lyrics = show_lyrics.then(|| self.immersive_lyrics.read(cx).scroll_handle());
+        let content_target = regions.content.entity_id();
+        let immersive_target = regions.immersive.entity_id();
+        let lyrics_target = self.immersive_lyrics.entity_id();
+        let mv_owner = self.mv_player.entity_id();
+        let mv_open = self.mv_open;
         self.smooth_scroll.update(cx, |smooth, _| {
-            smooth.clear_areas();
-            smooth.register_area("app-content", content);
-            smooth.register_area("description", dialog);
-            smooth.register_area("immersive-overlay", overlay);
+            smooth.clear_areas_owned_by(root_id);
+            if !mv_open {
+                smooth.clear_areas_owned_by(mv_owner);
+            }
+            smooth.register_area("app-content", content, content_target, root_id);
+            smooth.register_area("description", dialog, root_id, root_id);
+            smooth.register_area("immersive-overlay", overlay, immersive_target, root_id);
             if let Some(lyrics) = lyrics {
-                smooth.register_area("immersive-lyrics-lines", lyrics);
+                smooth.register_area("immersive-lyrics-lines", lyrics, lyrics_target, root_id);
             }
         });
     }
@@ -5748,7 +5767,7 @@ impl AppShell {
     ///
     /// `layout` 提供窗口级留白与全屏状态；`page_layout` 使用实际生效的侧栏宽度，
     /// 页面内部的响应式断点按它计算。
-    fn render_content(
+    pub(super) fn render_content(
         &mut self,
         layout: &metrics::Layout,
         page_layout: &metrics::Layout,
@@ -5761,7 +5780,7 @@ impl AppShell {
             .then(|| self.render_queue_locate_button(layout, page_layout, cx));
         div()
             .relative()
-            .flex_1()
+            .size_full()
             .min_w_0()
             .min_h_0()
             .when(immersive, |el| el.opacity(0.0))
@@ -5826,9 +5845,15 @@ fn discover_hero_queue_matches(player: &state::PlayerSnapshot, hero_ids: &HashSe
         && player.queue_id_set().as_ref() == hero_ids
 }
 
-impl Render for AppShell {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let perf_frame = perf::begin_frame();
+impl AppShell {
+    /// 根视图：窗口级主题/layout/过渡、覆盖层与整体 flex 结构。
+    pub(crate) fn render_root(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        regions: &RegionHandles,
+        root_id: EntityId,
+    ) -> gpui::Div {
         if let Some(pending) = self.pending_scroll_restore.take() {
             let view = cx.entity().downgrade();
             window.on_next_frame(move |_, cx| {
@@ -5851,7 +5876,7 @@ impl Render for AppShell {
             });
         }
         self.sync_smooth_scroll(cx);
-        self.register_scroll_areas(cx);
+        self.register_scroll_areas(regions, root_id, cx);
         let page_scroll_y = self.scroll.content_scroll.offset().y;
         let smooth = self.smooth_scroll.clone();
         smooth.update(cx, |this, _| this.begin_frame(page_scroll_y));
@@ -5950,10 +5975,6 @@ impl Render for AppShell {
         let sidebar_expanded = ((layout.sidebar_width - metrics::SIDEBAR_COMPACT_WIDTH)
             / (metrics::SIDEBAR_MEDIUM_WIDTH - metrics::SIDEBAR_COMPACT_WIDTH))
             .clamp(0.0, 1.0);
-
-        // 长列表用「虚拟列表 + 游标」组合：内容不足一屏时的补页由列表的可见
-        // 区间驱动，不再在外层滚动容器上逐帧填满，否则大歌单会一次拉完。
-
         // 沉浸式播放页：对齐 HTML 的 480ms 上滑/下滑。
         let immersive_requested = self.shared.read(cx).show_lyrics();
         if immersive_requested {
@@ -6072,15 +6093,42 @@ impl Render for AppShell {
         } else {
             metrics::surface()
         };
+        let region_layout = RegionLayout {
+            layout: layout.clone(),
+            page_layout: page_layout.clone(),
+            sidebar_expanded,
+            lyrics_open,
+            immersive_open,
+            immersive_background,
+            dark,
+        };
+        if let Some(previous) = self.frame_region_layout.as_ref() {
+            RegionDirtyMask::between(previous, &region_layout).notify(regions, window);
+        }
+        self.frame_region_layout = Some(region_layout);
+        if immersive_open {
+            let content_id = regions.content.entity_id();
+            self.smooth_scroll
+                .update(cx, |smooth, _| smooth.clear_areas_owned_by(content_id));
+        }
         let root = self.root_surface(root_background, cx);
-        // 沉浸页完全铺满时跳过被遮挡的主界面，避免进度更新驱动整棵子树重建；
-        // 过渡期间 lyrics_open < 0.999，仍需正常渲染底层界面。
+        let viewport_height = window.viewport_size().height.as_f32();
+        let right_width = (layout.viewport_width - layout.sidebar_width).max(0.0);
+        let content_height = (viewport_height - layout.titlebar_height).max(0.0);
+        // 沉浸页完全铺满时跳过被遮挡的主界面；过渡期间 lyrics_open < 0.999 仍需底层。
         let root = if immersive_open {
             root
         } else {
             root
                 // 左列：brand + 侧栏，贯穿整个窗口高度。
-                .child(self.render_sidebar(&layout, sidebar_expanded, immersive_open, window, cx))
+                .child(
+                    regions.sidebar.clone().cached(
+                        StyleRefinement::default()
+                            .w(px(layout.sidebar_width))
+                            .h(px(viewport_height))
+                            .flex_shrink_0(),
+                    ),
+                )
                 // 右列：标题栏只覆盖这一列，内容区在其下方。
                 .child(
                     div()
@@ -6088,16 +6136,33 @@ impl Render for AppShell {
                         .min_w_0()
                         .min_h_0()
                         .v_flex()
-                        .child(self.render_titlebar(&layout, immersive_open, window, cx))
-                        .child(self.render_content(
-                            &layout,
-                            &page_layout,
-                            immersive_open,
-                            window,
-                            cx,
-                        )),
+                        .child(
+                            regions.titlebar.clone().cached(
+                                StyleRefinement::default()
+                                    .w(px(right_width))
+                                    .h(px(layout.titlebar_height))
+                                    .flex_shrink_0(),
+                            ),
+                        )
+                        .child(
+                            regions.content.clone().cached(
+                                StyleRefinement::default()
+                                    .w(px(right_width))
+                                    .h(px(content_height))
+                                    .flex_shrink_0(),
+                            ),
+                        ),
                 )
-                .child(self.render_player_bar(&layout, immersive_open, window, cx))
+                .child(
+                    regions.player_bar.clone().cached(
+                        StyleRefinement::default()
+                            .absolute()
+                            .left(px(0.0))
+                            .bottom(px(0.0))
+                            .w(px(layout.viewport_width))
+                            .h(px(layout.player_bar_height)),
+                    ),
+                )
         };
         let root = root
             // 菜单放在内容之后渲染，避免被滚动内容/播放条盖住。
@@ -6105,17 +6170,32 @@ impl Render for AppShell {
                 el.child(self.render_user_menu(&layout, cx))
             })
             .when(lyrics_open > 0.0, |el| {
-                el.child(self.render_fullscreen_lyrics(
-                    window,
-                    cx,
-                    lyrics_open,
-                    immersive_background,
-                ))
+                el.child(
+                    regions.immersive.clone().cached(
+                        StyleRefinement::default()
+                            .absolute()
+                            .top(px(0.0))
+                            .left(px(0.0))
+                            .w(px(layout.viewport_width))
+                            .h(px(viewport_height)),
+                    ),
+                )
             })
             .when(self.add_to_playlist.is_some(), |el| {
                 el.child(self.render_add_to_playlist_dialog(cx))
             })
-            .when(self.mv_open, |el| el.child(self.mv_player.clone()))
+            .when(self.mv_open, |el| {
+                el.child(
+                    self.mv_player.clone().cached(
+                        StyleRefinement::default()
+                            .absolute()
+                            .top(px(0.0))
+                            .left(px(0.0))
+                            .w(px(layout.viewport_width))
+                            .h(px(viewport_height)),
+                    ),
+                )
+            })
             .when(self.create_playlist_open, |el| {
                 el.child(self.render_create_playlist_dialog(cx))
             })
@@ -6141,7 +6221,6 @@ impl Render for AppShell {
             ));
         // 缩放手柄最后追加：盖在内容与捕获层之上，命中时先于任何内容处理。
         let root = root.child(Self::render_resize_handles(window));
-        perf::end_frame(perf_frame);
         window_rounding::round_untiled(root, window)
     }
 }
@@ -6180,16 +6259,18 @@ pub(crate) fn open_main_window(
 
     let host_for_view = host.clone();
     // gpui-component 的 tooltip / dialog / notification 图层挂在 gpui-base::Root 上；
-    // 直接 cx.open_window 会让 AppShell 成为窗口根视图，这些图层不存在。
+    // 窗口根视图由 AppRoot 承载区域缓存视图，AppShell 只作为状态实体。
     let open = gpui::open_window(options, cx, move |window, cx| {
         if let Some(token) = token {
             window.set_activation_token(token);
         }
-        cx.new(|cx| AppShell::new(window, cx, shared, host_for_view.clone(), service))
+        let shell = cx.new(|cx| AppShell::new(window, cx, shared, host_for_view.clone(), service));
+        cx.new(|cx| crate::app_root::AppRoot::new(cx, shell))
     });
     let host_for_close = host;
     cx.spawn(async move |cx| {
-        let (handle, view) = open.await?;
+        let (handle, root_view) = open.await?;
+        let view = cx.update(|cx| root_view.read(cx).shell().clone());
         let main_id = handle.window_id();
         let subscription = cx.update(|cx| {
             cx.on_window_closed(move |cx, id| {

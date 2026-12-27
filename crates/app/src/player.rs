@@ -35,9 +35,8 @@ use super::motion::motion;
 use super::volume::{ratio_from_y, VolumeDragSource, VolumeState};
 use super::{
     metrics,
-    state::{
-        format_duration, ArtistRef, HeartbeatState, ProgressState, SharedState, View,
-    },
+    perf::{self, RenderKind},
+    state::{format_duration, ArtistRef, HeartbeatState, ProgressState, SharedState, View},
     window_rounding,
 };
 use gpui::px;
@@ -274,6 +273,7 @@ const PLAYER_PROGRESS_RADIUS: f32 = 15.0;
 
 impl gpui::Render for PlayerProgressView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        perf::note_render(RenderKind::PlayerProgress);
         // 集中取值后立即释放 Entity 的读锁，后面 transition 需要可变 cx。
         let (position, duration, scrub, scrub_dragging) = {
             let progress = self.progress.read(cx);
@@ -484,6 +484,7 @@ impl VolumeControlView {
 
 impl gpui::Render for VolumeControlView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        perf::note_render(RenderKind::Volume);
         let state = self.volume.read(cx);
         let ratio = state.ratio();
         let percent = state.percent();
@@ -807,20 +808,10 @@ pub(crate) struct PlayerTextWidths {
 impl PlayerTextWidths {
     fn resolve(&mut self, title: &str, artist: &str, window: &Window) -> (Pixels, Pixels) {
         let title_width = self.title.resolve(title, || {
-            measure_text_width(
-                title,
-                metrics::text_px(12.0),
-                FontWeight(670.0),
-                window,
-            )
+            measure_text_width(title, metrics::text_px(12.0), FontWeight(670.0), window)
         });
         let artist_width = self.artist.resolve(artist, || {
-            measure_text_width(
-                artist,
-                metrics::text_px(10.0),
-                FontWeight::NORMAL,
-                window,
-            )
+            measure_text_width(artist, metrics::text_px(10.0), FontWeight::NORMAL, window)
         });
         (title_width, artist_width)
     }
@@ -1231,12 +1222,8 @@ impl super::AppShell {
         });
 
         div()
-            .w_full()
-            .h(px(bar_height))
-            .absolute()
-            .left_0()
-            .right_0()
-            .bottom_0()
+            .relative()
+            .size_full()
             .flex_shrink_0()
             .flex()
             .items_center()

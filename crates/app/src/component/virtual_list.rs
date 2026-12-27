@@ -35,7 +35,7 @@ pub(crate) fn virtual_rows(
     render: impl Fn(&mut AppShell, Range<usize>, &mut Window, &mut Context<AppShell>) -> Vec<AnyElement>
         + 'static,
 ) -> AnyElement {
-    let view = cx.entity();
+    let shell = cx.entity();
     let handle = spec.scroll.base_handle().clone();
     let row_height = spec.row_height.as_f32().max(1.0);
     let columns = spec.columns.max(1);
@@ -58,12 +58,20 @@ pub(crate) fn virtual_rows(
         }
         this.size_table(spec.id, spec.rows, row_height)
     });
+    let host = smooth.clone();
+    let render_rows = move |_: &mut SmoothScroll,
+                            range: Range<usize>,
+                            window: &mut Window,
+                            cx: &mut Context<SmoothScroll>| {
+        let shell = shell.clone();
+        shell.update(cx, |shell, shell_cx| render(shell, range, window, shell_cx))
+    };
     smooth_scroll::smooth_virtual_list(
         cx,
         smooth,
         spec.id,
         &spec.scroll,
-        v_virtual_list(view, spec.id, sizes, render)
+        v_virtual_list(host, spec.id, sizes, render_rows)
             .w_full()
             .h(spec.height)
             .track_scroll(&spec.scroll),

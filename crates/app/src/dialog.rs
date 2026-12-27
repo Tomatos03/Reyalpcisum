@@ -9,7 +9,7 @@ use gpui::{
 };
 
 use super::metrics as m;
-use super::motion::{motion, set_hovered};
+use super::motion::{motion, set_hovered_and_notify};
 use super::AppShell;
 
 /// 对齐 HTML 对话框按钮的 `hover/active` 180–260ms 过渡，取中值 220ms。
@@ -76,6 +76,7 @@ impl RenderOnce for DialogButton {
             ),
         };
 
+        let hover_target = window.current_view();
         let key = self.id.to_string();
         let press_key = format!("{key}:press");
         let hovered = crate::motion::hovered_page(key.as_str());
@@ -116,26 +117,27 @@ impl RenderOnce for DialogButton {
 
         let _view = self.view.clone();
         let hover_key = key.clone();
-        button =
-            button.on_hover(move |hovered, _, cx| set_hovered(cx, hover_key.as_str(), *hovered));
+        button = button.on_hover(move |hovered, _, cx| {
+            set_hovered_and_notify(cx, hover_target, hover_key.as_str(), *hovered);
+        });
         let _view = self.view.clone();
         let press_key_down = press_key.clone();
         button = button.on_mouse_down(MouseButton::Left, move |_, _, cx| {
-            set_hovered(cx, press_key_down.as_str(), true);
+            set_hovered_and_notify(cx, hover_target, press_key_down.as_str(), true);
         });
         let _view = self.view.clone();
         let press_key_up = press_key.clone();
         let hover_key_up = key.clone();
         button = button.on_mouse_up(MouseButton::Left, move |_, _, cx| {
-            set_hovered(cx, press_key_up.as_str(), false);
+            set_hovered_and_notify(cx, hover_target, press_key_up.as_str(), false);
             // 在按钮内松手时 hover 仍然成立，否则高亮会在按下期间提前回落。
-            set_hovered(cx, hover_key_up.as_str(), true);
+            set_hovered_and_notify(cx, hover_target, hover_key_up.as_str(), true);
         });
         let _view = self.view.clone();
         let hover_key_out = key.clone();
         button = button.on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
-            set_hovered(cx, press_key.as_str(), false);
-            set_hovered(cx, hover_key_out.as_str(), false);
+            set_hovered_and_notify(cx, hover_target, press_key.as_str(), false);
+            set_hovered_and_notify(cx, hover_target, hover_key_out.as_str(), false);
         });
 
         if self.disabled {

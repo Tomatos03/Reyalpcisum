@@ -2910,6 +2910,14 @@ impl ContentMask<Pixels> {
 }
 
 impl Window {
+    /// Mark `view_id` and its ancestors dirty for the frame currently being
+    /// drawn. Unlike notifying through `App`, this does not request another
+    /// frame; use it while rendering a parent to invalidate cached child views
+    /// whose inputs changed in this frame.
+    pub fn mark_view_dirty_now(&mut self, view_id: EntityId) {
+        self.mark_view_dirty(view_id);
+    }
+
     fn mark_view_dirty(&mut self, view_id: EntityId) {
         // Mark ancestor views as dirty. If already in the `dirty_views` set, then all its ancestors
         // should already be dirty.

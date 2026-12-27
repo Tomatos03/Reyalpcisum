@@ -15,14 +15,14 @@ use gpui::prelude::FluentBuilder as _;
 use std::time::Duration;
 
 use gpui::{
-    div, img, AnyElement, BoxShadow, Context, Focusable as _, FontWeight,
-    InteractiveElement as _, IntoElement, MouseButton, ObjectFit, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
+    div, img, AnyElement, BoxShadow, Context, Focusable as _, FontWeight, InteractiveElement as _,
+    IntoElement, MouseButton, ObjectFit, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
 };
 
 use super::component::text::measure_text_width;
 use super::metrics as m;
-use super::motion::{motion, set_hovered};
+use super::motion::{motion, set_hovered_and_notify};
 use super::state::View;
 use super::window_rounding;
 use super::AppShell;
@@ -41,6 +41,7 @@ impl AppShell {
     ) -> impl IntoElement {
         // 搜索框放在导航与账户/窗口控件之间的弹性区域里居中，宽度上限与参考 HTML 一致。
         // 由 flex 分配宽度，保证窄窗时先收窄搜索框，而不是压到账户按钮上。
+        let hover_target = window.current_view();
         let compact = layout.titlebar_height <= 50.0;
         let search_width = if compact {
             (layout.viewport_width - 285.0).max(0.0)
@@ -111,7 +112,9 @@ impl AppShell {
                     .h(px(10.0))
                     .text_color(m::search_clear_foreground()),
             )
-            .on_hover(move |hovered, _, cx| set_hovered(cx, "titlebar-search-clear", *hovered))
+            .on_hover(move |hovered, _, cx| {
+                set_hovered_and_notify(cx, hover_target, "titlebar-search-clear", *hovered)
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -261,10 +264,13 @@ impl AppShell {
         let show_user_name = layout.titlebar_height > 50.0;
         let name_max_width = px(USER_NAME_MAX_WIDTH);
         let name_truncated = show_user_name
-            && self.titlebar_user_name_width.borrow_mut().resolve(
-                &user_name,
-                || measure_text_width(&user_name, m::text_px(11.0), FontWeight(650.0), window),
-            ) > name_max_width;
+            && self
+                .titlebar_user_name_width
+                .borrow_mut()
+                .resolve(&user_name, || {
+                    measure_text_width(&user_name, m::text_px(11.0), FontWeight(650.0), window)
+                })
+                > name_max_width;
 
         let user_button = div()
             .id("titlebar-user")
@@ -282,7 +288,9 @@ impl AppShell {
                 8.0
             }))
             .bg(user_bg)
-            .on_hover(move |hovered, _, cx| set_hovered(cx, "titlebar-user", *hovered))
+            .on_hover(move |hovered, _, cx| {
+                set_hovered_and_notify(cx, hover_target, "titlebar-user", *hovered)
+            })
             .active(|style| style.bg(m::active_black()))
             .child(titlebar_avatar)
             .when(show_user_name, |el| {
@@ -321,7 +329,9 @@ impl AppShell {
                     .flex_shrink_0()
                     .rounded(m::radius_sm())
                     .bg(user_bg)
-                    .on_hover(move |hovered, _, cx| set_hovered(cx, "titlebar-user", *hovered))
+                    .on_hover(move |hovered, _, cx| {
+                        set_hovered_and_notify(cx, hover_target, "titlebar-user", *hovered)
+                    })
                     .active(|style| style.bg(m::active_black()))
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -547,6 +557,7 @@ fn window_control(
 ) -> AnyElement {
     let key = kind.key();
     let close = kind == WindowControl::Close;
+    let hover_target = window.current_view();
     let fullscreen = window.is_fullscreen();
     let (hover_transition_id, control_id) = match kind {
         WindowControl::Minimize => (
@@ -615,9 +626,8 @@ fn window_control(
         })
         .aria_label(tooltip.to_string())
         .tooltip(move |window, cx| Tooltip::new(tooltip.to_string()).build(window, cx))
-        .on_hover(move |hovered, window, cx| {
-            set_hovered(cx, key, *hovered);
-            window.refresh();
+        .on_hover(move |hovered, _, cx| {
+            set_hovered_and_notify(cx, hover_target, key, *hovered);
         })
         .on_click(cx.listener(move |this, _, window, cx| match kind {
             WindowControl::Minimize => window.minimize_window(),

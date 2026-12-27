@@ -235,6 +235,7 @@ impl AppShell {
             follow,
             1.0,
             cx,
+            window,
             Some(Box::new(follow_click)),
         );
 

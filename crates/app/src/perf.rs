@@ -57,6 +57,58 @@ static IMAGE_EVICTIONS: AtomicU64 = AtomicU64::new(0);
 static IMAGE_ENTRIES: AtomicUsize = AtomicUsize::new(0);
 static IMAGE_BYTES: AtomicUsize = AtomicUsize::new(0);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum RenderKind {
+    Root = 0,
+    Sidebar = 1,
+    Titlebar = 2,
+    Content = 3,
+    PlayerBar = 4,
+    Immersive = 5,
+    PlayerProgress = 6,
+    Volume = 7,
+    ImmersiveLyrics = 8,
+    ImmersiveProgress = 9,
+    ImmersiveVolume = 10,
+    Mv = 11,
+    MvFrame = 12,
+}
+
+const RENDER_KIND_LABELS: [&str; 13] = [
+    "root",
+    "sidebar",
+    "titlebar",
+    "content",
+    "player_bar",
+    "immersive",
+    "player_progress",
+    "volume",
+    "immersive_lyrics",
+    "immersive_progress",
+    "immersive_volume",
+    "mv",
+    "mv_frame",
+];
+
+static RENDER_COUNTS: [AtomicU64; RENDER_KIND_LABELS.len()] =
+    [const { AtomicU64::new(0) }; RENDER_KIND_LABELS.len()];
+
+pub(crate) fn note_render(kind: RenderKind) {
+    if enabled() {
+        RENDER_COUNTS[kind as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn format_render_counts(counts: &[u64]) -> String {
+    RENDER_KIND_LABELS
+        .iter()
+        .zip(counts.iter())
+        .map(|(label, count)| format!("{label}={count}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub(crate) fn end_frame(timer: FrameTimer) {
     let Some(start) = timer.0 else {
         return;
@@ -75,10 +127,15 @@ pub(crate) fn end_frame(timer: FrameTimer) {
         let frames = stats.frames.max(1);
         let avg = stats.total / frames;
         let memory = memory_status();
+        let mut render_counts = [0u64; RENDER_KIND_LABELS.len()];
+        for (slot, count) in RENDER_COUNTS.iter().zip(render_counts.iter_mut()) {
+            *count = slot.swap(0, Ordering::Relaxed);
+        }
         eprintln!(
-            "[perf] render {frames}f avg={:.2}ms max={:.2}ms | images hit={} miss={} evict={} entries={} bytes={} | rss={}kB anon={}kB file={}kB threads={}",
+            "[perf] render {frames}f avg={:.2}ms max={:.2}ms | renders {} | images hit={} miss={} evict={} entries={} bytes={} | rss={}kB anon={}kB file={}kB threads={}",
             avg.as_secs_f64() * 1000.0,
             stats.max.as_secs_f64() * 1000.0,
+            format_render_counts(&render_counts),
             IMAGE_HITS.swap(0, Ordering::Relaxed),
             IMAGE_MISSES.swap(0, Ordering::Relaxed),
             IMAGE_EVICTIONS.swap(0, Ordering::Relaxed),
@@ -179,5 +236,21 @@ mod tests {
         let parsed = parse_memory_status("VmRSS:\tnot-a-number\nThreads:\t8\n");
         assert_eq!(parsed.rss_kb, 0);
         assert_eq!(parsed.threads, 8);
+    }
+
+    #[test]
+    fn render_counts_format_keeps_region_order_and_labels() {
+        let mut counts = [0u64; RENDER_KIND_LABELS.len()];
+        counts[RenderKind::Root as usize] = 7;
+        counts[RenderKind::PlayerProgress as usize] = 20;
+        let formatted = format_render_counts(&counts);
+        assert!(formatted.starts_with(
+            "root=7 sidebar=0 titlebar=0 content=0 player_bar=0 immersive=0 player_progress=20"
+        ));
+        assert!(formatted.ends_with("mv_frame=0"));
+        assert_eq!(
+            formatted.split_whitespace().count(),
+            RENDER_KIND_LABELS.len()
+        );
     }
 }

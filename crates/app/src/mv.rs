@@ -314,6 +314,7 @@ impl MvFrameView {
 
 impl Render for MvFrameView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        super::perf::note_render(super::perf::RenderKind::MvFrame);
         // 上一帧仍可能被缓存的场景引用；等这一帧重绘后再释放纹理。
         if let Some(image) = self.retiring_frame.take() {
             self.drop_frame(image, Some(window), cx);
@@ -639,13 +640,17 @@ impl MvPlayerView {
 
 impl Render for MvPlayerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        super::perf::note_render(super::perf::RenderKind::Mv);
+        let self_id = cx.entity().entity_id();
+        let smooth = self.smooth_scroll.clone();
+        smooth.update(cx, |smooth, _| smooth.clear_areas_owned_by(self_id));
         if matches!(self.phase, MvPhase::Closed) {
             return div().into_any_element();
         }
 
         let scroll_handle = self.scroll.clone();
-        self.smooth_scroll.update(cx, |smooth, _| {
-            smooth.register_area("mv-page", scroll_handle);
+        smooth.update(cx, |smooth, _| {
+            smooth.register_area("mv-page", scroll_handle, self_id, self_id);
         });
 
         let viewport = window.viewport_size();
@@ -653,8 +658,8 @@ impl Render for MvPlayerView {
             let stage =
                 self.render_stage(viewport.width.as_f32(), true, viewport.width.as_f32(), cx);
             return div()
-                .absolute()
-                .inset_0()
+                .relative()
+                .size_full()
                 .occlude()
                 .bg(m::immersive_background())
                 .overflow_hidden()
@@ -707,8 +712,8 @@ impl Render for MvPlayerView {
         let top_bar = self.render_top_bar(cx);
 
         div()
-            .absolute()
-            .inset_0()
+            .relative()
+            .size_full()
             .occlude()
             .bg(m::immersive_background())
             .overflow_hidden()

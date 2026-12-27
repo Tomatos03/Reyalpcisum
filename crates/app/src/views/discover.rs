@@ -129,7 +129,7 @@ fn hero_play_button(cx: &mut Context<AppShell>, window: &mut Window, playing: bo
         .w(px(54.0))
         .h(px(54.0))
         .rounded_full()
-        .on_hover(page_hover(key))
+        .on_hover(page_hover(key, window))
 }
 
 impl AppShell {

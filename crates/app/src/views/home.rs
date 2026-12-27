@@ -205,7 +205,7 @@ fn recent_song_tile(
         .h(px(64.0))
         .p(px(11.0))
         .rounded(m::radius_md())
-        .on_hover(page_hover(key))
+        .on_hover(page_hover(key, window))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.play_home_recent_song(song_id, cx);
         }))

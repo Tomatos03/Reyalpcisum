@@ -9,6 +9,7 @@
 //! cargo run -p reyalpcisum-app --release   # 低内存发布构建
 //! ```
 
+mod app_root;
 mod app_shell;
 mod auth;
 mod close_action;
@@ -36,6 +37,7 @@ mod player;
 mod presentation;
 mod process;
 mod queue_store;
+mod render_target;
 pub mod runtime;
 mod settings_store;
 mod sidebar;

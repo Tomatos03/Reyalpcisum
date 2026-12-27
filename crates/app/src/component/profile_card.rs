@@ -191,6 +191,7 @@ impl RenderOnce for ProfileCard {
                 follow_state,
                 t,
                 cx,
+                window,
                 on_follow_click,
             ));
 
@@ -204,7 +205,7 @@ impl RenderOnce for ProfileCard {
             .top(px(-5.0) * t)
             .v_flex()
             .items_center()
-            .on_hover(page_hover(key))
+            .on_hover(page_hover(key, window))
             .child(avatar)
             .child(
                 div()
@@ -256,6 +257,7 @@ pub(crate) fn follow_pill(
     state: FollowState,
     card_hover: f32,
     cx: &mut App,
+    window: &Window,
     on_click: Option<ClickListener>,
 ) -> AnyElement {
     // Hidden 不画按钮，但保留同高占位，保证虚拟滚动的行高不变。
@@ -316,7 +318,7 @@ pub(crate) fn follow_pill(
         .opacity(opacity)
         .aria_label(label.clone())
         .child(label)
-        .on_hover(page_hover(key));
+        .on_hover(page_hover(key, window));
 
     if let Some(border) = border {
         button = button.border_1().border_color(border);

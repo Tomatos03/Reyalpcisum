@@ -125,7 +125,7 @@ impl RenderOnce for SoftButton {
             .rounded(self.radius.map_or_else(m::radius_sm, px))
             .text_size(m::text_px(self.text_size))
             .font_weight(FontWeight(550.0))
-            .on_hover(page_hover(key));
+            .on_hover(page_hover(key, window));
         if self.disabled {
             button = button.disabled(true);
         }
@@ -221,7 +221,7 @@ impl RenderOnce for PillButton {
             } else {
                 FontWeight::MEDIUM
             })
-            .on_hover(page_hover(key));
+            .on_hover(page_hover(key, window));
         if let Some(on_click) = self.on_click {
             button.on_click(move |event, window, cx| on_click(event, window, cx))
         } else {
@@ -302,7 +302,7 @@ fn page_button(
         .rounded(m::radius_sm())
         .text_size(m::text_px(11.0))
         .font_weight(FontWeight(600.0))
-        .on_hover(page_hover(key))
+        .on_hover(page_hover(key, window))
 }
 
 pub(crate) fn primary_button(
@@ -365,7 +365,7 @@ pub(crate) fn detail_button(
         .rounded_full()
         .text_size(m::text_px(11.0))
         .font_weight(FontWeight(if primary { 620.0 } else { 560.0 }))
-        .on_hover(page_hover(key));
+        .on_hover(page_hover(key, window));
     if primary {
         button = button.shadow(vec![
             BoxShadow::new(px(0.0), px(4.0), m::alpha(0x00000010)).blur_radius(px(12.0))

@@ -22,7 +22,7 @@ use gpui::{
 use super::component::text::{measure_text_width, CachedWeightWidths, WeightWidths};
 use super::format::format_count;
 use super::metrics as m;
-use super::motion::set_hovered;
+use super::motion::set_hovered_and_notify;
 use super::state::{CollectionKind, CollectionRef, NavPage, View};
 use super::window_rounding;
 use super::AppShell;
@@ -114,9 +114,9 @@ impl SidebarEntryMeasure {
             measure(label, m::text_px(NAV_TEXT_SIZE), weight)
         });
         let badge = match badge {
-            Some(value) => self.badge.resolve(value, |weight| {
-                measure(value, m::text_px(10.0), weight)
-            }),
+            Some(value) => self
+                .badge
+                .resolve(value, |weight| measure(value, m::text_px(10.0), weight)),
             None => {
                 self.badge.clear();
                 WeightWidths::default()
@@ -163,13 +163,7 @@ impl SidebarMeasureCache {
         self.fixed[slot.index()].resolve(label, badge, measure)
     }
 
-    fn resolve_playlist<F>(
-        &mut self,
-        index: usize,
-        id: u64,
-        name: &str,
-        measure: F,
-    ) -> NavWidths
+    fn resolve_playlist<F>(&mut self, index: usize, id: u64, name: &str, measure: F) -> NavWidths
     where
         F: FnMut(&str, Pixels, FontWeight) -> Pixels,
     {
@@ -189,12 +183,7 @@ impl SidebarMeasureCache {
 }
 
 /// 与 `.truncate()` 的真实可用宽度对齐：图标、间距和徽标都会占位。
-fn nav_truncated(
-    content_width: f32,
-    widths: NavWidths,
-    active: bool,
-    has_badge: bool,
-) -> bool {
+fn nav_truncated(content_width: f32, widths: NavWidths, active: bool, has_badge: bool) -> bool {
     let (label_width, badge_width) = widths.for_active(active);
     let badge_gap = if has_badge { px(11.0) } else { px(0.0) };
     let available_width =
@@ -729,6 +718,7 @@ fn create_playlist_button(
     cx: &mut Context<AppShell>,
     hovered: bool,
 ) -> impl IntoElement {
+    let hover_target = window.current_view();
     let hover_t = transition(
         "sidebar-create-playlist-hover",
         if hovered { 1.0_f32 } else { 0.0 },
@@ -752,9 +742,8 @@ fn create_playlist_button(
         .text_color(fg)
         .bg(bg)
         .active(|style| style.opacity(0.92))
-        .on_hover(move |hovered, window, cx| {
-            set_hovered(cx, "sidebar-create-playlist", *hovered);
-            window.refresh();
+        .on_hover(move |hovered, _, cx| {
+            set_hovered_and_notify(cx, hover_target, "sidebar-create-playlist", *hovered);
         })
         .on_click(cx.listener(|this, _, window, cx| {
             this.open_create_playlist(window, cx);
@@ -784,6 +773,7 @@ fn nav_item(
     can_edit_playlist: bool,
 ) -> AnyElement {
     let label = SharedString::from(label);
+    let hover_target = window.current_view();
     let nav_weight = if active {
         FontWeight(700.0)
     } else {
@@ -850,10 +840,8 @@ fn nav_item(
         .text_color(fg)
         .bg(bg)
         .active(|style| style.opacity(0.9))
-        .on_hover(move |hovered, window, cx| {
-            let key = hover_key.clone();
-            set_hovered(cx, key.as_str(), *hovered);
-            window.refresh();
+        .on_hover(move |hovered, _, cx| {
+            set_hovered_and_notify(cx, hover_target, hover_key.as_str(), *hovered);
         })
         .on_click(cx.listener(move |this, _, _, cx| {
             this.push_view(view.clone(), cx);

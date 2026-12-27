@@ -296,7 +296,7 @@ impl AppShell {
                 .accessibility_label(t!("auth.sign_out"))
                 .icon(Icon::new(IconName::LogOut).w(px(13.0)).h(px(13.0)))
                 .label(t!("auth.sign_out"))
-                .on_hover(page_hover("profile-logout"))
+                .on_hover(page_hover("profile-logout", window))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.open_logout_confirm(cx);
                 }))

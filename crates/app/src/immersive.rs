@@ -19,11 +19,11 @@ use gpui::base::{
 use gpui::component::{tooltip::Tooltip, Icon};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    canvas, div, img, point, px, relative, size, AnyElement, App, Context, DispatchPhase, ElementId,
-    Entity, FontWeight, Hitbox, HitboxBehavior, Hsla, InteractiveElement as _, IntoElement,
-    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    ParentElement as _, SharedString, Size, StatefulInteractiveElement as _, StyleRefinement,
-    Styled as _, StyledImage as _, Subscription, WeakEntity, Window,
+    canvas, div, img, point, px, relative, size, AnyElement, App, Context, DispatchPhase,
+    ElementId, Entity, FontWeight, Hitbox, HitboxBehavior, Hsla, InteractiveElement as _,
+    IntoElement, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, ParentElement as _, SharedString, Size, StatefulInteractiveElement as _,
+    StyleRefinement, Styled as _, StyledImage as _, Subscription, WeakEntity, Window,
 };
 use reyalpcisum_core::library::model::Lyric;
 use reyalpcisum_core::player::controller::PlayerControllerCommand;
@@ -34,7 +34,8 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::host::ActiveView;
 use super::metrics as m;
-use super::motion::{motion, set_hovered};
+use super::motion::{motion, set_hovered_and_notify};
+use super::perf::{self, RenderKind};
 use super::smooth_scroll::SmoothScroll;
 use super::state::{ArtistRef, ProgressState, SharedState};
 
@@ -442,9 +443,8 @@ fn lyrics_transition_env(
 ) -> (bool, f32, f32) {
     let compact = immersive_compact_active(viewport_width, has_song);
     let narrow = immersive_layout(viewport_width, viewport_height).narrow;
-    let enter_active = compact
-        && enter_allowed
-        && compact_enter_progress < 1.0 - IMMERSIVE_COMPACT_EDGE_EPSILON;
+    let enter_active =
+        compact && enter_allowed && compact_enter_progress < 1.0 - IMMERSIVE_COMPACT_EDGE_EPSILON;
     let leave_active = compact_leave_active(compact, narrow, has_song, compact_enter_progress);
     if !enter_active && !leave_active {
         return (false, 0.0, 0.0);
@@ -1414,6 +1414,7 @@ impl ImmersiveLyricsView {
 
 impl gpui::Render for ImmersiveLyricsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        perf::note_render(RenderKind::ImmersiveLyrics);
         let viewport = self.viewport_size;
         let viewport_width = viewport.width.as_f32();
         let viewport_height = viewport.height.as_f32();
@@ -1471,12 +1472,7 @@ impl gpui::Render for ImmersiveLyricsView {
         let lyrics_max_height = if lyrics_transition_active {
             transition_height
         } else {
-            immersive_lyrics_viewport_height(
-                viewport_width,
-                viewport_height,
-                narrow_blend,
-                compact,
-            )
+            immersive_lyrics_viewport_height(viewport_width, viewport_height, narrow_blend, compact)
         };
         // 离开紧凑过渡期间用行内 spacer 连续插值居中 → 左对齐；
         // 进入紧凑与静态紧凑仍保持原来的居中渲染路径。
@@ -1876,6 +1872,7 @@ impl ImmersiveProgressView {
 
 impl gpui::Render for ImmersiveProgressView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        perf::note_render(RenderKind::ImmersiveProgress);
         let text = |value: f32| m::text_px(value);
         let (position, duration, scrub, scale) = {
             let progress = self.progress.read(cx);
@@ -2117,6 +2114,7 @@ where
     F: Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
 {
     let pressed_opacity = if dim { 0.38 } else { 0.92 };
+    let hover_target = window.current_view();
     let hovered = crate::motion::hovered_page(id);
     // 静态元组 key 避免每个按钮每帧格式化 String。
     let hover_t = transition(
@@ -2144,7 +2142,7 @@ where
         .bg(bg)
         .active(move |style| style.bg(m::alpha(0xFFFFFF30)).opacity(pressed_opacity))
         .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-        .on_hover(move |hovered, _, cx| set_hovered(cx, id, *hovered))
+        .on_hover(move |hovered, _, cx| set_hovered_and_notify(cx, hover_target, id, *hovered))
         .on_click(cx.listener(move |this, _, window, cx| action(this, window, cx)))
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             // 全屏页整体可拖动窗口；按钮自己吞掉按下事件，避免拖动窗口。
@@ -2208,6 +2206,7 @@ impl ImmersiveVolumeView {
 
 impl gpui::Render for ImmersiveVolumeView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        perf::note_render(RenderKind::ImmersiveVolume);
         let text = |value: f32| m::text_px(value);
         let (open, volume_fraction, percent, scale) = {
             let shared = self.shared.read(cx);
@@ -2361,8 +2360,7 @@ impl super::AppShell {
             let Some(url) = shared.player().track().and_then(|track| track.art_url()) else {
                 return None;
             };
-            if let Some((cached_url, cached_dark, tint)) = self.cover_tint_cache.borrow().as_ref()
-            {
+            if let Some((cached_url, cached_dark, tint)) = self.cover_tint_cache.borrow().as_ref() {
                 if cached_url == url && *cached_dark == dark {
                     return *tint;
                 }
@@ -2784,13 +2782,10 @@ impl super::AppShell {
         };
         let compact_toggle = (compact || leave_active).then(|| {
             let (icon, tooltip_key) = match compact_view {
-                ImmersiveCompactView::Lyrics => (
-                    IconName::GalleryVerticalEnd,
-                    "immersive.show_now_playing",
-                ),
-                ImmersiveCompactView::Details => {
-                    (IconName::ScrollText, "immersive.show_lyrics")
+                ImmersiveCompactView::Lyrics => {
+                    (IconName::GalleryVerticalEnd, "immersive.show_now_playing")
                 }
+                ImmersiveCompactView::Details => (IconName::ScrollText, "immersive.show_lyrics"),
             };
             let tooltip = self.immersive_copy.borrow_mut().text(tooltip_key);
             div().opacity(toggle_opacity).child(immersive_icon_button(
@@ -3133,17 +3128,13 @@ impl super::AppShell {
                     div()
                         .w_full()
                         .h(px(narrow_lyrics_height))
-                        .child(
-                            lyrics_list.cached(StyleRefinement::default().size_full()),
-                        ),
+                        .child(lyrics_list.cached(StyleRefinement::default().size_full())),
                 )
             } else {
                 right.child(
                     div()
                         .size_full()
-                        .child(
-                            lyrics_list.cached(StyleRefinement::default().size_full()),
-                        ),
+                        .child(lyrics_list.cached(StyleRefinement::default().size_full())),
                 )
             };
 
@@ -3243,11 +3234,7 @@ impl super::AppShell {
             .occlude()
             .child(top_bar)
             .child(stage);
-        let mut layer = div()
-            .absolute()
-            .inset_0()
-            .child(backdrop)
-            .child(overlay);
+        let mut layer = div().relative().size_full().child(backdrop).child(overlay);
         // 过渡叠加层：信息块在实时宽窗左栏与实时紧凑信息块矩形之间连续插值并淡出/淡入，
         // 封面与文本缩放随窗口尺寸线性变化，结束后与紧凑信息模式尺寸一致。
         if let (Some(wide), Some(compact), Some(left_block)) = (
@@ -3929,8 +3916,7 @@ mod tests {
         let compact = immersive_compact_layout(enter_width, viewport_height);
         let rect = lyrics_transition_rect(&wide, &compact, viewport_height, enter_progress);
         assert!((height - rect.3).abs() < 0.001);
-        let expected_align =
-            lyrics_alignment_progress(enter_progress, compact.stage_width, rect.2);
+        let expected_align = lyrics_alignment_progress(enter_progress, compact.stage_width, rect.2);
         assert!((align - expected_align).abs() < 0.001);
         assert!(align > 0.0 && align <= 1.0);
         // 紧凑信息页不启用歌词进入叠加过渡，父子必须得到同一结果。
@@ -3953,8 +3939,7 @@ mod tests {
         let compact = immersive_compact_layout(leave_width, viewport_height);
         let rect = lyrics_transition_rect(&wide, &compact, viewport_height, leave_progress);
         assert!((height - rect.3).abs() < 0.001);
-        let expected_align =
-            lyrics_alignment_progress(leave_progress, compact.stage_width, rect.2);
+        let expected_align = lyrics_alignment_progress(leave_progress, compact.stage_width, rect.2);
         assert!((align - expected_align).abs() < 0.001);
         assert_eq!(
             lyrics_transition_env(leave_width, viewport_height, true, 0.0, true),

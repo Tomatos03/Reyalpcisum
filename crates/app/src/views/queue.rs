@@ -749,7 +749,7 @@ fn queue_row(
 
     let move_up = div()
         .id(ElementId::Name(format!("queue-up-hover-{song_id}").into()))
-        .on_hover(page_hover(up_key))
+        .on_hover(page_hover(up_key, window))
         .child(
             Button::new(ElementId::NamedInteger("queue-move-up".into(), song_id))
                 .custom(up_variant)
@@ -771,7 +771,7 @@ fn queue_row(
         .id(ElementId::Name(
             format!("queue-down-hover-{song_id}").into(),
         ))
-        .on_hover(page_hover(down_key))
+        .on_hover(page_hover(down_key, window))
         .child(
             Button::new(ElementId::NamedInteger("queue-move-down".into(), song_id))
                 .custom(down_variant)
@@ -801,7 +801,7 @@ fn queue_row(
         .py(px(7.0))
         .rounded(m::radius_md())
         .bg(row_bg)
-        .on_hover(page_hover(key))
+        .on_hover(page_hover(key, window))
         .child(select)
         .child(
             h_flex()

@@ -9,7 +9,7 @@ thread_local! {
     static DARK_THEME: Cell<bool> = const { Cell::new(false) };
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Layout {
     pub fullscreen: bool,
     /// 实际窗口宽度（逻辑像素），同时用于响应式断点与内容宽度计算。

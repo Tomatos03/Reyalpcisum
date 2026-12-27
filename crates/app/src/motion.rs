@@ -9,7 +9,7 @@ use std::hash::{Hash, Hasher};
 use std::time::Duration;
 
 use gpui::base::{Easing, Transition};
-use gpui::{App, SharedString};
+use gpui::{App, EntityId, SharedString};
 
 thread_local! {
     /// 渲染期可直接读取的悬停快照：渲染 `AppShell` 时不能再 `read` 它自身。
@@ -102,4 +102,10 @@ pub fn set_hovered(_cx: &mut App, key: &str, hovered: bool) {
             set.remove(key);
         }
     });
+}
+
+/// 更新悬停快照并只通知发起该控件的视图实体，避免整窗刷新。
+pub(crate) fn set_hovered_and_notify(cx: &mut App, target: EntityId, key: &str, hovered: bool) {
+    set_hovered(cx, key, hovered);
+    cx.notify(target);
 }

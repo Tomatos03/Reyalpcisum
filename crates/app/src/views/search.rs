@@ -866,7 +866,7 @@ fn search_song_row(
         .px(px(12.0))
         .py(px(if small { 3.0 } else { 5.0 }))
         .rounded(m::radius_md())
-        .on_hover(page_hover(key))
+        .on_hover(page_hover(key, window))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.play_search_song(song_id, cx);
             cx.notify();
