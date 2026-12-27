@@ -29,7 +29,7 @@ use reyalpcisum_core::service::catalog::{CatalogPage, CatalogPlaylist, PageReque
 use reyalpcisum_core::service::music::ServiceError;
 
 use super::super::metrics as m;
-use super::super::state::{CollectionKind, DiscoverTab};
+use super::super::state::DiscoverTab;
 use super::super::AppShell;
 use crate::load::offload_request;
 use crate::runtime;
@@ -57,10 +57,6 @@ const DISCOVER_HERO_HEIGHT_RATIO: f32 = 0.23;
 const DISCOVER_HERO_MIN_HEIGHT: f32 = 220.0;
 /// 曲风筛选菜单的最大高度（逻辑像素）：只露出少量选项，避免长列表铺满整屏。
 const DISCOVER_GENRE_MENU_MAX_HEIGHT: f32 = 180.0;
-/// 榜单速览最多展示的卡片数。
-const DISCOVER_CHART_LIMIT: usize = 3;
-/// 宽窗口下榜单最多三列，窄/中窗口沿用歌单网格的列数。
-const DISCOVER_CHART_MAX_COLUMNS: usize = 3;
 
 fn discover_section_head(title: &str, trailing: Option<AnyElement>) -> AnyElement {
     h_flex()
@@ -617,78 +613,6 @@ impl AppShell {
             .into_any_element()
     }
 
-    fn discover_charts_section(
-        &self,
-        layout: &m::Layout,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let state = self.discover.charts_state.clone();
-        let grid_metrics = layout.cover_grid(m::PAGE_MAX_WIDTH);
-        // 窄窗口单列，避免榜名被压得过窄；宽窗口最多三列，正好放下三张速览卡。
-        let columns = if layout.small {
-            1
-        } else {
-            grid_metrics.columns.clamp(1, DISCOVER_CHART_MAX_COLUMNS)
-        };
-        let card_width = grid_metrics.card_width;
-
-        let visible = self.discover.charts.len().min(DISCOVER_CHART_LIMIT);
-        let charts = &self.discover.charts[..visible];
-        let mut grid = div().v_flex().w_full().gap(px(COVER_GRID_COMPACT_GAP));
-        for chunk in charts.chunks(columns) {
-            grid = grid.child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .items_start()
-                    .gap(px(COVER_GRID_COMPACT_GAP))
-                    .children(chunk.iter().map(|chart| {
-                        let playing =
-                            self.is_collection_playing(CollectionKind::Playlist, chart.id, cx);
-                        content_playlist_card(
-                            cx,
-                            &self.images,
-                            chart,
-                            "discover-charts",
-                            card_width,
-                            playing,
-                        )
-                    })),
-            );
-        }
-
-        let content = content_list_state(
-            cx,
-            &state,
-            &t!("common.loading_recommendations"),
-            ContentEmpty {
-                glyph: "▤",
-                title: &t!("discover.no_charts"),
-                detail: &t!("discover.no_charts_hint"),
-                action: None,
-            },
-            "discover-charts-retry",
-            AppShell::load_discover,
-            self.discover.charts.is_empty(),
-            ContentSkeleton::Grid {
-                cards: DISCOVER_CHART_LIMIT,
-                columns,
-                card_width,
-                text_layout: CoverTextLayout::playlist(),
-            },
-            grid.into_any_element(),
-        );
-
-        div()
-            .w_full()
-            .mb(px(12.0))
-            .v_flex()
-            .child(discover_section_head(&t!("discover.charts_title"), None))
-            .child(content)
-            .into_any_element()
-    }
-
     pub(super) fn render_discover_page(
         &self,
         layout: &m::Layout,
@@ -744,7 +668,6 @@ impl AppShell {
             .child(self.discover_hero_section(layout, window, cx))
             .child(self.discover_playlist_section(layout, window, cx))
             .child(self.discover_album_section(layout, window, cx))
-            .child(self.discover_charts_section(layout, window, cx))
     }
 }
 
@@ -815,12 +738,10 @@ impl AppShell {
         self.discover.clear_hero_songs();
         self.discover.playlists.clear();
         self.discover.albums.clear();
-        self.discover.charts.clear();
         self.discover.style_tags = Rc::new(Vec::new());
         self.discover.hero_state = HomeLoadState::Loading;
         self.discover.playlists_state = HomeLoadState::Loading;
         self.discover.albums_state = HomeLoadState::Loading;
-        self.discover.charts_state = HomeLoadState::Loading;
         self.discover.hero_cursor = 0;
         self.discover.hero_has_more = false;
         self.discover.playlist_cursor = 0;
@@ -838,7 +759,7 @@ impl AppShell {
         let view = cx.entity().downgrade();
         let task_tab = tab.clone();
         self.tasks.discover_task = cx.spawn(async move |_, cx| {
-            let (tags, hero, playlists, albums, charts) = match runtime::offload(async move {
+            let (tags, hero, playlists, albums) = match runtime::offload(async move {
                 let hero = async {
                     match &task_tab {
                         DiscoverTab::Daily if signed_in => {
@@ -884,22 +805,15 @@ impl AppShell {
                     hero,
                     playlists,
                     discover_request(service.newest_albums()),
-                    discover_request(service.chart_overview()),
                 )
             })
             .await
             {
                 Some(results) => results,
                 None => {
-                    // worker 被取消 / panic：五个区块都按失败处理，避免半截状态。
+                    // worker 被取消 / panic：四个区块都按失败处理，避免半截状态。
                     let error = || ServiceError::Request("后台请求异常终止".to_string());
-                    (
-                        Err(error()),
-                        Err(error()),
-                        Err(error()),
-                        Err(error()),
-                        Err(error()),
-                    )
+                    (Err(error()), Err(error()), Err(error()), Err(error()))
                 }
             };
 
@@ -958,18 +872,6 @@ impl AppShell {
                     apply_discover_section(tags, signed_in, |tags| {
                         this.discover.style_tags = Rc::new(tags);
                     });
-
-                    // 榜单是只读速览：失败不参与鉴权失效判定，也不提示登录。
-                    this.discover.charts_state = match charts {
-                        Ok(charts) => {
-                            this.discover.charts = charts;
-                            HomeLoadState::Ready
-                        }
-                        Err(error) => {
-                            eprintln!("Discover charts failed: {error}");
-                            HomeLoadState::Failed(error.to_string())
-                        }
-                    };
                 }
                 cx.notify();
             });

@@ -58,6 +58,34 @@ pub struct CatalogAlbum {
     pub track_count: u64,
 }
 
+/// 榜单分组：`toplist_detail_v2` 按分类返回的榜单集合。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogChartGroup {
+    pub name: String,
+    pub category_code: String,
+    pub charts: Vec<CatalogChart>,
+}
+
+/// 榜单摘要：榜单本身也是可播放歌单，`id` 同时是歌单 ID。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogChart {
+    pub id: u64,
+    pub name: String,
+    pub cover_url: String,
+    /// 服务端给出的更新频率文案；空串表示接口未提供。
+    pub update_frequency: String,
+    /// 榜单前几首预览；优先来自 `trackRankList`，缺失时回退 `tracks`。
+    pub preview_tracks: Vec<CatalogChartTrack>,
+}
+
+/// 榜单卡片上的预览曲目：序号、歌名与歌手。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogChartTrack {
+    pub rank: u32,
+    pub title: String,
+    pub artist: String,
+}
+
 /// 歌单分类组：`name` 为分类名（语种/风格/场景…），`tags` 为该组下的 cat 标签。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlaylistCategory {
@@ -1113,15 +1141,16 @@ impl MusicService {
         })
     }
 
-    /// 榜单速览：`toplist` 返回所有榜单（每个榜单本身是一个可播放歌单）。
+    /// 全部榜单 v2：按接口分类返回分组、榜单摘要与前几首预览曲目。
     ///
-    /// 上游文档只给出方法名，没有 JSON 结构；这里按「主路径 + 多路径兜底」解析，
-    /// 空结果保持为空 Vec，不当作请求失败。
-    pub async fn chart_overview(&self) -> Result<Vec<CatalogPlaylist>, ServiceError> {
-        let response = self.request(self.api().toplist(&Query::new())).await?;
+    /// 响应格式异常或分组缺失时返回空列表，不当作请求失败。
+    pub async fn chart_groups(&self) -> Result<Vec<CatalogChartGroup>, ServiceError> {
+        let response = self
+            .request(self.api().toplist_detail_v2(&Query::new()))
+            .await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
-        Ok(chart_playlists_from(&body))
+        Ok(chart_groups_from(&body))
     }
 
     /// 全部新碟；`offset` 按已加载条数推进。
@@ -1907,21 +1936,129 @@ fn u64_value(value: &Value) -> Option<u64> {
         .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
 }
 
-/// 榜单列表：`toplist` 的常规路径是 `list`，其余路径只做向后兼容的兜底。
-/// 缺 id 或名称的条目无法进入歌单详情，直接丢弃。
-fn chart_playlists_from(body: &Value) -> Vec<CatalogPlaylist> {
-    let mut items = playlists_from(body, &["list"]);
-    if items.is_empty() {
-        items = playlists_from(body, &["data"]);
+/// 榜单 v2：常规结构是顶层 `data` 数组，部分版本把数组包在 `data.data`。
+/// 空分组、占位项（id 为 0）与空名称都在此过滤，保持 UI 只展示可用榜单。
+fn chart_groups_from(body: &Value) -> Vec<CatalogChartGroup> {
+    let groups = body
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| nested(body, &["data", "data"]).and_then(Value::as_array));
+    let Some(groups) = groups else {
+        return Vec::new();
+    };
+
+    let mut result = Vec::with_capacity(groups.len());
+    for group in groups {
+        let name = group
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let charts: Vec<CatalogChart> = group
+            .get("list")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(chart_from).collect())
+            .unwrap_or_default();
+        if charts.is_empty() {
+            continue;
+        }
+        result.push(CatalogChartGroup {
+            name,
+            category_code: first_text(group, &[&["categoryCode"]]),
+            charts,
+        });
     }
-    if items.is_empty() {
-        items = playlists_from(body, &["result"]);
+    result
+}
+
+fn chart_from(item: &Value) -> Option<CatalogChart> {
+    let id = item.get("id").and_then(u64_value)?;
+    let name = item.get("name").and_then(Value::as_str)?.trim().to_string();
+    if id == 0 || name.is_empty() {
+        return None;
     }
-    if items.is_empty() {
-        items = playlists_from(body, &["playlists"]);
+    let cover_url = first_text(
+        item,
+        &[&["coverUrl"], &["newFirstTextCoverUrl"], &["firstCoverUrl"]],
+    );
+    let update_frequency = item
+        .get("updateFrequency")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    Some(CatalogChart {
+        id,
+        name,
+        cover_url,
+        update_frequency,
+        preview_tracks: chart_preview_tracks(item),
+    })
+}
+
+fn chart_preview_tracks(item: &Value) -> Vec<CatalogChartTrack> {
+    let mut tracks = Vec::new();
+    if let Some(items) = item
+        .get("trackRankList")
+        .and_then(Value::as_array)
+        .filter(|items| !items.is_empty())
+    {
+        for (index, track) in items.iter().enumerate() {
+            let title = first_text(track, &[&["songName"], &["name"]]);
+            if title.trim().is_empty() {
+                continue;
+            }
+            let artist = first_text(track, &[&["artistName"], &["artist"]]);
+            let rank = track
+                .get("rank")
+                .and_then(u64_value)
+                .filter(|rank| *rank > 0)
+                .map(|rank| rank as u32)
+                .unwrap_or(index as u32 + 1);
+            tracks.push(CatalogChartTrack {
+                rank,
+                title,
+                artist,
+            });
+            if tracks.len() >= 3 {
+                break;
+            }
+        }
     }
-    items.retain(|playlist| playlist.id != 0 && !playlist.name.trim().is_empty());
-    items
+    if tracks.is_empty() {
+        if let Some(items) = item.get("tracks").and_then(Value::as_array) {
+            for (index, track) in items.iter().enumerate() {
+                let title = track
+                    .get("first")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if title.is_empty() {
+                    continue;
+                }
+                let artist = track
+                    .get("second")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                tracks.push(CatalogChartTrack {
+                    rank: index as u32 + 1,
+                    title,
+                    artist,
+                });
+                if tracks.len() >= 3 {
+                    break;
+                }
+            }
+        }
+    }
+    tracks
 }
 
 fn playlists_from(body: &Value, path: &[&str]) -> Vec<CatalogPlaylist> {
@@ -2997,57 +3134,206 @@ mod tests {
     }
 
     #[test]
-    fn chart_playlists_read_the_list_path() {
+    fn chart_groups_parse_all_groups_and_chart_fields() {
         let body = serde_json::json!({
             "code": 200,
-            "list": [
-                {"id": 1, "name": "飙升榜", "coverImgUrl": "a", "trackCount": 100},
-                {"id": 2, "name": "新歌榜", "cover": "b", "songCount": "50"}
+            "data": [
+                {
+                    "name": "官方榜",
+                    "categoryCode": "OFFICIAL",
+                    "list": [{
+                        "id": 19723756,
+                        "name": "飙升榜",
+                        "coverUrl": "https://p1.music.126.net/a.jpg",
+                        "updateFrequency": "每天更新",
+                        "trackRankList": [
+                            {"trackId": 1, "rank": 1, "songName": "第一首", "artistName": "歌手甲"},
+                            {"trackId": 2, "rank": 2, "songName": "第二首", "artistName": "歌手乙"},
+                            {"trackId": 3, "rank": 3, "songName": "第三首", "artistName": "歌手丙"},
+                            {"trackId": 4, "rank": 4, "songName": "第四首", "artistName": "歌手丁"}
+                        ]
+                    }]
+                },
+                {
+                    "name": "曲风榜",
+                    "categoryCode": "MUSIC_STYLE",
+                    "list": [{
+                        "id": 2,
+                        "name": "民谣榜",
+                        "updateFrequency": "",
+                        "trackRankList": [],
+                        "tracks": [
+                            {"first": "民谣一", "second": "民谣歌手一"},
+                            {"first": "民谣二", "second": "民谣歌手二"},
+                            {"first": "民谣三", "second": "民谣歌手三"},
+                            {"first": "民谣四", "second": "民谣歌手四"}
+                        ]
+                    }]
+                }
             ]
         });
-        let charts = chart_playlists_from(&body);
-        assert_eq!(charts.len(), 2);
-        assert_eq!(charts[0].id, 1);
-        assert_eq!(charts[0].name, "飙升榜");
-        assert_eq!(charts[0].cover_url, "a");
-        assert_eq!(charts[0].track_count, 100);
-        assert_eq!(charts[1].cover_url, "b");
-        assert_eq!(charts[1].track_count, 50);
+        let groups = chart_groups_from(&body);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].name, "官方榜");
+        assert_eq!(groups[0].category_code, "OFFICIAL");
+
+        let ranked = &groups[0].charts[0];
+        assert_eq!(ranked.id, 19723756);
+        assert_eq!(ranked.name, "飙升榜");
+        assert_eq!(ranked.cover_url, "https://p1.music.126.net/a.jpg");
+        assert_eq!(ranked.update_frequency, "每天更新");
+        // 预览最多三首，优先使用 trackRankList 的 rank/songName/artistName。
+        assert_eq!(ranked.preview_tracks.len(), 3);
+        assert_eq!(ranked.preview_tracks[0].rank, 1);
+        assert_eq!(ranked.preview_tracks[0].title, "第一首");
+        assert_eq!(ranked.preview_tracks[0].artist, "歌手甲");
+        assert_eq!(ranked.preview_tracks[2].rank, 3);
+
+        // trackRankList 为空时回退 tracks 的 first/second，rank 按顺序生成。
+        let fallback = &groups[1].charts[0];
+        assert!(fallback.cover_url.is_empty());
+        assert!(fallback.update_frequency.is_empty());
+        assert_eq!(fallback.preview_tracks.len(), 3);
+        assert_eq!(fallback.preview_tracks[0].rank, 1);
+        assert_eq!(fallback.preview_tracks[0].title, "民谣一");
+        assert_eq!(fallback.preview_tracks[0].artist, "民谣歌手一");
+        assert_eq!(fallback.preview_tracks[2].rank, 3);
     }
 
     #[test]
-    fn chart_playlists_fall_back_to_data_and_result_paths() {
-        let data = serde_json::json!({
-            "data": [{"id": 3, "name": "Data chart", "picUrl": "c"}]
-        });
-        assert_eq!(chart_playlists_from(&data)[0].name, "Data chart");
-
-        let result = serde_json::json!({
-            "result": [{"id": 4, "name": "Result chart"}]
-        });
-        assert_eq!(chart_playlists_from(&result)[0].name, "Result chart");
+    fn chart_groups_keep_seven_group_order() {
+        let groups: Vec<Value> = (0..7)
+            .map(|index| {
+                serde_json::json!({
+                    "name": format!("分组{index}"),
+                    "categoryCode": format!("CODE_{index}"),
+                    "list": [{"id": index + 1, "name": format!("榜单{index}")}]
+                })
+            })
+            .collect();
+        let body = serde_json::json!({"code": 200, "data": groups});
+        let parsed = chart_groups_from(&body);
+        assert_eq!(parsed.len(), 7);
+        assert_eq!(parsed[0].name, "分组0");
+        assert_eq!(parsed[6].category_code, "CODE_6");
+        assert_eq!(parsed[6].charts[0].id, 7);
     }
 
     #[test]
-    fn chart_playlists_tolerate_missing_fields_and_empty_payloads() {
+    fn chart_groups_filter_placeholders_empty_names_and_empty_groups() {
+        let body = serde_json::json!({
+            "code": 200,
+            "data": [
+                {
+                    "name": "官方榜",
+                    "list": [
+                        {"id": 0, "name": "占位"},
+                        {"id": 9, "name": "   "},
+                        {"id": 8, "name": "有效榜"}
+                    ]
+                },
+                {"name": "空组", "list": [{"id": 0, "name": "占位"}]},
+                {"name": " ", "list": [{"id": 7, "name": "有效但分组无名"}]},
+                {"name": "没有列表"}
+            ]
+        });
+        let groups = chart_groups_from(&body);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "官方榜");
+        assert_eq!(groups[0].charts.len(), 1);
+        assert_eq!(groups[0].charts[0].id, 8);
+        assert_eq!(groups[0].charts[0].name, "有效榜");
+    }
+
+    #[test]
+    fn chart_groups_fall_back_cover_fields_and_data_data_path() {
+        let body = serde_json::json!({
+            "code": 200,
+            "data": {
+                "data": [{
+                    "name": "精选榜",
+                    "list": [
+                        {
+                            "id": 5,
+                            "name": "甲榜",
+                            "coverUrl": "",
+                            "newFirstTextCoverUrl": "https://p2.music.126.net/new.jpg",
+                            "firstCoverUrl": "https://p2.music.126.net/first.jpg"
+                        },
+                        {
+                            "id": 6,
+                            "name": "乙榜",
+                            "firstCoverUrl": "https://p2.music.126.net/fallback.jpg"
+                        },
+                        {"id": 7, "name": "丙榜"}
+                    ]
+                }]
+            }
+        });
+        let groups = chart_groups_from(&body);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].charts.len(), 3);
+        assert_eq!(
+            groups[0].charts[0].cover_url,
+            "https://p2.music.126.net/new.jpg"
+        );
+        assert_eq!(
+            groups[0].charts[1].cover_url,
+            "https://p2.music.126.net/fallback.jpg"
+        );
+        assert!(groups[0].charts[2].cover_url.is_empty());
+    }
+
+    #[test]
+    fn chart_groups_skip_empty_preview_titles() {
+        let body = serde_json::json!({
+            "code": 200,
+            "data": [{
+                "name": "官方榜",
+                "list": [{
+                    "id": 1,
+                    "name": "飙升榜",
+                    "trackRankList": [
+                        {"rank": 1, "songName": "  "},
+                        {"rank": 2, "songName": "可用歌曲", "artistName": "歌手"}
+                    ]
+                }]
+            }]
+        });
+        let groups = chart_groups_from(&body);
+        let preview = &groups[0].charts[0].preview_tracks;
+        assert_eq!(preview.len(), 1);
+        assert_eq!(preview[0].rank, 2);
+        assert_eq!(preview[0].title, "可用歌曲");
+        assert_eq!(preview[0].artist, "歌手");
+    }
+
+    #[test]
+    fn chart_groups_tolerate_missing_fields_and_empty_payloads() {
         for raw in [
             r#"{"code":200}"#,
-            r#"{"code":200,"list":[]}"#,
-            r#"{"code":200,"list":[{"name":""},{"id":0,"name":"zero"},{}]}"#,
+            r#"{"code":200,"data":[]}"#,
+            r#"{"code":200,"data":"oops"}"#,
+            r#"{"code":200,"data":[null,{},{"name":"","list":[]}]}"#,
         ] {
             let body: Value = serde_json::from_str(raw).unwrap();
             assert!(
-                chart_playlists_from(&body).is_empty(),
-                "unexpected charts for {raw}"
+                chart_groups_from(&body).is_empty(),
+                "unexpected chart groups for {raw}"
             );
         }
 
-        // 只有部分字段时仍能解析，缺失的封面/曲目数回退为空与 0。
-        let partial = serde_json::json!({"list": [{"id": 9, "name": "Partial"}]});
-        let charts = chart_playlists_from(&partial);
-        assert_eq!(charts.len(), 1);
-        assert!(charts[0].cover_url.is_empty());
-        assert_eq!(charts[0].track_count, 0);
+        // 榜单缺少预览与频率时仍能解析，字段回退为空而非 panic。
+        let bare = serde_json::json!({
+            "code": 200,
+            "data": [{"name": "官方榜", "list": [{"id": 9, "name": "仅有名称"}]}]
+        });
+        let groups = chart_groups_from(&bare);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].category_code, "");
+        assert!(groups[0].charts[0].cover_url.is_empty());
+        assert!(groups[0].charts[0].update_frequency.is_empty());
+        assert!(groups[0].charts[0].preview_tracks.is_empty());
     }
 
     #[test]

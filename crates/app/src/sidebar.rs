@@ -63,11 +63,12 @@ enum FixedNavSlot {
     Albums,
     Favorites,
     Discover,
+    Charts,
     Square,
 }
 
 impl FixedNavSlot {
-    const COUNT: usize = 6;
+    const COUNT: usize = 7;
 
     fn index(self) -> usize {
         match self {
@@ -76,7 +77,8 @@ impl FixedNavSlot {
             Self::Albums => 2,
             Self::Favorites => 3,
             Self::Discover => 4,
-            Self::Square => 5,
+            Self::Charts => 5,
+            Self::Square => 6,
         }
     }
 }
@@ -380,6 +382,17 @@ impl AppShell {
             nav_content_width,
             window,
         );
+        let charts_label = t!("nav.charts").to_string();
+        let charts_active = matches!(self.router.page(), NavPage::Charts | NavPage::Chart);
+        let charts_truncated = self.fixed_nav_truncated(
+            FixedNavSlot::Charts,
+            &charts_label,
+            None,
+            charts_active,
+            compact,
+            nav_content_width,
+            window,
+        );
         let square_label = t!("nav.playlist_square").to_string();
         let square_active = self.router.page() == NavPage::PlaylistSquare;
         let square_truncated = self.fixed_nav_truncated(
@@ -409,6 +422,21 @@ impl AppShell {
                 compact,
                 expanded,
                 discover_truncated,
+                false,
+            ))
+            .child(nav_item(
+                cx,
+                window,
+                "sidebar-charts".to_string(),
+                charts_label,
+                IconName::ChartNoAxesColumn,
+                None,
+                charts_active,
+                crate::motion::hovered_page("sidebar-charts"),
+                View::Charts,
+                compact,
+                expanded,
+                charts_truncated,
                 false,
             ))
             .child(nav_item(
@@ -1016,6 +1044,23 @@ mod tests {
 
         cache.sync_playlist_count(0);
         assert_eq!(cache.playlists.len(), 0);
+    }
+
+    #[test]
+    fn fixed_nav_slots_keep_unique_indices() {
+        let slots = [
+            FixedNavSlot::Home,
+            FixedNavSlot::Recent,
+            FixedNavSlot::Albums,
+            FixedNavSlot::Favorites,
+            FixedNavSlot::Discover,
+            FixedNavSlot::Charts,
+            FixedNavSlot::Square,
+        ];
+        assert_eq!(FixedNavSlot::COUNT, slots.len());
+        for (index, slot) in slots.iter().enumerate() {
+            assert_eq!(slot.index(), index);
+        }
     }
 
     #[test]

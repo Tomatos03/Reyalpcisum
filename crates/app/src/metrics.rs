@@ -505,6 +505,19 @@ pub fn blue_active() -> Hsla {
     themed(color(0x005FBC), color(0x5E98E8))
 }
 
+/// 榜单预览前三名的序号色：金、银、铜。
+pub fn rank_gold() -> Hsla {
+    themed(color(0xA16A00), color(0xFFC857))
+}
+
+pub fn rank_silver() -> Hsla {
+    themed(color(0x5F6B7A), color(0xC5CEDB))
+}
+
+pub fn rank_bronze() -> Hsla {
+    themed(color(0x9A562C), color(0xE39A68))
+}
+
 pub fn blue_soft_active() -> Hsla {
     themed(alpha(0x0071E333), alpha(0x75ADFF40))
 }

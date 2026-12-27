@@ -71,13 +71,13 @@ use host::AppHost;
 use settings_store::{theme_index, DesktopLyricsStartup, StoredSettings};
 use state::{
     AlbumDetailState, ArtistDetailState, ArtistRef, ArtistSearchState, ArtistTab, AuthSession,
-    AuthState, CatalogState, CollectionIdentity, CollectionKind, CollectionRef, DiscoverState,
-    FollowTarget, HeartbeatSession, HeartbeatState, HomeLoadState, HomeState, LazySection,
-    LibraryState,
-    LikedState, LoginInputs, LoginTab, NavPage, PlaylistDetailState, ProgressState, QrStatus,
-    ScrollHandles, SearchFilter, SearchState, SearchStatus, SettingsPageControls, SettingsUiState,
-    SharedState, SquareState, Tasks, ThemeChoice, ToastState, UpdateNotice, UserDetailState,
-    UserRef, UserTab, View, LIBRARY_SONG_LIMIT, LIST_PAGE_STEP,
+    AuthState, CatalogState, ChartDetailState, ChartsState, CollectionIdentity, CollectionKind,
+    CollectionRef, DiscoverState, FollowTarget, HeartbeatSession, HeartbeatState, HomeLoadState,
+    HomeState, LazySection, LibraryState, LikedState, LoginInputs, LoginTab, NavPage,
+    PlaylistDetailState, ProgressState, QrStatus, ScrollHandles, SearchFilter, SearchState,
+    SearchStatus, SettingsPageControls, SettingsUiState, SharedState, SquareState, Tasks,
+    ThemeChoice, ToastState, UpdateNotice, UserDetailState, UserRef, UserTab, View,
+    LIBRARY_SONG_LIMIT, LIST_PAGE_STEP,
 };
 use update::UpdateStatus;
 
@@ -509,6 +509,10 @@ pub struct AppShell {
     pub(crate) album_detail: AlbumDetailState,
     /// Discover 页：Hero、为你精选、新碟与曲风。
     pub(crate) discover: DiscoverState,
+    /// 排行榜页：按分类分组的榜单列表。
+    pub(crate) charts: ChartsState,
+    /// 榜单详情页：完整曲目与列表元信息。
+    pub(crate) chart_detail: ChartDetailState,
     /// 歌单广场：分类树、筛选与真实歌单网格。
     pub(crate) square: SquareState,
     /// 首页三块数据各自持有加载状态，避免一处失败拖垮整页。
@@ -1058,6 +1062,8 @@ impl AppShell {
                 similar_state: HomeLoadState::Idle,
             },
             discover: DiscoverState::default(),
+            charts: ChartsState::default(),
+            chart_detail: ChartDetailState::default(),
             square: SquareState::default(),
             home: HomeState {
                 user: cached_profile,
@@ -2458,6 +2464,37 @@ impl AppShell {
         self.play_ids_from(ids, song_id, known, cx);
     }
 
+    /// 榜单详情点击行：队列为完整榜单 ID 列表，从点击曲开始。
+    pub(crate) fn play_chart_song(&mut self, song_id: u64, cx: &mut Context<Self>) {
+        let ids = if self.chart_detail.song_ids.is_empty() {
+            self.chart_detail.songs.iter().map(Song::id).collect()
+        } else {
+            self.chart_detail.song_ids.clone()
+        };
+        let known = self.chart_detail.songs.clone();
+        self.play_ids_from(ids, song_id, known, cx);
+    }
+
+    /// 榜单详情「播放全部」：从完整榜单曲目的第一首开始播放。
+    pub(crate) fn play_all_chart(&mut self, cx: &mut Context<Self>) {
+        let Some(first) = self
+            .chart_detail
+            .song_ids
+            .first()
+            .copied()
+            .or_else(|| self.chart_detail.songs.first().map(Song::id))
+        else {
+            return;
+        };
+        let ids = if self.chart_detail.song_ids.is_empty() {
+            self.chart_detail.songs.iter().map(Song::id).collect()
+        } else {
+            self.chart_detail.song_ids.clone()
+        };
+        let known = self.chart_detail.songs.clone();
+        self.play_ids_from(ids, first, known, cx);
+    }
+
     /// 艺人页点击行：队列为已加载的热门歌曲顺序。
     pub(crate) fn play_artist_song(&mut self, song_id: u64, cx: &mut Context<Self>) {
         let ids: Vec<u64> = self.artist.songs.iter().map(Song::id).collect();
@@ -3168,6 +3205,12 @@ impl AppShell {
             }
             View::Discover if matches!(self.discover.hero_state, HomeLoadState::Idle) => {
                 self.load_discover(cx);
+            }
+            View::Charts if matches!(self.charts.state, HomeLoadState::Idle) => {
+                self.load_charts(cx);
+            }
+            View::Chart(_) => {
+                self.load_chart_detail(cx);
             }
             View::PlaylistSquare => {
                 self.square.reset_filter();

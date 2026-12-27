@@ -373,6 +373,9 @@ nav.explore:
 nav.discover:
   en: For you
   zh-CN: 为你推荐
+nav.charts:
+  en: Charts
+  zh-CN: 排行榜
 nav.playlist_square:
   en: Playlist Square
   zh-CN: 歌单广场
@@ -761,15 +764,6 @@ discover.albums_note:
 discover.albums_view_more:
   en: View more
   zh-CN: 查看更多
-discover.charts_title:
-  en: Top charts
-  zh-CN: 排行榜
-discover.no_charts:
-  en: No charts to show
-  zh-CN: 暂无榜单
-discover.no_charts_hint:
-  en: Check back later for the latest charts.
-  zh-CN: 稍后再来查看最新榜单。
 discover.tags_note:
   en: Genres from the catalog.
   zh-CN: 来自曲库的曲风。
@@ -873,6 +867,32 @@ discover.no_releases:
 discover.no_releases_hint:
   en: Check back soon for fresh albums.
   zh-CN: 稍后再来查看新专辑。
+
+# Charts
+charts.eyebrow:
+  en: RECOMMENDATIONS
+  zh-CN: 推荐
+charts.loading:
+  en: Loading charts…
+  zh-CN: 正在加载榜单…
+charts.no_charts:
+  en: No charts to show
+  zh-CN: 暂无榜单
+charts.no_charts_hint:
+  en: Check back later for the latest charts.
+  zh-CN: 稍后再来查看最新榜单。
+charts.loading_tracks:
+  en: Loading chart tracks…
+  zh-CN: 正在加载榜单曲目…
+charts.tracks:
+  en: Tracks
+  zh-CN: 曲目
+charts.no_tracks:
+  en: No tracks in this chart
+  zh-CN: 此榜单暂无曲目
+charts.no_tracks_hint:
+  en: Check back later for the latest chart.
+  zh-CN: 稍后再来查看最新榜单。
 
 # Playlist square
 square.eyebrow:

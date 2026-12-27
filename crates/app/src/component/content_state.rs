@@ -31,6 +31,12 @@ pub(crate) enum ContentSkeleton {
         card_width: f32,
         text_layout: CoverTextLayout,
     },
+    /// 排行榜卡片：窄封面 + 标题/频率 + 三行预览，占位高度接近真实卡片。
+    ChartCards {
+        cards: usize,
+        columns: usize,
+        card_width: f32,
+    },
 }
 
 /// 空态文案与动作由各页面提供，统一使用同一套留白与排版。
@@ -159,6 +165,101 @@ pub(crate) fn content_skeleton(
                             )
                     }),
                 ));
+            }
+        }
+        ContentSkeleton::ChartCards {
+            cards,
+            columns,
+            card_width,
+        } => {
+            let indexes: Vec<usize> = (0..cards.max(1)).collect();
+            for chunk in indexes.chunks(columns.max(1)) {
+                root = root.child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_start()
+                        .gap(px(m::GRID_GAP))
+                        .children(chunk.iter().map(|index| {
+                            let preview_line = |line: usize, title_width: f32| {
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .w(px(8.0))
+                                            .h(px(8.0))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(m::soft_black()),
+                                    )
+                                    .child(div().w(px(title_width)).h(px(8.0)).rounded_full().bg(
+                                        if line == 0 {
+                                            m::surface_soft()
+                                        } else {
+                                            m::soft_black()
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .w(px(54.0))
+                                            .h(px(8.0))
+                                            .rounded_full()
+                                            .bg(m::soft_black()),
+                                    )
+                            };
+                            div()
+                                .id(("content-skeleton-chart", *index))
+                                .w(px(card_width))
+                                .flex_shrink_0()
+                                .p(px(12.0))
+                                .v_flex()
+                                .gap(px(10.0))
+                                .rounded(m::radius_md())
+                                .bg(m::surface_group())
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap(px(12.0))
+                                        .child(
+                                            div()
+                                                .w(px(48.0))
+                                                .h(px(48.0))
+                                                .flex_shrink_0()
+                                                .rounded(m::radius_sm())
+                                                .bg(m::surface_control()),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .v_flex()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .w(px(112.0))
+                                                        .h(px(9.0))
+                                                        .rounded_full()
+                                                        .bg(m::surface_soft()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(72.0))
+                                                        .h(px(8.0))
+                                                        .rounded_full()
+                                                        .bg(m::soft_black()),
+                                                ),
+                                        ),
+                                )
+                                .child(preview_line(0, 96.0))
+                                .child(preview_line(1, 78.0))
+                                .child(preview_line(2, 88.0))
+                        })),
+                );
             }
         }
     }

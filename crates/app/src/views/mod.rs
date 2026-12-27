@@ -2,6 +2,7 @@
 
 mod albums;
 mod artist;
+mod charts;
 mod desktop_lyrics_settings;
 mod discover;
 mod favorites;
@@ -57,6 +58,12 @@ impl AppShell {
                 .into_any_element(),
             View::Discover => self
                 .render_discover_page(layout, window, cx)
+                .into_any_element(),
+            View::Charts => self
+                .render_charts_page(layout, window, cx)
+                .into_any_element(),
+            View::Chart(_) => self
+                .render_chart_detail_page(layout, window, cx)
                 .into_any_element(),
             View::PlaylistSquare => self
                 .render_square_page(layout, window, cx)

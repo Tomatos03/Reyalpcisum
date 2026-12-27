@@ -22,8 +22,8 @@ use reyalpcisum_core::player::model::{
     AudioDevice, LyricState, PlaybackFailureKind, PlaybackState, TrackInfo,
 };
 use reyalpcisum_core::service::catalog::{
-    AlbumDetail, AlbumDynamic, ArtistDetail, ArtistMv, CatalogAlbum, CatalogPlaylist,
-    PlaylistCategory, UserDetail, UserProfile, UserSummary,
+    AlbumDetail, AlbumDynamic, ArtistDetail, ArtistMv, CatalogAlbum, CatalogChartGroup,
+    CatalogPlaylist, PlaylistCategory, UserDetail, UserProfile, UserSummary,
 };
 use reyalpcisum_core::service::dto::{
     Artist, AudioQuality, SearchAlbum, SearchPlaylist, SearchUser,
@@ -243,6 +243,8 @@ pub enum NavPage {
     Albums,
     Favorites,
     Discover,
+    Charts,
+    Chart,
     PlaylistSquare,
     Search,
     Profile,
@@ -372,6 +374,15 @@ impl CollectionRef {
     }
 }
 
+/// 榜单详情页的历史身份：榜单 ID 与列表接口给出的展示字段。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChartRef {
+    pub id: u64,
+    pub name: String,
+    pub cover_url: String,
+    pub update_frequency: String,
+}
+
 /// 主窗口的导航目标：每个页面只携带自己需要的数据，非法组合无法构造。
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum View {
@@ -381,6 +392,8 @@ pub(super) enum View {
     Albums,
     Favorites,
     Discover,
+    Charts,
+    Chart(ChartRef),
     PlaylistSquare,
     Search,
     Profile,
@@ -400,6 +413,8 @@ impl View {
             Self::Albums => NavPage::Albums,
             Self::Favorites => NavPage::Favorites,
             Self::Discover => NavPage::Discover,
+            Self::Charts => NavPage::Charts,
+            Self::Chart(_) => NavPage::Chart,
             Self::PlaylistSquare => NavPage::PlaylistSquare,
             Self::Search => NavPage::Search,
             Self::Profile => NavPage::Profile,
@@ -407,6 +422,13 @@ impl View {
             Self::Artist(_) => NavPage::Artist,
             Self::User(_) => NavPage::User,
             Self::Login => NavPage::Login,
+        }
+    }
+
+    pub(super) fn chart(&self) -> Option<&ChartRef> {
+        match self {
+            Self::Chart(chart) => Some(chart),
+            _ => None,
         }
     }
 
@@ -485,6 +507,8 @@ impl NavPage {
             Self::Albums => "Albums",
             Self::Favorites => "My Likes",
             Self::Discover => "Discover",
+            Self::Charts => "Charts",
+            Self::Chart => "Chart",
             Self::PlaylistSquare => "Playlist Square",
             Self::Search => "Search",
             Self::Profile => "Account",
@@ -814,6 +838,7 @@ pub(super) struct ScrollHandles {
     pub(super) library_song_scroll: gpui::base::VirtualListScrollHandle,
     pub(super) liked_song_scroll: gpui::base::VirtualListScrollHandle,
     pub(super) playlist_song_scroll: gpui::base::VirtualListScrollHandle,
+    pub(super) chart_song_scroll: gpui::base::VirtualListScrollHandle,
     pub(super) playlist_similar_scroll: gpui::base::VirtualListScrollHandle,
     pub(super) album_related_scroll: gpui::base::VirtualListScrollHandle,
     pub(super) queue_song_scroll: gpui::base::VirtualListScrollHandle,
@@ -844,6 +869,7 @@ impl ScrollHandles {
             library_song_scroll: gpui::base::VirtualListScrollHandle::new(),
             liked_song_scroll: gpui::base::VirtualListScrollHandle::new(),
             playlist_song_scroll: gpui::base::VirtualListScrollHandle::new(),
+            chart_song_scroll: gpui::base::VirtualListScrollHandle::new(),
             playlist_similar_scroll: gpui::base::VirtualListScrollHandle::new(),
             album_related_scroll: gpui::base::VirtualListScrollHandle::new(),
             queue_song_scroll: gpui::base::VirtualListScrollHandle::new(),
@@ -884,6 +910,8 @@ pub(super) struct Tasks {
     pub(super) discover_tab_task: gpui::Task<()>,
     pub(super) discover_more_task: gpui::Task<()>,
     pub(super) discover_album_more_task: gpui::Task<()>,
+    pub(super) charts_task: gpui::Task<()>,
+    pub(super) chart_detail_task: gpui::Task<()>,
     pub(super) square_task: gpui::Task<()>,
     pub(super) square_more_task: gpui::Task<()>,
     pub(super) playlists_task: gpui::Task<()>,
@@ -921,6 +949,8 @@ impl Tasks {
             discover_tab_task: gpui::Task::ready(()),
             discover_more_task: gpui::Task::ready(()),
             discover_album_more_task: gpui::Task::ready(()),
+            charts_task: gpui::Task::ready(()),
+            chart_detail_task: gpui::Task::ready(()),
             square_task: gpui::Task::ready(()),
             square_more_task: gpui::Task::ready(()),
             playlists_task: gpui::Task::ready(()),
@@ -1272,13 +1302,10 @@ pub(super) struct DiscoverState {
     pub(super) hero_id_set: HashSet<u64>,
     pub(super) playlists: Vec<CatalogPlaylist>,
     pub(super) albums: Vec<CatalogAlbum>,
-    /// 榜单速览：`toplist` 返回的榜单（每项都是可播放歌单）。
-    pub(super) charts: Vec<CatalogPlaylist>,
     pub(super) style_tags: Rc<Vec<(u64, String)>>,
     pub(super) hero_state: HomeLoadState,
     pub(super) playlists_state: HomeLoadState,
     pub(super) albums_state: HomeLoadState,
-    pub(super) charts_state: HomeLoadState,
     pub(super) revision: u64,
     /// 曲风标签与新碟的代际；切换场景不递增，避免取消仍在加载的辅助区块。
     pub(super) aux_revision: u64,
@@ -1305,12 +1332,10 @@ impl Default for DiscoverState {
             hero_id_set: HashSet::new(),
             playlists: Vec::new(),
             albums: Vec::new(),
-            charts: Vec::new(),
             style_tags: Rc::new(Vec::new()),
             hero_state: HomeLoadState::Idle,
             playlists_state: HomeLoadState::Idle,
             albums_state: HomeLoadState::Idle,
-            charts_state: HomeLoadState::Idle,
             revision: 0,
             aux_revision: 0,
             tab: DiscoverTab::Daily,
@@ -1326,6 +1351,46 @@ impl Default for DiscoverState {
             albums_has_more: false,
             albums_loading: false,
             albums_notice: None,
+        }
+    }
+}
+
+/// 排行榜页：按接口分类分组的榜单列表与加载状态。
+pub(super) struct ChartsState {
+    pub(super) groups: Vec<CatalogChartGroup>,
+    pub(super) state: HomeLoadState,
+    pub(super) revision: u64,
+}
+
+impl Default for ChartsState {
+    fn default() -> Self {
+        Self {
+            groups: Vec::new(),
+            state: HomeLoadState::Idle,
+            revision: 0,
+        }
+    }
+}
+
+/// 榜单详情页：当前榜单身份、歌单元信息与完整曲目。
+pub(super) struct ChartDetailState {
+    pub(super) chart: Option<ChartRef>,
+    pub(super) meta: PlaylistMeta,
+    pub(super) song_ids: Vec<u64>,
+    pub(super) songs: Vec<Song>,
+    pub(super) state: HomeLoadState,
+    pub(super) revision: u64,
+}
+
+impl Default for ChartDetailState {
+    fn default() -> Self {
+        Self {
+            chart: None,
+            meta: PlaylistMeta::default(),
+            song_ids: Vec::new(),
+            songs: Vec::new(),
+            state: HomeLoadState::Idle,
+            revision: 0,
         }
     }
 }
