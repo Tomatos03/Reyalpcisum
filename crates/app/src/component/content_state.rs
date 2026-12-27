@@ -249,3 +249,19 @@ pub(crate) fn content_list_state(
 pub(crate) fn content_section_heading(title: &str, trailing: Option<AnyElement>) -> AnyElement {
     section_heading(title, trailing).into_any_element()
 }
+
+/// 无标题的数量行：仅在存在计数时渲染，右对齐并保留 `section_heading` 的底部间距。
+pub(crate) fn content_section_note(
+    cx: &mut Context<AppShell>,
+    note: Option<String>,
+) -> Option<AnyElement> {
+    note.filter(|text| !text.is_empty()).map(|note| {
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_end()
+            .mb(px(16.0))
+            .child(note_text(cx, &note))
+            .into_any_element()
+    })
+}

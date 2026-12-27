@@ -441,19 +441,17 @@ impl AppShell {
             });
 
         let note = (self.artist.meta.music_count > 0).then(|| {
-            note_text(
-                cx,
-                &t!(
-                    "artist.music_count",
-                    count = format_count(self.artist.meta.music_count)
-                ),
+            t!(
+                "artist.music_count",
+                count = format_count(self.artist.meta.music_count)
             )
-            .into_any_element()
+            .to_string()
         });
+        let note_row = content_section_note(cx, note);
         div()
             .v_flex()
             .w_full()
-            .child(content_section_heading(&t!("artist.tab_songs"), note))
+            .when_some(note_row, |el, note| el.child(note))
             .child(tracks)
             .into_any_element()
     }
@@ -465,24 +463,23 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let loaded = self.artist.albums.len();
-        let note = (self.artist.meta.album_count > 0).then(|| {
-            note_text(
-                cx,
-                &t!(
+        let note_row = content_section_note(
+            cx,
+            (self.artist.meta.album_count > 0).then(|| {
+                t!(
                     "artist.album_count",
                     count = format_count(self.artist.meta.album_count)
-                ),
-            )
-            .into_any_element()
-        });
-        let heading = content_section_heading(&t!("artist.tab_albums"), note);
+                )
+                .to_string()
+            }),
+        );
         let album_grid = layout.cover_grid(m::DETAIL_MAX_WIDTH);
 
         if loaded == 0 {
             return div()
                 .v_flex()
                 .w_full()
-                .child(heading)
+                .when_some(note_row, |el, note| el.child(note))
                 .child(content_list_state(
                     cx,
                     &self.artist.albums_state,
@@ -526,7 +523,7 @@ impl AppShell {
         div()
             .v_flex()
             .w_full()
-            .child(heading)
+            .when_some(note_row, |el, note| el.child(note))
             .child(grid)
             .when(self.artist.album_has_more, |el| {
                 el.child(load_more_row(
@@ -547,24 +544,23 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let loaded = self.artist.mvs.len();
-        let note = (self.artist.meta.mv_count > 0).then(|| {
-            note_text(
-                cx,
-                &t!(
+        let note_row = content_section_note(
+            cx,
+            (self.artist.meta.mv_count > 0).then(|| {
+                t!(
                     "artist.mv_count",
                     count = format_count(self.artist.meta.mv_count)
-                ),
-            )
-            .into_any_element()
-        });
-        let heading = content_section_heading(&t!("artist.tab_mvs"), note);
+                )
+                .to_string()
+            }),
+        );
         let mv_grid = layout.mv_grid(m::DETAIL_MAX_WIDTH);
 
         if loaded == 0 {
             return div()
                 .v_flex()
                 .w_full()
-                .child(heading)
+                .when_some(note_row, |el, note| el.child(note))
                 .child(content_list_state(
                     cx,
                     &self.artist.mvs_state,
@@ -610,7 +606,7 @@ impl AppShell {
         div()
             .v_flex()
             .w_full()
-            .child(heading)
+            .when_some(note_row, |el, note| el.child(note))
             .child(grid)
             .when(self.artist.mv_has_more, |el| {
                 el.child(load_more_row(
