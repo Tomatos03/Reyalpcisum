@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::io;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -28,6 +29,7 @@ use crate::service::dto::{
     SongDetailsRequest, SongUrlRequest, SongUrlResponse,
 };
 use crate::service::lyric_cache::LyricCache;
+use crate::service::song_meta::SongMetaCache;
 
 /// UI 可直接显示的服务错误；不 panic，也不泄漏 SDK 内部类型。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +61,11 @@ impl ServiceError {
             Self::Api { code, .. } => matches!(code, 405 | 429),
             _ => false,
         }
+    }
+
+    /// 是否需要重新登录（鉴权失败 / API 301）；批量请求据此快速中止。
+    pub(super) fn is_auth_required(&self) -> bool {
+        matches!(self, Self::AuthRequired(_)) || matches!(self, Self::Api { code: 301, .. })
     }
 }
 
@@ -173,6 +180,8 @@ pub struct MusicService {
     caches: Arc<ServiceCaches>,
     /// 仅保存当前播放歌曲的歌词缓存（内存 + 磁盘各最多一条）。
     lyric_cache: Arc<LyricCache>,
+    /// 歌曲展示元数据的有界 LRU 缓存；公开信息，不随账号/音质清理。
+    pub(super) song_meta: Arc<SongMetaCache>,
     #[cfg(test)]
     request_log: Arc<StdMutex<Vec<(&'static str, u64)>>>,
 }
@@ -185,6 +194,11 @@ impl MusicService {
     const MAX_IN_FLIGHT_REQUESTS: usize = 8;
 
     pub fn new(cookie: Option<String>) -> Self {
+        Self::new_with_song_meta(cookie, None)
+    }
+
+    /// 构造不读写 cookie 文件的服务，并可选启用歌曲元数据缓存落盘。
+    pub fn new_with_song_meta(cookie: Option<String>, song_meta_path: Option<PathBuf>) -> Self {
         Self {
             client: Arc::new(StdMutex::new(create_client(cookie))),
             cookie_store: None,
@@ -195,13 +209,22 @@ impl MusicService {
             request_gate: Arc::new(tokio::sync::Semaphore::new(Self::MAX_IN_FLIGHT_REQUESTS)),
             caches: Arc::new(ServiceCaches::new()),
             lyric_cache: Arc::new(LyricCache::new(None)),
+            song_meta: Arc::new(SongMetaCache::new(song_meta_path)),
             #[cfg(test)]
             request_log: Arc::new(StdMutex::new(Vec::new())),
         }
     }
 
-    /// 从持久化存储恢复有效的会话 cookie 并构造服务。
+    /// 从持久化存储恢复有效的会话 cookie 并构造服务（元数据缓存纯内存）。
     pub fn from_cookie_store(store: CookieStore) -> io::Result<Self> {
+        Self::from_cookie_store_with_song_meta(store, None)
+    }
+
+    /// 从持久化存储构造服务，并可选启用歌曲元数据缓存落盘。
+    pub fn from_cookie_store_with_song_meta(
+        store: CookieStore,
+        song_meta_path: Option<PathBuf>,
+    ) -> io::Result<Self> {
         let cookie = restore_session_cookie(&store);
         let lyric_cache = LyricCache::new(Some(store.lyric_cache_path()));
         Ok(Self {
@@ -214,6 +237,7 @@ impl MusicService {
             request_gate: Arc::new(tokio::sync::Semaphore::new(Self::MAX_IN_FLIGHT_REQUESTS)),
             caches: Arc::new(ServiceCaches::new()),
             lyric_cache: Arc::new(lyric_cache),
+            song_meta: Arc::new(SongMetaCache::new(song_meta_path)),
             #[cfg(test)]
             request_log: Arc::new(StdMutex::new(Vec::new())),
         })
@@ -356,9 +380,17 @@ impl MusicService {
     /// 清空共享的歌曲详情缓存，以及当前歌曲的内存与磁盘歌词缓存。
     ///
     /// 账号切换、退出登录或播放器收到 `ClearAccountCaches` 时调用。
+    /// 歌曲展示元数据是公开信息，不随账号/会话/音质清理。
     pub fn clear_caches(&self) {
         self.caches.clear();
         self.lyric_cache.clear();
+    }
+
+    /// 进程退出前把尚未落盘的歌曲元数据缓存同步刷出（有界等待）。
+    ///
+    /// 只在 UI 进程退出路径调用；纯内存服务（service 进程/测试）为空操作。
+    pub fn flush_song_meta_cache(&self) {
+        self.song_meta.flush_on_exit(Duration::from_secs(1));
     }
 
     /// 更新当前播放歌曲身份；切歌或队列清空时由播放控制器调用。
@@ -484,19 +516,21 @@ impl MusicService {
         reject_soft_limited_search(&response.body)?;
 
         let kind = request.kind();
-        if kind == SearchType::Comprehensive {
+        let result: SearchResult = if kind == SearchType::Comprehensive {
             let payload: ComprehensiveSearchResponse = decode(response.body)?;
             let mut result = payload.result;
             if let Some(section) = result.song.as_mut() {
                 self.enrich_songs(&mut section.songs).await;
             }
-            Ok(result.into())
+            result.into()
         } else {
             let payload: SearchResponse = decode(response.body)?;
             let mut raw = payload.result;
             self.enrich_songs(&mut raw.songs).await;
-            Ok(raw.into_search_result(kind))
-        }
+            raw.into_search_result(kind)
+        };
+        self.song_meta.remember_songs(&result.songs);
+        Ok(result)
     }
 
     /// 搜索结果的单曲只有 `album.picId`，详情接口才给出 `al.picUrl`；
@@ -665,6 +699,10 @@ impl MusicService {
             if let Some(song) = resolved.remove(&id) {
                 songs.push(song);
             }
+        }
+        for song in &songs {
+            self.song_meta
+                .remember(&super::catalog::song_from_search_ref(song));
         }
         Ok(songs)
     }
@@ -3100,5 +3138,56 @@ mod tests {
         assert_eq!(line.text(), "都");
         assert!(line.chars().is_empty());
         assert_eq!(line.progress_at(Duration::ZERO), None);
+    }
+
+    #[test]
+    fn song_meta_cache_survives_account_quality_and_cache_clears() {
+        use crate::library::model::Song;
+
+        let mut service = MusicService::new(None);
+        let observer = service.clone();
+        assert!(Arc::ptr_eq(&service.song_meta, &observer.song_meta));
+        service.song_meta.remember(&Song::new(
+            7,
+            "公开元数据",
+            "歌手",
+            Duration::from_millis(1_000),
+        ));
+
+        service.apply_cookie("MUSIC_U=next".to_string()).unwrap();
+        service.set_audio_quality(AudioQuality::Lossless);
+        service.clear_caches();
+        service.clear_cookie().unwrap();
+
+        let kept = observer.song_meta.get(7).unwrap();
+        assert_eq!(kept.title(), "公开元数据");
+    }
+
+    #[tokio::test]
+    async fn from_cookie_store_with_song_meta_persists_to_given_path() {
+        use crate::library::model::Song;
+
+        let dir = std::env::temp_dir().join(format!(
+            "reyalpcisum-service-song-meta-test-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = CookieStore::from_config_dir(&dir, "reyalpcisum");
+        let path = dir.join("song-meta.json");
+
+        let service =
+            MusicService::from_cookie_store_with_song_meta(store.clone(), Some(path.clone()))
+                .unwrap();
+        service
+            .song_meta
+            .remember(&Song::new(5, "落盘歌曲", "歌手", Duration::ZERO));
+        service.song_meta.flush_disk();
+        assert!(path.exists());
+
+        let restored = MusicService::from_cookie_store_with_song_meta(store, Some(path)).unwrap();
+        restored.song_meta.ensure_loaded().await;
+        assert_eq!(restored.song_meta.get(5).unwrap().title(), "落盘歌曲");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

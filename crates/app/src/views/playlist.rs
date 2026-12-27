@@ -773,7 +773,10 @@ async fn fetch_collection_detail(
         let songs = if first_ids.is_empty() {
             Vec::new()
         } else {
-            service.songs_by_ids(&first_ids).await?
+            service
+                .songs_by_ids_report(&first_ids)
+                .await?
+                .into_complete_songs()?
         };
         Ok::<_, ServiceError>((detail, playlist_meta, songs))
     };
@@ -1019,7 +1022,13 @@ impl AppShell {
         let service = self.service.clone();
         let view = cx.entity().downgrade();
         self.tasks.playlist_task = cx.spawn(async move |_, cx| {
-            let result = offload_request(async move { service.songs_by_ids(&ids).await }).await;
+            let result = offload_request(async move {
+                service
+                    .songs_by_ids_report(&ids)
+                    .await?
+                    .into_complete_songs()
+            })
+            .await;
             let _ = view.update(cx, |this, cx| {
                 this.playlist_detail.more_loading = false;
                 if this.playlist_detail.revision != revision {

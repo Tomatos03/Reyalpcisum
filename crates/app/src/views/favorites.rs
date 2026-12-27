@@ -439,7 +439,10 @@ impl AppShell {
                     _ => liked_ids,
                 };
                 let shown: Vec<u64> = ids.iter().take(LIKED_DETAIL_LIMIT).copied().collect();
-                let songs = service.songs_by_ids(&shown).await?;
+                let songs = service
+                    .songs_by_ids_report(&shown)
+                    .await?
+                    .into_complete_songs()?;
                 Ok((ids, songs))
             })
             .await;
@@ -528,7 +531,13 @@ impl AppShell {
         let service = self.service.clone();
         let view = cx.entity().downgrade();
         self.tasks.likes_task = cx.spawn(async move |_, cx| {
-            let result = offload_request(async move { service.songs_by_ids(&ids).await }).await;
+            let result = offload_request(async move {
+                service
+                    .songs_by_ids_report(&ids)
+                    .await?
+                    .into_complete_songs()
+            })
+            .await;
             let _ = view.update(cx, |this, cx| {
                 this.liked.more_loading = false;
                 if this.liked.revision != revision {

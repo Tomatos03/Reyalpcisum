@@ -12,6 +12,7 @@ use crate::library::model::{Playlist, Song};
 
 use super::dto::{PlaylistDetailRequest, SearchSong, SongDetailsRequest, StyleListResponse};
 use super::music::{check_response, decode, query_from, MusicService, ServiceError};
+use super::song_meta::SongMetaCache;
 
 /// 用户资料：设置页与标题栏头像使用，同时作为本地缓存的最小字段。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -587,6 +588,31 @@ const SONG_DETAILS_CONCURRENCY: usize = 3;
 /// 心动模式一次生成的推荐数量；`ncm-api-rs` 的缺省值是 1。
 const HEARTBEAT_RECOMMENDATION_COUNT: u32 = 20;
 
+/// `songs_by_ids_report` 的结果：可用歌曲、可重试的失败 ID 与首个分块错误。
+#[derive(Debug)]
+pub struct SongLookup {
+    pub songs: Vec<Song>,
+    /// 因网络分块失败而未解析的请求 ID（按输入顺序去重）。
+    pub failed_ids: Vec<u64>,
+    /// 首个分块错误；全部分块成功或全部命中缓存时为 `None`。
+    pub error: Option<ServiceError>,
+}
+
+impl SongLookup {
+    /// 只接受完整结果：存在失败 ID 时按错误处理，供不能静默漏行的列表调用方使用。
+    ///
+    /// 部分成功时已取回的歌曲已写入元数据缓存，重试只会请求失败分块。
+    pub fn into_complete_songs(self) -> Result<Vec<Song>, ServiceError> {
+        if self.failed_ids.is_empty() {
+            Ok(self.songs)
+        } else {
+            Err(self.error.unwrap_or_else(|| {
+                ServiceError::Request(format!("{} 首歌曲详情未加载", self.failed_ids.len()))
+            }))
+        }
+    }
+}
+
 impl MusicService {
     /// 当前登录用户；未登录返回 `None`。
     pub async fn login_status(&self) -> Result<Option<UserProfile>, ServiceError> {
@@ -811,27 +837,37 @@ impl MusicService {
     }
 
     /// 按 ID 批量取歌曲详情；收藏列表与歌单只返回 ID，需要先转成可展示的歌曲。
-    /// 分块有界并发，结果仍按传入 ID 排序，缺失的 ID 直接跳过；任一分块失败即返回错误。
+    ///
+    /// 保留签名包装 `songs_by_ids_report`：全部网络分块失败时返回错误；
+    /// 部分分块失败时仍返回已成功解析的歌曲，缺失项跳过；结果按传入 ID 排序。
     pub async fn songs_by_ids(&self, ids: &[u64]) -> Result<Vec<Song>, ServiceError> {
-        let chunks: Vec<Vec<u64>> = ids
-            .chunks(SONG_DETAILS_BATCH)
-            .map(|chunk| chunk.to_vec())
-            .collect();
+        match self.songs_by_ids_report(ids).await {
+            Ok(report) => Ok(report.songs),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// 按 ID 批量取歌曲详情，并报告失败分块里的可重试 ID。
+    ///
+    /// 先确保元数据缓存加载完成，命中缓存的 ID 不再请求网络；只对未命中的
+    /// 唯一 ID 按 50 分块、并发上限 3 拉取。鉴权类错误立即取消其余分块并返回；
+    /// 其它分块失败继续执行，全部网络分块失败时返回首个错误，部分成功时返回
+    /// `Ok(SongLookup)` 并在 `failed_ids` 中列出失败分块里的请求 ID。
+    pub async fn songs_by_ids_report(&self, ids: &[u64]) -> Result<SongLookup, ServiceError> {
         let service = self.clone();
-        let batches = fetch_chunks_bounded(chunks, SONG_DETAILS_CONCURRENCY, move |chunk| {
-            let service = service.clone();
-            async move {
-                let request = SongDetailsRequest::new(chunk);
-                service.song_details(&request).await
-            }
-        })
-        .await?;
-        let songs = batches
-            .into_iter()
-            .flatten()
-            .map(|song| song_from_search_ref(&song))
-            .collect();
-        Ok(order_songs_by_ids(ids, songs))
+        lookup_songs_with(
+            &self.song_meta,
+            ids,
+            SONG_DETAILS_CONCURRENCY,
+            move |missing| {
+                let service = service.clone();
+                async move {
+                    let request = SongDetailsRequest::new(missing);
+                    service.song_details(&request).await
+                }
+            },
+        )
+        .await
     }
 
     /// 相似歌曲：返回 `Song` 列表并保持服务端推荐顺序。
@@ -843,7 +879,9 @@ impl MusicService {
             .request(self.api().simi_song(&query_from(request)))
             .await?;
         check_response(&response.status, &response.body)?;
-        Ok(similar_songs_from(&decode(response.body)?))
+        let songs = similar_songs_from(&decode(response.body)?);
+        self.song_meta.remember_songs(&songs);
+        Ok(songs)
     }
 
     /// 最近播放的歌曲，来自 `record_recent_song`；首页只取前几条。
@@ -851,7 +889,9 @@ impl MusicService {
         let query = Query::new().param("limit", &limit.to_string());
         let response = self.request(self.api().record_recent_song(&query)).await?;
         check_response(&response.status, &response.body)?;
-        Ok(recent_songs_from(&decode(response.body)?))
+        let songs = recent_songs_from(&decode(response.body)?);
+        self.song_meta.remember_songs(&songs);
+        Ok(songs)
     }
 
     /// 最近播放的歌曲（一周内），来自 `user_record` 的 `weekData`。
@@ -902,7 +942,9 @@ impl MusicService {
             .request(self.api().recommend_songs(&Query::new()))
             .await?;
         check_response(&response.status, &response.body)?;
-        Ok(daily_songs_from(&decode(response.body)?))
+        let songs = daily_songs_from(&decode(response.body)?);
+        self.song_meta.remember_songs(&songs);
+        Ok(songs)
     }
 
     /// 推荐新音乐；游客态的 Discover Hero 使用它，不需要登录。
@@ -918,10 +960,12 @@ impl MusicService {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        Ok(decode_songs(&items)
+        let songs: Vec<Song> = decode_songs(&items)
             .into_iter()
             .map(song_from_search)
-            .collect())
+            .collect();
+        self.song_meta.remember_songs(&songs);
+        Ok(songs)
     }
 
     /// 曲风列表；返回 `(tagId, tagName)`，供场景 chip 与磁贴使用。
@@ -959,6 +1003,7 @@ impl MusicService {
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
         let items = style_songs_from(&body);
+        self.song_meta.remember_songs(&items);
         let next_cursor = cursor.saturating_add(items.len() as u64);
         Ok(CatalogPage {
             has_more: page_has_more(&body, items.len(), size),
@@ -1216,7 +1261,9 @@ impl MusicService {
             .await?;
         check_response(&response.status, &response.body)?;
         let body: Value = decode(response.body)?;
-        Ok(artist_songs_page_from(&body, request.limit, request.offset))
+        let page = artist_songs_page_from(&body, request.limit, request.offset);
+        self.song_meta.remember_songs(&page.items);
+        Ok(page)
     }
 
     /// 艺人 MV 列表。
@@ -1438,19 +1485,25 @@ fn order_songs_by_ids(ids: &[u64], songs: Vec<Song>) -> Vec<Song> {
     ids.iter().filter_map(|id| by_id.remove(id)).collect()
 }
 
-/// 有界并发的分块拉取：先填满并发窗口，任一任务失败即取消其余任务并返回错误。
+/// 有界并发的分块拉取，支持部分成功语义。
+///
+/// 先填满并发窗口，结果始终按输入分块顺序排列、与输入一一对应。普通分块错误
+/// 只记录在该分块的 `Err` 中，其余分块继续执行；鉴权类错误或任务异常终止会
+/// 立即取消其余任务并作为外层 `Err` 返回。
 async fn fetch_chunks_bounded<T, F, Fut>(
     chunks: Vec<Vec<u64>>,
     concurrency: usize,
     fetch: F,
-) -> Result<Vec<Vec<T>>, ServiceError>
+) -> Result<Vec<Result<Vec<T>, ServiceError>>, ServiceError>
 where
     T: Send + 'static,
     F: Fn(Vec<u64>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<Vec<T>, ServiceError>> + Send + 'static,
 {
     let concurrency = concurrency.max(1);
-    let mut results: Vec<Option<Vec<T>>> = (0..chunks.len()).map(|_| None).collect();
+    let chunk_count = chunks.len();
+    let mut results: Vec<Option<Result<Vec<T>, ServiceError>>> =
+        (0..chunk_count).map(|_| None).collect();
     let mut pending = chunks.into_iter().enumerate();
     let fetch = Arc::new(fetch);
     let mut tasks = tokio::task::JoinSet::new();
@@ -1466,11 +1519,12 @@ where
             break;
         };
         match joined {
-            Ok((index, Ok(items))) => results[index] = Some(items),
-            Ok((_, Err(error))) => {
+            Ok((index, Ok(items))) => results[index] = Some(Ok(items)),
+            Ok((_, Err(error))) if error.is_auth_required() => {
                 tasks.abort_all();
                 return Err(error);
             }
+            Ok((index, Err(error))) => results[index] = Some(Err(error)),
             Err(error) => {
                 tasks.abort_all();
                 return Err(ServiceError::Request(format!("并发请求异常终止：{error}")));
@@ -1479,8 +1533,97 @@ where
     }
     Ok(results
         .into_iter()
-        .map(|items| items.unwrap_or_default())
+        .map(|result| {
+            result.unwrap_or_else(|| Err(ServiceError::Request("分块请求未返回".to_string())))
+        })
         .collect())
+}
+
+/// `songs_by_ids_report` 的核心流程：缓存优先、分块拉取、部分成功与失败归类。
+///
+/// `fetch` 接收未命中缓存的 ID 分块并返回 `SearchSong` 详情；抽成独立函数
+/// 便于用假分块覆盖失败、鉴权与并发语义。
+async fn lookup_songs_with<F, Fut>(
+    cache: &SongMetaCache,
+    ids: &[u64],
+    concurrency: usize,
+    fetch: F,
+) -> Result<SongLookup, ServiceError>
+where
+    F: Fn(Vec<u64>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Vec<Arc<SearchSong>>, ServiceError>> + Send + 'static,
+{
+    cache.ensure_loaded().await;
+    if ids.is_empty() {
+        return Ok(SongLookup {
+            songs: Vec::new(),
+            failed_ids: Vec::new(),
+            error: None,
+        });
+    }
+
+    let mut unique_ids = Vec::with_capacity(ids.len());
+    let mut seen = std::collections::HashSet::with_capacity(ids.len());
+    for &id in ids {
+        if seen.insert(id) {
+            unique_ids.push(id);
+        }
+    }
+
+    let mut resolved: Vec<Song> = Vec::new();
+    let mut missing = Vec::new();
+    for &id in &unique_ids {
+        match cache.get(id) {
+            Some(song) => resolved.push(song),
+            None => missing.push(id),
+        }
+    }
+    if missing.is_empty() {
+        return Ok(SongLookup {
+            songs: order_songs_by_ids(ids, resolved),
+            failed_ids: Vec::new(),
+            error: None,
+        });
+    }
+
+    let chunks: Vec<Vec<u64>> = missing
+        .chunks(SONG_DETAILS_BATCH)
+        .map(|chunk| chunk.to_vec())
+        .collect();
+    let results = fetch_chunks_bounded(chunks.clone(), concurrency, fetch).await?;
+
+    let mut first_error: Option<ServiceError> = None;
+    let mut failed_ids_set = std::collections::HashSet::new();
+    let mut succeeded_chunks = 0usize;
+    for (chunk, result) in chunks.iter().zip(results) {
+        match result {
+            Ok(search_songs) => {
+                succeeded_chunks += 1;
+                for search_song in search_songs {
+                    let song = song_from_search_ref(&search_song);
+                    cache.remember(&song);
+                    resolved.push(song);
+                }
+            }
+            Err(error) => {
+                first_error.get_or_insert(error);
+                failed_ids_set.extend(chunk.iter().copied());
+            }
+        }
+    }
+    if succeeded_chunks == 0 {
+        return Err(first_error
+            .unwrap_or_else(|| ServiceError::Request("歌曲详情分块全部失败".to_string())));
+    }
+    let failed_ids = unique_ids
+        .into_iter()
+        .filter(|id| failed_ids_set.contains(id))
+        .collect();
+    Ok(SongLookup {
+        songs: order_songs_by_ids(ids, resolved),
+        failed_ids,
+        error: first_error,
+    })
 }
 
 /// 每日推荐：真实响应把 `dailySongs` 放在 `data` 下，兼容旧版顶层字段。
@@ -2485,7 +2628,7 @@ fn song_from_search(song: SearchSong) -> Song {
 
 /// 从共享缓存中的 `Arc<SearchSong>` 构造展示模型：仅复制 `Song` 需要的字段，
 /// 不再深拷贝整份详情（其他艺人、封面等）。
-fn song_from_search_ref(song: &SearchSong) -> Song {
+pub(super) fn song_from_search_ref(song: &SearchSong) -> Song {
     let first_artist = song.artists.first();
     let artist = first_artist
         .map(|artist| artist.name.clone())
@@ -3707,6 +3850,18 @@ mod tests {
         );
     }
 
+    fn search_song(id: u64, name: &str) -> Arc<SearchSong> {
+        Arc::new(
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "name": name,
+                "ar": [{"id": 42, "name": "歌手"}],
+                "dt": 3000
+            }))
+            .unwrap(),
+        )
+    }
+
     #[tokio::test]
     async fn bounded_chunks_limit_concurrency_and_preserve_order() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3732,15 +3887,16 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(peak.load(Ordering::SeqCst), 3);
-        assert_eq!(batches, vec![vec![1], vec![2], vec![3], vec![4], vec![5]]);
+        let ordered: Vec<Vec<u64>> = batches.into_iter().map(|result| result.unwrap()).collect();
+        assert_eq!(ordered, vec![vec![1], vec![2], vec![3], vec![4], vec![5]]);
     }
 
     #[tokio::test]
-    async fn bounded_chunks_return_error_when_any_chunk_fails() {
+    async fn bounded_chunks_record_non_auth_errors_and_continue() {
         let chunks = vec![vec![1], vec![2], vec![3]];
         let result = fetch_chunks_bounded(chunks, 2, |ids| async move {
             if ids == vec![2] {
-                Err(ServiceError::Api {
+                Err::<Vec<u64>, ServiceError>(ServiceError::Api {
                     code: 500,
                     message: "failed".into(),
                 })
@@ -3748,7 +3904,226 @@ mod tests {
                 Ok(ids)
             }
         })
+        .await
+        .unwrap();
+        assert_eq!(result[0].as_ref().unwrap(), &vec![1]);
+        assert!(matches!(
+            &result[1],
+            Err(ServiceError::Api { code: 500, .. })
+        ));
+        assert_eq!(result[2].as_ref().unwrap(), &vec![3]);
+    }
+
+    #[tokio::test]
+    async fn bounded_chunks_auth_error_cancels_remaining_tasks() {
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            fetch_chunks_bounded(vec![vec![1], vec![2]], 2, |ids| async move {
+                if ids == vec![1] {
+                    Err::<Vec<u64>, ServiceError>(ServiceError::AuthRequired("login".to_string()))
+                } else {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Ok(ids)
+                }
+            }),
+        )
+        .await
+        .expect("鉴权错误应立即取消其余任务");
+        assert!(matches!(result, Err(ServiceError::AuthRequired(_))));
+    }
+
+    #[tokio::test]
+    async fn lookup_cache_hit_does_not_request_network() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = SongMetaCache::new(None);
+        cache.remember(&Song::new(1, "缓存歌曲", "歌手", Duration::ZERO));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let worker = Arc::clone(&calls);
+        let report = lookup_songs_with(&cache, &[1, 1], 3, move |_ids| {
+            let worker = Arc::clone(&worker);
+            async move {
+                worker.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            report.songs.iter().map(Song::id).collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert!(report.failed_ids.is_empty());
+        assert!(report.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn lookup_preserves_order_dedups_and_skips_missing() {
+        let cache = SongMetaCache::new(None);
+        cache.remember(&Song::new(2, "缓存二", "歌手", Duration::ZERO));
+        let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let worker = Arc::clone(&requested);
+        let report = lookup_songs_with(&cache, &[3, 1, 99, 3, 2, 1], 3, move |ids| {
+            let worker = Arc::clone(&worker);
+            async move {
+                worker.lock().unwrap().extend(ids.iter().copied());
+                Ok(vec![search_song(1, "一"), search_song(3, "三")])
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(&*requested.lock().unwrap(), &[3, 1, 99]);
+        assert_eq!(
+            report.songs.iter().map(Song::id).collect::<Vec<_>>(),
+            vec![3, 1, 2]
+        );
+        assert!(report.failed_ids.is_empty());
+        assert!(report.error.is_none());
+        assert_eq!(cache.get(3).unwrap().title(), "三");
+        assert!(cache.get(99).is_none());
+    }
+
+    #[tokio::test]
+    async fn lookup_partial_chunk_failure_returns_successes_and_failed_ids() {
+        let cache = SongMetaCache::new(None);
+        let ids: Vec<u64> = (1..=120).collect();
+        let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let worker = Arc::clone(&requested);
+        let report = lookup_songs_with(&cache, &ids, 3, move |chunk| {
+            worker.lock().unwrap().push(chunk.clone());
+            async move {
+                if chunk == (1..=50).collect::<Vec<_>>() {
+                    return Err(ServiceError::Api {
+                        code: 500,
+                        message: "blocked".into(),
+                    });
+                }
+                let mut songs: Vec<Arc<SearchSong>> = chunk
+                    .iter()
+                    .filter(|id| **id != 120)
+                    .map(|id| search_song(*id, "歌曲"))
+                    .collect();
+                // 故意倒序，验证最终结果仍按输入顺序重组。
+                songs.reverse();
+                Ok(songs)
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(report.failed_ids, (1..=50).collect::<Vec<_>>());
+        assert!(matches!(
+            report.error,
+            Some(ServiceError::Api { code: 500, .. })
+        ));
+        assert_eq!(
+            report.songs.iter().map(Song::id).collect::<Vec<_>>(),
+            (51..=119).collect::<Vec<_>>()
+        );
+        assert_eq!(requested.lock().unwrap().len(), 3);
+        // 失败分块与服务端缺失项都不写入缓存。
+        assert!(cache.get(1).is_none());
+        assert_eq!(cache.get(51).unwrap().id(), 51);
+        assert!(cache.get(120).is_none());
+    }
+
+    #[tokio::test]
+    async fn lookup_all_chunks_failed_returns_error_even_with_cache_hits() {
+        let cache = SongMetaCache::new(None);
+        cache.remember(&Song::new(1, "缓存", "歌手", Duration::ZERO));
+        let result = lookup_songs_with(&cache, &[1, 2, 3], 2, |_ids| async move {
+            Err::<Vec<Arc<SearchSong>>, ServiceError>(ServiceError::Api {
+                code: 500,
+                message: "down".into(),
+            })
+        })
         .await;
         assert!(matches!(result, Err(ServiceError::Api { code: 500, .. })));
+    }
+
+    #[tokio::test]
+    async fn lookup_auth_error_cancels_remaining_chunks_immediately() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = SongMetaCache::new(None);
+        let ids: Vec<u64> = (1..=150).collect();
+        let started = Arc::new(AtomicUsize::new(0));
+        let worker = Arc::clone(&started);
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            lookup_songs_with(&cache, &ids, 2, move |chunk| {
+                let worker = Arc::clone(&worker);
+                async move {
+                    worker.fetch_add(1, Ordering::SeqCst);
+                    if chunk.first() == Some(&1) {
+                        Err(ServiceError::Api {
+                            code: 301,
+                            message: "login".into(),
+                        })
+                    } else {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        Ok(Vec::new())
+                    }
+                }
+            }),
+        )
+        .await
+        .expect("鉴权错误应立即返回");
+        assert!(matches!(result, Err(ServiceError::Api { code: 301, .. })));
+        assert!(started.load(Ordering::SeqCst) <= 2);
+        assert!(cache.get(1).is_none());
+    }
+
+    #[tokio::test]
+    async fn lookup_auth_required_variant_fails_immediately() {
+        let cache = SongMetaCache::new(None);
+        let result = lookup_songs_with(&cache, &[1, 2], 2, |_ids| async move {
+            Err::<Vec<Arc<SearchSong>>, ServiceError>(ServiceError::AuthRequired(
+                "login required".into(),
+            ))
+        })
+        .await;
+        assert!(matches!(result, Err(ServiceError::AuthRequired(_))));
+    }
+
+    #[test]
+    fn into_complete_songs_rejects_partial_results() {
+        let complete = SongLookup {
+            songs: vec![Song::new(1, "一", "歌手", Duration::ZERO)],
+            failed_ids: Vec::new(),
+            error: None,
+        };
+        assert_eq!(
+            complete
+                .into_complete_songs()
+                .unwrap()
+                .iter()
+                .map(Song::id)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+
+        let partial = SongLookup {
+            songs: vec![Song::new(1, "一", "歌手", Duration::ZERO)],
+            failed_ids: vec![2],
+            error: Some(ServiceError::Api {
+                code: 500,
+                message: "blocked".into(),
+            }),
+        };
+        assert!(matches!(
+            partial.into_complete_songs(),
+            Err(ServiceError::Api { code: 500, .. })
+        ));
+
+        let partial_without_error = SongLookup {
+            songs: Vec::new(),
+            failed_ids: vec![2, 3],
+            error: None,
+        };
+        assert!(matches!(
+            partial_without_error.into_complete_songs(),
+            Err(ServiceError::Request(_))
+        ));
     }
 }

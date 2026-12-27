@@ -10,3 +10,4 @@ pub mod dto;
 mod lyric_cache;
 pub mod music;
 pub mod profile;
+mod song_meta;

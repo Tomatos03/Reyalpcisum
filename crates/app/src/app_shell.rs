@@ -45,7 +45,7 @@ use reyalpcisum_core::player::controller::{
 use reyalpcisum_core::player::model::{PlaybackFailureKind, PlaybackState};
 use reyalpcisum_core::service::catalog::{
     AlbumDetail, AlbumRequest, ArtistAlbumRequest, CatalogAlbum, CatalogPlaylist, SimiSongRequest,
-    UserPlaylistRequest, UserRequest,
+    SongLookup, UserPlaylistRequest, UserRequest,
 };
 use reyalpcisum_core::service::cookie::CookieStore;
 use reyalpcisum_core::service::dto::{
@@ -488,7 +488,8 @@ pub struct AppShell {
     pub(crate) queue_songs: HashMap<u64, Song>,
     pub(crate) queue_song_pending: HashSet<u64>,
     pub(crate) queue_song_attempted: HashSet<u64>,
-    pub(crate) queue_song_loading: bool,
+    /// 队列页详情补全失败后的按 ID 重试冷却截止时间；到期前不重复请求这些 ID。
+    pub(crate) queue_song_retry_after: HashMap<u64, Instant>,
     /// 心动模式会话。
     pub(crate) heartbeat: HeartbeatSession,
     /// 曲目页（最近播放）与列表渐进渲染。
@@ -957,7 +958,7 @@ impl AppShell {
             queue_songs: HashMap::new(),
             queue_song_pending: HashSet::new(),
             queue_song_attempted: HashSet::new(),
-            queue_song_loading: false,
+            queue_song_retry_after: HashMap::new(),
             heartbeat: HeartbeatSession {
                 state: HeartbeatState::Off,
                 revision: 0,
@@ -2231,6 +2232,8 @@ impl AppShell {
         // 新一轮列表播放允许重新尝试上一轮失败的详情请求。
         self.queue_song_attempted
             .retain(|id| !queue_ids.contains(id));
+        self.queue_song_retry_after.clear();
+        self.tasks.queue_song_retry_task = None;
         let start_source = self.queue_songs.get(&start_song_id).and_then(|song| {
             song.audio_url().map(|url| ResolvedSongUrl {
                 url: url.to_string(),
@@ -5208,79 +5211,137 @@ impl AppShell {
         let keep = |id: &u64| queue_set.contains(id) || Some(*id) == current;
         let before = self.queue_songs.len()
             + self.queue_song_pending.len()
-            + self.queue_song_attempted.len();
+            + self.queue_song_attempted.len()
+            + self.queue_song_retry_after.len();
         self.queue_songs.retain(|id, _| keep(id));
         self.queue_song_pending.retain(|id| keep(id));
         self.queue_song_attempted.retain(|id| keep(id));
+        self.queue_song_retry_after.retain(|id, _| keep(id));
         before
             != self.queue_songs.len()
                 + self.queue_song_pending.len()
                 + self.queue_song_attempted.len()
+                + self.queue_song_retry_after.len()
     }
 
-    /// 为队列页可见但缺少详情的 ID 按批请求；失败/缺项只记录，不重复请求。
+    /// 为队列页可见但缺少详情的 ID 按批流水线补全；失败后进入冷却再重试。
     pub(crate) fn ensure_queue_song_details(
         &mut self,
         visible_ids: &[u64],
         cx: &mut Context<Self>,
     ) {
-        const QUEUE_DETAIL_BATCH: usize = 50;
-        if self.queue_song_loading {
-            return;
+        self.tasks.queue_song_tasks.retain(|task| !task.is_ready());
+
+        let now = Instant::now();
+        if let Some(deadline) = queue_detail_prune_retries(&mut self.queue_song_retry_after, now) {
+            self.schedule_queue_song_retry(deadline, cx);
         }
-        let mut requested = Vec::new();
-        for id in visible_ids {
-            if self.queue_songs.contains_key(id)
-                || self.queue_song_pending.contains(id)
-                || self.queue_song_attempted.contains(id)
-            {
-                continue;
-            }
-            requested.push(*id);
-            if requested.len() >= QUEUE_DETAIL_BATCH {
+
+        while queue_detail_can_request(self.tasks.queue_song_tasks.len()) {
+            let requested = queue_detail_candidates(
+                visible_ids,
+                &self.queue_songs,
+                &self.queue_song_pending,
+                &self.queue_song_attempted,
+                &self.queue_song_retry_after,
+                now,
+                QUEUE_DETAIL_BATCH,
+            );
+            if requested.is_empty() {
                 break;
             }
+            self.queue_song_pending.extend(requested.iter().copied());
+            let service = self.service.clone();
+            let task = cx.spawn(async move |this, cx| {
+                let request_ids = requested.clone();
+                let result =
+                    offload_request(async move { service.songs_by_ids_report(&request_ids).await })
+                        .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.apply_queue_song_batch(&requested, result, cx);
+                });
+            });
+            self.tasks.queue_song_tasks.push(task);
         }
-        if requested.is_empty() {
+    }
+
+    /// 应用一个队列详情批次的结果：成功后写入缓存/确认缺失，失败保留重试资格。
+    fn apply_queue_song_batch(
+        &mut self,
+        requested: &[u64],
+        result: Result<SongLookup, ServiceError>,
+        cx: &mut Context<Self>,
+    ) {
+        let queue_set = Arc::clone(self.shared.read(cx).player().queue_id_set());
+        let classification = classify_queue_detail_result(requested, &result);
+        let mut changed = false;
+        match result {
+            Ok(report) => {
+                if !report.failed_ids.is_empty() {
+                    let detail = report
+                        .error
+                        .as_ref()
+                        .map(ToString::to_string)
+                        .unwrap_or_default();
+                    eprintln!(
+                        "Queue song details partially failed ({} of {} ids): {detail}",
+                        report.failed_ids.len(),
+                        requested.len()
+                    );
+                }
+                for song in report.songs {
+                    if queue_set.contains(&song.id()) {
+                        self.queue_songs.insert(song.id(), song);
+                        changed = true;
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("Queue song details failed: {error}");
+            }
+        }
+        let attempted_before = self.queue_song_attempted.len();
+        let next_retry = queue_detail_apply_tracking(
+            requested,
+            &classification,
+            &queue_set,
+            Instant::now(),
+            &mut self.queue_song_pending,
+            &mut self.queue_song_attempted,
+            &mut self.queue_song_retry_after,
+        );
+        if self.queue_song_attempted.len() != attempted_before {
+            changed = true;
+        }
+        if let Some(deadline) = next_retry {
+            self.schedule_queue_song_retry(deadline, cx);
+        }
+        if changed {
+            self.song_row_cache.clear();
+        }
+        cx.notify();
+    }
+
+    /// 冷却到期前只保留一个一次性定时任务，到点通知视图重新渲染以触发重试。
+    fn schedule_queue_song_retry(&mut self, deadline: Instant, cx: &mut Context<Self>) {
+        if self
+            .tasks
+            .queue_song_retry_task
+            .as_ref()
+            .is_some_and(|task| !task.is_ready())
+        {
             return;
         }
-        self.queue_song_pending.extend(requested.iter().copied());
-        self.queue_song_loading = true;
-        let service = self.service.clone();
-        self.tasks.queue_song_task = cx.spawn(async move |this, cx| {
-            let request_ids = requested.clone();
-            let result =
-                offload_request(async move { service.songs_by_ids(&request_ids).await }).await;
-            let _ = this.update(cx, |view, cx| {
-                view.queue_song_loading = false;
-                for id in &requested {
-                    view.queue_song_pending.remove(id);
-                }
-                let queue_set = Arc::clone(view.shared.read(cx).player().queue_id_set());
-                match result {
-                    Ok(songs) => {
-                        let returned: HashSet<u64> = songs.iter().map(Song::id).collect();
-                        for song in songs {
-                            if queue_set.contains(&song.id()) {
-                                view.queue_songs.insert(song.id(), song);
-                            }
-                        }
-                        view.song_row_cache.clear();
-                        for id in &requested {
-                            if !returned.contains(id) && queue_set.contains(id) {
-                                view.queue_song_attempted.insert(*id);
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        eprintln!("Queue song details failed: {error}");
-                        view.queue_song_attempted
-                            .extend(requested.iter().filter(|id| queue_set.contains(id)));
-                    }
-                }
+        let delay = deadline.saturating_duration_since(Instant::now());
+        let task = cx.spawn(async move |this, cx| {
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+            }
+            let _ = this.update(cx, |_, cx| {
                 cx.notify();
             });
         });
+        self.tasks.queue_song_retry_task = Some(task);
     }
 
     /// 多区块页面无法用滚动表达“加载哪一个”，固定使用按钮。
@@ -5835,6 +5896,128 @@ impl AppShell {
     }
 }
 
+/// 队列页详情每批最多请求的歌曲数。
+const QUEUE_DETAIL_BATCH: usize = 50;
+/// 队列页详情同时在途的最大批次数。
+const QUEUE_DETAIL_MAX_IN_FLIGHT: usize = 2;
+/// 队列页详情失败后的重试冷却时长。
+const QUEUE_SONG_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
+
+/// 从可见 ID 中挑选尚未缓存、未在途、未确认缺失且不在失败冷却中的 ID，最多 `limit` 个。
+fn queue_detail_candidates(
+    visible_ids: &[u64],
+    cached: &HashMap<u64, Song>,
+    pending: &HashSet<u64>,
+    attempted: &HashSet<u64>,
+    retry_after: &HashMap<u64, Instant>,
+    now: Instant,
+    limit: usize,
+) -> Vec<u64> {
+    let mut requested = Vec::new();
+    let mut selected = HashSet::new();
+    for &id in visible_ids {
+        if cached.contains_key(&id)
+            || pending.contains(&id)
+            || attempted.contains(&id)
+            || retry_after.get(&id).is_some_and(|deadline| now < *deadline)
+            || !selected.insert(id)
+        {
+            continue;
+        }
+        requested.push(id);
+        if requested.len() >= limit {
+            break;
+        }
+    }
+    requested
+}
+
+/// 清理已到期的按 ID 冷却并返回下一个待重试截止时间。
+fn queue_detail_prune_retries(
+    retry_after: &mut HashMap<u64, Instant>,
+    now: Instant,
+) -> Option<Instant> {
+    retry_after.retain(|_, deadline| now < *deadline);
+    retry_after.values().copied().min()
+}
+
+/// 是否还有并发槽位；冷却按 ID 生效，不再阻塞其它 ID 的批次。
+fn queue_detail_can_request(in_flight: usize) -> bool {
+    in_flight < QUEUE_DETAIL_MAX_IN_FLIGHT
+}
+
+/// 应用一个批次的跟踪状态：清 pending、记录确认缺失、只给失败 ID 设置冷却。
+///
+/// 返回仍在冷却中的最早截止时间，供调用方安排单次重试唤醒。
+#[allow(clippy::too_many_arguments)]
+fn queue_detail_apply_tracking(
+    requested: &[u64],
+    classification: &QueueDetailClassification,
+    queue_set: &HashSet<u64>,
+    now: Instant,
+    pending: &mut HashSet<u64>,
+    attempted: &mut HashSet<u64>,
+    retry_after: &mut HashMap<u64, Instant>,
+) -> Option<Instant> {
+    for id in requested {
+        pending.remove(id);
+    }
+    for &id in &classification.attempted {
+        if queue_set.contains(&id) {
+            attempted.insert(id);
+        }
+    }
+    if !classification.failed_ids.is_empty() {
+        let deadline = now + QUEUE_SONG_RETRY_COOLDOWN;
+        for &id in &classification.failed_ids {
+            if queue_set.contains(&id) {
+                retry_after.insert(id, deadline);
+            }
+        }
+    }
+    queue_detail_prune_retries(retry_after, now)
+}
+
+/// 一次队列详情批次的结果归类：哪些 ID 确认缺失、哪些失败可重试。
+#[derive(Debug, PartialEq, Eq)]
+struct QueueDetailClassification {
+    attempted: Vec<u64>,
+    failed_ids: Vec<u64>,
+    all_failed: bool,
+}
+
+fn classify_queue_detail_result(
+    requested: &[u64],
+    result: &Result<SongLookup, ServiceError>,
+) -> QueueDetailClassification {
+    match result {
+        Err(_) => QueueDetailClassification {
+            attempted: Vec::new(),
+            failed_ids: requested.to_vec(),
+            all_failed: true,
+        },
+        Ok(report) => {
+            let returned: HashSet<u64> = report.songs.iter().map(Song::id).collect();
+            let failed: HashSet<u64> = report.failed_ids.iter().copied().collect();
+            let attempted = requested
+                .iter()
+                .copied()
+                .filter(|id| !returned.contains(id) && !failed.contains(id))
+                .collect();
+            let failed_ids = requested
+                .iter()
+                .copied()
+                .filter(|id| failed.contains(id))
+                .collect();
+            QueueDetailClassification {
+                attempted,
+                failed_ids,
+                all_failed: false,
+            }
+        }
+    }
+}
+
 /// Discover Hero 没有合集身份，用权威队列集合与当前 Hero 曲目集合判断。
 fn discover_hero_queue_matches(player: &state::PlayerSnapshot, hero_ids: &HashSet<u64>) -> bool {
     let Some(song_id) = player.song_id() else {
@@ -6357,4 +6540,271 @@ pub(crate) fn restored_service() -> MusicService {
         return MusicService::new(None);
     };
     MusicService::from_cookie_store(store).unwrap_or_else(|_| MusicService::new(None))
+}
+
+/// UI 进程使用的服务：启用歌曲元数据缓存的独立磁盘文件。
+pub(crate) fn restored_ui_service() -> MusicService {
+    let song_meta_path = song_meta_cache_path();
+    let Ok(store) = CookieStore::new("reyalpcisum") else {
+        return MusicService::new_with_song_meta(None, song_meta_path);
+    };
+    match MusicService::from_cookie_store_with_song_meta(store, song_meta_path.clone()) {
+        Ok(service) => service,
+        Err(_) => MusicService::new_with_song_meta(None, song_meta_path),
+    }
+}
+
+fn song_meta_cache_path() -> Option<std::path::PathBuf> {
+    resolve_song_meta_cache_path(std::env::var_os("XDG_CACHE_HOME"), std::env::var_os("HOME"))
+}
+
+/// `$XDG_CACHE_HOME/reyalpcisum/song-meta.json`，回退 `~/.cache`。
+fn resolve_song_meta_cache_path(
+    xdg_cache_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    let base = xdg_cache_home
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            home.filter(|value| !value.is_empty())
+                .map(|home| std::path::PathBuf::from(home).join(".cache"))
+        })?;
+    Some(base.join("reyalpcisum").join("song-meta.json"))
+}
+
+#[cfg(test)]
+mod queue_detail_tests {
+    use std::ffi::OsString;
+
+    use super::*;
+
+    fn song(id: u64) -> Song {
+        Song::new(id, "title", "artist", Duration::ZERO)
+    }
+
+    fn report(
+        songs: &[u64],
+        failed: &[u64],
+        error: Option<ServiceError>,
+    ) -> Result<SongLookup, ServiceError> {
+        Ok(SongLookup {
+            songs: songs.iter().map(|id| song(*id)).collect(),
+            failed_ids: failed.to_vec(),
+            error,
+        })
+    }
+
+    #[test]
+    fn queue_detail_candidates_skip_cached_pending_and_attempted() {
+        let cached: HashMap<u64, Song> = [(1, song(1))].into_iter().collect();
+        let pending: HashSet<u64> = [2].into_iter().collect();
+        let attempted: HashSet<u64> = [3].into_iter().collect();
+        let retry_after = HashMap::new();
+        let visible = [1, 2, 3, 4, 5, 4, 2];
+        assert_eq!(
+            queue_detail_candidates(
+                &visible,
+                &cached,
+                &pending,
+                &attempted,
+                &retry_after,
+                Instant::now(),
+                50
+            ),
+            vec![4, 5]
+        );
+        assert_eq!(
+            queue_detail_candidates(
+                &visible,
+                &cached,
+                &pending,
+                &attempted,
+                &retry_after,
+                Instant::now(),
+                1
+            ),
+            vec![4]
+        );
+    }
+
+    #[test]
+    fn queue_detail_retries_stay_isolated_per_id_until_deadline() {
+        let start = Instant::now();
+        let deadline = start + QUEUE_SONG_RETRY_COOLDOWN;
+        let mut retry_after: HashMap<u64, Instant> = [(2, deadline)].into_iter().collect();
+        let cached: HashMap<u64, Song> = [(1, song(1))].into_iter().collect();
+        let pending = HashSet::new();
+        let attempted: HashSet<u64> = [3].into_iter().collect();
+
+        // 失败 ID 2 处于冷却中，但新可见的 4/5 不被阻塞；已缓存/已确认缺失照常跳过。
+        assert_eq!(
+            queue_detail_candidates(
+                &[1, 2, 3, 4, 5],
+                &cached,
+                &pending,
+                &attempted,
+                &retry_after,
+                start + Duration::from_millis(1),
+                50
+            ),
+            vec![4, 5]
+        );
+        assert!(!queue_detail_can_request(2));
+        assert!(queue_detail_can_request(1));
+        assert!(queue_detail_can_request(0));
+
+        assert_eq!(
+            queue_detail_prune_retries(&mut retry_after, deadline - Duration::from_millis(1)),
+            Some(deadline)
+        );
+        assert_eq!(queue_detail_prune_retries(&mut retry_after, deadline), None);
+        assert!(retry_after.is_empty());
+        // 冷却到期后失败 ID 重新进入候选。
+        assert_eq!(
+            queue_detail_candidates(
+                &[1, 2, 3, 4, 5],
+                &cached,
+                &pending,
+                &attempted,
+                &retry_after,
+                deadline,
+                50
+            ),
+            vec![2, 4, 5]
+        );
+    }
+
+    #[test]
+    fn queue_detail_tracking_marks_only_omitted_ids_attempted() {
+        let start = Instant::now();
+        let queue_set: HashSet<u64> = [1, 2, 3, 4, 5].into_iter().collect();
+        let mut pending: HashSet<u64> = [1, 2, 3, 4, 5].into_iter().collect();
+        let mut attempted = HashSet::new();
+        let mut retry_after = HashMap::new();
+        let result = report(
+            &[2],
+            &[3],
+            Some(ServiceError::Api {
+                code: 500,
+                message: "blocked".into(),
+            }),
+        );
+        let classification = classify_queue_detail_result(&[1, 2, 3, 4, 5], &result);
+        let next_retry = queue_detail_apply_tracking(
+            &[1, 2, 3, 4, 5],
+            &classification,
+            &queue_set,
+            start,
+            &mut pending,
+            &mut attempted,
+            &mut retry_after,
+        );
+
+        assert!(pending.is_empty());
+        // 2 已成功返回，1/4/5 被服务端确认缺失，3 失败只进入冷却。
+        assert_eq!(attempted, [1, 4, 5].into_iter().collect::<HashSet<u64>>());
+        assert_eq!(
+            retry_after,
+            [(3, start + QUEUE_SONG_RETRY_COOLDOWN)]
+                .into_iter()
+                .collect::<HashMap<u64, Instant>>()
+        );
+        assert_eq!(next_retry, Some(start + QUEUE_SONG_RETRY_COOLDOWN));
+    }
+
+    #[test]
+    fn queue_detail_tracking_does_not_blacklist_full_failure() {
+        let start = Instant::now();
+        let queue_set: HashSet<u64> = [1, 2, 3].into_iter().collect();
+        let mut pending: HashSet<u64> = [1, 2, 3].into_iter().collect();
+        let mut attempted = HashSet::new();
+        let mut retry_after = HashMap::new();
+        let result = Err(ServiceError::Request("offline".into()));
+        let classification = classify_queue_detail_result(&[1, 2, 3], &result);
+        let next_retry = queue_detail_apply_tracking(
+            &[1, 2, 3],
+            &classification,
+            &queue_set,
+            start,
+            &mut pending,
+            &mut attempted,
+            &mut retry_after,
+        );
+
+        assert!(pending.is_empty());
+        assert!(attempted.is_empty());
+        assert_eq!(retry_after.len(), 3);
+        assert_eq!(next_retry, Some(start + QUEUE_SONG_RETRY_COOLDOWN));
+    }
+
+    #[test]
+    fn classify_partial_failure_keeps_failed_ids_retryable() {
+        let result = report(
+            &[2],
+            &[3],
+            Some(ServiceError::Api {
+                code: 500,
+                message: "blocked".into(),
+            }),
+        );
+        let classification = classify_queue_detail_result(&[1, 2, 3, 4, 5], &result);
+        assert_eq!(classification.attempted, vec![1, 4, 5]);
+        assert_eq!(classification.failed_ids, vec![3]);
+        assert!(!classification.all_failed);
+        assert!(!classification.attempted.contains(&2));
+        assert!(!classification.attempted.contains(&3));
+    }
+
+    #[test]
+    fn classify_all_failed_or_missing_only_sets_expected_ids() {
+        let failed_batch =
+            classify_queue_detail_result(&[1, 2, 3], &Err(ServiceError::Request("offline".into())));
+        assert!(failed_batch.attempted.is_empty());
+        assert_eq!(failed_batch.failed_ids, vec![1, 2, 3]);
+        assert!(failed_batch.all_failed);
+
+        let all_failed_chunks = classify_queue_detail_result(
+            &[1, 2, 3],
+            &report(
+                &[],
+                &[1, 2, 3],
+                Some(ServiceError::Request("offline".into())),
+            ),
+        );
+        assert!(all_failed_chunks.attempted.is_empty());
+        assert_eq!(all_failed_chunks.failed_ids, vec![1, 2, 3]);
+        assert!(!all_failed_chunks.all_failed);
+
+        let all_missing = classify_queue_detail_result(&[1, 2], &report(&[], &[], None));
+        assert_eq!(all_missing.attempted, vec![1, 2]);
+        assert!(all_missing.failed_ids.is_empty());
+        assert!(!all_missing.all_failed);
+    }
+
+    #[test]
+    fn ui_song_meta_path_follows_xdg_then_home_cache() {
+        assert_eq!(
+            resolve_song_meta_cache_path(Some("/tmp/xdg-cache".into()), Some("/home/user".into())),
+            Some(std::path::PathBuf::from(
+                "/tmp/xdg-cache/reyalpcisum/song-meta.json"
+            ))
+        );
+        assert_eq!(
+            resolve_song_meta_cache_path(Some(OsString::new()), Some("/home/user".into())),
+            Some(std::path::PathBuf::from(
+                "/home/user/.cache/reyalpcisum/song-meta.json"
+            ))
+        );
+        assert_eq!(
+            resolve_song_meta_cache_path(None, Some("/home/user".into())),
+            Some(std::path::PathBuf::from(
+                "/home/user/.cache/reyalpcisum/song-meta.json"
+            ))
+        );
+        assert_eq!(
+            resolve_song_meta_cache_path(Some(OsString::new()), Some(OsString::new())),
+            None
+        );
+    }
 }

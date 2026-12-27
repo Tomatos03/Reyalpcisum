@@ -866,7 +866,10 @@ impl ScrollHandles {
 /// 保持“新的赋值即取消旧任务”的现状语义；这里只做字段归拢，
 /// 不改变每个任务自身的 revision/代际判断。
 pub(super) struct Tasks {
-    pub(super) queue_song_task: gpui::Task<()>,
+    /// 队列页歌曲详情在途批次；完成后由调用方按 `is_ready` 清理。
+    pub(super) queue_song_tasks: Vec<gpui::Task<()>>,
+    /// 队列页详情失败冷却到期后的单次重绘任务。
+    pub(super) queue_song_retry_task: Option<gpui::Task<()>>,
     pub(super) home_recent_task: gpui::Task<()>,
     pub(super) home_task: gpui::Task<()>,
     pub(super) library_task: gpui::Task<()>,
@@ -905,7 +908,8 @@ pub(super) struct Tasks {
 impl Tasks {
     pub(super) fn new() -> Self {
         Self {
-            queue_song_task: gpui::Task::ready(()),
+            queue_song_tasks: Vec::new(),
+            queue_song_retry_task: None,
             home_recent_task: gpui::Task::ready(()),
             home_task: gpui::Task::ready(()),
             library_task: gpui::Task::ready(()),

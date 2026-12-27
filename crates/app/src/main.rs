@@ -237,6 +237,19 @@ fn run_ui(launch: process::ui::Launch) {
     };
 
     let http_client: Arc<dyn gpui::http_client::HttpClient> = http::NativeHttpClient::shared();
+    // 提前构造，退出路径（正常 quit 与 service 的 SIGTERM）都复用同一份缓存句柄。
+    let service = app_shell::restored_ui_service();
+    let exit_service = service.clone();
+    let signal_service = service.clone();
+    runtime::handle().spawn(async move {
+        use tokio::signal::unix::{signal, SignalKind};
+        let Ok(mut terminate) = signal(SignalKind::terminate()) else {
+            return;
+        };
+        terminate.recv().await;
+        signal_service.flush_song_meta_cache();
+        std::process::exit(0);
+    });
 
     gpui::application()
         .with_http_client(http_client)
@@ -244,7 +257,6 @@ fn run_ui(launch: process::ui::Launch) {
         .with_quit_mode(gpui::QuitMode::Explicit)
         .run(move |cx| {
             configure_ui(cx);
-            let service = app_shell::restored_service();
             let shared = cx.new(|_| state::SharedState::new());
             let progress = cx.new(|_| state::ProgressState::new());
             // 窗口创建后重放首帧事件，恢复队列选中行与收藏态。
@@ -296,8 +308,9 @@ fn run_ui(launch: process::ui::Launch) {
             task.detach();
         });
 
-    // GPUI 已返回；UI 不持有需要落盘的状态。跳过 tokio Runtime 的析构等待
-    // （阻塞池里的 DNS 等任务可能拖很久），保证父进程立即回收子进程。
+    // GPUI 已返回：先刷出歌曲元数据缓存的待写更新（有界等待），再跳过 tokio
+    // Runtime 的析构等待（阻塞池里的 DNS 等任务可能拖很久），保证快速回收子进程。
+    exit_service.flush_song_meta_cache();
     std::process::exit(0);
 }
 
