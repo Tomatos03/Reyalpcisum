@@ -61,6 +61,7 @@ pub struct TabBar {
     selected_index: Option<usize>,
     variant: TabVariant,
     size: Size,
+    bar_border: bool,
     menu: bool,
     max_width: Option<Pixels>,
     on_click: Option<Rc<dyn Fn(&usize, &mut Window, &mut App) + 'static>>,
@@ -81,6 +82,7 @@ impl TabBar {
             suffix: None,
             variant: TabVariant::default(),
             size: Size::default(),
+            bar_border: true,
             last_empty_space: div().w_3().into_any_element(),
             selected_index: None,
             on_click: None,
@@ -153,6 +155,12 @@ impl TabBar {
     /// Set the prefix element of the TabBar
     pub fn prefix(mut self, prefix: impl IntoElement) -> Self {
         self.prefix = Some(prefix.into_any_element());
+        self
+    }
+
+    /// Set whether to draw the bottom divider line, default is true.
+    pub fn bar_border(mut self, show: bool) -> Self {
+        self.bar_border = show;
         self
     }
 
@@ -738,7 +746,8 @@ impl RenderOnce for TabBar {
             .bg(bg)
             .text_color(cx.theme().tab_foreground)
             .when(
-                self.variant == TabVariant::Underline || self.variant == TabVariant::Tab,
+                self.bar_border
+                    && (self.variant == TabVariant::Underline || self.variant == TabVariant::Tab),
                 |this| {
                     this.child(
                         div()

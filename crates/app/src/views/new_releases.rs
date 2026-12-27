@@ -213,6 +213,7 @@ impl AppShell {
 
         let tabs = TabBar::new("new-releases-tabs")
             .underline()
+            .bar_border(false)
             .w_full()
             .suffix(self.new_releases_region_filter(cx))
             .selected_index(self.new_releases.tab.index())

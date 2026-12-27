@@ -41,7 +41,7 @@ const HERO_DESCRIPTION_GAP: f32 = 8.0;
 const HERO_ACTIONS_GAP: f32 = 10.0;
 const BRIEF_MAX_LINES: usize = 3;
 /// 艺人页 tab 下方统一搜索框的最大宽度。
-const ARTIST_SEARCH_MAX_WIDTH: f32 = 360.0;
+const ARTIST_SEARCH_MAX_WIDTH: f32 = 288.0;
 
 fn retry_artist(this: &mut AppShell, cx: &mut Context<AppShell>) {
     this.load_artist(cx);
@@ -373,8 +373,12 @@ impl AppShell {
             .child(cover)
             .child(copy);
 
+        let search = self.render_artist_search(self.artist.tab, window, cx);
         let tabs = TabBar::new("artist-tabs")
             .underline()
+            .bar_border(false)
+            .w_full()
+            .suffix(search)
             .selected_index(self.artist.tab.index())
             .children([
                 Tab::new().label(t!("artist.tab_songs").to_string()),
@@ -385,7 +389,6 @@ impl AppShell {
                 this.select_artist_tab(ArtistTab::from_index(*index), cx);
             }));
 
-        let search = self.render_artist_search(self.artist.tab, window, cx);
         let content: AnyElement = match self.artist.tab {
             ArtistTab::Songs => self.render_artist_songs(layout, window, cx),
             ArtistTab::Albums => self.render_artist_albums(layout, window, cx),
@@ -396,8 +399,7 @@ impl AppShell {
             .v_flex()
             .w_full()
             .child(hero)
-            .child(div().w_full().mb(px(14.0)).child(tabs))
-            .child(div().w_full().mb(px(22.0)).child(search))
+            .child(div().w_full().mb(px(22.0)).child(tabs))
             .child(div().v_flex().w_full().mb(px(48.0)).child(content))
             .into_any_element()
     }

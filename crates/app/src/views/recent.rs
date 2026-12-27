@@ -81,7 +81,7 @@ impl AppShell {
         let content = div()
             .v_flex()
             .w_full()
-            .child(song_head(small, true))
+            .child(song_head(small, true, false))
             .child(song_virtual_table(
                 self,
                 cx,
@@ -98,6 +98,7 @@ impl AppShell {
                     rows: self.library.songs.len(),
                     current,
                     playing,
+                    show_date: false,
                 },
             ))
             .when(show_end, |el| {

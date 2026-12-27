@@ -40,13 +40,12 @@ impl AppShell {
     ) -> impl IntoElement {
         let eyebrow = t!("square.eyebrow").to_string();
         let title = t!("nav.playlist_square").to_string();
-        let subtitle = t!("square.subtitle").to_string();
         let head = heading(
             cx,
             layout,
             Some(eyebrow.as_str()),
             &title,
-            Some(subtitle.as_str()),
+            None,
             None,
         );
 

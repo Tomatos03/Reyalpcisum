@@ -322,6 +322,7 @@ impl AppShell {
 
         let tabs = TabBar::new("user-tabs")
             .underline()
+            .bar_border(false)
             .selected_index(self.user.tab.index())
             .children([
                 Tab::new().label(t!("user.tab_playlists").to_string()),

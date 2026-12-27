@@ -111,6 +111,8 @@ pub(crate) struct VirtualSongTable {
     pub current: Option<u64>,
     /// 当前曲目是否处于播放中；暂停只影响指示条不透明度。
     pub playing: bool,
+    /// 是否显示添加日期列。
+    pub show_date: bool,
 }
 
 /// 曲目行组件：封面、歌名、艺人、专辑与时长全部来自预计算的展示数据。
@@ -125,6 +127,7 @@ struct SongRow {
     images: Entity<BoundedImageCache>,
     current: bool,
     playing: bool,
+    show_date: bool,
     on_play: Option<ClickHandler>,
     on_artist: Option<ClickHandler>,
 }
@@ -137,6 +140,7 @@ impl SongRow {
         images: Entity<BoundedImageCache>,
         current: bool,
         playing: bool,
+        show_date: bool,
     ) -> Self {
         Self {
             song_id,
@@ -145,6 +149,7 @@ impl SongRow {
             images,
             current,
             playing,
+            show_date,
             on_play: None,
             on_artist: None,
         }
@@ -176,6 +181,7 @@ impl RenderOnce for SongRow {
             images,
             current,
             playing,
+            show_date,
             on_play,
             on_artist,
         } = self;
@@ -327,17 +333,17 @@ impl RenderOnce for SongRow {
                 ),
         );
         if !small {
-            row = row
-                .child(
-                    div()
-                        .w(px(180.0))
-                        .min_w(px(120.0))
-                        .truncate()
-                        .text_size(m::text_px(10.0))
-                        .text_color(m::muted())
-                        .child(album),
-                )
-                .child(
+            row = row.child(
+                div()
+                    .w(px(180.0))
+                    .min_w(px(120.0))
+                    .truncate()
+                    .text_size(m::text_px(10.0))
+                    .text_color(m::muted())
+                    .child(album),
+            );
+            if show_date {
+                row = row.child(
                     div()
                         .w(px(170.0))
                         .min_w(px(110.0))
@@ -345,6 +351,7 @@ impl RenderOnce for SongRow {
                         .text_color(m::muted())
                         .child("—"),
                 );
+            }
         }
         row = row.child(
             div()
@@ -387,7 +394,7 @@ pub(crate) fn song_virtual_table(
     spec: VirtualSongTable,
 ) -> AnyElement {
     let len = spec.rows.min(spec.limit);
-    let (source, limit, small, id_prefix, play, id, scroll, current, playing) = (
+    let (source, limit, small, id_prefix, play, id, scroll, current, playing, show_date) = (
         spec.source,
         spec.limit,
         spec.small,
@@ -397,6 +404,7 @@ pub(crate) fn song_virtual_table(
         spec.scroll,
         spec.current,
         spec.playing,
+        spec.show_date,
     );
 
     windowed_rows(
@@ -439,7 +447,8 @@ pub(crate) fn song_virtual_table(
                                 })
                             });
                     let is_current = current == Some(song_id);
-                    let mut row = SongRow::new(song_id, view, small, images, is_current, playing)
+                    let mut row =
+                        SongRow::new(song_id, view, small, images, is_current, playing, show_date)
                         .on_play(cx.listener(move |this, _, _, cx| {
                             play(this, song_id, cx);
                             cx.notify();
@@ -740,7 +749,11 @@ fn numbered_song_row(
         .into_any_element()
 }
 
-pub(crate) fn song_head(small: bool, leading_indicator: bool) -> impl IntoElement {
+pub(crate) fn song_head(
+    small: bool,
+    leading_indicator: bool,
+    show_date: bool,
+) -> impl IntoElement {
     let title = t!("table.title").to_string();
     let album = t!("table.album").to_string();
     let date = t!("table.date_added").to_string();
@@ -767,9 +780,10 @@ pub(crate) fn song_head(small: bool, leading_indicator: bool) -> impl IntoElemen
         );
     // 窄窗口隐藏专辑/日期两列，只保留标题与时长（参考稿 650px 断点）。
     if !small {
-        head = head
-            .child(div().w(px(180.0)).min_w(px(120.0)).child(album))
-            .child(div().w(px(170.0)).min_w(px(110.0)).child(date));
+        head = head.child(div().w(px(180.0)).min_w(px(120.0)).child(album));
+        if show_date {
+            head = head.child(div().w(px(170.0)).min_w(px(110.0)).child(date));
+        }
     }
     head.child(
         div()
