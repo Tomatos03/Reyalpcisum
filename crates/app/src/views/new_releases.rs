@@ -350,7 +350,8 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let state = self.new_releases.songs_state.clone();
-        let small = layout.small;
+        let small = layout.compact_song_rows();
+        let style = self.song_list_style();
         let (current, playing) = {
             let player = self.shared.read(cx).player();
             (player.song_id(), player.state().is_playing())
@@ -359,7 +360,7 @@ impl AppShell {
         let tracks = div()
             .v_flex()
             .w_full()
-            .child(numbered_song_head(small))
+            .child(numbered_song_head(style, small))
             .child(numbered_song_table(
                 self,
                 cx,
@@ -369,7 +370,7 @@ impl AppShell {
                     id: "new-releases-songs-virtual",
                     id_prefix: "new-release-song",
                     scroll: self.scroll.new_releases_song_scroll.clone(),
-                    small: layout.compact_song_rows(),
+                    small,
                     rows: self.new_releases.songs.len(),
                     songs: &self.new_releases.songs,
                     show_artist: true,
@@ -393,10 +394,7 @@ impl AppShell {
             "new-releases-songs-retry",
             AppShell::load_new_releases_songs,
             !has_songs,
-            ContentSkeleton::Songs {
-                rows: 8,
-                small: layout.compact_song_rows(),
-            },
+            ContentSkeleton::Songs { rows: 8, small },
             tracks,
         )
     }

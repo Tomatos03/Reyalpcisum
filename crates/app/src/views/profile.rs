@@ -208,6 +208,11 @@ impl AppShell {
             .w(px(150.0))
             .into_any_element();
 
+        let song_list_style = Select::new(&controls.song_list_style_select)
+            .id("settings-song-list-style-select")
+            .w(px(150.0))
+            .into_any_element();
+
         let audio_quality_select = Select::new(&controls.audio_quality_select)
             .id("settings-audio-quality-select")
             .w(px(150.0))
@@ -366,6 +371,12 @@ impl AppShell {
                 &t!("settings.compact_list"),
                 &t!("settings.compact_list.hint"),
                 compact,
+            ),
+            setting_row(
+                cx,
+                &t!("settings.song_list_style"),
+                &t!("settings.song_list_style.hint"),
+                song_list_style,
             ),
             setting_row(
                 cx,

@@ -336,6 +336,8 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let small = layout.small;
+        let list_small = layout.compact_song_rows();
+        let style = self.song_list_style();
         let (current, playing) = {
             let player = self.shared.read(cx).player();
             (player.song_id(), player.state().is_playing())
@@ -469,7 +471,7 @@ impl AppShell {
         let tracks = div()
             .v_flex()
             .w_full()
-            .child(numbered_song_head(small))
+            .child(numbered_song_head(style, list_small))
             .child(numbered_song_table(
                 self,
                 cx,
@@ -479,7 +481,7 @@ impl AppShell {
                     id: "chart-songs-virtual",
                     id_prefix: "chart-track",
                     scroll: self.scroll.chart_song_scroll.clone(),
-                    small: layout.compact_song_rows(),
+                    small: list_small,
                     rows: self.chart_detail.songs.len(),
                     songs: &self.chart_detail.songs,
                     show_artist: true,
@@ -503,7 +505,10 @@ impl AppShell {
             "chart-detail-retry",
             AppShell::load_chart_detail,
             self.chart_detail.songs.is_empty(),
-            ContentSkeleton::Songs { rows: 6, small },
+            ContentSkeleton::Songs {
+                rows: 6,
+                small: list_small,
+            },
             tracks,
         );
 

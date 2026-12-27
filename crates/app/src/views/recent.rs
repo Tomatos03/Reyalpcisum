@@ -47,6 +47,8 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let small = layout.small;
+        let list_small = layout.compact_song_rows();
+        let style = self.song_list_style();
         let (current, playing) = {
             let player = self.shared.read(cx).player();
             (player.song_id(), player.state().is_playing())
@@ -81,7 +83,7 @@ impl AppShell {
         let content = div()
             .v_flex()
             .w_full()
-            .child(song_head(small, true, false))
+            .child(song_head(style, list_small, false))
             .child(song_virtual_table(
                 self,
                 cx,
@@ -90,7 +92,7 @@ impl AppShell {
                 VirtualSongTable {
                     id: "recent-songs-virtual",
                     id_prefix: "recent",
-                    small: layout.compact_song_rows(),
+                    small: list_small,
                     source: SongListSource::Library,
                     limit: self.library.visible,
                     play: AppShell::play_library_song,
@@ -126,7 +128,10 @@ impl AppShell {
                 "recent-retry",
                 AppShell::load_library,
                 self.library.songs.is_empty(),
-                ContentSkeleton::Songs { rows: 5, small },
+                ContentSkeleton::Songs {
+                    rows: 5,
+                    small: list_small,
+                },
                 content,
             )
         } else {

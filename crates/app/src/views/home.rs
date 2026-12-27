@@ -34,6 +34,7 @@ use reyalpcisum_core::service::music::ServiceError;
 use reyalpcisum_core::service::profile::CachedSession;
 
 use crate::component::*;
+use crate::settings_store::SongListStyle;
 
 /// 三块内容共用的状态渲染：骨架 / 失败重试 / 空 / 正常内容。
 fn home_section_content(
@@ -378,71 +379,120 @@ impl AppShell {
         let recent_columns = layout.cover_grid(m::PAGE_MAX_WIDTH).columns;
         // 首页固定展示两行，按当前列数截取，避免第二行出现空缺。
         let recent_display = (recent_columns * 2).min(self.home.recent.len());
-        let recent_rows = recent_display.div_ceil(recent_columns);
-        let recent_row_height = px(64.0 + 14.0);
-        let recent_scroll = self.scroll.home_recent_scroll.clone();
+        let style = self.song_list_style();
+        let list_small = layout.compact_song_rows();
         let (current_song_id, playing) = {
             let player = self.shared.read(cx).player();
             (player.song_id(), player.state().is_playing())
         };
-        let recent_grid = virtual_rows(
-            cx,
-            &self.smooth_scroll,
-            VirtualListSpec {
-                id: "home-recent-grid",
-                scroll: recent_scroll,
-                row_height: recent_row_height,
-                columns: recent_columns,
-                rows: recent_rows,
-                height: virtual_grid_height(window, recent_rows, recent_row_height),
-            },
-            move |this, visible_range: Range<usize>, window, cx| {
-                let images = &this.images;
-                let rows = &this.song_row_cache;
-                this.home.recent[..recent_display]
-                    .chunks(recent_columns)
-                    .enumerate()
-                    .filter(|(index, _)| visible_range.contains(index))
-                    .map(|(_, chunk)| {
-                        // 磁贴本身是 flex_1：行保持满宽，最后一行不足列数时
-                        // 也由现有卡片均分剩余空间，不再居中或留下右侧空白。
-                        h_flex()
-                            .w_full()
-                            .gap(px(m::GRID_GAP))
-                            .children(chunk.iter().map(|song| {
-                                recent_song_tile(
-                                    cx,
-                                    window,
-                                    images,
-                                    rows,
-                                    song,
-                                    current_song_id,
-                                    playing,
-                                )
-                            }))
-                            .into_any_element()
-                    })
-                    .collect()
-            },
-        );
-        let recent_content = home_section_content(
-            cx,
-            &self.home.recent_state,
-            &t!("common.loading_recent"),
-            ContentEmpty {
-                glyph: "♪",
-                title: &t!("home.no_recent"),
-                detail: &t!("home.no_recent_hint"),
-                action: None,
-            },
-            "home-recent-retry",
-            recent_rows == 0,
-            ContentSkeleton::Songs {
-                rows: 3,
-                small: false,
-            },
-            recent_grid,
-        );
+        let recent_content = match style {
+            SongListStyle::Cover => {
+                let recent_rows = recent_display.div_ceil(recent_columns);
+                let recent_row_height = px(64.0 + 14.0);
+                let recent_scroll = self.scroll.home_recent_scroll.clone();
+                let recent_grid = virtual_rows(
+                    cx,
+                    &self.smooth_scroll,
+                    VirtualListSpec {
+                        id: "home-recent-grid",
+                        scroll: recent_scroll,
+                        row_height: recent_row_height,
+                        columns: recent_columns,
+                        rows: recent_rows,
+                        height: virtual_grid_height(window, recent_rows, recent_row_height),
+                    },
+                    move |this, visible_range: Range<usize>, window, cx| {
+                        let images = &this.images;
+                        let rows = &this.song_row_cache;
+                        this.home.recent[..recent_display]
+                            .chunks(recent_columns)
+                            .enumerate()
+                            .filter(|(index, _)| visible_range.contains(index))
+                            .map(|(_, chunk)| {
+                                // 磁贴本身是 flex_1：行保持满宽，最后一行不足列数时
+                                // 也由现有卡片均分剩余空间，不再居中或留下右侧空白。
+                                h_flex()
+                                    .w_full()
+                                    .gap(px(m::GRID_GAP))
+                                    .children(chunk.iter().map(|song| {
+                                        recent_song_tile(
+                                            cx,
+                                            window,
+                                            images,
+                                            rows,
+                                            song,
+                                            current_song_id,
+                                            playing,
+                                        )
+                                    }))
+                                    .into_any_element()
+                            })
+                            .collect()
+                    },
+                );
+                home_section_content(
+                    cx,
+                    &self.home.recent_state,
+                    &t!("common.loading_recent"),
+                    ContentEmpty {
+                        glyph: "♪",
+                        title: &t!("home.no_recent"),
+                        detail: &t!("home.no_recent_hint"),
+                        action: None,
+                    },
+                    "home-recent-retry",
+                    recent_rows == 0,
+                    ContentSkeleton::Songs {
+                        rows: 3,
+                        small: false,
+                    },
+                    recent_grid,
+                )
+            }
+            SongListStyle::Index => {
+                let recent_table = div()
+                    .v_flex()
+                    .w_full()
+                    .child(numbered_song_head(style, list_small))
+                    .child(numbered_song_table(
+                        self,
+                        cx,
+                        &self.smooth_scroll,
+                        window,
+                        NumberedSongTable {
+                            id: "home-recent-songs-virtual",
+                            id_prefix: "home-recent",
+                            scroll: self.scroll.home_recent_scroll.clone(),
+                            small: list_small,
+                            rows: recent_display,
+                            songs: &self.home.recent[..recent_display],
+                            show_artist: true,
+                            play: AppShell::play_home_recent_song,
+                            current: current_song_id,
+                            playing,
+                        },
+                    ))
+                    .into_any_element();
+                home_section_content(
+                    cx,
+                    &self.home.recent_state,
+                    &t!("common.loading_recent"),
+                    ContentEmpty {
+                        glyph: "♪",
+                        title: &t!("home.no_recent"),
+                        detail: &t!("home.no_recent_hint"),
+                        action: None,
+                    },
+                    "home-recent-retry",
+                    recent_display == 0,
+                    ContentSkeleton::Songs {
+                        rows: 5,
+                        small: list_small,
+                    },
+                    recent_table,
+                )
+            }
+        };
 
         let album_grid_metrics = layout.album_grid(m::PAGE_MAX_WIDTH);
         let natural_album_columns = album_grid_metrics.columns;

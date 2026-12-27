@@ -118,6 +118,18 @@ settings.compact_list:
 settings.compact_list.hint:
   en: Show more tracks in the song list.
   zh-CN: 在歌曲列表中显示更多曲目。
+settings.song_list_style:
+  en: Song list layout
+  zh-CN: 歌曲列表模式
+settings.song_list_style.hint:
+  en: Choose covers or track numbers for every song list, including the play queue.
+  zh-CN: 选择所有歌曲列表（含播放队列）显示封面还是序号。
+settings.song_list_style.cover:
+  en: Cover
+  zh-CN: 封面
+settings.song_list_style.index:
+  en: Numbered
+  zh-CN: 序号
 settings.compact_sidebar:
   en: Compact sidebar
   zh-CN: 紧凑侧栏

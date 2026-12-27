@@ -6,15 +6,12 @@ use std::rc::Rc;
 use rust_i18n::t;
 
 use gpui::base::{h_flex, StyledExt as _, VirtualListScrollHandle};
-use gpui::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
-use gpui::component::ActiveTheme;
 use gpui::prelude::FluentBuilder as _;
 use gpui::rgb;
 
 use gpui::{
-    div, img, AnyElement, Context, ElementId, Entity, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement, MouseButton, ObjectFit, ParentElement as _, Pixels, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
+    div, AnyElement, Context, Entity, FontWeight, Hsla, IntoElement, ParentElement as _, Pixels,
+    SharedString, Styled as _, Window,
 };
 
 use std::time::{Duration, Instant};
@@ -28,9 +25,10 @@ use reyalpcisum_core::service::dto::{
 use reyalpcisum_core::service::dto::{SearchRequest, SearchType};
 use reyalpcisum_core::service::music::ServiceError;
 
+use super::super::settings_store::SongListStyle;
 use crate::image_cache::BoundedImageCache;
 use crate::load::{end_notice_for_result, should_auto_load, LOAD_MORE_THROTTLE};
-use crate::presentation::shared_text;
+use crate::presentation::{shared_text, SongRowView};
 use crate::runtime;
 
 // 尺寸使用固定逻辑像素 token；响应式布局按断点和可用宽度调整。
@@ -58,6 +56,12 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let small = layout.small;
+        let list_small = layout.compact_song_rows();
+        let style = self.song_list_style();
+        let (current, playing) = {
+            let player = self.shared.read(cx).player();
+            (player.song_id(), player.state().is_playing())
+        };
         let cover_grid = layout.cover_grid(m::PAGE_MAX_WIDTH);
         // 歌手/用户资料卡共用同一套几何，行高必须与组件实际高度一致。
         let profile_content_width = layout.content_width_capped(m::PAGE_MAX_WIDTH);
@@ -223,7 +227,10 @@ impl AppShell {
         if matches!(self.search.status, SearchStatus::Loading) {
             return body.child(content_skeleton(
                 cx,
-                ContentSkeleton::Songs { rows: 5, small },
+                ContentSkeleton::Songs {
+                    rows: 5,
+                    small: list_small,
+                },
                 &t!("search.searching"),
             ));
         }
@@ -258,14 +265,17 @@ impl AppShell {
                 songs.clone(),
                 limit,
                 self.scroll.search_song_scroll.clone(),
-                layout.compact_song_rows(),
+                list_small,
+                style,
+                current,
+                playing,
             );
             let show_song_end = self.search.song_end_notice && !songs.is_empty();
             let song_section = div()
                 .mb(px(28.0))
                 .v_flex()
                 .child(search_result_heading(cx, &t!("nav.songs"), song_total))
-                .child(song_head(small, false, true))
+                .child(song_head(style, list_small, true))
                 .child(rows)
                 .when(show_song_end, |el| {
                     el.child(load_more_end_row(&t!("load_more.end")))
@@ -701,180 +711,87 @@ fn search_result_heading(
         .child(note_text(cx, &count.to_string()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn search_song_row(
     cx: &mut Context<AppShell>,
-    window: &mut Window,
     images: &Entity<BoundedImageCache>,
     song: &SearchSong,
     small: bool,
-) -> Button {
+    style: SongListStyle,
+    index: usize,
+    current: Option<u64>,
+    playing: bool,
+) -> AnyElement {
     let key: SharedString = format!("search-result-song-{}", song.id).into();
-    let t = page_hover_t(key.clone(), window, cx, 260);
-    let _view = cx.entity();
-    let bg = m::mix(cx.theme().transparent, m::hover_black(), t);
-    let variant = ButtonCustomVariant::new(cx)
-        .color(bg)
-        .foreground(m::button_neutral_foreground_hover())
-        .hover(bg)
-        .active(m::active_black())
-        .shadow(false);
-    let label = t!("common.play_title", title = song.title.as_ref()).to_string();
-    let cover_color = song.color;
-    let cover_mark = song.mark.clone();
-    let artist_element: AnyElement = match song.artist_id.filter(|_| !song.artist.is_empty()) {
-        Some(artist_id) => {
-            let click_name = song.artist.to_string();
-            div()
-                .id(ElementId::Name(
-                    format!("search-song-artist-{}", song.id).into(),
-                ))
-                .mt(px(4.0))
-                .max_w_full()
-                .truncate()
-                .text_size(m::text_px(10.0))
-                .text_color(m::muted())
-                .cursor_pointer()
-                .hover(|style| style.text_color(m::blue()))
-                .active(|style| style.opacity(0.7))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.go_to_artist(
-                        ArtistRef {
-                            id: artist_id,
-                            name: click_name.clone(),
-                            avatar_url: String::new(),
-                        },
-                        cx,
-                    );
-                }))
-                .child(song.artist.clone())
-                .into_any_element()
-        }
-        None => div()
-            .mt(px(4.0))
-            .w_full()
-            .truncate()
-            .text_size(m::text_px(10.0))
-            .text_color(m::muted())
-            .child(song.artist.clone())
-            .into_any_element(),
-    };
-
-    let mut row = h_flex().w_full().items_center().gap(px(15.0)).child(
-        h_flex()
-            .min_w(px(if small { 0.0 } else { 190.0 }))
-            .flex_1()
-            .items_center()
-            .gap(px(11.0))
-            .child(match song.thumbnail_url.clone() {
-                Some(url) => img(url)
-                    .image_cache(images)
-                    .id(("search-song-cover", song.id))
-                    .w(px(song_cover_size(small)))
-                    .h(px(song_cover_size(small)))
-                    .rounded(m::radius_sm())
-                    .object_fit(ObjectFit::Cover)
-                    .with_fallback({
-                        let mark = cover_mark;
-                        move || {
-                            div()
-                                .w(px(song_cover_size(small)))
-                                .h(px(song_cover_size(small)))
-                                .rounded(m::radius_sm())
-                                .bg(cover_color)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(m::text_px(11.0))
-                                .font_weight(FontWeight(700.0))
-                                .text_color(m::cover_white())
-                                .child(mark.clone())
-                                .into_any_element()
-                        }
-                    })
-                    .into_any_element(),
-                None => div()
-                    .w(px(song_cover_size(small)))
-                    .h(px(song_cover_size(small)))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(m::radius_sm())
-                    .bg(song.color)
-                    .text_size(m::text_px(11.0))
-                    .font_weight(FontWeight(700.0))
-                    .text_color(m::cover_white())
-                    .child(song.mark.clone())
-                    .into_any_element(),
-            })
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .v_flex()
-                    .items_start()
-                    .child(
-                        div()
-                            .w_full()
-                            .truncate()
-                            .text_size(m::text_px(11.0))
-                            .font_weight(FontWeight(650.0))
-                            .child(song.title.clone()),
-                    )
-                    .child(artist_element),
-            ),
-    );
-    if !small {
-        row = row
-            .child(
-                div()
-                    .w(px(180.0))
-                    .min_w(px(120.0))
-                    .truncate()
-                    .text_size(m::text_px(10.0))
-                    .text_color(m::muted())
-                    .child(song.album.clone()),
-            )
-            .child(
-                div()
-                    .w(px(170.0))
-                    .min_w(px(110.0))
-                    .truncate()
-                    .text_size(m::text_px(10.0))
-                    .text_color(m::muted())
-                    .child(song.published.clone()),
-            );
-    }
-    row = row.child(
-        div()
-            .w(px(if small { 50.0 } else { 54.0 }))
-            .flex_shrink_0()
-            .text_right()
-            .text_size(m::text_px(10.0))
-            .text_color(m::muted())
-            .child(song.duration.clone()),
-    );
-
     let song_id = song.id;
-    Button::new(key.clone())
-        .custom(variant)
-        .accessibility_label(label)
-        .w_full()
-        .h(px(song_row_height(small)))
-        .px(px(12.0))
-        .py(px(if small { 3.0 } else { 5.0 }))
-        .rounded(m::radius_md())
-        .on_hover(page_hover(key, window))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.play_search_song(song_id, cx);
-            cx.notify();
-        }))
-        .child(row)
+    let is_current = current == Some(song_id);
+    let play_listener = cx.listener(move |this, _, _, cx| {
+        this.play_search_song(song_id, cx);
+        cx.notify();
+    });
+    match style {
+        SongListStyle::Cover => {
+            let view = SongRowView {
+                key,
+                title: song.title.clone(),
+                artist: song.artist.clone(),
+                artist_id: song.artist_id,
+                album: song.album.clone(),
+                duration: song.duration.clone(),
+                thumbnail_url: song.thumbnail_url.clone(),
+                mark: song.mark.clone(),
+                color: song.color,
+            };
+            let artist_click =
+                view.artist_id
+                    .filter(|_| !view.artist.is_empty())
+                    .map(|artist_id| {
+                        let artist_name = song.artist.to_string();
+                        cx.listener(move |this, _, _, cx| {
+                            this.go_to_artist(
+                                ArtistRef {
+                                    id: artist_id,
+                                    name: artist_name.clone(),
+                                    avatar_url: String::new(),
+                                },
+                                cx,
+                            );
+                        })
+                    });
+            let mut row = CoverSongRow::new(
+                view,
+                song_id,
+                "search-result-song",
+                images.clone(),
+                small,
+                is_current,
+                playing,
+            )
+            .date(Some(song.published.clone()))
+            .on_play(play_listener);
+            if let Some(artist_click) = artist_click {
+                row = row.on_artist(artist_click);
+            }
+            row.into_any_element()
+        }
+        SongListStyle::Index => IndexSongRow::new(
+            key,
+            "search-result-song",
+            song_id,
+            small,
+            index,
+            song.title.clone(),
+            song.duration.clone(),
+            is_current,
+            playing,
+        )
+        .on_play(play_listener)
+        .into_any_element(),
+    }
 }
 
 /// 单曲结果使用页面滚动窗口化；列表本身不创建内层滚动条。
+#[allow(clippy::too_many_arguments)]
 fn windowed_search_song_list(
     view: &AppShell,
     cx: &mut Context<AppShell>,
@@ -884,6 +801,9 @@ fn windowed_search_song_list(
     visible: usize,
     scroll: VirtualListScrollHandle,
     small: bool,
+    style: SongListStyle,
+    current: Option<u64>,
+    playing: bool,
 ) -> AnyElement {
     let row_height = px(song_row_height(small));
     windowed_rows(
@@ -897,15 +817,24 @@ fn windowed_search_song_list(
             geometry: RowGeometry::uniform(row_height, visible),
             columns: 1,
         },
-        move |this, visible_range: Range<usize>, window, cx| {
+        move |this, visible_range: Range<usize>, _window, cx| {
             let visible = visible.min(songs.len());
             songs
                 .iter()
                 .take(visible)
                 .enumerate()
                 .filter(|(index, _)| visible_range.contains(index))
-                .map(|(_, song)| {
-                    search_song_row(cx, window, &this.images, song, small).into_any_element()
+                .map(|(index, song)| {
+                    search_song_row(
+                        cx,
+                        &this.images,
+                        song,
+                        small,
+                        style,
+                        index + 1,
+                        current,
+                        playing,
+                    )
                 })
                 .collect()
         },

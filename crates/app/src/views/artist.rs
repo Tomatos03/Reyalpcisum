@@ -139,7 +139,7 @@ impl AppShell {
                 false,
                 ContentSkeleton::Songs {
                     rows: 4,
-                    small: layout.small,
+                    small: layout.compact_song_rows(),
                 },
                 div().into_any_element(),
             ),
@@ -542,7 +542,8 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let small = layout.small;
+        let small = layout.compact_song_rows();
+        let style = self.song_list_style();
         let loaded = self.artist.songs.len();
         if loaded == 0 {
             return content_list_state(
@@ -612,7 +613,7 @@ impl AppShell {
         let tracks = div()
             .v_flex()
             .w_full()
-            .child(numbered_song_head(small))
+            .child(numbered_song_head(style, small))
             .child(numbered_song_table(
                 self,
                 cx,
@@ -622,7 +623,7 @@ impl AppShell {
                     id: "artist-songs-virtual",
                     id_prefix: "artist-song",
                     scroll: self.scroll.artist_song_scroll.clone(),
-                    small: layout.compact_song_rows(),
+                    small,
                     rows: matched,
                     songs,
                     show_artist: false,

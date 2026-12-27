@@ -156,6 +156,8 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let small = layout.small;
+        let list_small = layout.compact_song_rows();
+        let style = self.song_list_style();
         let (current, playing) = {
             let player = self.shared.read(cx).player();
             (player.song_id(), player.state().is_playing())
@@ -568,7 +570,7 @@ impl AppShell {
         let tracks = div()
             .v_flex()
             .w_full()
-            .child(numbered_song_head(small))
+            .child(numbered_song_head(style, list_small))
             .child(numbered_song_table(
                 self,
                 cx,
@@ -578,7 +580,7 @@ impl AppShell {
                     id: "playlist-songs-virtual",
                     id_prefix: "playlist-track",
                     scroll: self.scroll.playlist_song_scroll.clone(),
-                    small: layout.compact_song_rows(),
+                    small: list_small,
                     rows: self
                         .playlist_detail
                         .songs
@@ -633,7 +635,10 @@ impl AppShell {
                 "playlist-retry",
                 retry_playlist,
                 self.playlist_detail.songs.is_empty(),
-                ContentSkeleton::Songs { rows: 6, small },
+                ContentSkeleton::Songs {
+                    rows: 6,
+                    small: list_small,
+                },
                 tracks,
             )
         };

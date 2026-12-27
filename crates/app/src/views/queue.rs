@@ -11,7 +11,6 @@ use gpui::assets::IconName;
 use gpui::base::{h_flex, transition, Disableable as _, StyledExt as _};
 use gpui::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui::component::{ActiveTheme, Icon};
-use gpui::prelude::FluentBuilder as _;
 use gpui::{
     div, img, AnyElement, Context, ElementId, Entity, FontWeight, Hsla, InteractiveElement as _,
     IntoElement, MouseButton, ObjectFit, ParentElement as _, SharedString,
@@ -25,8 +24,9 @@ use reyalpcisum_core::service::dto::ResolvedSongUrl;
 use super::super::format::format_count;
 use super::super::image_cache::BoundedImageCache;
 use super::super::metrics as m;
-use super::super::motion::motion;
+use super::super::motion::{hovered_page, motion};
 use super::super::presentation::{cover_color, cover_mark, SongRowCache};
+use super::super::settings_store::SongListStyle;
 use super::super::state::{ArtistRef, NavPage, View};
 use super::super::AppShell;
 use crate::app_shell::RESIZE_EDGE;
@@ -233,7 +233,7 @@ impl AppShell {
         page_layout: &m::Layout,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let small = page_layout.small;
+        let small = page_layout.compact_song_rows();
         let enabled = {
             let shared = self.shared.read(cx);
             let player = shared.player();
@@ -361,7 +361,8 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let small = layout.small;
+        let small = layout.compact_song_rows();
+        let style = self.song_list_style();
         let (current_id, playing, queue_ids) = {
             let player = self.shared.read(cx).player();
             (
@@ -399,7 +400,7 @@ impl AppShell {
         } else {
             div()
                 .w_full()
-                .child(queue_head(small))
+                .child(queue_head(style, small))
                 .child(windowed_rows(
                     self,
                     cx,
@@ -428,6 +429,7 @@ impl AppShell {
                                     playing,
                                     reorder,
                                     small,
+                                    style,
                                 ))
                             })
                             .collect()
@@ -452,7 +454,11 @@ impl AppShell {
     }
 }
 
-fn queue_head(small: bool) -> impl IntoElement {
+fn queue_head(style: SongListStyle, small: bool) -> impl IntoElement {
+    let title_label = match style {
+        SongListStyle::Cover => t!("table.track").to_string(),
+        SongListStyle::Index => t!("table.title").to_string(),
+    };
     let mut head = h_flex()
         .w_full()
         .items_center()
@@ -462,8 +468,8 @@ fn queue_head(small: bool) -> impl IntoElement {
         .text_size(m::text_px(10.0))
         .text_color(m::muted())
         .child(div().w(px(if small { 22.0 } else { 30.0 })).child("#"))
-        .child(div().min_w_0().flex_1().child(t!("table.track")));
-    if !small {
+        .child(div().min_w_0().flex_1().child(title_label));
+    if style == SongListStyle::Cover && !small {
         head = head.child(div().w(px(140.0)).min_w(px(115.0)).child(t!("table.album")));
     }
     head.child(
@@ -495,6 +501,7 @@ fn queue_row(
     playing: bool,
     reorder: Option<ReorderSlot>,
     small: bool,
+    style: SongListStyle,
 ) -> AnyElement {
     let key: SharedString = format!("queue-track-{song_id}").into();
     let hover_t = page_hover_t(key.clone(), window, cx, 240);
@@ -529,168 +536,190 @@ fn queue_row(
         Some(v) => v.artist.clone(),
         None => "—".into(),
     };
-    let album: SharedString = row
-        .as_ref()
-        .filter(|v| !v.album.is_empty())
-        .map(|v| v.album.clone())
-        .unwrap_or_else(|| "—".into());
     let duration: SharedString = row
         .as_ref()
         .map(|v| v.duration.clone())
         .unwrap_or_else(|| "--:--".into());
-    let artist_element: AnyElement = match song
-        .and_then(|song| song.artist_id())
-        .filter(|_| song.map(|song| !song.artist().is_empty()).unwrap_or(false))
-    {
-        Some(artist_id) => {
-            let click_name = artist.to_string();
-            div()
-                .id(ElementId::Name(format!("queue-artist-{song_id}").into()))
-                .mt(px(4.0))
-                .max_w_full()
-                .truncate()
-                .text_size(m::text_px(10.0))
-                .text_color(cx.theme().muted_foreground)
-                .cursor_pointer()
-                .hover(|style| style.text_color(m::blue()))
-                .active(|style| style.opacity(0.7))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.go_to_artist(
-                        ArtistRef {
-                            id: artist_id,
-                            name: click_name.clone(),
-                            avatar_url: String::new(),
-                        },
-                        cx,
-                    );
-                }))
-                .child(artist.clone())
-                .into_any_element()
-        }
-        None => div()
-            .mt(px(4.0))
-            .max_w_full()
-            .truncate()
-            .text_size(m::text_px(10.0))
-            .text_color(cx.theme().muted_foreground)
-            .child(artist.clone())
-            .into_any_element(),
-    };
-    let accessible_label = if is_current {
-        t!("common.now_playing_title", title = title.as_ref()).to_string()
-    } else {
-        t!(
-            "common.play_artist_title",
-            artist = artist.as_ref(),
-            title = title.as_ref()
-        )
-        .to_string()
-    };
-    let cover = match row.as_ref() {
-        Some(v) => cover_thumb(
-            images,
-            song_id,
-            v.color,
-            v.mark.clone(),
-            v.thumbnail_url.clone(),
-            COVER_SIZE,
-        ),
-        None => cover_thumb(
-            images,
-            song_id,
-            cover_color(song_id),
-            cover_mark(title.as_ref(), '♪'),
-            None,
-            COVER_SIZE,
-        ),
-    };
-
-    let mut content = h_flex()
-        .w_full()
-        .items_center()
-        .gap(px(13.0))
-        .child(
-            div()
-                .relative()
-                .w(px(if small { 22.0 } else { 30.0 }))
-                .h(px(NOW_PLAYING_BARS_HEIGHT))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .opacity(1.0 - active_t)
-                        .text_size(m::text_px(10.0))
-                        .text_color(m::muted())
-                        .child(two_digit_label(index)),
+    let index_width = if small { 22.0 } else { 30.0 };
+    let accessible_label = match style {
+        SongListStyle::Cover => {
+            if is_current {
+                t!("common.now_playing_title", title = title.as_ref()).to_string()
+            } else {
+                t!(
+                    "common.play_artist_title",
+                    artist = artist.as_ref(),
+                    title = title.as_ref()
                 )
-                .when(active_t > NOW_PLAYING_EPSILON, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .opacity(active_t)
-                            .child(now_playing_bars(playing, 1.0)),
-                    )
-                }),
-        )
-        .child(
-            h_flex()
-                .min_w(px(if small { 0.0 } else { 220.0 }))
-                .flex_1()
-                .min_w_0()
-                .items_center()
-                .gap(px(11.0))
-                .child(cover)
-                .child(
+                .to_string()
+            }
+        }
+        SongListStyle::Index => {
+            if is_current {
+                t!("common.now_playing_title", title = title.as_ref()).to_string()
+            } else {
+                t!("common.play_title", title = title.as_ref()).to_string()
+            }
+        }
+    };
+    let content = match style {
+        SongListStyle::Cover => {
+            let album: SharedString = row
+                .as_ref()
+                .filter(|v| !v.album.is_empty())
+                .map(|v| v.album.clone())
+                .unwrap_or_else(|| "—".into());
+            let artist_element: AnyElement = match song
+                .and_then(|song| song.artist_id())
+                .filter(|_| song.map(|song| !song.artist().is_empty()).unwrap_or(false))
+            {
+                Some(artist_id) => {
+                    let click_name = artist.to_string();
                     div()
-                        .min_w_0()
+                        .id(ElementId::Name(format!("queue-artist-{song_id}").into()))
+                        .mt(px(4.0))
+                        .max_w_full()
+                        .truncate()
+                        .text_size(m::text_px(10.0))
+                        .text_color(cx.theme().muted_foreground)
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(m::blue()))
+                        .active(|style| style.opacity(0.7))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.go_to_artist(
+                                ArtistRef {
+                                    id: artist_id,
+                                    name: click_name.clone(),
+                                    avatar_url: String::new(),
+                                },
+                                cx,
+                            );
+                        }))
+                        .child(artist.clone())
+                        .into_any_element()
+                }
+                None => div()
+                    .mt(px(4.0))
+                    .max_w_full()
+                    .truncate()
+                    .text_size(m::text_px(10.0))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(artist.clone())
+                    .into_any_element(),
+            };
+            let cover = match row.as_ref() {
+                Some(v) => cover_thumb(
+                    images,
+                    song_id,
+                    v.color,
+                    v.mark.clone(),
+                    v.thumbnail_url.clone(),
+                    COVER_SIZE,
+                ),
+                None => cover_thumb(
+                    images,
+                    song_id,
+                    cover_color(song_id),
+                    cover_mark(title.as_ref(), '♪'),
+                    None,
+                    COVER_SIZE,
+                ),
+            };
+            let mut content = h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(13.0))
+                .child(song_index_slot(
+                    index_width,
+                    index,
+                    false,
+                    active_t,
+                    playing,
+                ))
+                .child(
+                    h_flex()
+                        .min_w(px(if small { 0.0 } else { 220.0 }))
                         .flex_1()
-                        .v_flex()
-                        .items_start()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(11.0))
+                        .child(cover)
                         .child(
                             div()
-                                .w_full()
-                                .truncate()
-                                .text_size(m::text_px(11.0))
-                                .font_weight(FontWeight(650.0))
-                                .text_color(title_color)
-                                .child(title),
-                        )
-                        .child(artist_element),
-                ),
-        );
-    if !small {
-        content = content.child(
-            div()
-                .w(px(140.0))
-                .min_w(px(115.0))
-                .truncate()
-                .text_size(m::text_px(10.0))
-                .text_color(cx.theme().muted_foreground)
-                .child(album),
-        );
-    }
-    content = content.child(
-        div()
-            .w(px(if small { 45.0 } else { 54.0 }))
-            .flex_shrink_0()
-            .text_right()
-            .text_size(m::text_px(10.0))
-            .text_color(cx.theme().muted_foreground)
-            .child(duration),
-    );
+                                .min_w_0()
+                                .flex_1()
+                                .v_flex()
+                                .items_start()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_size(m::text_px(11.0))
+                                        .font_weight(FontWeight(650.0))
+                                        .text_color(title_color)
+                                        .child(title),
+                                )
+                                .child(artist_element),
+                        ),
+                );
+            if !small {
+                content = content.child(
+                    div()
+                        .w(px(140.0))
+                        .min_w(px(115.0))
+                        .truncate()
+                        .text_size(m::text_px(10.0))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(album),
+                );
+            }
+            content.child(
+                div()
+                    .w(px(if small { 45.0 } else { 54.0 }))
+                    .flex_shrink_0()
+                    .text_right()
+                    .text_size(m::text_px(10.0))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(duration),
+            )
+        }
+        SongListStyle::Index => {
+            let hovered = hovered_page(key.as_ref());
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(13.0))
+                .child(song_index_slot(
+                    index_width,
+                    index,
+                    hovered,
+                    active_t,
+                    playing,
+                ))
+                .child(
+                    div().min_w_0().flex_1().child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_size(m::text_px(11.0))
+                            .font_weight(FontWeight(650.0))
+                            .text_color(title_color)
+                            .child(title),
+                    ),
+                )
+                .child(
+                    div()
+                        .w(px(if small { 45.0 } else { 54.0 }))
+                        .flex_shrink_0()
+                        .text_right()
+                        .text_size(m::text_px(10.0))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(duration),
+                )
+        }
+    };
 
     let select = Button::new(ElementId::NamedInteger("queue-track".into(), song_id))
         .custom(variant)
