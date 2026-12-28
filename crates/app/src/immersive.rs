@@ -32,6 +32,7 @@ use reyalpcisum_core::player::model::LyricState;
 use crate::playback::PlaybackCommand;
 use tokio::sync::mpsc::UnboundedSender;
 
+use super::component::text::measure_text_width;
 use super::host::ActiveView;
 use super::metrics as m;
 use super::motion::{motion, set_hovered_and_notify};
@@ -505,6 +506,8 @@ const IMMERSIVE_COMPACT_DETAILS_WIDTH: f32 = 430.0;
 const IMMERSIVE_COMPACT_DETAILS_ART: f32 = 400.0;
 const IMMERSIVE_COMPACT_DETAILS_HEIGHT: f32 =
     IMMERSIVE_COMPACT_DETAILS_ART + IMMERSIVE_LEFT_CHROME_HEIGHT;
+/// 信息行文字区右侧的按钮区宽度：4 个 36px 按钮、按钮间 3 个 3px 间距及 16px 文字区间距。
+const IMMERSIVE_INFO_ACTIONS_WIDTH: f32 = 4.0 * 36.0 + 3.0 * 3.0 + 16.0;
 /// 右栏内部左侧留白（与 `.pl(px(10.0))` 一致）。
 const IMMERSIVE_RIGHT_PAD_LEFT: f32 = 10.0;
 
@@ -2819,7 +2822,11 @@ impl super::AppShell {
             })
             .child(immersive_icon_button(
                 "immersive-expand",
-                Icon::new(IconName::Fullscreen),
+                Icon::new(if window.is_fullscreen() {
+                    IconName::Minimize2
+                } else {
+                    IconName::Maximize2
+                }),
                 19.0,
                 38.0,
                 m::alpha(0xFFFFFFB8),
@@ -2868,6 +2875,16 @@ impl super::AppShell {
         let progress_gap = immersive_section_gap(29.0, viewport_width, viewport_height);
         let transport_gap = immersive_section_gap(22.0, viewport_width, viewport_height);
         let mut left: Option<AnyElement> = if need_left {
+            // 文字区宽度 = 信息块宽度扣除按钮区；仅在实测文字超出时挂 tooltip。
+            let info_text_width =
+                px((IMMERSIVE_COMPACT_DETAILS_WIDTH - IMMERSIVE_INFO_ACTIONS_WIDTH) * left_scale)
+                    .max(px(0.0));
+            let title_truncated = !title.is_empty()
+                && measure_text_width(&title, scaled_text(23.0), FontWeight(650.0), window)
+                    > info_text_width;
+            let artist_truncated = !artist.is_empty()
+                && measure_text_width(&artist, scaled_text(13.0), FontWeight::NORMAL, window)
+                    > info_text_width;
             Some(
                 div()
                     // 歌曲信息块始终按同一基准比例缩放，宽度由 details_scale 决定。
@@ -2897,11 +2914,18 @@ impl super::AppShell {
                                     .items_start()
                                     .child(
                                         div()
+                                            .id("immersive-title")
                                             .w_full()
                                             .truncate()
                                             .text_size(scaled_text(23.0))
                                             .font_weight(FontWeight(650.0))
                                             .text_color(m::immersive_text())
+                                            .when(title_truncated, |el| {
+                                                let full = title.clone();
+                                                el.tooltip(move |window, cx| {
+                                                    Tooltip::new(full.clone()).build(window, cx)
+                                                })
+                                            })
                                             .child(title),
                                     )
                                     .child(match artist_id {
@@ -2938,15 +2962,28 @@ impl super::AppShell {
                                                         cx,
                                                     );
                                                 }))
+                                                .when(artist_truncated, |el| {
+                                                    let full = artist.clone();
+                                                    el.tooltip(move |window, cx| {
+                                                        Tooltip::new(full.clone()).build(window, cx)
+                                                    })
+                                                })
                                                 .child(artist.clone())
                                                 .into_any_element()
                                         }
                                         _ => div()
+                                            .id("immersive-artist")
                                             .mt(scaled_px(6.0))
                                             .max_w_full()
                                             .truncate()
                                             .text_size(scaled_text(13.0))
                                             .text_color(m::alpha(0xFFFFFF9E))
+                                            .when(artist_truncated, |el| {
+                                                let full = artist.clone();
+                                                el.tooltip(move |window, cx| {
+                                                    Tooltip::new(full.clone()).build(window, cx)
+                                                })
+                                            })
                                             .child(artist)
                                             .into_any_element(),
                                     }),

@@ -1761,9 +1761,6 @@ artist.albums_label:
 artist.mvs_label:
   en: MVs
   zh-CN: MV
-artist.details:
-  en: View details
-  zh-CN: 查看详情
 artist.detail_title:
   en: Artist details
   zh-CN: 艺人详细资料

@@ -275,7 +275,7 @@ impl AppShell {
                 .mb(px(28.0))
                 .v_flex()
                 .child(search_result_heading(cx, &t!("nav.songs"), song_total))
-                .child(song_head(style, list_small, true))
+                .child(song_head(style, list_small, true, false))
                 .child(rows)
                 .when(show_song_end, |el| {
                     el.child(load_more_end_row(&t!("load_more.end")))

@@ -357,24 +357,10 @@ impl AppShell {
         let playlist_grid = layout.cover_grid(m::DETAIL_MAX_WIDTH);
         let columns = playlist_grid.columns;
         let loaded = self.user.playlists.len();
-        // 区块计数以实际渲染的歌单为准；资料里的 playlistCount 可能包含
-        // 对当前查看者不可见的歌单，不应和网格数量不一致。
-        let note_row = content_section_note(
-            cx,
-            (loaded > 0).then(|| {
-                format!(
-                    "{} {}",
-                    format_count(loaded as u64),
-                    t!("user.playlists_label")
-                )
-            }),
-        );
-
         if loaded == 0 {
             return div()
                 .v_flex()
                 .w_full()
-                .when_some(note_row, |el, note| el.child(note))
                 .child(content_list_state(
                     cx,
                     &self.user.playlists_state,
@@ -418,7 +404,6 @@ impl AppShell {
         div()
             .v_flex()
             .w_full()
-            .when_some(note_row, |el, note| el.child(note))
             .child(grid)
             .when(self.user.playlist_has_more, |el| {
                 el.child(load_more_row(
@@ -456,7 +441,6 @@ impl AppShell {
                 retry: retry_user_following,
                 loading: &t!("user.loading_following"),
                 empty_title: empty_title.as_ref(),
-                count_label: &t!("user.following_label"),
                 more_loading: self.user.following_more_loading,
                 has_more: self.user.following_has_more,
                 more_id: "user-following-more",
@@ -489,7 +473,6 @@ impl AppShell {
                 retry: retry_user_followers,
                 loading: &t!("user.loading_followers"),
                 empty_title: empty_title.as_ref(),
-                count_label: &t!("user.followers_label"),
                 more_loading: self.user.followers_more_loading,
                 has_more: self.user.followers_has_more,
                 more_id: "user-followers-more",
@@ -506,11 +489,6 @@ impl AppShell {
         cx: &mut Context<Self>,
         people: UserPeople<'_>,
     ) -> AnyElement {
-        let count = people.users.len() as u64;
-        let note_row = content_section_note(
-            cx,
-            (count > 0).then(|| format!("{} {}", format_count(count), people.count_label)),
-        );
         let content_width = layout.content_width_capped(m::DETAIL_MAX_WIDTH);
         let columns = m::profile_columns(content_width);
         let card_width = m::profile_card_width(content_width, columns);
@@ -518,7 +496,6 @@ impl AppShell {
             return div()
                 .v_flex()
                 .w_full()
-                .when_some(note_row, |el, note| el.child(note))
                 .child(content_list_state(
                     cx,
                     people.state,
@@ -563,7 +540,6 @@ impl AppShell {
         div()
             .v_flex()
             .w_full()
-            .when_some(note_row, |el, note| el.child(note))
             .child(grid)
             .when(people.has_more, |el| {
                 el.child(load_more_row(
@@ -587,7 +563,6 @@ struct UserPeople<'a> {
     retry: fn(&mut AppShell, &mut Context<AppShell>),
     loading: &'a str,
     empty_title: &'a str,
-    count_label: &'a str,
     more_loading: bool,
     has_more: bool,
     more_id: &'static str,

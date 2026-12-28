@@ -50,6 +50,9 @@ const COMPACT_INDEX_COLUMN_WIDTH: f32 = 28.0;
 /// 序号模式的时长列宽度（与 `index_song_head` 对齐）。
 const INDEX_TIME_WIDTH: f32 = 66.0;
 const COMPACT_INDEX_TIME_WIDTH: f32 = 44.0;
+/// 详情页封面曲目表左右向外溢出的距离：让封面/时长贴齐上方 tab 与搜索框，
+/// 同时行/表头容器左右边界仍与内容保持一段内边距。
+const COVER_ROW_HORIZONTAL_BLEED: f32 = 12.0;
 /// 序号模式的左右内边距与列间距。
 const INDEX_ROW_PADDING_X: f32 = 14.0;
 const COMPACT_INDEX_ROW_PADDING_X: f32 = 8.0;
@@ -174,6 +177,8 @@ pub(crate) struct VirtualSongTable {
     pub playing: bool,
     /// 是否显示添加日期列。
     pub show_date: bool,
+    /// 封面模式是否让行容器左右溢出以贴齐页面内容边界。
+    pub flush_cover: bool,
 }
 
 /// 封面模式曲目行：指示槽、封面、歌名/艺人、专辑、可选日期与时长。
@@ -193,6 +198,8 @@ pub(crate) struct CoverSongRow {
     date: Option<SharedString>,
     on_play: Option<ClickHandler>,
     on_artist: Option<ClickHandler>,
+    /// 详情页曲目表让行容器左右溢出以贴齐封面与上方 tab，播放柱形图叠加在封面右下角。
+    flush_cover: bool,
 }
 
 impl CoverSongRow {
@@ -217,7 +224,13 @@ impl CoverSongRow {
             date: None,
             on_play: None,
             on_artist: None,
+            flush_cover: false,
         }
+    }
+
+    pub(crate) fn flush_cover(mut self, flush: bool) -> Self {
+        self.flush_cover = flush;
+        self
     }
 
     pub(crate) fn show_artist(mut self, show: bool) -> Self {
@@ -264,6 +277,7 @@ impl RenderOnce for CoverSongRow {
             date,
             on_play,
             on_artist,
+            flush_cover,
         } = self;
 
         let key = view.key.clone();
@@ -373,44 +387,77 @@ impl RenderOnce for CoverSongRow {
             None => fallback(),
         };
 
-        // 固定宽度的指示槽：非当前行留空，保证切换状态时封面与文字不位移。
-        let indicator = div()
-            .w(px(SONG_ROW_INDICATOR_WIDTH))
-            .h(px(NOW_PLAYING_BARS_HEIGHT))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(active_t > NOW_PLAYING_EPSILON, |el| {
-                el.child(now_playing_bars(playing, active_t))
-            });
-
-        let mut row = h_flex().w_full().items_center().gap(px(15.0)).child(
-            h_flex()
-                .min_w(px(if small { 0.0 } else { 190.0 }))
-                .flex_1()
-                .min_w_0()
-                .items_center()
-                .gap(px(11.0))
-                .child(indicator)
+        // 详情页封面模式把播放柱形图叠在封面右下角，复用首页最近播放的设计。
+        let cover: AnyElement = if flush_cover {
+            div()
+                .relative()
+                .flex_shrink_0()
                 .child(cover)
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .v_flex()
-                        .items_start()
-                        .child(
-                            div()
-                                .w_full()
-                                .truncate()
-                                .text_size(m::text_px(11.0))
-                                .font_weight(FontWeight(650.0))
-                                .text_color(title_color)
-                                .child(title.clone()),
-                        )
-                        .when(show_artist, |el| el.child(artist_element)),
-                ),
+                .when(active_t > NOW_PLAYING_EPSILON, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .right(px(2.0))
+                            .bottom(px(2.0))
+                            .p(px(3.0))
+                            .rounded(m::radius_xs())
+                            .bg(m::alpha(0x1D1D1FB8))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .opacity(active_t)
+                            .child(now_playing_bars(playing, 1.0)),
+                    )
+                })
+                .into_any_element()
+        } else {
+            cover
+        };
+
+        // 固定宽度的指示槽：非当前行留空，保证切换状态时封面与文字不位移。
+        let indicator = || {
+            div()
+                .w(px(SONG_ROW_INDICATOR_WIDTH))
+                .h(px(NOW_PLAYING_BARS_HEIGHT))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(active_t > NOW_PLAYING_EPSILON, |el| {
+                    el.child(now_playing_bars(playing, active_t))
+                })
+                .into_any_element()
+        };
+
+        let mut first_column = h_flex()
+            .min_w(px(if small { 0.0 } else { 190.0 }))
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap(px(11.0));
+        first_column = if flush_cover {
+            first_column.child(cover)
+        } else {
+            first_column.child(indicator()).child(cover)
+        };
+        let mut row = h_flex().w_full().items_center().gap(px(15.0)).child(
+            first_column.child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .v_flex()
+                    .items_start()
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_size(m::text_px(11.0))
+                            .font_weight(FontWeight(650.0))
+                            .text_color(title_color)
+                            .child(title.clone()),
+                    )
+                    .when(show_artist, |el| el.child(artist_element)),
+            ),
         );
         if !small {
             row = row.child(
@@ -451,11 +498,16 @@ impl RenderOnce for CoverSongRow {
         let mut button = Button::new(ElementId::NamedInteger(id_prefix.into(), song_id))
             .custom(variant)
             .accessibility_label(accessibility_label)
-            .w_full()
             .h(px(song_row_height(small)))
-            .px(px(12.0))
+            .pl(px(12.0))
+            .pr(px(12.0))
             .py(px(if small { 3.0 } else { 5.0 }))
             .rounded(m::radius_md())
+            .when(!flush_cover, |el| el.w_full())
+            .when(flush_cover, |el| {
+                el.ml(px(-COVER_ROW_HORIZONTAL_BLEED))
+                    .mr(px(-COVER_ROW_HORIZONTAL_BLEED))
+            })
             .on_hover(page_hover(key, window))
             .child(row);
         if let Some(on_play) = on_play {
@@ -634,7 +686,7 @@ pub(crate) fn song_virtual_table(
 ) -> AnyElement {
     let style = view.song_list_style();
     let len = spec.rows.min(spec.limit);
-    let (source, limit, small, id_prefix, play, id, scroll, current, playing, show_date) = (
+    let (source, limit, small, id_prefix, play, id, scroll, current, playing, show_date, flush_cover) = (
         spec.source,
         spec.limit,
         spec.small,
@@ -645,6 +697,7 @@ pub(crate) fn song_virtual_table(
         spec.current,
         spec.playing,
         spec.show_date,
+        spec.flush_cover,
     );
 
     windowed_rows(
@@ -697,6 +750,7 @@ pub(crate) fn song_virtual_table(
                                 row_view, song_id, id_prefix, images, small, is_current, playing,
                             )
                             .date(show_date.then(|| "—".into()))
+                            .flush_cover(flush_cover)
                             .on_play(play_listener);
                             if let Some(artist_click) = artist_click {
                                 row = row.on_artist(artist_click);
@@ -766,20 +820,25 @@ fn index_song_head(small: bool) -> AnyElement {
         .into_any_element()
 }
 
-/// 封面模式表头：指示槽、标题、专辑（!small）、可选日期（show_date && !small）与时长。
-fn cover_song_head(small: bool, show_date: bool) -> AnyElement {
+/// 封面模式表头：可选指示槽、标题、专辑（!small）、可选日期（show_date && !small）与时长。
+fn cover_song_head(small: bool, show_date: bool, flush_cover: bool) -> AnyElement {
     let title = t!("table.title").to_string();
     let album = t!("table.album").to_string();
     let date = t!("table.date_added").to_string();
     let time = t!("table.time").to_string();
     let mut head = h_flex()
-        .w_full()
         .items_center()
         .gap(px(15.0))
-        .px(px(12.0))
+        .pl(px(12.0))
+        .pr(px(12.0))
         .pb(px(8.0))
         .text_size(m::text_px(10.0))
         .text_color(m::muted())
+        .when(!flush_cover, |el| el.w_full())
+        .when(flush_cover, |el| {
+            el.ml(px(-COVER_ROW_HORIZONTAL_BLEED))
+                .mr(px(-COVER_ROW_HORIZONTAL_BLEED))
+        })
         .child(
             h_flex()
                 .min_w(px(if small { 0.0 } else { 190.0 }))
@@ -787,7 +846,9 @@ fn cover_song_head(small: bool, show_date: bool) -> AnyElement {
                 .min_w_0()
                 .items_center()
                 .gap(px(11.0))
-                .child(div().w(px(SONG_ROW_INDICATOR_WIDTH)).flex_shrink_0())
+                .when(!flush_cover, |el| {
+                    el.child(div().w(px(SONG_ROW_INDICATOR_WIDTH)).flex_shrink_0())
+                })
                 .child(title),
         );
     // 窄窗口隐藏专辑/日期两列，只保留标题与时长（参考稿 650px 断点）。
@@ -808,17 +869,22 @@ fn cover_song_head(small: bool, show_date: bool) -> AnyElement {
 }
 
 /// 曲目列表表头；按用户选择的列表样式渲染封面列或序号列。
-pub(crate) fn song_head(style: SongListStyle, small: bool, show_date: bool) -> AnyElement {
+pub(crate) fn song_head(
+    style: SongListStyle,
+    small: bool,
+    show_date: bool,
+    flush_cover: bool,
+) -> AnyElement {
     match style {
-        SongListStyle::Cover => cover_song_head(small, show_date),
+        SongListStyle::Cover => cover_song_head(small, show_date, flush_cover),
         SongListStyle::Index => index_song_head(small),
     }
 }
 
-/// 详情页曲目表头：封面模式无日期列，序号模式沿用 `# | 标题 | 时长`。
+/// 详情页曲目表头：封面模式无日期列且封面贴齐左边界，序号模式沿用 `# | 标题 | 时长`。
 pub(crate) fn numbered_song_head(style: SongListStyle, small: bool) -> AnyElement {
     match style {
-        SongListStyle::Cover => cover_song_head(small, false),
+        SongListStyle::Cover => cover_song_head(small, false, true),
         SongListStyle::Index => index_song_head(small),
     }
 }
@@ -905,6 +971,7 @@ pub(crate) fn numbered_song_table(
                                 row_view, song_id, id_prefix, images, small, is_current, playing,
                             )
                             .show_artist(show_artist)
+                            .flush_cover(true)
                             .on_play(play_listener);
                             if let Some(artist_click) = artist_click {
                                 row = row.on_artist(artist_click);

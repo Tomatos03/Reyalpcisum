@@ -290,25 +290,13 @@ impl AppShell {
             || meta.album_count > 0
             || meta.mv_count > 0;
 
-        let mut actions = h_flex()
+        let actions = h_flex()
             .mt(px(HERO_ACTIONS_GAP))
             .gap(px(8.0))
             .items_center()
             .child(play)
             .child(shuffle)
             .child(follow_pill);
-        if has_details {
-            actions = actions.child(
-                hero_button(
-                    cx,
-                    window,
-                    "artist-description-more",
-                    &t!("artist.details"),
-                    false,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.open_description(cx))),
-            );
-        }
 
         let mut copy = div()
             .min_w_0()
@@ -322,6 +310,7 @@ impl AppShell {
             )
             .child(
                 div()
+                    .id("artist-name")
                     .min_w_0()
                     .truncate()
                     .mt(px(6.0))
@@ -330,22 +319,32 @@ impl AppShell {
                     .line_height(m::line_px(if small { 24.0 } else { 37.0 }))
                     .font_weight(FontWeight(720.0))
                     .text_color(cx.theme().foreground)
+                    .when(has_details, |el| {
+                        el.cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.open_description(cx)))
+                    })
                     .child(name.clone()),
             );
         if !meta_line.is_empty() {
             copy = copy.child(
                 div()
+                    .id("artist-meta")
                     .truncate()
                     .mt(px(8.0))
                     .text_size(m::text_px(11.0))
                     .line_height(m::line_px(11.0))
                     .text_color(cx.theme().muted_foreground)
+                    .when(has_details, |el| {
+                        el.cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.open_description(cx)))
+                    })
                     .child(meta_line),
             );
         }
         if !brief_text.is_empty() {
             copy = copy.child(
                 div()
+                    .id("artist-brief")
                     .mt(px(HERO_DESCRIPTION_GAP))
                     .w_full()
                     .max_w(px(560.0))
@@ -354,6 +353,10 @@ impl AppShell {
                     .text_size(m::text_px(11.0))
                     .line_height(m::line_px(17.0))
                     .text_color(cx.theme().muted_foreground)
+                    .when(has_details, |el| {
+                        el.cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.open_description(cx)))
+                    })
                     .child(brief_text),
             );
         }
@@ -571,18 +574,12 @@ impl AppShell {
             None => &self.artist.songs,
         };
         let matched = songs.len();
-        let note = if filtering {
-            Some(t!("artist.search_match", matched = matched, total = loaded).to_string())
-        } else {
-            (self.artist.meta.music_count > 0).then(|| {
-                t!(
-                    "artist.music_count",
-                    count = format_count(self.artist.meta.music_count)
-                )
-                .to_string()
-            })
-        };
-        let note_row = content_section_note(cx, note);
+        let note_row = content_section_note(
+            cx,
+            filtering.then(|| {
+                t!("artist.search_match", matched = matched, total = loaded).to_string()
+            }),
+        );
         let footer = artist_load_more_footer(
             self.artist.song_has_more,
             self.artist.songs_more_loading,
@@ -652,20 +649,9 @@ impl AppShell {
         let album_grid = layout.cover_grid(m::DETAIL_MAX_WIDTH);
 
         if loaded == 0 {
-            let note_row = content_section_note(
-                cx,
-                (self.artist.meta.album_count > 0).then(|| {
-                    t!(
-                        "artist.album_count",
-                        count = format_count(self.artist.meta.album_count)
-                    )
-                    .to_string()
-                }),
-            );
             return div()
                 .v_flex()
                 .w_full()
-                .when_some(note_row, |el, note| el.child(note))
                 .child(content_list_state(
                     cx,
                     &self.artist.albums_state,
@@ -697,18 +683,12 @@ impl AppShell {
             None => &self.artist.albums,
         };
         let matched = albums.len();
-        let note = if filtering {
-            Some(t!("artist.search_match", matched = matched, total = loaded).to_string())
-        } else {
-            (self.artist.meta.album_count > 0).then(|| {
-                t!(
-                    "artist.album_count",
-                    count = format_count(self.artist.meta.album_count)
-                )
-                .to_string()
-            })
-        };
-        let note_row = content_section_note(cx, note);
+        let note_row = content_section_note(
+            cx,
+            filtering.then(|| {
+                t!("artist.search_match", matched = matched, total = loaded).to_string()
+            }),
+        );
         let footer = artist_load_more_footer(
             self.artist.album_has_more,
             self.artist.albums_more_loading,
@@ -766,20 +746,9 @@ impl AppShell {
         let mv_grid = layout.mv_grid(m::DETAIL_MAX_WIDTH);
 
         if loaded == 0 {
-            let note_row = content_section_note(
-                cx,
-                (self.artist.meta.mv_count > 0).then(|| {
-                    t!(
-                        "artist.mv_count",
-                        count = format_count(self.artist.meta.mv_count)
-                    )
-                    .to_string()
-                }),
-            );
             return div()
                 .v_flex()
                 .w_full()
-                .when_some(note_row, |el, note| el.child(note))
                 .child(content_list_state(
                     cx,
                     &self.artist.mvs_state,
@@ -811,18 +780,12 @@ impl AppShell {
             None => &self.artist.mvs,
         };
         let matched = mvs.len();
-        let note = if filtering {
-            Some(t!("artist.search_match", matched = matched, total = loaded).to_string())
-        } else {
-            (self.artist.meta.mv_count > 0).then(|| {
-                t!(
-                    "artist.mv_count",
-                    count = format_count(self.artist.meta.mv_count)
-                )
-                .to_string()
-            })
-        };
-        let note_row = content_section_note(cx, note);
+        let note_row = content_section_note(
+            cx,
+            filtering.then(|| {
+                t!("artist.search_match", matched = matched, total = loaded).to_string()
+            }),
+        );
         let footer = artist_load_more_footer(
             self.artist.mv_has_more,
             self.artist.mvs_more_loading,
