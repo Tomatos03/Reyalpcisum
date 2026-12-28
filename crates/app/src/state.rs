@@ -1066,7 +1066,7 @@ pub(super) struct SettingsUiState {
     pub(super) load_more_on_scroll: bool,
     /// 播放音质；影响后续单曲播放地址请求。
     pub(super) audio_quality: AudioQuality,
-    /// 主窗口圆角（逻辑像素，0..=200）；仅主窗口应用，关闭确认窗固定 16px。
+    /// 主窗口圆角（逻辑像素，0..=20）；仅主窗口应用，关闭确认窗固定 16px。
     pub(super) window_radius: u16,
     pub(super) close_preference: CloseAction,
     /// 手动检查进行中：按钮显示“正在检查…”并禁用，防止重复点击。

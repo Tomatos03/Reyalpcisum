@@ -16,8 +16,8 @@ use gpui::{
 
 /// 默认窗口圆角（逻辑像素），与参考 HTML 的 `.desktop { border-radius: 16px }` 一致。
 pub(crate) const DEFAULT_WINDOW_RADIUS: u16 = 16;
-/// 设置页滑块允许的最大窗口圆角（固定像素上限）。
-pub(crate) const MAX_WINDOW_RADIUS: u16 = 200;
+/// 设置页滑块允许的最大窗口圆角（逻辑像素，范围 0..=20）。
+pub(crate) const MAX_WINDOW_RADIUS: u16 = 20;
 
 /// 关闭确认窗与未设置每窗口 override 的窗口使用的默认圆角。
 pub(crate) fn default_radius() -> Pixels {

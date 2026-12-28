@@ -512,7 +512,7 @@ mod tests {
             output_device: "alsa_output.usb-headphones".to_string(),
             audio_quality: AudioQuality::Lossless,
             locale: LocaleChoice::ZhCn,
-            window_radius: 42,
+            window_radius: 12,
         };
         original.save_to(&path);
         let loaded = StoredSettings::load_from(&path);
@@ -529,13 +529,13 @@ mod tests {
         assert_eq!(loaded.output_device, "alsa_output.usb-headphones");
         assert_eq!(loaded.audio_quality, AudioQuality::Lossless);
         assert_eq!(loaded.locale, LocaleChoice::ZhCn);
-        assert_eq!(loaded.window_radius, 42);
+        assert_eq!(loaded.window_radius, 12);
     }
 
     #[test]
     fn window_radius_defaults_to_16() {
         assert_eq!(window_rounding::DEFAULT_WINDOW_RADIUS, 16);
-        assert_eq!(window_rounding::MAX_WINDOW_RADIUS, 200);
+        assert_eq!(window_rounding::MAX_WINDOW_RADIUS, 20);
         assert_eq!(
             StoredSettings::default().window_radius,
             window_rounding::DEFAULT_WINDOW_RADIUS
@@ -553,9 +553,9 @@ mod tests {
     #[test]
     fn window_radius_clamps_out_of_range_and_falls_back_on_invalid() {
         assert_eq!(window_radius_from_str("0"), 0);
-        assert_eq!(window_radius_from_str("200"), 200);
+        assert_eq!(window_radius_from_str("20"), 20);
         assert_eq!(window_radius_from_str("-5"), 0);
-        assert_eq!(window_radius_from_str("999"), 200);
+        assert_eq!(window_radius_from_str("999"), 20);
         assert_eq!(window_radius_from_str("abc"), 16);
         assert_eq!(window_radius_from_str(""), 16);
 
@@ -564,7 +564,7 @@ mod tests {
             std::process::id()
         ));
         fs::write(&path, "window-radius=999\n").unwrap();
-        assert_eq!(StoredSettings::load_from(&path).window_radius, 200);
+        assert_eq!(StoredSettings::load_from(&path).window_radius, 20);
         fs::write(&path, "window-radius=-3\n").unwrap();
         assert_eq!(StoredSettings::load_from(&path).window_radius, 0);
         fs::write(&path, "window-radius=bogus\n").unwrap();
