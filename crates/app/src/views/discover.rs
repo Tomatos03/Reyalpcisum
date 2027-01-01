@@ -48,12 +48,37 @@ fn localized_style_name(raw: &str) -> String {
 /// Discover 网格末尾到下一区块标题之间的留白（逻辑像素）。
 const DISCOVER_GRID_SECTION_GAP: f32 = 14.0;
 
-/// Hero 横幅高度上限：内容宽度的 23%，压矮横幅让下方「为你精选」露出首行网格。
+/// Hero 横幅高度比例：内容宽度的 23%，压矮横幅让下方「为你精选」露出首行网格。
 const DISCOVER_HERO_HEIGHT_RATIO: f32 = 0.23;
-/// Hero 横幅下限：宽度很窄时仍要放得下左侧文案。
-const DISCOVER_HERO_MIN_HEIGHT: f32 = 220.0;
+/// 桌面 Hero 文案的固定尺寸与间距（逻辑像素）：渲染与紧凑判定共用同一组 token。
+const DISCOVER_HERO_PADDING: f32 = 20.0;
+const DISCOVER_HERO_TITLE_LINE: f32 = 38.0;
+const DISCOVER_HERO_DESC_GAP: f32 = 15.0;
+const DISCOVER_HERO_DESC_LINE: f32 = 19.0;
+const DISCOVER_HERO_META_GAP: f32 = 18.0;
+const DISCOVER_HERO_META_LINE: f32 = 10.0;
 /// 曲风筛选菜单的最大高度（逻辑像素）：只露出少量选项，避免长列表铺满整屏。
 const DISCOVER_GENRE_MENU_MAX_HEIGHT: f32 = 180.0;
+
+/// 桌面 Hero 文案（上下 padding + 标题 + 描述 + 元信息）所需的最小高度。
+fn discover_hero_desktop_min_height() -> f32 {
+    DISCOVER_HERO_PADDING * 2.0
+        + m::line_px(DISCOVER_HERO_TITLE_LINE).as_f32()
+        + DISCOVER_HERO_DESC_GAP
+        + m::line_px(DISCOVER_HERO_DESC_LINE).as_f32()
+        + DISCOVER_HERO_META_GAP
+        + m::line_px(DISCOVER_HERO_META_LINE).as_f32()
+}
+
+/// 非紧凑布局的 Hero 高度：严格按内容宽度线性缩放，不设固定下限。
+fn discover_hero_height(content_width: f32) -> f32 {
+    content_width.max(0.0) * DISCOVER_HERO_HEIGHT_RATIO
+}
+
+/// 比例高度不足以容纳桌面文案时，提前切换到紧凑堆叠布局。
+fn discover_hero_compact(content_width: f32) -> bool {
+    discover_hero_height(content_width) < discover_hero_desktop_min_height()
+}
 
 fn discover_section_head(title: &str, trailing: Option<AnyElement>) -> AnyElement {
     h_flex()
@@ -211,7 +236,7 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let small = layout.small;
+        let hero_compact = discover_hero_compact(layout.content_width_capped(m::PAGE_MAX_WIDTH));
         let songs = &self.discover.hero_songs;
         let count = songs.len();
         let total_secs: u64 = songs.iter().map(|song| song.duration().as_secs()).sum();
@@ -237,34 +262,43 @@ impl AppShell {
             .min_w_0()
             .v_flex()
             .justify_center()
-            .when(!small, |el| el.pr(px(28.0)))
+            .when(!hero_compact, |el| el.pr(px(28.0)))
             .child(
                 div()
                     .max_w(px(520.0))
-                    .text_size(m::text_px(if small { 30.0 } else { 38.0 }))
-                    .line_height(m::line_px(if small { 30.0 } else { 38.0 }))
+                    .text_size(m::text_px(if hero_compact {
+                        30.0
+                    } else {
+                        DISCOVER_HERO_TITLE_LINE
+                    }))
+                    .line_height(m::line_px(if hero_compact {
+                        30.0
+                    } else {
+                        DISCOVER_HERO_TITLE_LINE
+                    }))
                     .font_weight(FontWeight(680.0))
                     .text_color(m::cover_white())
                     .child(title),
             )
             .child(
                 div()
-                    .mt(px(15.0))
+                    .mt(px(DISCOVER_HERO_DESC_GAP))
                     .max_w(px(360.0))
                     .text_size(m::text_px(12.0))
-                    .line_height(m::line_px(19.0))
+                    .line_height(m::line_px(DISCOVER_HERO_DESC_LINE))
                     .text_color(m::alpha(0xFFFFFFB3))
                     .child(desc),
             )
             .child(
                 div()
-                    .mt(px(18.0))
+                    .mt(px(DISCOVER_HERO_META_GAP))
                     .text_size(m::text_px(10.0))
+                    .line_height(m::line_px(DISCOVER_HERO_META_LINE))
                     .text_color(m::alpha(0xFFFFFF99))
                     .child(meta),
             );
 
-        if small {
+        if hero_compact {
             let hero_playing = self.is_discover_hero_playing(cx);
             copy = copy.child(div().mt(px(20.0)).w_full().h_flex().justify_end().child(
                 hero_play_button(cx, window, hero_playing).on_click(cx.listener(
@@ -276,7 +310,7 @@ impl AppShell {
             ));
         }
 
-        let root = if small {
+        let root = if hero_compact {
             div().w_full().v_flex()
         } else {
             div().w_full().h_full().v_flex()
@@ -290,14 +324,19 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let small = layout.small;
+        let content_width = layout.content_width_capped(m::PAGE_MAX_WIDTH);
+        let hero_compact = discover_hero_compact(content_width);
+        let hero_height = discover_hero_height(content_width);
         let state = self.discover.hero_state.clone();
         let show_play =
             matches!(&state, HomeLoadState::Ready) && !self.discover.hero_songs.is_empty();
         let inner: AnyElement = match state {
             HomeLoadState::Idle | HomeLoadState::Loading => content_skeleton(
                 cx,
-                ContentSkeleton::Songs { rows: 5, small },
+                ContentSkeleton::Songs {
+                    rows: 5,
+                    small: hero_compact,
+                },
                 &t!("common.loading_recommendations"),
             ),
             HomeLoadState::Failed(message) => {
@@ -321,9 +360,6 @@ impl AppShell {
             }
         };
 
-        let hero_height = (layout.content_width_capped(m::PAGE_MAX_WIDTH)
-            * DISCOVER_HERO_HEIGHT_RATIO)
-            .max(DISCOVER_HERO_MIN_HEIGHT);
         let genre_filter = self.discover_genre_filter(cx);
 
         let mut card = div()
@@ -337,7 +373,7 @@ impl AppShell {
             ])
             .overflow_hidden();
 
-        if !small {
+        if !hero_compact {
             card = card.h(px(hero_height));
         }
 
@@ -377,37 +413,50 @@ impl AppShell {
             );
         }
 
-        if small {
+        if hero_compact {
             card = card.child(
                 div()
                     .relative()
                     .w_full()
                     .v_flex()
                     .gap(px(16.0))
-                    .p(px(20.0))
+                    .p(px(DISCOVER_HERO_PADDING))
                     .child(div().w_full().h_flex().justify_end().child(genre_filter))
                     .child(inner),
             );
         } else {
             card = card
-                .child(div().relative().w_full().h_full().p(px(20.0)).child(inner))
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .h_full()
+                        .p(px(DISCOVER_HERO_PADDING))
+                        .child(inner),
+                )
                 .child(
                     div()
                         .absolute()
-                        .top(px(20.0))
-                        .right(px(20.0))
+                        .top(px(DISCOVER_HERO_PADDING))
+                        .right(px(DISCOVER_HERO_PADDING))
                         .child(genre_filter),
                 );
             if show_play {
                 let hero_playing = self.is_discover_hero_playing(cx);
-                card = card.child(div().absolute().bottom(px(20.0)).right(px(20.0)).child(
-                    hero_play_button(cx, window, hero_playing).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.toggle_discover_hero_playback(cx);
-                            cx.notify();
-                        },
-                    )),
-                ));
+                card = card.child(
+                    div()
+                        .absolute()
+                        .bottom(px(DISCOVER_HERO_PADDING))
+                        .right(px(DISCOVER_HERO_PADDING))
+                        .child(
+                            hero_play_button(cx, window, hero_playing).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.toggle_discover_hero_playback(cx);
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                );
             }
         }
 
@@ -440,19 +489,25 @@ impl AppShell {
         };
 
         // 网格只展示两行，按当前列数封顶；加载/换一批后也不会多出第三行。
-        let playlist_grid = layout.cover_grid(m::PAGE_MAX_WIDTH);
+        // 列数与卡片宽度沿用专辑页三阶段规则，单行不足列数时按 170–220 线性收缩。
+        let grid_metrics = layout.album_grid(m::PAGE_MAX_WIDTH);
+        let (playlist_columns, card_width) = m::album_single_row_metrics(
+            grid_metrics,
+            self.discover.playlists.len(),
+            COVER_GRID_COMPACT_GAP,
+        );
         let visible_playlists = self
             .discover
             .playlists
             .len()
-            .min(playlist_grid.columns.max(1) * 2);
+            .min(playlist_columns.max(1) * 2);
         let grid = virtual_discover_playlist_grid(
             self,
             cx,
             &self.smooth_scroll,
             window,
-            playlist_grid.columns,
-            playlist_grid.card_width,
+            playlist_columns,
+            card_width,
             self.scroll.discover_playlist_scroll.clone(),
             visible_playlists,
         );
@@ -477,8 +532,8 @@ impl AppShell {
             self.discover.playlists.is_empty(),
             ContentSkeleton::Grid {
                 cards: 6,
-                columns: playlist_grid.columns,
-                card_width: playlist_grid.card_width,
+                columns: playlist_columns,
+                card_width,
                 text_layout: CoverTextLayout::playlist(),
             },
             body.into_any_element(),
@@ -992,5 +1047,201 @@ impl AppShell {
                 cx.notify();
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn desktop_min_height_from_tokens() -> f32 {
+        20.0 * 2.0
+            + m::line_px(38.0).as_f32()
+            + 15.0
+            + m::line_px(19.0).as_f32()
+            + 18.0
+            + m::line_px(10.0).as_f32()
+    }
+
+    fn discover_playlist_metrics(viewport_width: f32, playlist_count: usize) -> (usize, f32) {
+        let layout = m::Layout::from_size(viewport_width, 900.0, false);
+        let grid = layout.album_grid(m::PAGE_MAX_WIDTH);
+        m::album_single_row_metrics(grid, playlist_count, COVER_GRID_COMPACT_GAP)
+    }
+
+    #[test]
+    fn discover_playlist_grid_uses_album_three_stage_rule() {
+        // 1480：内容宽 1155，5 列卡片 215.8。
+        let (cols, card) = discover_playlist_metrics(1480.0, 9);
+        assert_eq!(cols, 5);
+        assert!((card - 215.8).abs() < 0.01);
+
+        // 1920：6 列 250；2560：PAGE_MAX_WIDTH 内 8 列，不超出页面上限。
+        let (cols, card) = discover_playlist_metrics(1920.0, 9);
+        assert_eq!(cols, 6);
+        assert!((card - 250.0).abs() < 0.01);
+        let (cols, card) = discover_playlist_metrics(2560.0, 9);
+        assert_eq!(cols, 8);
+        assert!(m::grid_width(cols, card, COVER_GRID_COMPACT_GAP) <= m::PAGE_MAX_WIDTH + 0.01);
+    }
+
+    #[test]
+    fn discover_playlist_grid_shrinks_card_before_dropping_columns() {
+        // 5 列阶段：窗口 1500→1450→1400，卡片随内容宽度线性减 10。
+        let w1500 = discover_playlist_metrics(1500.0, 9);
+        let w1450 = discover_playlist_metrics(1450.0, 9);
+        let w1400 = discover_playlist_metrics(1400.0, 9);
+        assert_eq!((w1500.0, w1450.0, w1400.0), (5, 5, 5));
+        assert!((w1500.1 - 219.8).abs() < 0.01);
+        assert!((w1450.1 - 209.8).abs() < 0.01);
+        assert!((w1400.1 - 199.8).abs() < 0.01);
+        assert!(((w1500.1 - w1450.1) - 10.0).abs() < 0.01);
+        assert!(((w1450.1 - w1400.1) - 10.0).abs() < 0.01);
+
+        // 926/925 边界：5 列 170 → 4 列 217。
+        let five_bottom = m::album_grid_metrics(926.0);
+        assert_eq!(five_bottom.columns, 5);
+        assert!((five_bottom.card_width - 170.0).abs() < 0.01);
+        let (cols, card) = m::album_single_row_metrics(five_bottom, 9, COVER_GRID_COMPACT_GAP);
+        assert_eq!(cols, 5);
+        assert!((card - 170.0).abs() < 0.01);
+
+        let four_start = m::album_grid_metrics(925.0);
+        assert_eq!(four_start.columns, 4);
+        assert!((four_start.card_width - 217.0).abs() < 0.01);
+        let (cols, card) = m::album_single_row_metrics(four_start, 9, COVER_GRID_COMPACT_GAP);
+        assert_eq!(cols, 4);
+        assert!((card - 217.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn discover_playlist_single_row_shrinks_linearly_and_never_overflows() {
+        // 3 张歌单不足自然列数：卡片按 170–220 随内容宽度线性缩放。
+        let three = |content: f32| {
+            let grid = m::album_grid_metrics(content);
+            m::album_single_row_metrics(grid, 3, COVER_GRID_COMPACT_GAP)
+        };
+        let (c0, w0) = three(737.0);
+        let (c1, w1) = three(837.0);
+        let (c2, w2) = three(937.0);
+        assert_eq!((c0, c1, c2), (3, 3, 3));
+        assert!((w0 - 170.0).abs() < 0.01);
+        assert!((w1 - 195.0).abs() < 0.01);
+        assert!((w2 - 220.0).abs() < 0.01);
+        assert!(((w1 - w0) - 25.0).abs() < 0.01);
+        assert!(((w2 - w1) - 25.0).abs() < 0.01);
+
+        // 各内容宽度下，单行不足列数时列数等于歌单数、卡片落在 [170, 220] 且不溢出。
+        for content in [100.0_f32, 200.0, 359.0, 683.0, 760.0, 1200.0, 2080.0] {
+            let grid = m::album_grid_metrics(content);
+            for item_count in 1..=grid.columns.saturating_sub(1) {
+                let (columns, card) =
+                    m::album_single_row_metrics(grid, item_count, COVER_GRID_COMPACT_GAP);
+                assert_eq!(columns, item_count);
+                assert!(
+                    (170.0..=220.0 + 0.01).contains(&card),
+                    "card out of range at content {content}, items {item_count}: {card}"
+                );
+                let total = m::grid_width(columns, card, COVER_GRID_COMPACT_GAP);
+                assert!(
+                    total <= content + 0.01,
+                    "single row overflow at content {content}, items {item_count}: {total}"
+                );
+            }
+        }
+
+        // 歌单数达到自然列数时直接沿用常规三阶段网格结果。
+        let grid = m::album_grid_metrics(1200.0);
+        assert_eq!(
+            m::album_single_row_metrics(grid, grid.columns, COVER_GRID_COMPACT_GAP),
+            (grid.columns, grid.card_width)
+        );
+    }
+
+    #[test]
+    fn discover_hero_height_scales_linearly_without_floor() {
+        assert!((discover_hero_height(2080.0) - 478.4).abs() < 0.01);
+        assert!((discover_hero_height(1600.0) - 368.0).abs() < 0.01);
+        // 以前会被 220px 下限顶住的宽度，现在严格按 0.23 线性缩放。
+        assert!((discover_hero_height(900.0) - 207.0).abs() < 0.01);
+        assert!(discover_hero_height(900.0) < 220.0);
+
+        let mut previous = discover_hero_height(900.0);
+        for step in 1..=200 {
+            let current = discover_hero_height(900.0 + step as f32);
+            assert!(((current - previous) - DISCOVER_HERO_HEIGHT_RATIO).abs() < 1e-4);
+            previous = current;
+        }
+    }
+
+    #[test]
+    fn discover_hero_switches_to_compact_before_copy_is_clipped() {
+        let min_height = discover_hero_desktop_min_height();
+        assert!((min_height - desktop_min_height_from_tokens()).abs() < 0.01);
+        let threshold = min_height / DISCOVER_HERO_HEIGHT_RATIO;
+
+        // 阈值以上保持桌面布局，比例高度足以容纳桌面文案。
+        assert!(!discover_hero_compact(threshold + 0.01));
+        assert!(discover_hero_height(threshold + 0.01) >= min_height);
+        // 阈值以下立即切紧凑，避免比例高度不足时裁剪文案。
+        assert!(discover_hero_compact(threshold - 0.01));
+        assert!(discover_hero_height(threshold - 0.01) < min_height);
+
+        // 窄内容宽度落入紧凑模式，宽内容保持桌面布局。
+        assert!(discover_hero_compact(683.0));
+        assert!(discover_hero_compact(740.0));
+        assert!(!discover_hero_compact(1200.0));
+        assert!(!discover_hero_compact(m::PAGE_MAX_WIDTH));
+    }
+
+    #[test]
+    fn discover_hero_boundary_is_continuous_within_linear_slope() {
+        let min_height = discover_hero_desktop_min_height();
+        let threshold = min_height / DISCOVER_HERO_HEIGHT_RATIO;
+
+        // 阈值两侧仍按 0.23 线性变化，不出现超过斜率的跳变。
+        let below = discover_hero_height(threshold - 0.5);
+        let above = discover_hero_height(threshold + 0.5);
+        assert!(((above - below) - DISCOVER_HERO_HEIGHT_RATIO).abs() < 1e-3);
+        assert!(min_height - below <= DISCOVER_HERO_HEIGHT_RATIO + 0.01);
+
+        // 阈值下方 1px 处已切紧凑；其线性高度与文案最小高度之差不超过一个线性步进。
+        assert!(discover_hero_compact(threshold - 1.0));
+        let one_px_below = discover_hero_height(threshold - 1.0);
+        assert!(min_height - one_px_below > 0.0);
+        assert!(min_height - one_px_below <= DISCOVER_HERO_HEIGHT_RATIO + 1e-3);
+
+        // 阈值以上的桌面区间每 0.5px 严格递增 0.115，不出现向下跳变。
+        let mut previous = discover_hero_height(threshold + 0.01);
+        for step in 1..=100 {
+            let width = threshold + 0.01 + step as f32 * 0.5;
+            assert!(!discover_hero_compact(width));
+            let current = discover_hero_height(width);
+            assert!(current > previous);
+            assert!(((current - previous) - 0.5 * DISCOVER_HERO_HEIGHT_RATIO).abs() < 1e-3);
+            previous = current;
+        }
+    }
+
+    #[test]
+    fn discover_hero_compact_tracks_content_width_not_layout_small() {
+        // 890 窗口内容宽 759：layout.small 仍为 false，但比例高度不足，Hero 提前切紧凑。
+        let medium = m::Layout::from_size(890.0, 900.0, false);
+        assert!(!medium.small);
+        assert!(discover_hero_compact(
+            medium.content_width_capped(m::PAGE_MAX_WIDTH)
+        ));
+
+        // 1480 窗口内容宽 1155：高度 265.65，保持桌面布局。
+        let wide = m::Layout::from_size(1480.0, 900.0, false);
+        let wide_content = wide.content_width_capped(m::PAGE_MAX_WIDTH);
+        assert!(!discover_hero_compact(wide_content));
+        assert!((discover_hero_height(wide_content) - 265.65).abs() < 0.01);
+
+        // 最小窗口 800 内容宽 683 落入紧凑布局。
+        let narrow = m::Layout::from_size(800.0, 900.0, false);
+        assert!(discover_hero_compact(
+            narrow.content_width_capped(m::PAGE_MAX_WIDTH)
+        ));
     }
 }
