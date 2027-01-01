@@ -220,21 +220,12 @@ impl AppShell {
         } else {
             (total_secs + 59) / 60
         };
-        let (tag, title, desc) = match &tab {
-            DiscoverTab::Daily => {
-                let tag = if self.auth.auth_state.is_signed_in() {
-                    t!("discover.hero_tag_daily").to_string()
-                } else {
-                    t!("discover.hero_tag_guest").to_string()
-                };
-                (
-                    tag,
-                    t!("discover.hero_title").to_string(),
-                    t!("discover.hero_desc").to_string(),
-                )
-            }
+        let (title, desc) = match &tab {
+            DiscoverTab::Daily => (
+                t!("discover.hero_title").to_string(),
+                t!("discover.hero_desc").to_string(),
+            ),
             DiscoverTab::Style { name, .. } => (
-                t!("discover.hero_tag_style", name = localized_style_name(name)).to_string(),
                 name.clone(),
                 t!("discover.hero_desc_style").to_string(),
             ),
@@ -249,22 +240,6 @@ impl AppShell {
             .when(!small, |el| el.pr(px(28.0)))
             .child(
                 div()
-                    .h_flex()
-                    .items_center()
-                    .self_start()
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .bg(m::button_accent_background())
-                    .px(px(10.0))
-                    .h(px(24.0))
-                    .text_size(m::text_px(10.0))
-                    .font_weight(FontWeight(600.0))
-                    .text_color(m::button_foreground())
-                    .child(tag),
-            )
-            .child(
-                div()
-                    .mt(px(18.0))
                     .max_w(px(520.0))
                     .text_size(m::text_px(if small { 30.0 } else { 38.0 }))
                     .line_height(m::line_px(if small { 30.0 } else { 38.0 }))
@@ -528,18 +503,6 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let small = layout.small;
-        let greeting = if self.auth.auth_state.is_signed_in() {
-            self.home
-                .user
-                .as_ref()
-                .map(|user| user.nickname.trim())
-                .filter(|nickname| !nickname.is_empty())
-                .map(|nickname| t!("discover.greeting", name = nickname).to_string())
-                .unwrap_or_else(|| t!("discover.greeting_guest").to_string())
-        } else {
-            t!("discover.greeting_guest").to_string()
-        };
-
         let head = div()
             .v_flex()
             .min_w_0()
@@ -558,15 +521,6 @@ impl AppShell {
                     .line_height(m::line_px(if small { 30.0 } else { 38.0 }))
                     .font_weight(FontWeight(680.0))
                     .child(t!("nav.discover").to_string()),
-            )
-            .child(
-                div()
-                    .mt(px(4.0))
-                    .max_w(px(520.0))
-                    .text_size(m::text_px(12.0))
-                    .line_height(m::line_px(18.0))
-                    .text_color(cx.theme().muted_foreground)
-                    .child(greeting),
             );
 
         div()

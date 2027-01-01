@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 
 use super::close_action::CloseAction;
 use super::i18n;
-use super::settings_store::{DesktopLyricsStartup, SongListStyle};
+use super::settings_store::DesktopLyricsStartup;
 use super::views::search::SearchSong;
 
 /// 高频播放进度：service 低频推送锚点，UI 播放中用本地单调时钟外推。
@@ -1025,8 +1025,6 @@ pub(super) struct SettingsPageControls {
         Entity<SelectState<SearchableVec<i18n::ChoiceItem<CloseAction>>>>,
     pub(super) desktop_lyrics_startup_select:
         Entity<SelectState<SearchableVec<i18n::ChoiceItem<DesktopLyricsStartup>>>>,
-    pub(super) song_list_style_select:
-        Entity<SelectState<SearchableVec<i18n::ChoiceItem<SongListStyle>>>>,
     pub(super) output_device_select: Entity<SelectState<SearchableVec<i18n::ChoiceItem<String>>>>,
     pub(super) locale_select:
         Entity<SelectState<SearchableVec<i18n::ChoiceItem<i18n::LocaleChoice>>>>,
@@ -1044,7 +1042,6 @@ pub(super) struct SettingsPageControls {
 pub(super) struct SettingsUiState {
     pub(super) settings: HashMap<&'static str, bool>,
     pub(super) desktop_lyrics_startup: DesktopLyricsStartup,
-    pub(super) song_list_style: SongListStyle,
     pub(super) theme_choice: ThemeChoice,
     pub(super) locale_choice: i18n::LocaleChoice,
     pub(super) tray_theme_choice: ThemeChoice,

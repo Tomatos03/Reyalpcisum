@@ -62,40 +62,17 @@ impl DesktopLyricsStartup {
 }
 
 /// 歌曲列表的展示方式：带封面的列表或带序号的列表。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+///
+/// 由「紧凑列表」开关派生：开启时用序号，关闭时始终用封面。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SongListStyle {
-    #[default]
     Cover,
     Index,
-}
-
-impl SongListStyle {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Cover => "cover",
-            Self::Index => "index",
-        }
-    }
-
-    pub(crate) fn from_str(value: &str) -> Self {
-        match value {
-            "index" => Self::Index,
-            _ => Self::Cover,
-        }
-    }
-
-    pub(crate) fn index(self) -> usize {
-        match self {
-            Self::Cover => 0,
-            Self::Index => 1,
-        }
-    }
 }
 
 pub(super) struct StoredSettings {
     pub(super) booleans: HashMap<&'static str, bool>,
     pub(super) desktop_lyrics_startup: DesktopLyricsStartup,
-    pub(super) song_list_style: SongListStyle,
     pub(super) theme: ThemeChoice,
     pub(super) tray_theme: ThemeChoice,
     pub(super) load_more_on_scroll: bool,
@@ -116,7 +93,6 @@ impl StoredSettings {
         Self {
             booleans: DEFAULT_BOOLEANS.iter().copied().collect(),
             desktop_lyrics_startup: DesktopLyricsStartup::Off,
-            song_list_style: SongListStyle::Cover,
             theme: ThemeChoice::System,
             tray_theme: ThemeChoice::System,
             load_more_on_scroll: true,
@@ -144,9 +120,6 @@ impl StoredSettings {
                 match key {
                     "desktop-lyrics-on-start" => {
                         settings.desktop_lyrics_startup = DesktopLyricsStartup::from_str(value);
-                    }
-                    "song-list-style" => {
-                        settings.song_list_style = SongListStyle::from_str(value);
                     }
                     "theme" => settings.theme = theme_from_str(value),
                     "tray-theme" => settings.tray_theme = theme_from_str(value),
@@ -181,7 +154,6 @@ impl StoredSettings {
             "desktop-lyrics-on-start={}",
             self.desktop_lyrics_startup.as_str()
         ));
-        lines.push(format!("song-list-style={}", self.song_list_style.as_str()));
         lines.push(format!("theme={}", theme_str(self.theme)));
         lines.push(format!("tray-theme={}", theme_str(self.tray_theme)));
         lines.push(format!(
@@ -374,59 +346,6 @@ mod tests {
     }
 
     #[test]
-    fn song_list_style_values_round_trip() {
-        for style in [SongListStyle::Cover, SongListStyle::Index] {
-            assert_eq!(SongListStyle::from_str(style.as_str()), style);
-        }
-        assert_eq!(SongListStyle::from_str("invalid"), SongListStyle::Cover);
-        assert_eq!(SongListStyle::from_str(""), SongListStyle::Cover);
-    }
-
-    #[test]
-    fn song_list_style_defaults_to_cover() {
-        assert_eq!(SongListStyle::default(), SongListStyle::Cover);
-        assert_eq!(
-            StoredSettings::default().song_list_style,
-            SongListStyle::Cover
-        );
-    }
-
-    #[test]
-    fn song_list_style_index_matches_select_order() {
-        assert_eq!(SongListStyle::Cover.index(), 0);
-        assert_eq!(SongListStyle::Index.index(), 1);
-    }
-
-    #[test]
-    fn song_list_style_loads_values_and_falls_back_for_invalid() {
-        let path = std::env::temp_dir().join(format!(
-            "reyalpcisum-settings-song-list-style-test-{}.txt",
-            std::process::id()
-        ));
-        fs::write(&path, "song-list-style=index\n").unwrap();
-        assert_eq!(
-            StoredSettings::load_from(&path).song_list_style,
-            SongListStyle::Index
-        );
-        fs::write(&path, "song-list-style=cover\n").unwrap();
-        assert_eq!(
-            StoredSettings::load_from(&path).song_list_style,
-            SongListStyle::Cover
-        );
-        fs::write(&path, "song-list-style=bogus\n").unwrap();
-        assert_eq!(
-            StoredSettings::load_from(&path).song_list_style,
-            SongListStyle::Cover
-        );
-        fs::write(&path, "song-list-style=\n").unwrap();
-        assert_eq!(
-            StoredSettings::load_from(&path).song_list_style,
-            SongListStyle::Cover
-        );
-        let _ = fs::remove_file(&path);
-    }
-
-    #[test]
     fn desktop_lyrics_startup_defaults_to_off() {
         assert_eq!(DesktopLyricsStartup::default(), DesktopLyricsStartup::Off);
         assert_eq!(
@@ -505,7 +424,6 @@ mod tests {
         let original = StoredSettings {
             booleans: DEFAULT_BOOLEANS.iter().copied().collect(),
             desktop_lyrics_startup: DesktopLyricsStartup::Remember,
-            song_list_style: SongListStyle::Index,
             theme: ThemeChoice::Dark,
             tray_theme: ThemeChoice::Light,
             load_more_on_scroll: false,
@@ -522,7 +440,6 @@ mod tests {
             loaded.desktop_lyrics_startup,
             DesktopLyricsStartup::Remember
         );
-        assert_eq!(loaded.song_list_style, SongListStyle::Index);
         assert_eq!(loaded.theme, ThemeChoice::Dark);
         assert_eq!(loaded.tray_theme, ThemeChoice::Light);
         assert!(!loaded.load_more_on_scroll);

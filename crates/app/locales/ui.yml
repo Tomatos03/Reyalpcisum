@@ -116,20 +116,8 @@ settings.compact_list:
   en: Compact list
   zh-CN: 紧凑列表
 settings.compact_list.hint:
-  en: Show more tracks in the song list.
-  zh-CN: 在歌曲列表中显示更多曲目。
-settings.song_list_style:
-  en: Song list layout
-  zh-CN: 歌曲列表模式
-settings.song_list_style.hint:
-  en: Choose covers or track numbers for every song list, including the play queue.
-  zh-CN: 选择所有歌曲列表（含播放队列）显示封面还是序号。
-settings.song_list_style.cover:
-  en: Cover
-  zh-CN: 封面
-settings.song_list_style.index:
-  en: Numbered
-  zh-CN: 序号
+  en: Show more tracks in the song list and use track numbers instead of covers.
+  zh-CN: 在歌曲列表中显示更多曲目，并使用序号代替封面。
 settings.compact_sidebar:
   en: Compact sidebar
   zh-CN: 紧凑侧栏
@@ -719,12 +707,6 @@ common.loading_releases:
 discover.eyebrow:
   en: RECOMMENDATIONS
   zh-CN: 推荐
-discover.greeting:
-  en: "Picked for %{name}"
-  zh-CN: "为 %{name} 挑选"
-discover.greeting_guest:
-  en: Recommendations drawn from today's catalog
-  zh-CN: 从今日曲库中挑选的推荐
 discover.hero_title:
   en: Today's picks
   zh-CN: 今日推荐
@@ -734,15 +716,6 @@ discover.hero_desc:
 discover.hero_desc_style:
   en: A rotating selection from this genre.
   zh-CN: 该曲风下轮换的歌曲。
-discover.hero_tag_daily:
-  en: Daily picks
-  zh-CN: 每日精选
-discover.hero_tag_guest:
-  en: Recommendations
-  zh-CN: 推荐
-discover.hero_tag_style:
-  en: "%{name} · Daily picks"
-  zh-CN: "%{name} · 每日精选"
 discover.hero_meta:
   en: "%{count} songs · %{minutes} min"
   zh-CN: "%{count} 首 · %{minutes} 分钟"

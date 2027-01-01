@@ -182,8 +182,6 @@ mod lazy_controls_tests {
         assert_eq!(DesktopLyricsStartup::Off.index(), 0);
         assert_eq!(DesktopLyricsStartup::On.index(), 1);
         assert_eq!(DesktopLyricsStartup::Remember.index(), 2);
-        assert_eq!(SongListStyle::Cover.index(), 0);
-        assert_eq!(SongListStyle::Index.index(), 1);
         assert_eq!(i18n::LocaleChoice::En.index(), 0);
         assert_eq!(i18n::LocaleChoice::ZhCn.index(), 1);
         for (value, choice) in [
@@ -194,6 +192,12 @@ mod lazy_controls_tests {
             assert_eq!(lyrics_theme_choice(value), choice);
             assert_eq!(lyrics_theme_value(choice), value);
         }
+    }
+
+    #[test]
+    fn song_list_style_follows_compact_setting() {
+        assert_eq!(song_list_style_for_compact(true), SongListStyle::Index);
+        assert_eq!(song_list_style_for_compact(false), SongListStyle::Cover);
     }
 }
 
@@ -292,13 +296,6 @@ fn desktop_lyrics_startup_items() -> Vec<i18n::ChoiceItem<DesktopLyricsStartup>>
     ]
 }
 
-fn song_list_style_items() -> Vec<i18n::ChoiceItem<SongListStyle>> {
-    vec![
-        i18n::ChoiceItem::key(SongListStyle::Cover, "settings.song_list_style.cover"),
-        i18n::ChoiceItem::key(SongListStyle::Index, "settings.song_list_style.index"),
-    ]
-}
-
 fn close_action_items() -> Vec<i18n::ChoiceItem<CloseAction>> {
     vec![
         i18n::ChoiceItem::key(CloseAction::Ask, "close.ask"),
@@ -320,6 +317,15 @@ fn load_more_index(load_more_on_scroll: bool) -> usize {
         0
     } else {
         1
+    }
+}
+
+/// 「紧凑列表」开启时歌曲列表显示序号，关闭时始终显示封面。
+fn song_list_style_for_compact(compact: bool) -> SongListStyle {
+    if compact {
+        SongListStyle::Index
+    } else {
+        SongListStyle::Cover
     }
 }
 
@@ -880,7 +886,6 @@ impl AppShell {
         });
         let locale_choice = stored.locale;
         let desktop_lyrics_startup = stored.desktop_lyrics_startup;
-        let song_list_style = stored.song_list_style;
         let theme_choice = stored.theme;
         let tray_theme_choice = stored.tray_theme;
         let load_more_on_scroll = stored.load_more_on_scroll;
@@ -1156,7 +1161,6 @@ impl AppShell {
             settings_ui: SettingsUiState {
                 settings: saved_booleans,
                 desktop_lyrics_startup,
-                song_list_style,
                 theme_choice,
                 locale_choice,
                 tray_theme_choice,
@@ -1241,7 +1245,6 @@ impl AppShell {
         let tray_theme_choice = self.settings_ui.tray_theme_choice;
         let locale_choice = self.settings_ui.locale_choice;
         let desktop_lyrics_startup = self.settings_ui.desktop_lyrics_startup;
-        let song_list_style = self.settings_ui.song_list_style;
         let load_more_on_scroll = self.settings_ui.load_more_on_scroll;
         let audio_quality = self.settings_ui.audio_quality;
         let window_radius = self.settings_ui.window_radius;
@@ -1264,8 +1267,6 @@ impl AppShell {
             window,
             cx,
         );
-        let song_list_style_select =
-            select_choices(song_list_style_items(), song_list_style.index(), window, cx);
         // 设备列表在首次打开设置页时才枚举，避免启动时加载 GStreamer 设备监视器。
         let output_device_select = cx.new(|cx| {
             SelectState::new(
@@ -1372,16 +1373,6 @@ impl AppShell {
              cx| {
                 if let SelectEvent::Confirm(Some(value)) = event {
                     this.settings_ui.desktop_lyrics_startup = *value;
-                    this.save_settings();
-                    cx.notify();
-                }
-            },
-        );
-        let song_list_style_subscription = cx.subscribe(
-            &song_list_style_select,
-            |this, _, event: &SelectEvent<SearchableVec<i18n::ChoiceItem<SongListStyle>>>, cx| {
-                if let SelectEvent::Confirm(Some(value)) = event {
-                    this.settings_ui.song_list_style = *value;
                     this.save_settings();
                     cx.notify();
                 }
@@ -1514,7 +1505,6 @@ impl AppShell {
             lyrics_theme_select,
             close_action_select,
             desktop_lyrics_startup_select,
-            song_list_style_select,
             output_device_select,
             locale_select,
             load_more_select,
@@ -1529,7 +1519,6 @@ impl AppShell {
                 lyrics_theme_subscription,
                 close_action_subscription,
                 desktop_lyrics_startup_subscription,
-                song_list_style_subscription,
                 locale_subscription,
                 transparency_subscription,
                 window_radius_subscription,
@@ -5788,8 +5777,9 @@ impl AppShell {
         self.settings_ui.settings.get(key).copied().unwrap_or(false)
     }
 
+    /// 歌曲列表样式由「紧凑列表」派生：开启用序号，关闭始终用封面。
     pub(crate) fn song_list_style(&self) -> SongListStyle {
-        self.settings_ui.song_list_style
+        song_list_style_for_compact(self.setting_enabled("settings-compact"))
     }
 
     /// 任何设置变更后立即落盘，避免重启后丢失。
@@ -5797,7 +5787,6 @@ impl AppShell {
         StoredSettings {
             booleans: self.settings_ui.settings.clone(),
             desktop_lyrics_startup: self.settings_ui.desktop_lyrics_startup,
-            song_list_style: self.settings_ui.song_list_style,
             theme: self.settings_ui.theme_choice,
             locale: self.settings_ui.locale_choice,
             tray_theme: self.settings_ui.tray_theme_choice,
