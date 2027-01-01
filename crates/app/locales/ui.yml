@@ -118,6 +118,21 @@ settings.compact_list:
 settings.compact_list.hint:
   en: Show more tracks in the song list and use track numbers instead of covers.
   zh-CN: 在歌曲列表中显示更多曲目，并使用序号代替封面。
+settings.immersive_view_mode:
+  en: Immersive player layout
+  zh-CN: 沉浸式播放页布局
+settings.immersive_view_mode.hint:
+  en: Choose what the large-window immersive player shows. Narrow windows keep the compact toggle.
+  zh-CN: 选择宽窗口沉浸式播放页展示的内容；窄窗口仍使用紧凑模式的歌词/信息切换。
+settings.immersive_view_mode.both:
+  en: Song info + lyrics
+  zh-CN: 歌曲信息 + 歌词
+settings.immersive_view_mode.lyrics:
+  en: Lyrics only
+  zh-CN: 仅歌词
+settings.immersive_view_mode.details:
+  en: Song info only
+  zh-CN: 仅歌曲信息
 settings.compact_sidebar:
   en: Compact sidebar
   zh-CN: 紧凑侧栏

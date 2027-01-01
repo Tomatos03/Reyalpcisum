@@ -70,9 +70,45 @@ pub(crate) enum SongListStyle {
     Index,
 }
 
+/// 沉浸式播放页在宽窗（非紧凑模式）下展示的内容：双栏 / 仅歌词 / 仅歌曲信息。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ImmersiveViewMode {
+    #[default]
+    Both,
+    Lyrics,
+    Details,
+}
+
+impl ImmersiveViewMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Both => "both",
+            Self::Lyrics => "lyrics",
+            Self::Details => "details",
+        }
+    }
+
+    pub(crate) fn from_str(value: &str) -> Self {
+        match value {
+            "lyrics" => Self::Lyrics,
+            "details" => Self::Details,
+            _ => Self::Both,
+        }
+    }
+
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::Both => 0,
+            Self::Lyrics => 1,
+            Self::Details => 2,
+        }
+    }
+}
+
 pub(super) struct StoredSettings {
     pub(super) booleans: HashMap<&'static str, bool>,
     pub(super) desktop_lyrics_startup: DesktopLyricsStartup,
+    pub(super) immersive_view_mode: ImmersiveViewMode,
     pub(super) theme: ThemeChoice,
     pub(super) tray_theme: ThemeChoice,
     pub(super) load_more_on_scroll: bool,
@@ -93,6 +129,7 @@ impl StoredSettings {
         Self {
             booleans: DEFAULT_BOOLEANS.iter().copied().collect(),
             desktop_lyrics_startup: DesktopLyricsStartup::Off,
+            immersive_view_mode: ImmersiveViewMode::Both,
             theme: ThemeChoice::System,
             tray_theme: ThemeChoice::System,
             load_more_on_scroll: true,
@@ -120,6 +157,9 @@ impl StoredSettings {
                 match key {
                     "desktop-lyrics-on-start" => {
                         settings.desktop_lyrics_startup = DesktopLyricsStartup::from_str(value);
+                    }
+                    "immersive-view-mode" => {
+                        settings.immersive_view_mode = ImmersiveViewMode::from_str(value);
                     }
                     "theme" => settings.theme = theme_from_str(value),
                     "tray-theme" => settings.tray_theme = theme_from_str(value),
@@ -153,6 +193,10 @@ impl StoredSettings {
         lines.push(format!(
             "desktop-lyrics-on-start={}",
             self.desktop_lyrics_startup.as_str()
+        ));
+        lines.push(format!(
+            "immersive-view-mode={}",
+            self.immersive_view_mode.as_str()
         ));
         lines.push(format!("theme={}", theme_str(self.theme)));
         lines.push(format!("tray-theme={}", theme_str(self.tray_theme)));
@@ -416,6 +460,61 @@ mod tests {
     }
 
     #[test]
+    fn immersive_view_mode_values_round_trip() {
+        for mode in [
+            ImmersiveViewMode::Both,
+            ImmersiveViewMode::Lyrics,
+            ImmersiveViewMode::Details,
+        ] {
+            assert_eq!(ImmersiveViewMode::from_str(mode.as_str()), mode);
+        }
+        assert_eq!(
+            ImmersiveViewMode::from_str("invalid"),
+            ImmersiveViewMode::Both
+        );
+        assert_eq!(ImmersiveViewMode::from_str(""), ImmersiveViewMode::Both);
+    }
+
+    #[test]
+    fn immersive_view_mode_defaults_to_both() {
+        assert_eq!(ImmersiveViewMode::default(), ImmersiveViewMode::Both);
+        assert_eq!(
+            StoredSettings::default().immersive_view_mode,
+            ImmersiveViewMode::Both
+        );
+    }
+
+    #[test]
+    fn immersive_view_mode_index_matches_select_order() {
+        assert_eq!(ImmersiveViewMode::Both.index(), 0);
+        assert_eq!(ImmersiveViewMode::Lyrics.index(), 1);
+        assert_eq!(ImmersiveViewMode::Details.index(), 2);
+    }
+
+    #[test]
+    fn immersive_view_mode_loads_values_and_falls_back_for_invalid() {
+        let path = std::env::temp_dir().join(format!(
+            "reyalpcisum-settings-immersive-view-mode-test-{}.txt",
+            std::process::id()
+        ));
+        for (raw, expected) in [
+            ("lyrics", ImmersiveViewMode::Lyrics),
+            ("details", ImmersiveViewMode::Details),
+            ("both", ImmersiveViewMode::Both),
+            ("bogus", ImmersiveViewMode::Both),
+            ("", ImmersiveViewMode::Both),
+        ] {
+            fs::write(&path, format!("immersive-view-mode={raw}\n")).unwrap();
+            assert_eq!(
+                StoredSettings::load_from(&path).immersive_view_mode,
+                expected,
+                "raw: {raw:?}"
+            );
+        }
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn settings_round_trip() {
         let path = std::env::temp_dir().join(format!(
             "reyalpcisum-settings-test-{}.txt",
@@ -424,6 +523,7 @@ mod tests {
         let original = StoredSettings {
             booleans: DEFAULT_BOOLEANS.iter().copied().collect(),
             desktop_lyrics_startup: DesktopLyricsStartup::Remember,
+            immersive_view_mode: ImmersiveViewMode::Details,
             theme: ThemeChoice::Dark,
             tray_theme: ThemeChoice::Light,
             load_more_on_scroll: false,
@@ -440,6 +540,7 @@ mod tests {
             loaded.desktop_lyrics_startup,
             DesktopLyricsStartup::Remember
         );
+        assert_eq!(loaded.immersive_view_mode, ImmersiveViewMode::Details);
         assert_eq!(loaded.theme, ThemeChoice::Dark);
         assert_eq!(loaded.tray_theme, ThemeChoice::Light);
         assert!(!loaded.load_more_on_scroll);

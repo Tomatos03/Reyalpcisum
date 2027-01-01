@@ -208,6 +208,11 @@ impl AppShell {
             .w(px(150.0))
             .into_any_element();
 
+        let immersive_view_mode = Select::new(&controls.immersive_view_mode_select)
+            .id("settings-immersive-view-mode-select")
+            .w(px(150.0))
+            .into_any_element();
+
         let audio_quality_select = Select::new(&controls.audio_quality_select)
             .id("settings-audio-quality-select")
             .w(px(150.0))
@@ -366,6 +371,12 @@ impl AppShell {
                 &t!("settings.compact_list"),
                 &t!("settings.compact_list.hint"),
                 compact,
+            ),
+            setting_row(
+                cx,
+                &t!("settings.immersive_view_mode"),
+                &t!("settings.immersive_view_mode.hint"),
+                immersive_view_mode,
             ),
             setting_row(
                 cx,

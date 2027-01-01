@@ -37,6 +37,7 @@ use super::host::ActiveView;
 use super::metrics as m;
 use super::motion::{motion, set_hovered_and_notify};
 use super::perf::{self, RenderKind};
+use super::settings_store::ImmersiveViewMode;
 use super::smooth_scroll::SmoothScroll;
 use super::state::{ArtistRef, ProgressState, SharedState};
 
@@ -137,6 +138,43 @@ fn immersive_compact_active(viewport_width: f32, has_song: bool) -> bool {
     viewport_width <= IMMERSIVE_COMPACT_MAX_WIDTH && has_song
 }
 
+/// 单栏设置是否开启（有歌曲且非默认双栏）；开启时跨 900px 边界跳过双栏过渡。
+fn immersive_single_setting(has_song: bool, mode: ImmersiveViewMode) -> bool {
+    has_song && mode != ImmersiveViewMode::Both
+}
+
+/// 宽窗（>900px）单栏模式实际展示的单栏视图；默认双栏、无歌曲或窄窗时为 None。
+fn immersive_wide_single_view(
+    viewport_width: f32,
+    has_song: bool,
+    mode: ImmersiveViewMode,
+) -> Option<ImmersiveCompactView> {
+    if !has_song || viewport_width <= IMMERSIVE_COMPACT_MAX_WIDTH {
+        return None;
+    }
+    match mode {
+        ImmersiveViewMode::Both => None,
+        ImmersiveViewMode::Lyrics => Some(ImmersiveCompactView::Lyrics),
+        ImmersiveViewMode::Details => Some(ImmersiveCompactView::Details),
+    }
+}
+
+/// 沉浸页主布局：窄窗紧凑模式与宽窗单栏复用同一紧凑几何，其余沿用原布局。
+fn immersive_page_layout(
+    viewport_width: f32,
+    viewport_height: f32,
+    has_song: bool,
+    mode: ImmersiveViewMode,
+) -> ImmersiveLayout {
+    if immersive_compact_active(viewport_width, has_song)
+        || immersive_wide_single_view(viewport_width, has_song, mode).is_some()
+    {
+        immersive_compact_layout(viewport_width, viewport_height)
+    } else {
+        immersive_layout(viewport_width, viewport_height)
+    }
+}
+
 /// 紧凑模式下播放信息已等比缩放到舞台内，不再启用页面滚动；
 /// 仅无歌曲的窄窗空态保留页面滚动兜底。
 fn immersive_page_scrollable(viewport_width: f32, viewport_height: f32, has_song: bool) -> bool {
@@ -148,26 +186,22 @@ fn immersive_lyrics_full_max_height(viewport_height: f32) -> f32 {
     (viewport_height * IMMERSIVE_LYRICS_FULL_HEIGHT_RATIO).min(IMMERSIVE_LYRICS_FULL_MAX_HEIGHT)
 }
 
-/// 紧凑纯歌词高度：沿用全高规则，并限制在 stage 可视高度内，
+/// 紧凑（及宽窗单栏）纯歌词高度：沿用全高规则，并限制在紧凑布局 stage 可视高度内，
 /// 使歌词视口本身能在 stage 内垂直居中。
 fn immersive_compact_lyrics_height(viewport_width: f32, viewport_height: f32) -> f32 {
-    let full = immersive_lyrics_full_max_height(viewport_height);
-    if immersive_compact_active(viewport_width, true) {
-        full.min(immersive_layout(viewport_width, viewport_height).stage_inner_height())
-    } else {
-        full
-    }
+    immersive_lyrics_full_max_height(viewport_height)
+        .min(immersive_compact_layout(viewport_width, viewport_height).stage_inner_height())
 }
 
 /// 非紧凑宽窗的歌词视口与左栏/内容区等高，使上下边界对齐；
-/// 紧凑与窄窗空态沿用原高度规则。
+/// 窄窗紧凑与宽窗单栏（`single_column`）复用紧凑纯歌词高度规则，窄窗空态沿用原高度规则。
 fn immersive_lyrics_viewport_height(
     viewport_width: f32,
     viewport_height: f32,
     narrow_blend: f32,
-    compact: bool,
+    single_column: bool,
 ) -> f32 {
-    if compact {
+    if single_column {
         return immersive_compact_lyrics_height(viewport_width, viewport_height);
     }
     if let Some(content_height) =
@@ -1146,6 +1180,10 @@ pub(crate) struct ImmersiveTransition {
     compact_enter: TransitionState<f32>,
     /// 进入叠加过渡只在紧凑歌词页启用；紧凑信息页走 epoch keyed 过渡。
     enter_allowed: Cell<bool>,
+    /// 宽窗单栏模式当前展示的单栏视图；默认双栏或窄窗紧凑时为 None。
+    wide_single: Cell<Option<ImmersiveCompactView>>,
+    /// 单栏设置是否开启；开启时跳过跨 900px 边界的双栏叠加过渡。
+    single_setting: Cell<bool>,
 }
 
 impl Default for ImmersiveTransition {
@@ -1153,6 +1191,8 @@ impl Default for ImmersiveTransition {
         Self {
             compact_enter: TransitionState::default(),
             enter_allowed: Cell::new(true),
+            wide_single: Cell::new(None),
+            single_setting: Cell::new(false),
         }
     }
 }
@@ -1168,6 +1208,19 @@ impl ImmersiveTransition {
 
     fn enter_allowed(&self) -> bool {
         self.enter_allowed.get()
+    }
+
+    fn set_single_column(&self, wide_single: Option<ImmersiveCompactView>, setting: bool) {
+        self.wide_single.set(wide_single);
+        self.single_setting.set(setting);
+    }
+
+    fn wide_single(&self) -> Option<ImmersiveCompactView> {
+        self.wide_single.get()
+    }
+
+    fn single_setting(&self) -> bool {
+        self.single_setting.get()
     }
 }
 
@@ -1456,32 +1509,48 @@ impl gpui::Render for ImmersiveLyricsView {
         let lyric_font = IMMERSIVE_LYRIC_FONT * font_scale;
         let font_bump = IMMERSIVE_LYRIC_FONT_SIZE_BUMP * font_scale;
         let compact = immersive_compact_active(viewport_width, song_id.is_some());
-        let (compact_enter_state, enter_allowed) = {
+        let (compact_enter_state, enter_allowed, wide_single, single_setting) = {
             let transition = self.immersive_transition.read(cx);
-            (transition.compact_enter(), transition.enter_allowed())
+            (
+                transition.compact_enter(),
+                transition.enter_allowed(),
+                transition.wide_single(),
+                transition.single_setting(),
+            )
         };
+        // 窄窗紧凑模式与宽窗单栏共用居中单栏样式。
+        let single_column = compact || wide_single.is_some();
         let compact_enter_progress =
             sample_compact_enter(&compact_enter_state, compact, window, cx);
         let (lyrics_transition_active, transition_height, transition_align_progress) =
-            lyrics_transition_env(
-                viewport_width,
-                viewport_height,
-                song_id.is_some(),
-                compact_enter_progress,
-                enter_allowed,
-            );
+            if single_setting {
+                (false, 0.0, 0.0)
+            } else {
+                lyrics_transition_env(
+                    viewport_width,
+                    viewport_height,
+                    song_id.is_some(),
+                    compact_enter_progress,
+                    enter_allowed,
+                )
+            };
         // 紧凑纯歌词使用全宽/全高布局：行距、首末留白与居中基准都沿用宽档规则。
-        let narrow_blend = immersive_lyrics_line_blend(base_narrow_blend, compact);
+        let narrow_blend = immersive_lyrics_line_blend(base_narrow_blend, single_column);
         let lyrics_max_height = if lyrics_transition_active {
             transition_height
         } else {
-            immersive_lyrics_viewport_height(viewport_width, viewport_height, narrow_blend, compact)
+            immersive_lyrics_viewport_height(
+                viewport_width,
+                viewport_height,
+                narrow_blend,
+                single_column,
+            )
         };
         // 离开紧凑过渡期间用行内 spacer 连续插值居中 → 左对齐；
         // 进入紧凑与静态紧凑仍保持原来的居中渲染路径。
         let leave_align_progress = (!compact && lyrics_transition_active)
             .then(|| transition_align_progress.clamp(0.0, 1.0));
-        let static_centered = compact && leave_align_progress.is_none();
+        let static_centered = single_column && leave_align_progress.is_none();
         let line_count = lyric.lines().len();
         let preferred_gap = lerp_scalar(19.0, 17.0, narrow_blend);
         // 所有歌词行共用同一槽位高度，并微调行间距让视口恰好容纳整数行，
@@ -1780,7 +1849,7 @@ impl gpui::Render for ImmersiveLyricsView {
         // 紧凑模式（含进入过渡）使用与过渡目标一致的完整歌词容器高度并垂直居中内容，
         // 保证过渡结束与静态紧凑渲染无缝衔接。
         let shell = div().id("immersive-lyrics-shell").w_full();
-        let shell = if compact {
+        let shell = if single_column {
             shell
                 .when(lyrics_transition_active, |el| el.h_full())
                 .when(!lyrics_transition_active, |el| el.h(px(lyrics_max_height)))
@@ -2550,9 +2619,6 @@ impl super::AppShell {
         let viewport = m::window_content_size(window);
         let viewport_width = viewport.width.as_f32();
         let viewport_height = viewport.height.as_f32();
-        let layout = immersive_layout(viewport_width, viewport_height);
-        // 布局方向仍以 900 为界：窄窗有歌曲时进入紧凑模式，其余保持双栏/空态。
-        let narrow = layout.narrow;
         // 歌词、进度与音量浮层都由独立子 Entity 渲染；父视图只负责固定容器布局。
         let player = {
             let shared = self.shared.read(cx);
@@ -2594,6 +2660,14 @@ impl super::AppShell {
         };
         let has_song = player.song_id().is_some();
         let compact = immersive_compact_active(viewport_width, has_song);
+        let view_mode = self.immersive_view_mode();
+        let single_setting = immersive_single_setting(has_song, view_mode);
+        let wide_single = immersive_wide_single_view(viewport_width, has_song, view_mode);
+        let single_column = compact || wide_single.is_some();
+        // 布局方向仍以 900 为界：窄窗有歌曲时进入紧凑模式，宽窗单栏复用紧凑几何，
+        // 其余保持默认双栏/空态。
+        let layout = immersive_page_layout(viewport_width, viewport_height, has_song, view_mode);
+        let narrow = viewport_width <= IMMERSIVE_COMPACT_MAX_WIDTH;
         if self.immersive_compact_mode != compact {
             self.immersive_compact_mode = compact;
             self.reset_immersive_compact_view();
@@ -2616,21 +2690,30 @@ impl super::AppShell {
             0.0
         };
         // 跨 900px 进入紧凑纯歌词：父子视图共享同一进入进度，各自渲染期采样。
+        // 单栏设置开启时跳过双栏/紧凑叠加过渡，直接落到单栏布局。
         let enter_allowed = compact_view == ImmersiveCompactView::Lyrics;
         self.immersive_transition
             .read(cx)
             .set_enter_allowed(enter_allowed);
+        self.immersive_transition
+            .read(cx)
+            .set_single_column(wide_single, single_setting);
         let compact_enter_state = self.immersive_transition.read(cx).compact_enter();
         let compact_enter_progress =
             sample_compact_enter(&compact_enter_state, compact, window, cx);
-        let leave_active = compact_leave_active(compact, narrow, has_song, compact_enter_progress);
-        let (transition_active, transition_lyrics_height, _) = lyrics_transition_env(
-            viewport_width,
-            viewport_height,
-            has_song,
-            compact_enter_progress,
-            enter_allowed,
-        );
+        let leave_active = !single_setting
+            && compact_leave_active(compact, narrow, has_song, compact_enter_progress);
+        let (transition_active, transition_lyrics_height, _) = if single_setting {
+            (false, 0.0, 0.0)
+        } else {
+            lyrics_transition_env(
+                viewport_width,
+                viewport_height,
+                has_song,
+                compact_enter_progress,
+                enter_allowed,
+            )
+        };
         let enter_clamped = compact_enter_progress.clamp(0.0, 1.0);
         // 过渡时两端几何都按实时视口计算；窗口继续缩放时容器随窗口线性变化，
         // 不会停留在触发过渡时的画面。宽窗端使用不塌陷的宽/中档线性几何。
@@ -2655,16 +2738,22 @@ impl super::AppShell {
             } else {
                 (layout.padding_x, layout.top_bar_height)
             };
-        let (show_lyrics_layer, show_details_layer) = if compact {
-            compact_layer_visibility(compact_progress)
+        // 窄窗紧凑模式沿用来回切换进度；宽窗单栏直接取当前选中视图的静态端点。
+        let selection_progress = if compact {
+            compact_progress
+        } else {
+            wide_single.map_or(0.0, |view| view.target_progress())
+        };
+        let (show_lyrics_layer, show_details_layer) = if single_column {
+            compact_layer_visibility(selection_progress)
         } else {
             (true, true)
         };
-        let compact_motion = compact_layer_motion(compact_progress);
-        let lyrics_layer_opacity = compact_motion.lyrics_opacity;
-        let lyrics_layer_shift = compact_motion.lyrics_shift;
-        let details_layer_opacity = compact_motion.details_opacity;
-        let details_layer_shift = compact_motion.details_shift;
+        let single_motion = compact_layer_motion(selection_progress);
+        let lyrics_layer_opacity = single_motion.lyrics_opacity;
+        let lyrics_layer_shift = single_motion.lyrics_shift;
+        let details_layer_opacity = single_motion.details_opacity;
+        let details_layer_shift = single_motion.details_shift;
         let favorite = self.liked.current_favorite();
         let playing = player.state().is_playing();
         // 循环模式复用底部条的状态映射。
@@ -2864,9 +2953,10 @@ impl super::AppShell {
             );
 
         let gap = px(layout.gap);
-        // 过渡时仍需要真实宽窗左栏参与动画；紧凑 Lyrics 常规状态不渲染左栏。
-        let need_left = has_song && (transition_active || !narrow || show_details_layer);
-        let left_wide_style = !narrow || transition_active;
+        // 过渡时仍需要真实宽窗左栏参与动画；单栏 Lyrics 常规状态不渲染信息栏。
+        let need_left =
+            has_song && (transition_active || (!single_column && !narrow) || show_details_layer);
+        let left_wide_style = transition_active || (!single_column && !narrow);
         let left_scale = details_scale;
         let scaled_px = move |value: f32| px(value * left_scale);
         let scaled_text = move |value: f32| px(m::text_px(value).as_f32() * left_scale);
@@ -3083,7 +3173,7 @@ impl super::AppShell {
         // 宽/紧凑几何过渡期间不渲染普通两套 content，改由过渡叠加层按插值矩形绘制。
         let content: AnyElement = if transition_active {
             div().into_any_element()
-        } else if compact {
+        } else if single_column {
             // cached 子视图按固定高度布局，与子视图内部 shell 使用同一紧凑歌词高度公式。
             let compact_lyrics_height =
                 immersive_compact_lyrics_height(viewport_width, viewport_height);
@@ -3316,12 +3406,14 @@ mod tests {
         details_transition_rect, immersive_compact_active, immersive_compact_layout,
         immersive_compact_lyrics_height, immersive_layout, immersive_lyric_font_scale,
         immersive_lyrics_full_max_height, immersive_lyrics_line_blend,
-        immersive_lyrics_viewport_height, immersive_section_gap, immersive_short_weight,
-        immersive_wide_layout, immersive_width_blend, lyric_display_state, lyric_row_role,
+        immersive_lyrics_viewport_height, immersive_page_layout, immersive_section_gap,
+        immersive_short_weight, immersive_single_setting, immersive_wide_layout,
+        immersive_wide_single_view, immersive_width_blend, lyric_display_state, lyric_row_role,
         lyrics_alignment_progress, lyrics_alignment_spacers, lyrics_follow_target,
         lyrics_slot_layout, lyrics_snap_offset, lyrics_transition_env, lyrics_transition_rect,
         wheel_row_steps, ImmersiveCompactView, LyricDisplayState, LyricRowRole, LyricsRowMetrics,
     };
+    use crate::settings_store::ImmersiveViewMode;
     use reyalpcisum_core::library::model::{Lyric, LyricLine};
     use reyalpcisum_core::player::model::LyricState;
     use std::sync::Arc;
@@ -3801,6 +3893,77 @@ mod tests {
                 < 0.01
         );
         assert!((at_901.art_side - super::IMMERSIVE_COMPACT_DETAILS_ART * scale_901).abs() < 0.01);
+    }
+
+    #[test]
+    fn wide_single_view_follows_setting_and_window_width() {
+        assert!(!immersive_single_setting(true, ImmersiveViewMode::Both));
+        assert!(!immersive_single_setting(false, ImmersiveViewMode::Lyrics));
+        assert!(immersive_single_setting(true, ImmersiveViewMode::Lyrics));
+        assert!(immersive_single_setting(true, ImmersiveViewMode::Details));
+
+        // 宽窗默认仍为双栏；单栏设置分别映射到歌词/信息单栏。
+        assert_eq!(
+            immersive_wide_single_view(901.0, true, ImmersiveViewMode::Both),
+            None
+        );
+        assert_eq!(
+            immersive_wide_single_view(901.0, true, ImmersiveViewMode::Lyrics),
+            Some(ImmersiveCompactView::Lyrics)
+        );
+        assert_eq!(
+            immersive_wide_single_view(1440.0, true, ImmersiveViewMode::Details),
+            Some(ImmersiveCompactView::Details)
+        );
+        // 900 及以下属于窄窗紧凑模式，无歌曲保持空态，均不启用宽窗单栏。
+        assert_eq!(
+            immersive_wide_single_view(900.0, true, ImmersiveViewMode::Lyrics),
+            None
+        );
+        assert_eq!(
+            immersive_wide_single_view(1440.0, false, ImmersiveViewMode::Details),
+            None
+        );
+    }
+
+    #[test]
+    fn wide_single_layout_reuses_compact_geometry() {
+        let (width, height) = (1440.0_f32, 900.0_f32);
+        // 默认双栏仍沿用原宽窗布局。
+        let both = immersive_page_layout(width, height, true, ImmersiveViewMode::Both);
+        assert_eq!(both, immersive_layout(width, height));
+        assert!(!both.narrow);
+        assert!(both.fixed_content_height.is_some());
+        // 宽窗单栏与紧凑布局一致，并复用紧凑歌词/信息几何。
+        for mode in [ImmersiveViewMode::Lyrics, ImmersiveViewMode::Details] {
+            let layout = immersive_page_layout(width, height, true, mode);
+            assert_eq!(layout, immersive_compact_layout(width, height));
+            assert!(layout.narrow);
+            assert!(layout.fixed_content_height.is_none());
+            assert!((layout.padding_x - 20.0).abs() < 0.001);
+            assert!((layout.stage_width - (width - 40.0)).abs() < 0.001);
+        }
+        let layout = immersive_page_layout(width, height, true, ImmersiveViewMode::Lyrics);
+        let lyrics_height = immersive_compact_lyrics_height(width, height);
+        assert!(lyrics_height <= layout.stage_inner_height() + 0.001);
+        let lyrics = layout.compact_lyrics_rect(lyrics_height);
+        assert!((lyrics.width - layout.stage_width).abs() < 0.001);
+        assert!((lyrics.center_x() - (layout.padding_x + layout.stage_width / 2.0)).abs() < 0.001);
+        // 矮窗下高度收紧到 stage 可视高度，不再溢出。
+        let short = immersive_compact_lyrics_height(width, 520.0);
+        let short_layout = immersive_page_layout(width, 520.0, true, ImmersiveViewMode::Lyrics);
+        assert!((short - short_layout.stage_inner_height()).abs() < 0.001);
+
+        let details = layout.compact_details_rect();
+        let expected_scale = (layout.stage_width / super::IMMERSIVE_COMPACT_DETAILS_WIDTH)
+            .min(layout.stage_inner_height() / super::IMMERSIVE_COMPACT_DETAILS_HEIGHT);
+        assert!((layout.details_scale - expected_scale).abs() < 0.001);
+        assert!(
+            (details.height - super::IMMERSIVE_COMPACT_DETAILS_HEIGHT * expected_scale).abs()
+                < 0.001
+        );
+        assert!((details.center_x() - (layout.padding_x + layout.stage_width / 2.0)).abs() < 0.001);
+        assert!(details.height <= layout.stage_inner_height() + 0.001);
     }
 
     /// 离开紧凑过渡中单行文本的水平左边缘：过渡矩形内歌词列表右侧留白 8px，

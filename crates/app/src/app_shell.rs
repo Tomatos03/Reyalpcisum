@@ -68,7 +68,9 @@ use crate::navigation::Router;
 use crate::process::protocol::service_ui::HeartbeatFailureKind;
 use close_action::CloseAction;
 use host::AppHost;
-use settings_store::{theme_index, DesktopLyricsStartup, SongListStyle, StoredSettings};
+use settings_store::{
+    theme_index, DesktopLyricsStartup, ImmersiveViewMode, SongListStyle, StoredSettings,
+};
 use state::{
     AlbumDetailState, ArtistDetailState, ArtistRef, ArtistSearchState, ArtistTab, AuthSession,
     AuthState, CatalogState, ChartDetailState, ChartsState, CollectionIdentity, CollectionKind,
@@ -182,6 +184,9 @@ mod lazy_controls_tests {
         assert_eq!(DesktopLyricsStartup::Off.index(), 0);
         assert_eq!(DesktopLyricsStartup::On.index(), 1);
         assert_eq!(DesktopLyricsStartup::Remember.index(), 2);
+        assert_eq!(ImmersiveViewMode::Both.index(), 0);
+        assert_eq!(ImmersiveViewMode::Lyrics.index(), 1);
+        assert_eq!(ImmersiveViewMode::Details.index(), 2);
         assert_eq!(i18n::LocaleChoice::En.index(), 0);
         assert_eq!(i18n::LocaleChoice::ZhCn.index(), 1);
         for (value, choice) in [
@@ -292,6 +297,20 @@ fn desktop_lyrics_startup_items() -> Vec<i18n::ChoiceItem<DesktopLyricsStartup>>
         i18n::ChoiceItem::key(
             DesktopLyricsStartup::Remember,
             "settings.desktop_lyrics_on_start.remember",
+        ),
+    ]
+}
+
+fn immersive_view_mode_items() -> Vec<i18n::ChoiceItem<ImmersiveViewMode>> {
+    vec![
+        i18n::ChoiceItem::key(ImmersiveViewMode::Both, "settings.immersive_view_mode.both"),
+        i18n::ChoiceItem::key(
+            ImmersiveViewMode::Lyrics,
+            "settings.immersive_view_mode.lyrics",
+        ),
+        i18n::ChoiceItem::key(
+            ImmersiveViewMode::Details,
+            "settings.immersive_view_mode.details",
         ),
     ]
 }
@@ -886,6 +905,7 @@ impl AppShell {
         });
         let locale_choice = stored.locale;
         let desktop_lyrics_startup = stored.desktop_lyrics_startup;
+        let immersive_view_mode = stored.immersive_view_mode;
         let theme_choice = stored.theme;
         let tray_theme_choice = stored.tray_theme;
         let load_more_on_scroll = stored.load_more_on_scroll;
@@ -1161,6 +1181,7 @@ impl AppShell {
             settings_ui: SettingsUiState {
                 settings: saved_booleans,
                 desktop_lyrics_startup,
+                immersive_view_mode,
                 theme_choice,
                 locale_choice,
                 tray_theme_choice,
@@ -1245,6 +1266,7 @@ impl AppShell {
         let tray_theme_choice = self.settings_ui.tray_theme_choice;
         let locale_choice = self.settings_ui.locale_choice;
         let desktop_lyrics_startup = self.settings_ui.desktop_lyrics_startup;
+        let immersive_view_mode = self.settings_ui.immersive_view_mode;
         let load_more_on_scroll = self.settings_ui.load_more_on_scroll;
         let audio_quality = self.settings_ui.audio_quality;
         let window_radius = self.settings_ui.window_radius;
@@ -1264,6 +1286,12 @@ impl AppShell {
         let desktop_lyrics_startup_select = select_choices(
             desktop_lyrics_startup_items(),
             desktop_lyrics_startup.index(),
+            window,
+            cx,
+        );
+        let immersive_view_mode_select = select_choices(
+            immersive_view_mode_items(),
+            immersive_view_mode.index(),
             window,
             cx,
         );
@@ -1373,6 +1401,19 @@ impl AppShell {
              cx| {
                 if let SelectEvent::Confirm(Some(value)) = event {
                     this.settings_ui.desktop_lyrics_startup = *value;
+                    this.save_settings();
+                    cx.notify();
+                }
+            },
+        );
+        let immersive_view_mode_subscription = cx.subscribe(
+            &immersive_view_mode_select,
+            |this,
+             _,
+             event: &SelectEvent<SearchableVec<i18n::ChoiceItem<ImmersiveViewMode>>>,
+             cx| {
+                if let SelectEvent::Confirm(Some(value)) = event {
+                    this.settings_ui.immersive_view_mode = *value;
                     this.save_settings();
                     cx.notify();
                 }
@@ -1505,6 +1546,7 @@ impl AppShell {
             lyrics_theme_select,
             close_action_select,
             desktop_lyrics_startup_select,
+            immersive_view_mode_select,
             output_device_select,
             locale_select,
             load_more_select,
@@ -1519,6 +1561,7 @@ impl AppShell {
                 lyrics_theme_subscription,
                 close_action_subscription,
                 desktop_lyrics_startup_subscription,
+                immersive_view_mode_subscription,
                 locale_subscription,
                 transparency_subscription,
                 window_radius_subscription,
@@ -5782,11 +5825,16 @@ impl AppShell {
         song_list_style_for_compact(self.setting_enabled("settings-compact"))
     }
 
+    pub(crate) fn immersive_view_mode(&self) -> ImmersiveViewMode {
+        self.settings_ui.immersive_view_mode
+    }
+
     /// 任何设置变更后立即落盘，避免重启后丢失。
     pub(crate) fn save_settings(&self) {
         StoredSettings {
             booleans: self.settings_ui.settings.clone(),
             desktop_lyrics_startup: self.settings_ui.desktop_lyrics_startup,
+            immersive_view_mode: self.settings_ui.immersive_view_mode,
             theme: self.settings_ui.theme_choice,
             locale: self.settings_ui.locale_choice,
             tray_theme: self.settings_ui.tray_theme_choice,
